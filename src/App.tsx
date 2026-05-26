@@ -1,51 +1,3124 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
+import { motion } from "framer-motion";
+import clsx, { type ClassValue } from "clsx";
+import { useState, type CSSProperties, type ReactNode } from "react";
+import {
+  ArrowUp,
+  BookOpen,
+  Box,
+  Brain,
+  ChevronDown,
+  Clock,
+  Code2,
+  Cpu,
+  Diff,
+  Eye,
+  ExternalLink,
+  FileText,
+  Folder,
+  GitBranch,
+  Grid2X2,
+  History,
+  Layers,
+  Mic,
+  PenLine,
+  Plus,
+  Search,
+  Settings,
+  Shield,
+  Sparkles,
+  MessageCircle,
+  Terminal,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import { twMerge } from "tailwind-merge";
 import "./App.css";
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+type ViewId =
+  | "dashboard"
+  | "chat"
+  | "models"
+  | "sessions"
+  | "workshop"
+  | "drawings"
+  | "settings";
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
-  }
+type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
+type ChatMode = "code" | "agentic" | "caveman";
+
+const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
+
+const toneVar: Record<Tone, string> = {
+  cyan: "var(--accent-cyan)",
+  blue: "var(--accent-blue)",
+  gold: "var(--accent-gold)",
+  green: "var(--status-green)",
+  red: "var(--status-red)",
+  amber: "var(--status-amber)",
+  muted: "var(--text-muted)",
+};
+
+const toneRgb: Record<Tone, string> = {
+  cyan: "77, 184, 200",
+  blue: "58, 123, 213",
+  gold: "201, 168, 76",
+  green: "61, 186, 110",
+  red: "217, 85, 85",
+  amber: "217, 144, 58",
+  muted: "61, 90, 122",
+};
+
+const toneAlpha = (tone: Tone, alpha: number) => `rgba(${toneRgb[tone]}, ${alpha})`;
+
+const navItems = [
+  { id: "dashboard", icon: Grid2X2, label: "Dashboard" },
+  { id: "chat", icon: MessageCircle, label: "Chat" },
+  { id: "models", icon: Cpu, label: "Model Control Center" },
+  { id: "sessions", icon: History, label: "Sessions" },
+  { id: "workshop", icon: Layers, label: "Cave Workshop" },
+  { id: "drawings", icon: PenLine, label: "Cave Drawings" },
+] satisfies Array<{ id: ViewId; icon: LucideIcon; label: string }>;
+
+const chatRailItems = [
+  { id: "dashboard", icon: Grid2X2, label: "Dashboard" },
+  { id: "chat", icon: MessageCircle, label: "Chat" },
+  { id: "models", icon: Cpu, label: "Model Control Center" },
+  { id: "tools", icon: Box, label: "Tools" },
+  { id: "workshop", icon: Layers, label: "Cave Workshop" },
+  { id: "drawings", icon: PenLine, label: "Cave Drawings" },
+  { id: "pulse", icon: Sparkles, label: "Pulse" },
+  { id: "memory", icon: BookOpen, label: "Memory" },
+];
+
+function App() {
+  const [activeView, setActiveView] = useStoredView();
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
+    <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
+      {activeView === "chat" ? (
+        <ChatSurface setActiveView={setActiveView} />
+      ) : (
+        <Frame activeView={activeView} setActiveView={setActiveView}>
+          <ViewContent view={activeView} setActiveView={setActiveView} />
+        </Frame>
+      )}
     </main>
   );
+}
+
+function useStoredView(): [ViewId, (view: ViewId) => void] {
+  const [activeView, setActiveView] = useState<ViewId>("chat");
+  return [activeView, setActiveView];
+}
+
+function Frame({
+  activeView,
+  setActiveView,
+  children,
+}: {
+  activeView: ViewId;
+  setActiveView: (view: ViewId) => void;
+  children: ReactNode;
+}) {
+  return (
+    <div className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]">
+      <Ambient />
+      <LeftRail activeView={activeView} setActiveView={setActiveView} />
+      {children}
+    </div>
+  );
+}
+
+function Ambient() {
+  return (
+    <div
+      aria-hidden
+      className="pointer-events-none absolute inset-0"
+      style={{
+        background:
+          "radial-gradient(90% 60% at 50% 110%, rgba(77,184,200,0.06), transparent 60%), radial-gradient(50% 40% at 50% -10%, rgba(58,123,213,0.043), transparent 60%)",
+      }}
+    />
+  );
+}
+
+function LeftRail({
+  activeView,
+  setActiveView,
+  chatChrome = false,
+  activeDrawer = null,
+  onDrawerToggle,
+}: {
+  activeView: ViewId;
+  setActiveView: (view: ViewId) => void;
+  chatChrome?: boolean;
+  activeDrawer?: "chat" | "tools" | null;
+  onDrawerToggle?: (drawer: "chat" | "tools") => void;
+}) {
+  const items = chatChrome ? chatRailItems : navItems;
+
+  return (
+    <aside
+      className={cn(
+        "absolute bottom-0 left-0 top-0 z-20 flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
+        chatChrome && "z-30",
+      )}
+    >
+      <div className="flex h-12 w-full items-end justify-center">
+        <img
+          src="/code-dweller-logo.png"
+          alt=""
+          className="h-14 w-14 object-contain object-bottom brightness-110 drop-shadow-[0_0_14px_rgba(77,184,200,0.55)]"
+        />
+      </div>
+      <div className="h-3.5" />
+      <nav className={cn("flex flex-col gap-1", chatChrome && "rail-scroll max-h-[calc(100vh-128px)] overflow-y-auto")}>
+        {items.map((item) => {
+          const Icon = item.icon;
+          const isDrawerItem = chatChrome && (item.id === "chat" || item.id === "tools");
+          const isActive =
+            item.id === activeView ||
+            (chatChrome && item.id === "chat" && !activeDrawer) ||
+            (isDrawerItem && activeDrawer === item.id);
+          const isRealView = ["dashboard", "chat", "models", "sessions", "workshop", "drawings"].includes(item.id);
+
+          return (
+            <button
+              key={item.id}
+              title={item.label}
+              onClick={() => {
+                if (isDrawerItem) {
+                  onDrawerToggle?.(item.id as "chat" | "tools");
+                  return;
+                }
+                if (isRealView) setActiveView(item.id as ViewId);
+              }}
+              className={cn(
+                "relative flex h-10 w-10 items-center justify-center rounded-[11px] border border-transparent bg-transparent text-[var(--text-muted)] transition",
+                "hover:bg-[rgba(77,184,200,0.08)] hover:text-[var(--accent-cyan)]",
+                isActive &&
+                  "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.27)]",
+              )}
+            >
+              <Icon size={16} strokeWidth={1.7} />
+              {isActive && (
+                <motion.span
+                  layoutId={chatChrome ? "chat-rail-active" : "rail-active"}
+                  className="absolute bottom-2 left-[-1px] top-2 w-0.5 rounded-sm bg-[var(--accent-cyan)] shadow-[0_0_8px_var(--accent-cyan)]"
+                />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+      <div className="flex-1" />
+      <button
+        title="Settings"
+        onClick={() => setActiveView("settings")}
+        className={cn(
+          "flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
+          activeView === "settings" && "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)]",
+        )}
+      >
+        <Settings size={16} strokeWidth={1.7} />
+      </button>
+    </aside>
+  );
+}
+
+function TopStrip({
+  title,
+  subtitle,
+  right,
+}: {
+  title: string;
+  subtitle?: string;
+  right?: ReactNode;
+}) {
+  return (
+    <header className="absolute left-[60px] right-0 top-0 z-10 flex h-12 items-center justify-between bg-[rgba(8,14,24,0.35)] px-6 backdrop-blur-[20px]">
+      <div className="flex items-center gap-3">
+        <span className="text-[14.5px] font-semibold tracking-[0.1px] text-[var(--text-primary)]">{title}</span>
+        {subtitle && <span className="mono text-[11px] tracking-[0.4px] text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
+      </div>
+      <div className="flex items-center gap-2.5">{right}</div>
+    </header>
+  );
+}
+
+function ViewContent({
+  view,
+  setActiveView,
+}: {
+  view: ViewId;
+  setActiveView: (view: ViewId) => void;
+}) {
+  if (view === "dashboard") return <Dashboard setActiveView={setActiveView} />;
+  if (view === "models") return <ModelCenter setActiveView={setActiveView} />;
+  if (view === "sessions") return <SessionsView />;
+  if (view === "workshop") return <WorkshopView />;
+  if (view === "drawings") return <DrawingsView />;
+  return <SettingsView />;
+}
+
+function StatusDot({ tone = "green", pulse = false, size = 6 }: { tone?: Tone; pulse?: boolean; size?: number }) {
+  return (
+    <motion.span
+      className="inline-block shrink-0 rounded-full"
+      animate={pulse ? { opacity: [1, 0.45, 1] } : undefined}
+      transition={pulse ? { duration: 2, repeat: Infinity, ease: "easeInOut" } : undefined}
+      style={{
+        width: size,
+        height: size,
+        background: toneVar[tone],
+        boxShadow: `0 0 ${size}px ${toneVar[tone]}`,
+      }}
+    />
+  );
+}
+
+function SectionLabel({ children, tone = "muted" }: { children: ReactNode; tone?: Tone }) {
+  return (
+    <span
+      className="mono text-[10px] font-semibold uppercase tracking-[1.4px]"
+      style={{ color: tone === "muted" ? "var(--dashboard-muted, var(--text-muted))" : toneVar[tone] }}
+    >
+      {children}
+    </span>
+  );
+}
+
+function IconButton({
+  icon: Icon,
+  title,
+  className,
+}: {
+  icon: LucideIcon;
+  title: string;
+  className?: string;
+}) {
+  return (
+    <button
+      title={title}
+      className={cn(
+        "flex h-7 w-7 items-center justify-center rounded-lg border border-transparent bg-transparent text-[var(--text-muted)] transition hover:border-[var(--glass-border)] hover:bg-[rgba(255,255,255,0.03)]",
+        className,
+      )}
+    >
+      <Icon size={14} strokeWidth={1.7} />
+    </button>
+  );
+}
+
+function GlassPanel({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <section
+      className={cn(
+        "overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.4),0_0_0_1px_rgba(77,184,200,0.03)] backdrop-blur-[32px]",
+        className,
+      )}
+    >
+      {children}
+    </section>
+  );
+}
+
+function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  const [showContextDetails, setShowContextDetails] = useState(false);
+  const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
+  const [chatState, setChatState] = useState<"code" | "agentic" | "active" | "empty">("code");
+  const handleModeChange = (mode: ChatMode) => setChatState(mode === "caveman" ? "active" : mode);
+
+  return (
+    <div className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]">
+      <Ambient />
+      <LeftRail
+        activeView="chat"
+        setActiveView={setActiveView}
+        chatChrome
+        activeDrawer={activeDrawer}
+        onDrawerToggle={(drawer) => setActiveDrawer((current) => (current === drawer ? null : drawer))}
+      />
+      {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
+      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} />}
+      {chatState === "code" ? (
+        <>
+          <CodeFilesDrawer />
+          <CodeDwellerSession />
+          <CodeViewportPanel />
+          <ChatBubble
+            variant="code"
+            contextOpen={showContextDetails}
+            onContextToggle={() => setShowContextDetails((value) => !value)}
+            onModeChange={handleModeChange}
+          />
+        </>
+      ) : chatState === "agentic" ? (
+        <>
+          <TopStrip title="wire the agentic toggle" subtitle="· 2 hours ago" />
+          <ActiveAgenticCavemanSession />
+          <TaskBoardDrawer />
+          <ChatBubble
+            variant="agentic"
+            contextOpen={showContextDetails}
+            onContextToggle={() => setShowContextDetails((value) => !value)}
+            onModeChange={handleModeChange}
+          />
+        </>
+      ) : chatState === "active" ? (
+        <>
+          <TopStrip title="brief the cave boundary" subtitle="· 2 hours ago" />
+          <ActiveCavemanSession />
+          <ChatBubble
+            variant="active"
+            contextOpen={showContextDetails}
+            onContextToggle={() => setShowContextDetails((value) => !value)}
+            onModeChange={handleModeChange}
+          />
+        </>
+      ) : (
+        <>
+          <NewSessionEmptyState />
+          <ChatBubble variant="empty" onModeChange={handleModeChange} />
+        </>
+      )}
+    </div>
+  );
+}
+
+function CodeFilesDrawer() {
+  const files = [
+    { name: "appPaths.ts", delta: "+1", indent: 2, tone: "green" },
+    { name: "bootFiles.ts", delta: "+2 -2", indent: 2, tone: "gold" },
+    { name: "inferenceModule.ts", delta: "+24 -21", indent: 2, tone: "gold", active: true },
+    { name: "toolExecutor.ts", delta: "+4 -8", indent: 2, tone: "gold" },
+    { name: "main.ts", indent: 1 },
+  ] as const;
+
+  return (
+    <motion.aside
+      initial={{ x: -18, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      transition={{ duration: 0.22, ease: "easeOut" }}
+      className="absolute bottom-4 left-[60px] top-4 z-20 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
+    >
+      <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
+        <Folder size={12} className="text-[var(--accent-cyan)]" />
+        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">code_dweller_dev</span>
+        <Search size={13} className="ml-auto text-[var(--text-secondary)]" />
+      </div>
+      <div className="flex-1 overflow-auto px-3 py-3">
+        <TreeFolder label="electron" />
+        <TreeFolder label="modules" indent={1} />
+        {files.map((file) => (
+          <FileRow key={file.name} {...file} />
+        ))}
+        <TreeFolder label="src" />
+        <FileRow name="CAVEMAN.md" indent={0} tone="gold" doc />
+        <FileRow name="RESEARCH.md" indent={0} tone="gold" doc />
+        <FileRow name="CODING.md" indent={0} tone="gold" doc />
+        <FileRow name="package.json" indent={0} />
+      </div>
+      <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-[10px] text-[var(--text-secondary)]">
+        <GitBranch size={11} />
+        <span>main</span>
+        <span className="ml-auto text-[var(--status-green)]">+31</span>
+        <span className="text-[var(--status-green)]">-31</span>
+      </div>
+    </motion.aside>
+  );
+}
+
+function TreeFolder({ label, indent = 0 }: { label: string; indent?: number }) {
+  return (
+    <div className="mono flex h-7 items-center gap-2 text-[11px] font-semibold text-[var(--text-secondary)]" style={{ paddingLeft: indent * 18 }}>
+      <Folder size={11} className="text-[var(--accent-cyan)]" />
+      {label}
+    </div>
+  );
+}
+
+function FileRow({
+  name,
+  delta,
+  indent = 0,
+  tone = "muted",
+  active = false,
+  doc = false,
+}: {
+  name: string;
+  delta?: string;
+  indent?: number;
+  tone?: Tone;
+  active?: boolean;
+  doc?: boolean;
+}) {
+  const Icon = doc ? FileText : FileText;
+  return (
+    <div
+      className={cn(
+        "mono flex h-7 items-center gap-2 rounded-[6px] px-2 text-[11px] font-semibold",
+        active ? "bg-[rgba(77,184,200,0.08)] text-[var(--text-primary)]" : "text-[var(--text-secondary)]",
+      )}
+      style={{ paddingLeft: 8 + indent * 18 }}
+    >
+      <Icon size={10} style={{ color: toneVar[tone] }} />
+      <span className="min-w-0 flex-1 truncate">{name}</span>
+      {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
+    </div>
+  );
+}
+
+function CodeDwellerSession() {
+  return (
+    <section className="absolute bottom-[178px] left-[360px] right-[520px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5">
+      <div className="flex w-full max-w-[720px] flex-col gap-5 overflow-hidden">
+        <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.5] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
+          trim the fafo bypass and verify the cave path matches what&apos;s actually on disk. don&apos;t touch unrelated code.
+        </div>
+        <div className="self-stretch overflow-hidden">
+          <div className="mb-3 flex items-center gap-2">
+            <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
+              <StatusDot tone="cyan" size={5} />
+            </div>
+            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Lisa</span>
+          </div>
+          <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.6] text-[var(--text-primary)]">
+            <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
+              <span className="font-extrabold">STEP 1:</span> locate the FAFO bypass and its callsites before I edit anything.
+            </div>
+            <CodeToolReadBlock />
+            <div className="rounded-[10px] border border-[rgba(201,168,76,0.16)] bg-[rgba(201,168,76,0.035)] p-3">
+              <div className="mono mb-2 text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--accent-gold)]">
+                &gt; Reasoning · 124 words
+              </div>
+              <p className="m-0 text-[12.5px] italic leading-[1.65] text-[var(--text-primary)]">
+                Two surfaces touch the bypass: the FAFO short-circuit returns TOOL_PERMISSION_GRANT unconditionally, and
+                the import line brings in the runtime guard that gets ignored when bypassed. Removing the short-circuit is
+                fine on its own, but I also need to drop the dead import so the linter stays quiet.
+              </p>
+            </div>
+            <p className="m-0">Here&apos;s the surgical edit - bypass removed, dead import dropped, no other callsites touched.</p>
+            <InlineCodeDiff />
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function CodeToolReadBlock() {
+  const codeLines = [
+    "const TOOL_LOOP_EMERGENCY_MAX_PASSES = Number.POSITIVE_INFINITY;",
+    "const TOOL_LOOP_NO_PROGRESS_STREAK_LIMIT = 4;",
+    "const DEFAULT_CONTEXT_SIZE = 4096;",
+    "",
+    "// FAFO bypass - temporary; remove when permission layer is final.",
+    "if (prefs.fafo) return TOOL_PERMISSION_GRANT;",
+  ];
+
+  return (
+    <div className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
+      <div className="mono flex items-center gap-2 px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
+        <ChevronDown size={10} className="text-[var(--text-secondary)]" />
+        Read 1 file
+      </div>
+      <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
+        <div className="mono mb-2 flex items-center gap-2 text-[10px]">
+          <span className="text-[var(--text-secondary)]">&gt; electron/modules/inferenceModule.ts</span>
+          <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
+        </div>
+        <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
+          Tool: <span className="text-[var(--accent-cyan)]">read_file</span>
+          <span className="mx-2">Permission:</span>
+          <span className="text-[var(--status-green)]">allowed</span>
+        </div>
+        <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
+          &quot;path&quot;: &quot;electron/modules/inferenceModule.ts&quot;
+        </div>
+        <pre className="mono m-0 max-h-[128px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+          {codeLines.join("\n")}
+        </pre>
+      </div>
+      <div className="mono flex items-center justify-between border-t border-[var(--glass-border)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
+        <span>&gt; Audit metadata</span>
+        <span className="text-[var(--status-green)]">Success</span>
+      </div>
+    </div>
+  );
+}
+
+function InlineCodeDiff() {
+  return (
+    <div className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
+      <div className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-primary)]">
+        <Diff size={11} className="text-[var(--accent-gold)]" />
+        electron/modules/inferenceModule.ts
+        <span className="ml-auto text-[var(--status-green)]">+1</span>
+        <span className="text-[var(--status-red)]">-2</span>
+        <button className="rounded-[6px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 py-0.5 text-[var(--accent-gold)]">
+          Accept
+        </button>
+      </div>
+      <DiffLines compact />
+    </div>
+  );
+}
+
+function CodeViewportPanel() {
+  return (
+    <motion.aside
+      initial={{ x: 26, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      transition={{ duration: 0.22, ease: "easeOut" }}
+      className="absolute bottom-6 right-6 top-[60px] z-20 flex w-[488px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
+    >
+      <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
+        <Eye size={12} className="text-[var(--accent-cyan)]" />
+        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
+          Viewport · electron/modules/inferenceModule.ts
+        </span>
+        <ExternalLink size={12} className="ml-auto text-[var(--text-secondary)]" />
+        <X size={13} className="text-[var(--text-secondary)]" />
+      </div>
+      <div className="flex items-center gap-4 border-b border-[var(--glass-border)] px-4 py-2">
+        <ViewportTab active label="Live Diff" badge="+24 -21" />
+        <ViewportTab label="Code" icon={Code2} />
+        <ViewportTab label="Terminal" icon={Terminal} badge="2" />
+        <ViewportTab label="Browser" icon={Eye} />
+        <ViewportTab label="Reason" icon={Sparkles} />
+        <button className="mono ml-auto rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--accent-gold)]">
+          Accept all
+        </button>
+      </div>
+      <div className="flex-1 overflow-hidden">
+        <DiffLines />
+      </div>
+    </motion.aside>
+  );
+}
+
+function ViewportTab({
+  label,
+  active = false,
+  badge,
+  icon: Icon,
+}: {
+  label: string;
+  active?: boolean;
+  badge?: string;
+  icon?: LucideIcon;
+}) {
+  return (
+    <button
+      className={cn(
+        "mono flex h-8 items-center gap-1.5 border-b-2 text-[10px] font-semibold",
+        active ? "border-[var(--accent-cyan)] text-[var(--accent-cyan)]" : "border-transparent text-[var(--text-secondary)]",
+      )}
+    >
+      {Icon && <Icon size={11} />}
+      <span>{label}</span>
+      {badge && (
+        <span className="rounded-[4px] bg-[rgba(77,184,200,0.1)] px-1.5 py-0.5 text-[9px] text-[var(--text-secondary)]">
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function DiffLines({ compact = false }: { compact?: boolean }) {
+  const rows = [
+    { line: "374", kind: "ctx", text: "" },
+    { line: "375", kind: "rem", text: "export type ContextAccountingMode = 'committed-session' | 'tool-window';" },
+    { line: "376", kind: "ctx", text: "" },
+    { line: "375", kind: "add", text: "const TOOL_LOOP_EMERGENCY_MAX_PASSES = 64;" },
+    { line: "377", kind: "rem", text: "const TOOL_LOOP_EMERGENCY_MAX_PASSES = Number.POSITIVE_INFINITY;" },
+    { line: "378", kind: "ctx", text: "const TOOL_LOOP_NO_PROGRESS_STREAK_LIMIT = 4;" },
+    { line: "379", kind: "ctx", text: "const DEFAULT_CONTEXT_SIZE = 4096;" },
+    { line: "762", kind: "ctx", text: "this.emitFrontierCost();" },
+    { line: "765", kind: "add", text: "private getSubscriptionReasoningEffort(): ChatGPTSubscriptionReasoningEffort {" },
+    { line: "766", kind: "add", text: "  const effort = readPreferences(app.getVersion()).chatgptSubscriptionReasoningEffort;" },
+    { line: "767", kind: "add", text: "  return SUBSCRIPTION_REASONING_EFFORTS.includes(effort) ? effort : undefined;" },
+  ] as const;
+
+  return (
+    <div className={cn("mono overflow-hidden text-[10.5px] leading-[1.65]", compact ? "max-h-[128px]" : "h-full overflow-auto py-2")}>
+      {rows.map((row, index) => (
+        <div
+          key={`${row.line}-${index}`}
+          className={cn(
+            "grid grid-cols-[42px_1fr] gap-2 px-3",
+            row.kind === "add" && "bg-[rgba(61,186,110,0.12)] text-[rgba(184,235,204,0.86)]",
+            row.kind === "rem" && "bg-[rgba(217,85,85,0.12)] text-[rgba(244,177,177,0.86)]",
+            row.kind === "ctx" && "text-[var(--text-muted)]",
+          )}
+        >
+          <span className="select-none text-right text-[var(--text-muted)]">{row.line}</span>
+          <span className="min-w-0 truncate">
+            {row.kind === "add" ? "+ " : row.kind === "rem" ? "- " : "  "}
+            {row.text}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ActiveAgenticCavemanSession() {
+  return (
+    <section className="absolute bottom-[178px] left-[60px] right-[360px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5">
+      <div className="flex w-full max-w-[720px] flex-col gap-7 overflow-hidden">
+        <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.5] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
+          ok this is getting tangled. break it into actual tasks so i can follow along - the agentic toggle, the planning
+          skill gate, then verify on disk.
+        </div>
+        <div className="self-stretch">
+          <div className="mb-3 flex items-center gap-2">
+            <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
+              <StatusDot tone="cyan" size={5} />
+            </div>
+            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Lisa</span>
+          </div>
+          <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
+            <p className="m-0">
+              Three discrete tasks on the board. Phase 1 is the gate on send-path. Before I patch anything I want to
+              walk the IPC registration graph so I know exactly what touches the inference module.
+            </p>
+            <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
+              Now <span className="font-extrabold">STEP 3:</span> searching for `ipcMain.handle` across all files. Let me
+              search each module file individually since there are many IPC handlers.
+            </div>
+            <AgenticToolReadBlock />
+            <div className="border-l-2 border-[rgba(201,168,76,0.42)] py-2 pl-3 text-[var(--text-secondary)]">
+              File too large for one read per methodology rules. Let me use `search_files` instead since we&apos;re
+              searching for a pattern.
+            </div>
+            <div className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.42)] px-3 py-2">
+              <span className="mono text-[11px] text-[var(--text-primary)]">&gt; Searched 1 location</span>
+              <span className="mono ml-2 text-[10px] text-[var(--text-secondary)]">- &quot;ipcMain.handle&quot;</span>
+            </div>
+            <p className="m-0">Truncated - let me collect the remaining `ipcMain.handle` registrations from each module file.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
+  const sessions = [
+    { title: "trim FAFO bypass", meta: "Code Dweller · 2h · 24 msgs", tone: "gold", active: true },
+    { title: "wire the agentic toggle", meta: "Agentic · 5h · 18 msgs", tone: "blue" },
+    { title: "brief the cave boundary", meta: "Caveman · 1d · 6 msgs", tone: "cyan" },
+    { title: "audit modelsIpc cache", meta: "Code Dweller · 2d · 12 msgs", tone: "gold" },
+    { title: "plan the souls page", meta: "Agentic · 3d · 9 msgs", tone: "blue" },
+    { title: "fix permission diff log", meta: "Code Dweller · 4d · 31 msgs", tone: "gold" },
+    { title: "spec the pulse system", meta: "Caveman · 6d · 7 msgs", tone: "cyan" },
+    { title: "archived · 2026-04", meta: "Archive · group · 22", tone: "muted" },
+  ] as const;
+
+  return (
+    <motion.aside
+      initial={{ x: -22, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      transition={{ duration: 0.2, ease: "easeOut" }}
+      className="absolute bottom-4 left-[76px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.78)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+    >
+      <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
+        <MessageCircle size={15} className="text-[var(--accent-cyan)]" />
+        <span className="mono text-[12px] font-semibold uppercase tracking-[4px] text-[var(--text-secondary)]">Chat Sessions</span>
+        <button title="Close chat sessions" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+          <X size={18} />
+        </button>
+      </div>
+      <div className="flex-1 overflow-auto px-4 py-4">
+        <button className="mb-5 flex w-full items-center gap-4 rounded-[14px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-4 py-3 text-left">
+          <span className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-[rgba(201,168,76,0.35)] bg-[rgba(201,168,76,0.1)] text-[var(--accent-gold)]">
+            <Plus size={18} />
+          </span>
+          <span className="text-[18px] font-extrabold text-[var(--text-primary)]">New Session</span>
+          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">⌘N</span>
+        </button>
+        <div className="mb-4 flex items-center gap-4 px-5">
+          <Eye size={15} className="text-[var(--accent-cyan)]" />
+          <div>
+            <div className="text-[18px] text-[var(--text-secondary)]">Incognito</div>
+            <div className="mono mt-1 text-[13px] leading-[1.35] tracking-[1.2px] text-[var(--text-primary)]">
+              ephemeral · no history · no cave writes
+            </div>
+          </div>
+          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">⌘⇧N</span>
+        </div>
+        <SectionLabel>Recent</SectionLabel>
+        <div className="mt-3 mb-3 flex items-center rounded-[11px] border border-[rgba(148,176,212,0.35)] bg-[rgba(8,14,24,0.28)] px-4 py-2.5">
+          <Search size={15} className="text-[var(--text-secondary)]" />
+          <span className="mono ml-3 text-[14px] tracking-[1.4px] text-[var(--text-primary)]">filter sessions...</span>
+          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">⌘K</span>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          {sessions.map((session) => (
+            <button
+              key={session.title}
+              className={cn(
+                "flex items-start gap-4 rounded-[12px] px-4 py-3 text-left transition hover:bg-[rgba(77,184,200,0.06)]",
+                "active" in session && session.active && "bg-[rgba(77,184,200,0.07)]",
+              )}
+            >
+              <StatusDot tone={session.tone as Tone} size={7} />
+              <span className="min-w-0">
+                <span className="block truncate text-[17px] font-semibold text-[var(--text-primary)]">{session.title}</span>
+                <span className="mono mt-1 block truncate text-[12px] tracking-[1.2px] text-[var(--text-secondary)]">{session.meta}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mono flex items-center border-t border-[var(--glass-border)] px-5 py-4 text-[13px] tracking-[1.4px] text-[var(--text-secondary)]">
+        <History size={14} className="mr-3" />
+        12 sessions · 4 pinned
+        <span className="ml-auto">library -&gt;</span>
+      </div>
+    </motion.aside>
+  );
+}
+
+function ToolsDrawer({ onClose }: { onClose: () => void }) {
+  const tools = [
+    { icon: Eye, title: "Viewport", meta: "live diff · preview · logs · terminal", keyHint: "⌘\\", tone: "gold" },
+    { icon: Grid2X2, title: "Task Board", meta: "agentic queue · phases · pulse runs", keyHint: "⌘B", tone: "blue" },
+    { icon: Terminal, title: "Terminal", meta: "wsl bash · pinned to cave dir", keyHint: "⌘`", tone: "cyan" },
+    { icon: History, title: "History", meta: "tool calls · permission grants", keyHint: "⌘H", tone: "muted" },
+  ] as const;
+
+  return (
+    <motion.aside
+      initial={{ x: -22, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      transition={{ duration: 0.2, ease: "easeOut" }}
+      className="absolute left-[76px] top-6 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+    >
+      <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
+        <Box size={15} className="text-[var(--accent-cyan)]" />
+        <span className="mono text-[12px] font-semibold uppercase tracking-[4px] text-[var(--text-secondary)]">Tools</span>
+        <button title="Close tools" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+          <X size={18} />
+        </button>
+      </div>
+      <div className="flex flex-col gap-6 px-8 py-8">
+        {tools.map((tool) => {
+          const Icon = tool.icon;
+          return (
+            <button key={tool.title} className="flex items-center gap-5 text-left">
+              <span
+                className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[13px] border"
+                style={{ borderColor: toneAlpha(tool.tone as Tone, 0.28), background: toneAlpha(tool.tone as Tone, 0.08), color: toneVar[tool.tone as Tone] }}
+              >
+                <Icon size={18} />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-[18px] font-extrabold text-[var(--text-primary)]">{tool.title}</span>
+                <span className="mono mt-1 block text-[13px] leading-[1.35] tracking-[1.2px] text-[var(--text-secondary)]">{tool.meta}</span>
+              </span>
+              <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">{tool.keyHint}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="mono border-t border-[var(--glass-border)] px-5 py-4 text-[13px] tracking-[1.4px] text-[var(--text-secondary)]">
+        opens in the right panel · stacks if both
+      </div>
+    </motion.aside>
+  );
+}
+
+function AgenticToolReadBlock() {
+  const codeLines = [
+    "import { app, BrowserWindow, ipcMain, Menu, nativeTheme, shell } from 'electron'",
+    "import path from 'node:path'",
+    "import fs from 'node:fs'",
+    "import { registerExecutionStreamIpc } from './executionStreamIpc'",
+    "import { registerKnowledgeGraphIpc } from './knowledgeGraphIpc'",
+    "import { seedInitialUserModelNodes } from './modules/knowledgeGraphBoot'",
+    "import { executionStream } from './modules/executionStream'",
+    "import { initErrorLogger } from './modules/errorLogger'",
+  ];
+
+  return (
+    <div className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
+      <div className="mono flex items-center gap-2 px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
+        <ChevronDown size={10} className="text-[var(--text-secondary)]" />
+        Read 1 file
+      </div>
+      <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
+        <div className="mono mb-2 flex items-center gap-2 text-[10px]">
+          <span className="text-[var(--text-secondary)]">&gt; E:\code_dweller_dev\electron\main.ts</span>
+          <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
+        </div>
+        <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
+          Tool: <span className="text-[var(--accent-cyan)]">read_file</span>
+          <span className="mx-2">Permission:</span>
+          <span className="text-[var(--status-green)]">allowed</span>
+        </div>
+        <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
+          &quot;path&quot;: &quot;E:\\code_dweller_dev\\electron\\main.ts&quot;
+        </div>
+        <pre className="mono m-0 max-h-[178px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+          {codeLines.join("\n")}
+        </pre>
+      </div>
+      <div className="mono flex items-center justify-between border-t border-[var(--glass-border)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
+        <span>&gt; Audit metadata</span>
+        <span className="text-[var(--status-green)]">Success</span>
+      </div>
+    </div>
+  );
+}
+
+function TaskBoardDrawer() {
+  const tasks = [
+    { id: "T-01", title: "Gate planning skill on send-path", meta: "3 steps · 1m elapsed", status: "doing", tone: "blue" },
+    { id: "T-02", title: "Wire injector behind feature flag", meta: "2 steps", status: "queued", tone: "blue" },
+    { id: "T-03", title: "Verify cave path matches disk truth", meta: "4 steps · blocks on T-01", status: "queued", tone: "blue" },
+    { id: "T-04", title: "Pulse: nightly memory compaction", meta: "every 24h · next 4:00", status: "pulse", tone: "blue" },
+    { id: "T-00", title: "Trim FAFO bypass from inference", meta: "5 steps · 4m 12s", status: "done", tone: "green" },
+  ] as const;
+
+  return (
+    <motion.aside
+      initial={{ x: 26, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      transition={{ duration: 0.22, ease: "easeOut" }}
+      className="absolute bottom-4 right-4 top-4 z-30 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.68)] shadow-[0_20px_46px_rgba(0,0,0,0.42),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[34px]"
+    >
+      <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
+        <Grid2X2 size={12} className="text-[var(--accent-blue)]" />
+        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Task Board</span>
+        <button title="Add task" className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+          <Plus size={13} />
+        </button>
+        <button title="Close task board" className="text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+          <X size={13} />
+        </button>
+      </div>
+      <div className="flex flex-1 flex-col gap-1.5 overflow-auto p-2.5">
+        {tasks.map((task) => (
+          <TaskBoardCard key={task.id} {...task} />
+        ))}
+      </div>
+      <div className="border-t border-[var(--glass-border)] px-4 py-3">
+        <div className="mono mb-2 flex items-center justify-between text-[9.5px] font-semibold tracking-[1.6px] text-[var(--text-secondary)]">
+          <span className="uppercase">Phase 1 of 3</span>
+          <span>1m 04s</span>
+        </div>
+        <div className="h-1 overflow-hidden rounded-sm bg-[rgba(255,255,255,0.06)]">
+          <div className="h-full w-[32%] rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(58,123,213,0.45)]" />
+        </div>
+      </div>
+    </motion.aside>
+  );
+}
+
+function TaskBoardCard({
+  id,
+  title,
+  meta,
+  status,
+  tone,
+}: {
+  id: string;
+  title: string;
+  meta: string;
+  status: string;
+  tone: Tone;
+}) {
+  const active = status === "doing";
+
+  return (
+    <div
+      className={cn(
+        "rounded-[10px] border px-3 py-3",
+        active
+          ? "border-[rgba(58,123,213,0.32)] bg-[rgba(58,123,213,0.1)]"
+          : "border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)]",
+      )}
+    >
+      <div className="mb-2 flex items-center gap-2">
+        <StatusDot tone={tone} size={5} />
+        <span className="mono text-[10px] font-semibold tracking-[1px] text-[var(--text-secondary)]">{id}</span>
+        <span className={cn("mono ml-auto text-[8.5px] font-semibold uppercase tracking-[1px]", active ? "text-[var(--accent-blue)]" : "text-[var(--text-secondary)]")}>
+          {status}
+        </span>
+      </div>
+      <div className="text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{title}</div>
+      <div className="mono mt-2 text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">{meta}</div>
+    </div>
+  );
+}
+
+function ActiveCavemanSession() {
+  return (
+    <section className="absolute bottom-[178px] left-[60px] right-0 top-14 z-10 flex justify-center overflow-hidden px-8 pt-6">
+      <div className="flex w-full max-w-[720px] flex-col gap-12">
+        <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.45] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
+          give me the one-paragraph version of why the cave is the only writable path. i need to brief someone.
+        </div>
+        <div className="self-stretch">
+          <div className="mb-3 flex items-center gap-2">
+            <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
+              <StatusDot tone="cyan" size={5} />
+            </div>
+            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Lisa</span>
+          </div>
+          <p className="m-0 max-w-[720px] text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
+            The cave (the_cave/) is the agent&apos;s sandboxed workspace - anything written outside falls through the
+            permission layer and prompts you. That&apos;s the security boundary: by default the agent has full freedom
+            inside the cave and zero freedom outside, so you never wake up to a deleted file in /etc/. Standing
+            permissions can punch holes through that boundary on a per-path basis - granted explicitly, revoked from
+            Settings.
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function NewSessionEmptyState() {
+  const recentSessions = [
+    { title: "trim FAFO bypass", meta: "2h · code dweller", tone: "gold" },
+    { title: "wire the agentic toggle", meta: "5h · agentic", tone: "blue" },
+    { title: "brief the cave boundary", meta: "1d · caveman", tone: "cyan" },
+  ] as const;
+
+  return (
+    <section className="absolute inset-y-0 left-[60px] right-0 z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]">
+      <div className="flex w-full max-w-[760px] flex-col items-center">
+        <img
+          src="/code-dweller-logo.png"
+          alt=""
+          className="h-[260px] w-[260px] translate-y-[-58px] object-contain brightness-110 drop-shadow-[0_0_34px_rgba(77,184,200,0.28)] max-[700px]:h-[190px] max-[700px]:w-[190px] max-[700px]:translate-y-[-38px]"
+        />
+        <h1 className="m-0 mt-[-10px] text-center text-[44px] font-extrabold leading-none tracking-normal text-[var(--text-primary)] max-[700px]:text-[34px]">
+          Code Dweller
+        </h1>
+        <p className="mono m-0 mt-3 text-center text-[14px] tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-[11px] max-[700px]:tracking-[0.6px]">
+          Build shit. Break shit. Build it again.
+        </p>
+        <div className="mono mt-7 text-center text-[10px] font-semibold uppercase tracking-[3px] text-[var(--text-secondary)] max-[700px]:tracking-[1.4px]">
+          -- continue where you left off --
+        </div>
+        <div className="mt-4 grid w-full grid-cols-[repeat(3,minmax(0,1fr))_120px] gap-2.5 max-[860px]:grid-cols-2 max-[560px]:grid-cols-1">
+          {recentSessions.map((session) => (
+            <RecentSessionChip key={session.title} {...session} />
+          ))}
+          <button className="mono flex min-h-[64px] items-center justify-center rounded-[10px] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.2)] px-4 text-[11px] tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.06)] hover:text-[var(--accent-cyan)]">
+            <History size={12} className="mr-2" />
+            all 12 -&gt;
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function RecentSessionChip({ title, meta, tone }: { title: string; meta: string; tone: Tone }) {
+  return (
+    <button className="group min-h-[64px] rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.52)] px-3.5 py-3 text-left shadow-[0_12px_24px_rgba(0,0,0,0.16)] transition hover:border-[rgba(77,184,200,0.32)] hover:bg-[rgba(20,34,54,0.68)]">
+      <StatusDot tone={tone} size={5} />
+      <div className="mt-2 truncate text-[13px] font-semibold text-[var(--text-primary)]">{title}</div>
+      <div className="mono mt-1 truncate text-[10px] tracking-[0.6px] text-[var(--text-secondary)]">{meta}</div>
+    </button>
+  );
+}
+
+function ChatBubble({
+  variant = "active",
+  contextOpen = false,
+  onContextToggle,
+  onModeChange,
+}: {
+  variant?: "agentic" | "active" | "empty" | "code";
+  contextOpen?: boolean;
+  onContextToggle?: () => void;
+  onModeChange?: (mode: ChatMode) => void;
+}) {
+  const isEmpty = variant === "empty";
+  const isAgentic = variant === "agentic";
+  const isCaveman = variant === "agentic" || variant === "active" || variant === "empty";
+  const [isComposerFocused, setIsComposerFocused] = useState(false);
+  const focusGlow = isAgentic
+    ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
+    : isCaveman
+      ? "border-[rgba(77,184,200,0.52)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.16),0_0_28px_rgba(77,184,200,0.16)]"
+      : "border-[rgba(201,168,76,0.5)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(201,168,76,0.15),0_0_28px_rgba(201,168,76,0.14)]";
+
+  return (
+    <div
+      className={cn(
+        "absolute bottom-6 z-30 flex flex-col items-center gap-2.5",
+        isAgentic
+          ? "left-[300px] right-[520px] max-[1100px]:left-[76px] max-[1100px]:right-[330px]"
+          : isCaveman
+            ? "left-[calc(60px+min(18vw,360px))] right-[min(18vw,360px)] max-[759px]:left-[76px] max-[759px]:right-4"
+            : "left-[380px] right-[540px]",
+      )}
+    >
+      {contextOpen && <ContextDetailsPopover />}
+      <div
+        tabIndex={0}
+        onBlur={() => setIsComposerFocused(false)}
+        onFocus={() => setIsComposerFocused(true)}
+        onMouseDown={() => setIsComposerFocused(true)}
+        className={cn(
+          "w-full max-w-[760px] rounded-[22px] border bg-[rgba(13,27,46,0.68)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-200",
+          isComposerFocused ? focusGlow : "border-[var(--glass-border-hi)] shadow-[0_12px_48px_rgba(0,0,0,0.5)]",
+        )}
+      >
+        <div className="mb-3 min-h-[22px] text-[14.5px] leading-normal text-[var(--text-primary)]">
+          <span className={isEmpty ? "text-[var(--text-secondary)]" : undefined}>
+            {isEmpty
+              ? "what are we breaking today"
+              : isAgentic
+                ? "proceed with phase 1, but show me the diff first"
+                : variant === "code"
+                  ? "show me the rejection path too - what happens when a write hits outside the cave"
+                  : "and how do standing permissions get revoked again"}
+          </span>
+          <span className="animate-[blink_1s_infinite] border-r-2 border-[var(--accent-gold)] pr-px"> </span>
+        </div>
+        <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
+          <BubbleIcon icon={Plus} title="Attach" />
+          <BubbleIcon icon={Brain} title="No-think" />
+          <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
+          <Chip icon={Cpu} text="gpt-oss-120b" tone="cyan" suffix="HIGH" maxLabelWidth={104} />
+          <PermissionsChip />
+          {variant === "code" && <Chip icon={Folder} text="code_dweller_dev" tone="gold" maxLabelWidth={112} />}
+          <div className="flex-1" />
+          <ModePicker mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"} onModeChange={onModeChange} />
+          <ContextRing active={contextOpen} onClick={onContextToggle} />
+          <BubbleIcon icon={Mic} title="Voice" />
+          <button
+            className={cn(
+              "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)]",
+              isAgentic
+                ? "bg-[var(--accent-blue)] shadow-[0_0_18px_rgba(58,123,213,0.45)] text-[var(--text-primary)]"
+                : isCaveman
+                ? "bg-[var(--accent-cyan)] shadow-[0_0_18px_rgba(77,184,200,0.45)]"
+                : "bg-[var(--accent-gold)] shadow-[0_0_16px_rgba(201,168,76,0.33)]",
+            )}
+          >
+            <ArrowUp size={14} strokeWidth={2.2} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ContextDetailsPopover() {
+  return (
+    <div className="mb-[-2px] w-[280px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[30px]">
+      <div className="mono flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px] text-[var(--text-secondary)]">
+        <span>Context</span>
+        <span className="text-[var(--text-primary)]">9,933 / 172,032 · 6%</span>
+      </div>
+      <div className="mt-2 h-[3px] overflow-hidden rounded-sm bg-[rgba(255,255,255,0.06)]">
+        <div className="h-full w-[6%] rounded-sm bg-[var(--status-green)] shadow-[0_0_8px_rgba(61,186,110,0.45)]" />
+      </div>
+      <ContextDetailRow label="Estimated cost" value="$0.0024" />
+      <ContextDetailRow label="Tokens this session" value="4,220,843" />
+      <div className="mt-4 flex items-center justify-between border-t border-[var(--glass-border)] pt-3">
+        <span className="mono flex items-center gap-1.5 text-[9.5px] font-semibold text-[var(--text-secondary)]">
+          <Cpu size={10} className="text-[var(--text-muted)]" />
+          gpt-oss-120b · HIGH
+        </span>
+        <button className="mono text-[9.5px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+          /compact -&gt;
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ContextDetailRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="mono mt-3 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px]">
+      <span className="text-[var(--text-secondary)]">{label}</span>
+      <span className="text-[var(--text-primary)]">{value}</span>
+    </div>
+  );
+}
+
+function BubbleIcon({ icon: Icon, title }: { icon: LucideIcon; title: string }) {
+  return (
+    <button title={title} className="flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-full bg-transparent text-[var(--text-muted)]">
+      <Icon size={14} />
+    </button>
+  );
+}
+
+function Chip({
+  icon: Icon,
+  text,
+  tone,
+  suffix,
+  maxLabelWidth = 118,
+}: {
+  icon: LucideIcon;
+  text: string;
+  tone: Tone;
+  suffix?: string;
+  maxLabelWidth?: number;
+}) {
+  return (
+    <button
+      className={cn(
+        "mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[var(--border)] bg-[rgba(255,255,255,0.04)] px-1.5 py-1 text-[10.5px] text-[var(--text-primary)]",
+        tone === "gold" && "border-[rgba(201,168,76,0.25)] bg-[rgba(201,168,76,0.07)] text-[var(--accent-gold)]",
+      )}
+    >
+      <Icon size={11} style={{ color: toneVar[tone] }} />
+      <span className="truncate" style={{ maxWidth: maxLabelWidth }}>{text}</span>
+      {suffix && (
+        <span className="rounded bg-[rgba(201,168,76,0.09)] px-1.5 py-px text-[8.5px] font-semibold tracking-[0.5px] text-[var(--accent-gold)]">
+          {suffix}
+        </span>
+      )}
+      <ChevronDown size={9} className="text-[var(--text-muted)]" />
+    </button>
+  );
+}
+
+function PermissionsChip() {
+  return (
+    <button className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[var(--border)] bg-[rgba(255,255,255,0.04)] px-1.5 py-1 text-[10.5px] text-[var(--text-primary)]">
+      <Shield size={11} className="text-[var(--text-secondary)]" />
+      <span className="flex gap-0.5">
+        <StatusDot tone="green" size={5} />
+        <StatusDot tone="amber" size={5} />
+        <StatusDot tone="red" size={5} />
+      </span>
+      <span className="text-[9.5px] tracking-[0.4px] text-[var(--text-muted)]">2·2·1</span>
+      <ChevronDown size={9} className="text-[var(--text-muted)]" />
+    </button>
+  );
+}
+
+function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeChange?: (mode: ChatMode) => void }) {
+  const [isOpen, setIsOpen] = useState(false);
+  const options = [
+    { mode: "code", label: "Code Dweller", description: "files · live diff · code writes", icon: Code2, tone: "gold" },
+    { mode: "caveman", label: "Caveman", description: "chat · cave boundary · concise", icon: MessageCircle, tone: "cyan" },
+    { mode: "agentic", label: "Agentic Caveman", description: "tasks · phases · tool runs", icon: Grid2X2, tone: "blue" },
+  ] as const;
+  const activeOption = options.find((option) => option.mode === mode) ?? options[0];
+  const caveman = mode === "agentic" || mode === "caveman";
+  const Icon = activeOption.icon;
+  const selectMode = (nextMode: ChatMode) => {
+    onModeChange?.(nextMode);
+    setIsOpen(false);
+  };
+
+  return (
+    <div className="relative">
+      <button
+        aria-expanded={isOpen}
+        aria-haspopup="menu"
+        onClick={() => setIsOpen((value) => !value)}
+        className={cn(
+          "flex min-w-0 items-center gap-1.5 rounded-[12px] border px-2 py-1.5 text-left transition",
+          mode === "agentic"
+            ? "border-[rgba(58,123,213,0.34)] bg-[rgba(58,123,213,0.1)] text-[var(--accent-blue)] hover:border-[rgba(58,123,213,0.58)]"
+            : caveman
+              ? "border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)] hover:border-[rgba(77,184,200,0.52)]"
+              : "border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] text-[var(--accent-gold)] hover:border-[rgba(201,168,76,0.52)]",
+        )}
+      >
+        <Icon size={13} />
+        <span className="max-w-[104px] truncate text-[11px] font-semibold">{activeOption.label}</span>
+        <ChevronDown size={10} className={cn("transition-transform", isOpen && "rotate-180")} />
+      </button>
+      {isOpen && (
+        <div
+          role="menu"
+          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[238px] overflow-hidden rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[28px]"
+        >
+          {options.map((option) => {
+            const OptionIcon = option.icon;
+            const selected = option.mode === mode;
+            return (
+              <button
+                key={option.mode}
+                role="menuitemradio"
+                aria-checked={selected}
+                onClick={() => selectMode(option.mode)}
+                className={cn(
+                  "flex w-full items-center gap-3 rounded-[10px] px-3 py-2.5 text-left transition hover:bg-[rgba(255,255,255,0.04)]",
+                  selected && "bg-[rgba(255,255,255,0.045)]",
+                )}
+              >
+                <span
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] border"
+                  style={{
+                    borderColor: toneAlpha(option.tone as Tone, selected ? 0.42 : 0.24),
+                    background: toneAlpha(option.tone as Tone, selected ? 0.12 : 0.06),
+                    color: toneVar[option.tone as Tone],
+                  }}
+                >
+                  <OptionIcon size={14} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[12px] font-extrabold text-[var(--text-primary)]">{option.label}</span>
+                  <span className="mono mt-0.5 block truncate text-[9.5px] tracking-[0.6px] text-[var(--text-secondary)]">
+                    {option.description}
+                  </span>
+                </span>
+                {selected && <StatusDot tone={option.tone as Tone} size={6} />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: () => void }) {
+  return (
+    <button
+      title="Context, cost, session tokens"
+      aria-expanded={active}
+      onClick={onClick}
+      className={cn(
+        "relative flex h-[30px] w-[30px] items-center justify-center rounded-full transition",
+        active && "bg-[rgba(61,186,110,0.07)] shadow-[0_0_14px_rgba(61,186,110,0.16)]",
+      )}
+    >
+      <svg width="24" height="24" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="10.75" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="2.5" />
+        <circle
+          cx="12"
+          cy="12"
+          r="10.75"
+          fill="none"
+          stroke="var(--status-green)"
+          strokeWidth="2.5"
+          strokeDasharray="67.5"
+          strokeDashoffset="63.6"
+          strokeLinecap="round"
+          transform="rotate(-90 12 12)"
+        />
+        <text x="50%" y="50%" textAnchor="middle" dominantBaseline="central" fill="var(--status-green)" fontSize="8" fontFamily="JetBrains Mono" fontWeight="600">
+          6
+        </text>
+      </svg>
+    </button>
+  );
+}
+
+function Dashboard({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  return (
+    <div
+      className="contents"
+      style={
+        {
+          "--text-muted": "var(--text-secondary)",
+          "--dashboard-muted": "var(--text-secondary)",
+        } as CSSProperties
+      }
+    >
+      <TopStrip
+        title="Good evening, Adam"
+        subtitle="· Lisa is idle · 4 tasks queued"
+      />
+      <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
+        <div className="flex min-w-0 flex-col gap-5 overflow-hidden">
+          <ActiveTaskHero setActiveView={setActiveView} />
+          <TaskQueue />
+        </div>
+        <div className="ml-[-4px] flex min-w-0 flex-col gap-5 overflow-hidden border-l border-[var(--glass-border)] pl-6">
+          <SystemPanel />
+          <PulsePanel />
+          <RecentSessions />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ActiveTaskHero({ setActiveView: _setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  return (
+    <section className="rounded-2xl border border-[rgba(77,184,200,0.19)] bg-[linear-gradient(180deg,rgba(77,184,200,0.06),rgba(77,184,200,0.02))] px-[22px] py-[18px] shadow-[0_0_32px_rgba(77,184,200,0.03),inset_0_0_0_1px_rgba(77,184,200,0.03)]">
+      <div className="mb-2.5 flex items-center gap-2.5">
+        <StatusDot tone="green" pulse size={8} />
+        <SectionLabel tone="green">active task</SectionLabel>
+      </div>
+      <h2 className="m-0 mb-1.5 text-[17px] font-semibold leading-[1.35] text-[var(--text-primary)]">
+        Wire the agentic toggle to gate the planning skill injector
+      </h2>
+      <div className="mt-2.5 flex flex-wrap items-center gap-3.5">
+        <span className="mono text-[10.5px] tracking-[0.3px] text-[var(--accent-gold)]">-&gt; sub-agent: code_dweller</span>
+        <span className="mono text-[10.5px] text-[var(--text-muted)]">phase 1 of 3 · 34% complete</span>
+      </div>
+      <div className="mt-3 h-1 overflow-hidden rounded-sm bg-[rgba(255,255,255,0.05)]">
+        <div className="h-full w-[34%] rounded-sm bg-[linear-gradient(90deg,var(--accent-cyan),var(--accent-blue))] shadow-[0_0_8px_rgba(77,184,200,0.38)]" />
+      </div>
+      <div className="mono mt-2.5 text-[10.5px] tracking-[0.2px] text-[var(--text-muted)]">
+        pulse log · 4:12 ago · edited inferenceModule.ts (+24 −21)
+      </div>
+    </section>
+  );
+}
+
+function SmallButton({
+  children,
+  tone,
+  filled,
+  onClick,
+}: {
+  children: ReactNode;
+  tone: Tone;
+  filled?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={cn("rounded-[7px] border px-3 py-1.5 text-[11px] font-semibold tracking-[0.2px]")}
+      style={{
+        borderColor: filled ? toneVar[tone] : toneAlpha(tone, 0.33),
+        background: filled ? toneVar[tone] : "transparent",
+        color: filled ? "var(--bg-base)" : toneVar[tone],
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function TaskQueue() {
+  const tasks = [
+    { id: "T-02", title: "Wire injector behind feature flag", status: "queued", meta: "2 steps", tone: "muted" },
+    { id: "T-03", title: "Verify cave path matches disk truth", status: "queued", meta: "4 steps · blocks on T-01", tone: "muted" },
+    { id: "T-04", title: "Audit standing permissions surface", status: "delegated", meta: "delegated to research_agent · 12m ago", tone: "gold" },
+    { id: "T-05", title: "Pulse: nightly memory compaction", status: "review", meta: "needs your review · 2m ago", tone: "blue" },
+  ] as const;
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+      <div className="flex items-center gap-3">
+        <SectionLabel>task queue</SectionLabel>
+        <div className="h-px flex-1 bg-[var(--glass-border)]" />
+      </div>
+      <div className="flex gap-2">
+        {[
+          ["Queued", "3", "muted"],
+          ["Delegated", "1", "gold"],
+          ["Pending Review", "2", "blue"],
+          ["Completed", "17", "green"],
+        ].map(([label, count, tone]) => {
+          const taskTone = tone as Tone;
+          const chipText = taskTone === "muted" ? "var(--dashboard-muted, var(--text-muted))" : toneVar[taskTone];
+
+          return (
+            <div
+              key={label}
+              className="flex items-center gap-1.5 rounded-md border px-2.5 py-1"
+              style={{ borderColor: toneAlpha(taskTone, 0.19), background: toneAlpha(taskTone, 0.07) }}
+            >
+              <span className="mono text-[9.5px] font-semibold uppercase tracking-[0.6px]" style={{ color: chipText }}>
+                {label}
+              </span>
+              <span className="mono text-[10px] font-semibold text-[var(--text-secondary)]">{count}</span>
+            </div>
+          );
+        })}
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-auto">
+        {tasks.map((task) => (
+          <div key={task.id} className="flex items-center gap-2.5 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3.5 py-3">
+            <Grid2X2 size={11} className="text-[var(--dashboard-muted,var(--text-muted))]" />
+            <StatusDot tone={task.tone as Tone} size={6} />
+            <span className="mono text-[10px] tracking-[0.5px] text-[var(--dashboard-muted,var(--text-muted))]">{task.id}</span>
+            <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--text-primary)]">{task.title}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function SystemPanel() {
+  return (
+    <PanelBlock label="system">
+      <MetricBar label="GPU 1 · RTX 4090" used="18.2" total="24 GB" pct={76} tone="cyan" />
+      <MetricBar label="GPU 2 · RTX 3090" used="9.4" total="24 GB" pct={39} tone="blue" />
+      <MetricBar label="Context" used="8.2k" total="128k" pct={6} tone="gold" />
+    </PanelBlock>
+  );
+}
+
+function PulsePanel() {
+  return (
+    <PanelBlock label="pulse log" pulse>
+      {[
+        ["4:12 ago", "edited inferenceModule.ts (+24 -21)"],
+        ["11m ago", "compacted session · saved 4.2k tokens"],
+        ["38m ago", "nightly memory pulse · 3 facts added"],
+        ["2h ago", "standing perm: granted write to the_cave"],
+      ].map(([time, text]) => (
+        <div key={time} className="flex gap-2.5 text-[11.5px] leading-[1.4]">
+          <span className="mono w-[60px] shrink-0 text-[9.5px] tracking-[0.3px] text-[var(--text-muted)]">{time}</span>
+          <span className="text-[var(--text-secondary)]">{text}</span>
+        </div>
+      ))}
+    </PanelBlock>
+  );
+}
+
+function RecentSessions() {
+  return (
+    <PanelBlock label="recent sessions" right="View all ->">
+      {[
+        ["Code", "wire the agentic toggle", "2h ago", "8.2k"],
+        ["Code", "trim FAFO bypass", "yesterday", "24k"],
+        ["Research", "research: tauri vs electron", "2d ago", "18k"],
+      ].map(([kind, title, when, tokens]) => (
+        <div key={title} className="rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5">
+          <div className="mb-1 flex items-center gap-2">
+            <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-gold)]">{kind}</span>
+            <span className="ml-auto mono text-[9.5px] text-[var(--text-muted)]">{when}</span>
+          </div>
+          <div className="text-[12.5px] leading-[1.4] text-[var(--text-primary)]">{title}</div>
+          <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">{tokens} tokens</div>
+        </div>
+      ))}
+    </PanelBlock>
+  );
+}
+
+function PanelBlock({
+  label,
+  children,
+  pulse,
+  right,
+}: {
+  label: string;
+  children: ReactNode;
+  pulse?: boolean;
+  right?: string;
+}) {
+  return (
+    <section>
+      <div className="mb-3 flex items-center gap-2">
+        <SectionLabel>{label}</SectionLabel>
+        <div className="h-px flex-1 bg-[var(--glass-border)]" />
+        {pulse && <StatusDot tone="blue" pulse size={5} />}
+        {right && <span className="mono text-[10px] text-[var(--text-muted)]">{right}</span>}
+      </div>
+      <div className="flex flex-col gap-2">{children}</div>
+    </section>
+  );
+}
+
+function MetricBar({ label, used, total, pct, tone }: { label: string; used: string; total: string; pct: number; tone: Tone }) {
+  return (
+    <div>
+      <div className="mb-1.5 flex justify-between">
+        <span className="mono text-[10.5px] tracking-[0.2px] text-[var(--text-secondary)]">{label}</span>
+        <span className="mono text-[10.5px] text-[var(--text-secondary)]">
+          {used} / {total}
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-[3px] bg-[rgba(255,255,255,0.04)]">
+        <div className="h-full rounded-[3px]" style={{ width: `${pct}%`, background: toneVar[tone], boxShadow: `0 0 6px ${toneVar[tone]}60` }} />
+      </div>
+    </div>
+  );
+}
+
+type MccTab = "Local" | "Explorer" | "Frontier" | "Integrations";
+
+function ModelCenter({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  const [activeTab, setActiveTab] = useState<MccTab>("Local");
+
+  return (
+    <div className="absolute inset-0 z-40 flex min-h-0 overflow-hidden bg-[var(--bg-base)]">
+      <LeftRail activeView="models" setActiveView={setActiveView} />
+      <div className="ml-[60px] flex min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="flex h-16 shrink-0 items-center gap-5 bg-[rgba(8,14,24,0.35)] px-5">
+          <div className="min-w-[260px] text-[14.5px] font-semibold text-[var(--text-primary)]">Model Control Center</div>
+          <MccTabs activeTab={activeTab} onChange={setActiveTab} />
+          <div className="ml-auto flex items-center gap-2 rounded-lg bg-[rgba(61,186,110,0.04)] px-3 py-2">
+            <StatusDot tone="green" pulse size={6} />
+            <span className="mono text-[11px] font-semibold text-[var(--status-green)]">gpt-oss-120b · loaded</span>
+          </div>
+        </header>
+        <MccPanel activeTab={activeTab} />
+      </div>
+    </div>
+  );
+}
+
+function MccPanel({ activeTab }: { activeTab: MccTab }) {
+  if (activeTab === "Local") return <MccLocalView />;
+  if (activeTab === "Explorer") return <MccExplorerView />;
+  if (activeTab === "Frontier") return <MccFrontierView />;
+  return <MccIntegrationsView />;
+}
+
+function MccTabs({ activeTab, onChange }: { activeTab: MccTab; onChange: (tab: MccTab) => void }) {
+  const tabs: MccTab[] = ["Local", "Explorer", "Frontier", "Integrations"];
+
+  return (
+    <div className="grid h-8 w-[280px] grid-cols-4 rounded-[9px] border border-[var(--border)] bg-[rgba(8,14,24,0.34)] p-1">
+      {tabs.map((tab) => (
+        <button
+          key={tab}
+          type="button"
+          onClick={() => onChange(tab)}
+          className={cn(
+            "rounded-[6px] border-0 bg-transparent text-[11px] font-semibold text-[var(--text-muted)] transition",
+            activeTab === tab && "bg-[rgba(212,228,247,0.08)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.18)]",
+          )}
+        >
+          {tab}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function MccLocalView() {
+  const models = [
+    { name: "gpt-oss-120b", size: "64.0 GB", tag: "MXFP4", meta: "loaded · now", active: true },
+    { name: "qwen3-235b-a22b", size: "142 GB", tag: "Q4_K_M", meta: "2 days ago" },
+    { name: "llama-3.3-70b", size: "42.5 GB", tag: "Q5_K_M", meta: "last week" },
+    { name: "deepseek-coder-v2-lite", size: "14.2 GB", tag: "Q6_K", meta: "last week" },
+    { name: "phi-4-14b", size: "8.4 GB", tag: "Q5_K_M", meta: "3 weeks ago" },
+    { name: "qwen2.5-coder-32b", size: "20.0 GB", tag: "Q5_K_M", meta: "last month" },
+    { name: "mistral-large-2", size: "70.6 GB", tag: "Q4_K_M", meta: "last month" },
+  ];
+
+  return (
+    <div className="grid min-h-0 flex-1 grid-cols-[284px_minmax(0,1fr)] overflow-hidden">
+      <aside className="min-h-0 p-2">
+        <div className="flex h-full flex-col overflow-hidden rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.5)] shadow-[0_18px_44px_rgba(0,0,0,0.28)]">
+          <div className="flex items-center gap-2 px-3 py-3">
+            <Folder size={13} className="text-[var(--accent-cyan)]" />
+            <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Local Models</span>
+            <span className="mono ml-auto text-[10px] text-[var(--text-muted)]">7</span>
+          </div>
+          <label className="mx-2 mb-2 flex h-9 items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.34)] px-3">
+            <Search size={12} className="shrink-0 text-[var(--text-muted)]" />
+            <input placeholder="Search models..." className="min-w-0 flex-1 border-0 bg-transparent text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]" />
+          </label>
+          <div className="rail-scroll flex-1 overflow-auto px-2 pb-3">
+          {models.map((model) => (
+            <button
+              key={model.name}
+              className={cn(
+                "mb-1.5 w-full rounded-[8px] border px-3 py-2.5 text-left transition",
+                model.active
+                  ? "border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.08)]"
+                  : "border-transparent bg-transparent hover:bg-[rgba(77,184,200,0.04)]",
+              )}
+            >
+              <div className="flex items-center gap-2">
+                {model.active && <StatusDot tone="green" pulse size={5} />}
+                <span className="mono min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--text-primary)]">{model.name}</span>
+                <Badge tone="blue">{model.tag}</Badge>
+              </div>
+              <div className="mono mt-1.5 flex items-center justify-between text-[9.5px] text-[var(--text-muted)]">
+                <span>{model.size}</span>
+                <span>{model.meta}</span>
+              </div>
+            </button>
+          ))}
+          </div>
+        </div>
+      </aside>
+      <section className="min-h-0 overflow-auto px-7 py-6">
+        <div className="mb-5 flex items-center gap-3">
+          <h1 className="m-0 text-[18px] font-bold text-[var(--text-primary)]">gpt-oss-120b</h1>
+          <Badge tone="blue">GGUF</Badge>
+          <span className="mono text-[10px] text-[var(--text-muted)]">64.0 GB · 65 layers · 262,144 ctx · KV 256/256</span>
+          <span className="ml-auto" />
+          <SmallButton tone="blue">Save</SmallButton>
+          <SmallButton tone="gold" filled>Load Model</SmallButton>
+        </div>
+        <div className="mono mb-5 text-[10px] text-[var(--text-secondary)]">/models/gpt-oss/gpt-oss-120b-mxfp4-00001-of-00002.gguf</div>
+        <div className="grid max-w-[1720px] grid-cols-[minmax(0,1fr)_560px] gap-5">
+          <div className="col-span-full flex min-w-0 flex-col gap-4">
+            <MccCard title="Projected VRAM Allocation">
+              <MccMeter label="NVIDIA GeForce RTX 5070 Ti · 15.92 GB" value="12.9 / 15.9200 GB" pct={78} />
+              <p className="mono m-0 mt-[-8px] text-[10px] text-[var(--text-muted)]">Projected: weights 9.0 GB · KV + overhead 3.8 GB</p>
+              <MccMeter label="NVIDIA GeForce RTX 3080 · 10.00 GB" value="7.2 / 10.0000 GB" pct={72} />
+              <p className="mono m-0 mt-[-8px] text-[10px] text-[var(--text-muted)]">Projected: weights 5.0 GB · KV + overhead 2.1 GB</p>
+              <p className="mono m-0 pt-1 text-[10px] text-[var(--text-muted)]">Projected total includes weights, KV cache, compute buffers, and recurrent state overhead.</p>
+            </MccCard>
+            <MccCard title="GPU Offload">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="mono text-[10px] text-[var(--text-secondary)]">50 / 65 layers</span>
+                <span className="mono text-[10px] text-[var(--text-secondary)]">split across GPUs</span>
+              </div>
+              <div className="grid h-4 grid-cols-[repeat(65,minmax(0,1fr))] gap-0.5">
+                {Array.from({ length: 65 }).map((_, index) => (
+                  <div key={index} className={index < 32 ? "bg-[var(--accent-gold)]" : index < 50 ? "bg-[var(--accent-blue)]" : "bg-[rgba(255,255,255,0.06)]"} />
+                ))}
+              </div>
+              <input type="range" min={0} max={65} defaultValue={50} className="mt-3 w-full accent-[var(--accent-gold)]" />
+              <div className="mono mt-2 flex flex-wrap gap-4 text-[10px] text-[var(--text-secondary)]">
+                <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-gold)]" /> NVIDIA GeForce RTX 5070 Ti · 32</span>
+                <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-blue)]" /> NVIDIA GeForce RTX 3080 · 18</span>
+                <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-[2px] border border-[var(--border)] bg-[rgba(8,14,24,0.7)]" /> CPU · 15</span>
+              </div>
+            </MccCard>
+          </div>
+          <MccContextPanel />
+          <MccGenerationPanel />
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function MccCard({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.58)] p-4">
+      <div className="mono mb-4 text-[10px] font-semibold uppercase tracking-[1.5px] text-[var(--text-muted)]">{title}</div>
+      <div className="flex flex-col gap-3">{children}</div>
+    </section>
+  );
+}
+
+function MccMeter({ label, value, pct }: { label: string; value: string; pct: number }) {
+  return (
+    <div>
+      <div className="mono mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+        <span>{label}</span>
+        <span>{value}</span>
+      </div>
+      <div className="h-1.5 rounded-full bg-[rgba(255,255,255,0.06)]">
+        <div className="h-full rounded-full bg-[var(--accent-gold)] shadow-[0_0_8px_rgba(201,168,76,0.38)]" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function MccSelect({ label, value }: { label: string; value: string }) {
+  return (
+    <label className="block">
+      <span className="mono mb-1.5 block text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">{label}</span>
+      <select defaultValue={value} className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none">
+        <option>{value}</option>
+        <option>q6_K</option>
+        <option>q4_0</option>
+        <option>None</option>
+      </select>
+    </label>
+  );
+}
+
+function MccContextPanel() {
+  return (
+    <MccCard title="Context Size">
+      <div className="grid grid-cols-[1fr_96px] items-center gap-4">
+        <div>
+          <div className="mono mb-2 text-[12px] font-semibold text-[var(--text-primary)]">102,400 tokens</div>
+          <input type="range" min={0} max={262144} defaultValue={102400} className="w-full accent-[var(--accent-gold)]" />
+        </div>
+        <input defaultValue="102400" className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none" />
+      </div>
+      <p className="mono m-0 text-[10px] text-[var(--text-muted)]">~20.07 GB projected total · max 206,848 tokens (577 MiB safety buffer)</p>
+      <div className="my-1 h-px bg-[rgba(77,184,200,0.08)]" />
+      <MccToggleRow label="Flash Attention" on />
+      <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">KV Cache</div>
+      <div className="grid grid-cols-[1fr_1fr] gap-3">
+        <MccSelect label="K Cache" value="q8_0" />
+        <MccSelect label="V Cache" value="q8_0" />
+      </div>
+      <div className="my-1 h-px bg-[rgba(77,184,200,0.08)]" />
+      <div className="grid grid-cols-2 gap-3">
+        <MccSelect label="MMProj" value="None" />
+        <MccSelect label="Embedding" value="None" />
+      </div>
+      <details className="group mt-1" open>
+        <summary className="mono flex cursor-pointer list-none items-center gap-2 py-2 text-[10.5px] font-semibold uppercase tracking-[0.7px] text-[var(--text-secondary)]">
+          <ChevronDown size={12} className="transition-transform group-open:rotate-0" />
+          Advanced Settings
+        </summary>
+        <div className="grid grid-cols-2 gap-x-5 gap-y-2 pt-1">
+          <div>
+            <div className="mono mb-1 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Performance</div>
+            <MccFieldRow label="Batch Size" value="2048" />
+            <MccFieldRow label="Micro Batch Size" value="512" />
+            <p className="mono m-0 text-[9.5px] text-[var(--text-muted)]">GPU kernel batch - higher = faster prompt processing</p>
+          </div>
+          <div>
+            <div className="mono mb-1 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Multi-GPU</div>
+            <MccFieldRow label="NVIDIA GeForce RTX 5070 Ti" value="0.61" />
+            <MccFieldRow label="NVIDIA GeForce RTX 3080" value="0.34" />
+            <p className="mono m-0 text-[9.5px] text-[var(--accent-gold)]">Values must sum to 1.0</p>
+          </div>
+          <div>
+            <div className="mono mb-1 mt-2 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Memory</div>
+            <MccToggleRow label="mmap" on />
+            <MccToggleRow label="Keep in memory" caption="(mlock)" />
+          </div>
+          <div>
+            <div className="mono mb-1 mt-2 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Compute</div>
+            <MccFieldRow label="Threads" value="Auto" />
+            <MccFieldRow label="Seed" value="-1 (ran" />
+            <MccToggleRow label="Embedding Mode" />
+          </div>
+        </div>
+      </details>
+    </MccCard>
+  );
+}
+
+function MccFieldRow({ label, value }: { label: string; value: string }) {
+  return (
+    <label className="flex items-center gap-3 py-1.5">
+      <span className="min-w-0 flex-1 text-[12px] font-semibold text-[var(--text-primary)]">{label}</span>
+      <input defaultValue={value} className="h-8 w-24 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none" />
+    </label>
+  );
+}
+
+function MccToggleRow({ label, caption, on = false }: { label: string; caption?: string; on?: boolean }) {
+  return (
+    <div className="flex items-center gap-2 py-2">
+      <span className="text-[12px] font-semibold text-[var(--text-primary)]">{label}</span>
+      {caption && <span className="mono text-[10px] text-[var(--text-muted)]">{caption}</span>}
+      <span className="ml-auto" />
+      <MccSwitch on={on} />
+    </div>
+  );
+}
+
+function MccSwitch({ on }: { on: boolean }) {
+  return (
+    <span
+      className="relative inline-block h-5 w-9 shrink-0 rounded-[10px]"
+      style={{
+        background: on ? "var(--accent-gold)" : "rgba(255,255,255,0.1)",
+        boxShadow: on ? "0 0 10px rgba(201,168,76,0.28)" : "none",
+      }}
+    >
+      <span className="absolute top-0.5 h-4 w-4 rounded-full bg-[var(--bg-base)] transition-[left]" style={{ left: on ? 18 : 2 }} />
+    </span>
+  );
+}
+
+function MccGenerationPanel() {
+  const rows = [
+    ["Max Tokens", "262144"],
+    ["Top K", "40"],
+    ["Top P", "0.95"],
+    ["Min P", "0.05"],
+    ["Repeat Penalty", "1.1"],
+    ["Presence Penalty", "0"],
+  ];
+
+  return (
+    <aside className="sticky top-0 h-fit rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.62)] p-4">
+      <div className="mono mb-4 text-[10px] font-semibold uppercase tracking-[1.5px] text-[var(--text-muted)]">Generation</div>
+      <div className="flex flex-col gap-3">
+        <label className="grid grid-cols-[1fr_82px] items-center gap-3">
+          <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">Temperature</span>
+          <input defaultValue="1" className="h-7 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none" />
+        </label>
+        <input type="range" min={0} max={2} step={0.01} defaultValue={1} className="w-full accent-[var(--accent-gold)]" />
+        {rows.map(([label, value]) => (
+          <label key={label} className="grid grid-cols-[1fr_82px] items-center gap-3">
+            <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{label}</span>
+            <input defaultValue={value} className="h-7 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none" />
+          </label>
+        ))}
+        <input defaultValue="Stop strings, comma separated" className="mt-1 h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-3 text-center text-[11px] font-semibold text-[var(--text-primary)] outline-none" />
+      </div>
+    </aside>
+  );
+}
+
+type ExplorerModel = {
+  brand: Tone;
+  letter: string;
+  name: string;
+  family: string;
+  desc: string;
+  caps: Array<"vision" | "tools" | "reasoning">;
+  quant: string;
+  vram: string;
+  tag: string;
+};
+
+const explorerModels: ExplorerModel[] = [
+  {
+    brand: "green",
+    letter: "N",
+    name: "Nemotron 3 Nano Omni 30B",
+    family: "Nemotron",
+    desc: "Omni model for text, image, audio, and video workflows. 30B total, 3B active, with long context and agent-friendly tool use.",
+    caps: ["vision", "tools", "reasoning"],
+    quant: "UD-Q4_K_XL",
+    vram: "25.0 GB VRAM",
+    tag: "GPU Only",
+  },
+  {
+    brand: "cyan",
+    letter: "Q",
+    name: "Qwen3.6 27B",
+    family: "Qwen3.6",
+    desc: "Dense coding model with vision support, strong repository reasoning, and thinking preservation across turns.",
+    caps: ["vision", "tools", "reasoning"],
+    quant: "UD-Q4_K_XL",
+    vram: "18.0 GB VRAM",
+    tag: "Recommended",
+  },
+  {
+    brand: "blue",
+    letter: "Q",
+    name: "Qwen3.6 35B-A3B",
+    family: "Qwen3.6",
+    desc: "MoE model tuned for agentic coding, vision, and long-context work. 35B total with 3B active parameters.",
+    caps: ["vision", "tools", "reasoning"],
+    quant: "UD-Q4_K_XL",
+    vram: "22.2 GB VRAM",
+    tag: "GPU Only",
+  },
+  {
+    brand: "gold",
+    letter: "L",
+    name: "LFM2 24B",
+    family: "LFM2",
+    desc: "Hybrid architecture built for efficient local and edge use with fast tool-oriented generation.",
+    caps: ["vision", "tools"],
+    quant: "Q4_K_M",
+    vram: "14.4 GB VRAM",
+    tag: "Fits Local",
+  },
+  {
+    brand: "amber",
+    letter: "G",
+    name: "GLM-4.7 Flash",
+    family: "GLM",
+    desc: "Fast MoE deployment model with practical coding, tool use, and agent orchestration strengths.",
+    caps: ["vision", "tools", "reasoning"],
+    quant: "Q4_K_M",
+    vram: "10.0 GB VRAM",
+    tag: "Fast",
+  },
+];
+
+function MccExplorerView() {
+  return (
+    <section className="min-h-0 flex-1 overflow-auto px-6 py-5">
+      <div className="mb-4 flex items-center gap-3 rounded-[10px] border border-[rgba(58,123,213,0.22)] bg-[rgba(58,123,213,0.05)] px-4 py-3">
+        <Cpu size={13} className="text-[var(--accent-blue)]" />
+        <SectionLabel tone="blue">Detected VRAM · 25.9 GB Total</SectionLabel>
+        <span className="ml-auto mono text-[10px] text-[var(--text-muted)]">recommended GGUF models</span>
+      </div>
+      <div className="mb-4 grid grid-cols-[minmax(0,1fr)_200px_180px] gap-3">
+        <label className="flex h-10 min-w-0 items-center gap-2 rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.6)] px-3">
+          <Search size={13} className="shrink-0 text-[var(--text-muted)]" />
+          <input placeholder="Search HuggingFace GGUF models..." className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]" />
+        </label>
+        <MccSelect label="Capability" value="Vision + Tools" />
+        <MccSelect label="Sort" value="Recommended" />
+      </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_300px] gap-5">
+        <div className="flex min-w-0 flex-col gap-3">
+          {explorerModels.map((model) => (
+            <ExplorerModelCard key={model.name} model={model} />
+          ))}
+        </div>
+        <aside className="sticky top-0 h-fit rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.62)] p-4">
+          <SectionLabel>Explorer Filters</SectionLabel>
+          <div className="mt-4 flex flex-col gap-3">
+            <MccFilterRow label="Fits detected VRAM" count="4" active />
+            <MccFilterRow label="Vision capable" count="5" active />
+            <MccFilterRow label="Tool use" count="5" active />
+            <MccFilterRow label="CPU fallback" count="2" />
+          </div>
+          <div className="my-4 h-px bg-[rgba(77,184,200,0.09)]" />
+          <SectionLabel tone="gold">Download Queue</SectionLabel>
+          <div className="mt-3 rounded-[10px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.06)] p-3">
+            <div className="text-[12px] font-semibold text-[var(--text-primary)]">Qwen3.6 27B</div>
+            <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">UD-Q4_K_XL · 18.0 GB</div>
+            <MccMeter label="downloaded" value="42%" pct={42} />
+          </div>
+        </aside>
+      </div>
+    </section>
+  );
+}
+
+function ExplorerModelCard({ model }: { model: ExplorerModel }) {
+  const Icon = { vision: Eye, tools: Settings, reasoning: Brain };
+
+  return (
+    <article className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-start gap-4 rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.52)] p-4">
+      <div className="flex h-10 w-10 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(model.brand, 0.45), background: toneAlpha(model.brand, 0.14), color: toneVar[model.brand] }}>
+        {model.letter}
+      </div>
+      <div className="min-w-0">
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <h2 className="m-0 text-[14px] font-semibold text-[var(--text-primary)]">{model.name}</h2>
+          <Badge tone={model.brand}>{model.family}</Badge>
+        </div>
+        <p className="m-0 text-[12px] leading-5 text-[var(--text-secondary)]">{model.desc}</p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {model.caps.map((cap) => {
+            const CapIcon = Icon[cap];
+            return (
+              <span key={cap} title={cap} className="flex h-6 w-6 items-center justify-center rounded-md border" style={{ borderColor: toneAlpha("gold", 0.25), background: toneAlpha("gold", 0.08), color: toneVar.gold }}>
+                <CapIcon size={12} />
+              </span>
+            );
+          })}
+          <Badge tone="gold">{model.quant}</Badge>
+          <span className="mono text-[10.5px] text-[var(--text-secondary)]">{model.vram}</span>
+          <Badge tone="green">{model.tag}</Badge>
+        </div>
+      </div>
+      <div className="flex flex-col items-end gap-2">
+        <SmallButton tone="blue">
+          <span className="inline-flex items-center gap-1.5"><ExternalLink size={10} /> Model Card</span>
+        </SmallButton>
+        <SmallButton tone="gold" filled>Download</SmallButton>
+      </div>
+    </article>
+  );
+}
+
+function MccFilterRow({ label, count, active = false }: { label: string; count: string; active?: boolean }) {
+  return (
+    <button className="flex items-center gap-3 rounded-[8px] border px-3 py-2 text-left" style={{ borderColor: active ? toneAlpha("cyan", 0.25) : "var(--border)", background: active ? toneAlpha("cyan", 0.07) : "rgba(20,34,54,0.35)" }}>
+      <span className="h-3.5 w-3.5 rounded-[4px] border" style={{ borderColor: active ? toneVar.cyan : "var(--border)", background: active ? toneVar.cyan : "transparent" }} />
+      <span className="flex-1 text-[12px] font-semibold text-[var(--text-primary)]">{label}</span>
+      <span className="mono text-[10px] text-[var(--text-muted)]">{count}</span>
+    </button>
+  );
+}
+
+type FrontierProvider = {
+  brand: Tone;
+  letter: string;
+  name: string;
+  desc: string;
+  status: "connected" | "disconnected";
+  inputLabel?: string;
+  account?: string;
+  note?: string;
+  expert?: boolean;
+};
+
+const frontierProviders: FrontierProvider[] = [
+  { brand: "amber", letter: "A", name: "Anthropic", desc: "Claude Sonnet and Opus", status: "disconnected", inputLabel: "Anthropic API key" },
+  { brand: "green", letter: "O", name: "OpenAI", desc: "GPT models via API key", status: "disconnected", inputLabel: "OpenAI API key", note: "Token count is estimated for providers that do not expose tokenizer APIs." },
+  { brand: "blue", letter: "G", name: "Google", desc: "Gemini models", status: "disconnected", inputLabel: "Google API key" },
+  { brand: "gold", letter: "R", name: "OpenRouter", desc: "Hosted frontier router", status: "connected", account: "358 models available in the switcher", note: "Routing spans multiple providers, so token counts are estimated per selected model." },
+  { brand: "cyan", letter: "C", name: "ChatGPT Subscription", desc: "Device Flow sign-in for an existing Plus or Pro plan", status: "connected", account: "Plus or Pro subscription connected", expert: true },
+];
+
+function MccFrontierView() {
+  return (
+    <section className="min-h-0 flex-1 overflow-auto px-7 py-6">
+      <div className="mb-5">
+        <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">Frontier Models</h1>
+        <p className="m-0 mt-1 max-w-[760px] text-[12.5px] leading-5 text-[var(--text-muted)]">Connect API keys or an existing subscription while keeping local models as the default runtime.</p>
+      </div>
+      <div className="grid max-w-[1180px] grid-cols-[minmax(0,1fr)_320px] gap-5">
+        <div className="flex min-w-0 flex-col gap-3">
+          {frontierProviders.map((provider) => (
+            <FrontierProviderCard key={provider.name} provider={provider} />
+          ))}
+        </div>
+        <aside className="h-fit rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.62)] p-4">
+          <SectionLabel tone="cyan">Routing Policy</SectionLabel>
+          <div className="mt-4 flex flex-col gap-3">
+            <MccSelect label="Default" value="Local first" />
+            <MccSelect label="Fallback" value="OpenRouter" />
+            <MccSelect label="Reasoning" value="Medium" />
+          </div>
+          <div className="mt-4 rounded-[10px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3">
+            <div className="flex items-center gap-2">
+              <Shield size={13} className="text-[var(--accent-cyan)]" />
+              <span className="text-[12px] font-semibold text-[var(--text-primary)]">Key Storage</span>
+            </div>
+            <p className="m-0 mt-2 text-[11.5px] leading-5 text-[var(--text-secondary)]">Provider credentials are treated as app settings and surfaced here only as connection state.</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+  );
+}
+
+function FrontierProviderCard({ provider }: { provider: FrontierProvider }) {
+  const connected = provider.status === "connected";
+
+  return (
+    <article className="rounded-[12px] border p-4" style={{ borderColor: connected ? toneAlpha(provider.brand, 0.32) : "var(--border)", background: connected ? toneAlpha(provider.brand, 0.06) : "rgba(13,27,46,0.5)" }}>
+      <div className="flex items-start gap-3">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(provider.brand, 0.45), background: toneAlpha(provider.brand, 0.14), color: toneVar[provider.brand] }}>
+          {provider.letter}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">{provider.name}</h2>
+            {provider.expert && <Badge tone="blue">Expert Setup</Badge>}
+          </div>
+          <p className="m-0 mt-1 text-[11.5px] text-[var(--text-muted)]">{provider.desc}</p>
+          <div className="mt-2 flex items-center gap-2">
+            <StatusDot tone={connected ? provider.brand : "muted"} pulse={connected} size={5} />
+            <span className="mono text-[10.5px]" style={{ color: connected ? toneVar[provider.brand] : toneVar.muted }}>{connected ? provider.account : "Not connected"}</span>
+          </div>
+        </div>
+        <div className="flex gap-2">
+          {connected && <SmallButton tone="blue">Update Key</SmallButton>}
+          <SmallButton tone={provider.brand} filled={!connected}>{connected ? "Disconnect" : "Connect"}</SmallButton>
+        </div>
+      </div>
+      {!connected && provider.inputLabel && (
+        <input placeholder={provider.inputLabel} className="mt-3 h-9 w-full rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.55)] px-3 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]" />
+      )}
+      {provider.expert && (
+        <div className="mt-3 grid grid-cols-[160px_1fr] items-center gap-3 pl-12">
+          <MccSelect label="Reasoning" value="Medium" />
+          <span className="mono text-[10px] text-[var(--text-muted)]">applies to reasoning-capable subscription models</span>
+        </div>
+      )}
+      {provider.note && <p className="mono m-0 mt-3 pl-12 text-[10px] leading-5 text-[var(--text-muted)]">{provider.note}</p>}
+    </article>
+  );
+}
+
+type IntegrationItem = {
+  brand: Tone;
+  letter: string;
+  name: string;
+  desc: string;
+  status: "connected" | "disconnected" | "builtin";
+  account?: string;
+};
+
+const integrationGroups: Array<{ title: string; subtitle: string; items: IntegrationItem[] }> = [
+  {
+    title: "TTS",
+    subtitle: "Speak responses out loud. One engine active at a time.",
+    items: [
+      { brand: "cyan", letter: "F", name: "FasterQwen3TTS", desc: "Local GPU voice pipeline", status: "connected", account: "pipeline active · GPU 1" },
+      { brand: "blue", letter: "K", name: "Kokoro", desc: "Low overhead local voices", status: "disconnected" },
+      { brand: "gold", letter: "P", name: "Piper", desc: "CPU voice synthesis", status: "disconnected" },
+    ],
+  },
+  {
+    title: "Messaging",
+    subtitle: "Bridge Lisa into external chat surfaces.",
+    items: [
+      { brand: "green", letter: "W", name: "WhatsApp", desc: "Business API bridge", status: "disconnected" },
+      { brand: "blue", letter: "T", name: "Telegram", desc: "Bot API bridge", status: "connected", account: "@codedweller_bot" },
+      { brand: "cyan", letter: "D", name: "Discord", desc: "Bot and webhook bridge", status: "disconnected" },
+    ],
+  },
+  {
+    title: "Plugins",
+    subtitle: "Boundary-crossing capabilities that extend the app.",
+    items: [
+      { brand: "cyan", letter: "B", name: "Browser Controller", desc: "Bundled browser automation", status: "connected", account: "runtime active" },
+      { brand: "red", letter: "T", name: "Terminal Access", desc: "Workspace command execution", status: "connected", account: "workspace scoped" },
+      { brand: "muted", letter: "G", name: "GitHub", desc: "PRs, issues, and code", status: "disconnected" },
+    ],
+  },
+  {
+    title: "Skills",
+    subtitle: "Composable behavior packs available to the assistant.",
+    items: [
+      { brand: "blue", letter: "/", name: "/compact", desc: "Session compaction", status: "builtin" },
+      { brand: "gold", letter: "P", name: "Planning", desc: "Decompose work into steps", status: "connected", account: "confidence 0.84" },
+      { brand: "cyan", letter: "R", name: "Research", desc: "Web and corpus search", status: "connected", account: "confidence 0.91" },
+    ],
+  },
+];
+
+function MccIntegrationsView() {
+  return (
+    <section className="min-h-0 flex-1 overflow-auto px-6 py-5">
+      <div className="mb-5 flex gap-1 border-b border-[var(--border)]">
+        {["TTS", "Messaging", "Plugins", "Skills"].map((tab, index) => (
+          <button key={tab} className={cn("border-0 bg-transparent px-4 py-2 text-[12px] font-semibold", index === 0 ? "border-b-2 border-[var(--accent-cyan)] text-[var(--accent-cyan)]" : "text-[var(--text-muted)]")}>
+            {tab}
+          </button>
+        ))}
+      </div>
+      <div className="grid max-w-[1180px] grid-cols-2 gap-6">
+        {integrationGroups.map((group) => (
+          <IntegrationGroup key={group.title} group={group} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function IntegrationGroup({ group }: { group: (typeof integrationGroups)[number] }) {
+  return (
+    <section>
+      <div className="mb-3">
+        <SectionLabel>{group.title}</SectionLabel>
+        <p className="m-0 mt-1 text-[11.5px] text-[var(--text-muted)]">{group.subtitle}</p>
+      </div>
+      <div className="flex flex-col gap-2">
+        {group.items.map((item) => (
+          <IntegrationProviderCard key={item.name} item={item} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function IntegrationProviderCard({ item }: { item: IntegrationItem }) {
+  const connected = item.status === "connected" || item.status === "builtin";
+  const builtin = item.status === "builtin";
+
+  return (
+    <article className="flex items-center gap-3 rounded-[11px] border p-3" style={{ borderColor: connected ? toneAlpha(item.brand, 0.34) : "var(--border)", background: connected ? toneAlpha(item.brand, 0.07) : "rgba(13,27,46,0.42)", opacity: connected ? 1 : 0.86 }}>
+      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(item.brand, 0.45), background: toneAlpha(item.brand, 0.14), color: toneVar[item.brand] }}>
+        {item.letter}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{item.name}</h3>
+          {builtin && <Badge tone="blue">Built In</Badge>}
+        </div>
+        <p className="m-0 mt-1 text-[11.5px] text-[var(--text-muted)]">{item.desc}</p>
+        {item.account && <div className="mono mt-1 text-[10px]" style={{ color: toneVar[item.brand] }}>{item.account}</div>}
+      </div>
+      {!builtin && <SmallButton tone={item.brand} filled={!connected}>{connected ? "Disconnect" : "Connect"}</SmallButton>}
+    </article>
+  );
+}
+
+function SessionsView() {
+  return (
+    <>
+      <TopStrip
+        title="Sessions"
+        subtitle="· 142 sessions · 1.8M tokens total · 23 compacted"
+        right={<SmallButton tone="cyan" filled>+ New Session</SmallButton>}
+      />
+      <div className="absolute bottom-0 left-[60px] right-0 top-12 overflow-auto px-6 py-5">
+        <SessionToolbar />
+        <PinnedSection />
+        <AllSessions />
+      </div>
+    </>
+  );
+}
+
+type SessionItem = {
+  archetype: "Code" | "Research" | "General";
+  title: string;
+  tags: string[];
+  msgs: number;
+  tokens: string;
+  when: string;
+  compact: boolean;
+};
+
+function SessionToolbar() {
+  return (
+    <div className="mb-[22px] flex items-center gap-3.5">
+      <div className="flex h-[38px] w-80 items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.6)] px-3">
+        <Search size={12} className="text-[var(--text-muted)]" />
+        <input
+          placeholder="Search sessions, archetypes, content..."
+          className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        />
+      </div>
+      <div className="flex gap-1.5">
+        <FilterPill active>All</FilterPill>
+        <FilterPill tone="cyan">General</FilterPill>
+        <FilterPill tone="gold">Code</FilterPill>
+        <FilterPill tone="blue">Research</FilterPill>
+      </div>
+      <div className="flex-1" />
+      <div className="flex items-center gap-1.5">
+        <span className="mono text-[10.5px] tracking-[0.4px] text-[var(--text-muted)]">SORT</span>
+        <button className="flex items-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[rgba(13,27,46,0.6)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
+          Recent <ChevronDown size={9} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FilterPill({ children, active, tone = "cyan" }: { children: ReactNode; active?: boolean; tone?: Tone }) {
+  return (
+    <button
+      className="mono rounded-[7px] border px-3 py-1.5 text-[10.5px] font-semibold tracking-[0.4px]"
+      style={{
+        borderColor: active ? toneVar.cyan : toneAlpha(tone, 0.34),
+        background: active ? "rgba(77,184,200,0.13)" : "rgba(13,27,46,0.4)",
+        color: active ? toneVar.cyan : toneVar[tone],
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function PinnedSection() {
+  const pinned: SessionItem[] = [
+    { archetype: "Code", title: "wire the agentic toggle", tags: ["planning", "feature-flag"], msgs: 18, tokens: "8.2k", when: "2h ago", compact: false },
+    { archetype: "Research", title: "tauri vs electron architecture deep-dive", tags: ["research", "arch"], msgs: 46, tokens: "38k", when: "4d ago", compact: true },
+  ];
+
+  return (
+    <section className="mb-[22px]">
+      <div className="mb-2.5 flex items-center gap-2">
+        <SectionLabel tone="gold">* pinned</SectionLabel>
+        <div className="h-px flex-1 bg-[var(--glass-border)]" />
+      </div>
+      <div className="grid grid-cols-3 gap-2.5">
+        {pinned.map((session) => (
+          <SessionCard key={session.title} session={session} pinned />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function AllSessions() {
+  const sessions: SessionItem[] = [
+    { archetype: "Code", title: "trim FAFO bypass from inference module", tags: ["security", "refactor"], msgs: 12, tokens: "24k", when: "yesterday", compact: true },
+    { archetype: "Code", title: "compact MCC integrations sub-tabs", tags: ["ui"], msgs: 28, tokens: "14k", when: "2 days ago", compact: false },
+    { archetype: "General", title: "soul edit - give CAVEMAN.md more bite", tags: ["soul"], msgs: 7, tokens: "3.4k", when: "2 days ago", compact: false },
+    { archetype: "Research", title: "survey: local TTS quality vs latency", tags: ["research", "tts"], msgs: 22, tokens: "18k", when: "3 days ago", compact: true },
+    { archetype: "Code", title: "GPU detection panel restoration", tags: ["ui", "security"], msgs: 14, tokens: "9.1k", when: "5 days ago", compact: false },
+    { archetype: "General", title: "pulse setup - nightly memory compaction", tags: ["pulse"], msgs: 5, tokens: "2.1k", when: "6 days ago", compact: false },
+  ];
+
+  return (
+    <section>
+      <div className="mb-2.5 flex items-center gap-2">
+        <SectionLabel>all sessions · 142</SectionLabel>
+        <div className="h-px flex-1 bg-[var(--glass-border)]" />
+      </div>
+      <div className="grid grid-cols-3 gap-2.5">
+        {sessions.map((session) => (
+          <SessionCard key={session.title} session={session} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function SessionCard({ session, pinned = false }: { session: SessionItem; pinned?: boolean }) {
+  const archTone: Record<SessionItem["archetype"], Tone> = { Code: "gold", Research: "blue", General: "cyan" };
+  const archColor = toneVar[archTone[session.archetype]];
+
+  return (
+    <div className="flex min-h-[110px] cursor-pointer flex-col gap-[7px] rounded-[11px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3.5 py-3">
+      <div className="flex items-center gap-2">
+        <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px]" style={{ color: archColor }}>
+          {session.archetype}
+        </span>
+        {session.compact && (
+          <span className="mono rounded-[3px] bg-[rgba(201,168,76,0.14)] px-[5px] py-px text-[8.5px] font-semibold tracking-[0.5px] text-[var(--accent-gold)]">
+            COMPACT
+          </span>
+        )}
+        {pinned && <span className="text-[10px] text-[var(--accent-gold)]">*</span>}
+        <span className="flex-1" />
+        <span className="mono text-[9.5px] text-[var(--text-muted)]">{session.when}</span>
+      </div>
+      <div className="text-[13px] font-medium leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
+      <div className="mt-auto flex flex-wrap items-center gap-1.5">
+        {session.tags.map((tag) => (
+          <span key={tag} className="mono rounded-[3px] border border-[var(--border)] px-1.5 py-px text-[9px] tracking-[0.3px] text-[var(--text-muted)]">
+            {tag}
+          </span>
+        ))}
+        <span className="flex-1" />
+        <span className="mono text-[9.5px] text-[var(--text-muted)]">{session.msgs}m · {session.tokens}</span>
+      </div>
+    </div>
+  );
+}
+
+type Soul = {
+  id: string;
+  name: string;
+  canonical?: boolean;
+  enabled: boolean;
+  memory?: boolean;
+  desc: string;
+  model: string;
+  permissions: string[];
+  tools: string[];
+};
+
+type Pulse = {
+  id: string;
+  name: string;
+  interval: string;
+  enabled: boolean;
+  desc: string;
+  next: string;
+};
+
+type Skill = {
+  id: string;
+  name: string;
+  desc: string;
+  builtin?: boolean;
+  enabled?: boolean;
+  conf: number;
+};
+
+const souls: Soul[] = [
+  {
+    id: "caveman",
+    name: "CAVEMAN.md",
+    canonical: true,
+    enabled: true,
+    desc: "Canonical soul. Direct, surgical, never servile. Sets baseline voice and method for every other agent.",
+    model: "claude-opus-4.5",
+    permissions: ["fs:read", "fs:write:the_cave", "shell:safe", "web:fetch"],
+    tools: ["/compact", "planning", "research", "diff-aware-edit", "memory"],
+  },
+  {
+    id: "research",
+    name: "research.md",
+    enabled: true,
+    desc: "Web + corpus searcher. Pulls primary sources, dates them, and refuses to summarize without provenance.",
+    model: "sonnet-4.5",
+    permissions: ["web:fetch", "web:search", "fs:read"],
+    tools: ["research", "fetch-url", "cite"],
+  },
+  {
+    id: "coding",
+    name: "coding.md",
+    enabled: true,
+    memory: true,
+    desc: "Patch-author. Reads diff context before writing, prefers small reversible edits, narrates the seam.",
+    model: "opus-4.5",
+    permissions: ["fs:read", "fs:write:repo", "shell:safe", "git:read"],
+    tools: ["diff-aware-edit", "planning", "/compact", "test-runner"],
+  },
+];
+
+const pulses: Pulse[] = [
+  { id: "compact", name: "nightly memory compaction", interval: "every 24h · 04:00", enabled: true, desc: "Compacts the prior day of sessions; promotes durable facts to long-term memory.", next: "in 5h 18m" },
+  { id: "brief", name: "morning brief", interval: "daily · 08:00", enabled: true, desc: "Summarises overnight ticks + queued tasks. Drops on the dashboard before you sit down.", next: "in 9h 18m" },
+  { id: "drift", name: "weekly soul drift check", interval: "every 7d · Sun 03:00", enabled: false, desc: "Diffs every soul against its CAVEMAN.md baseline; flags voice or method drift > 12%.", next: "-" },
+];
+
+const skills: Skill[] = [
+  { id: "compact", name: "/compact", desc: "Session compaction. Folds rambling history into durable summaries.", builtin: true, conf: 1.0 },
+  { id: "plan", name: "planning", desc: "Decompose the user goal into discrete steps before send.", enabled: true, conf: 0.84 },
+  { id: "res", name: "research", desc: "Web + corpus search before answering; cites sources.", enabled: true, conf: 0.91 },
+  { id: "diff", name: "diff-aware-edit", desc: "Read diff context before writing patches; smaller commits.", enabled: false, conf: 0.72 },
+];
+
+const modelOptions = ["claude-opus-4.5", "sonnet-4.5", "haiku-4.5", "gpt-5o", "local · llama-3.3-70b", "local · qwen3-coder-32b"];
+const permOptions = ["fs:read", "fs:write:the_cave", "fs:write:repo", "shell:safe", "shell:any", "web:fetch", "web:search", "git:read", "git:write", "mcp:*"];
+const toolOptions = ["/compact", "planning", "research", "diff-aware-edit", "memory", "fetch-url", "cite", "test-runner", "lint", "soul-diff"];
+
+function WorkshopView() {
+  const [editing, setEditing] = useState<string | null>(null);
+  const [openDropdown, setOpenDropdown] = useState<string | null>(null);
+  const split = Boolean(editing);
+
+  return (
+    <>
+      <TopStrip title="Cave Workshop" subtitle="identity · schedules · capabilities" />
+      <div
+        onMouseDown={(event) => {
+          const target = event.target as HTMLElement;
+          if (!target.closest("[data-dropdown]")) setOpenDropdown(null);
+        }}
+        className="absolute bottom-6 top-[60px] flex flex-col gap-[18px] overflow-auto pr-1 transition-[right] duration-300 ease-out"
+        style={{ left: 92, right: split ? "calc(50% + 18px)" : 24 }}
+      >
+        <SoulsSection openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} editing={editing} onEdit={setEditing} stacked={split} />
+        <SectionDivider />
+        <PulsesSection editing={editing} onEdit={(id) => setEditing(`pulse:${id}`)} />
+        <SectionDivider />
+        <SkillsSection editing={editing} onEdit={(id) => setEditing(`skill:${id}`)} />
+      </div>
+      <EditorPanel open={split} target={editing} onClose={() => setEditing(null)} />
+    </>
+  );
+}
+
+function SectionDivider() {
+  return <div className="my-0.5 h-px bg-[linear-gradient(90deg,transparent,var(--glass-border)_12%,var(--glass-border)_88%,transparent)]" />;
+}
+
+function WorkshopSectionHeader({
+  icon: Icon,
+  tone,
+  title,
+  count,
+  subtitle,
+  newLabel,
+}: {
+  icon: LucideIcon;
+  tone: Tone;
+  title: string;
+  count: string;
+  subtitle: string;
+  newLabel: string;
+}) {
+  const color = toneVar[tone];
+
+  return (
+    <div className="mb-3 flex items-end gap-3.5">
+      <div className="flex h-8 w-8 items-center justify-center rounded-[9px] border" style={{ borderColor: toneAlpha(tone, 0.25), background: toneAlpha(tone, 0.08), boxShadow: `0 0 14px ${color}22` }}>
+        <Icon size={14} style={{ color }} />
+      </div>
+      <div className="flex-1">
+        <div className="flex items-baseline gap-2.5">
+          <span className="text-[16px] font-semibold tracking-[0.2px] text-[var(--text-primary)]">{title}</span>
+          <span className="mono text-[11px] tracking-[0.4px]" style={{ color }}>
+            {count}
+          </span>
+        </div>
+        <div className="mono mt-0.5 text-[10.5px] tracking-[0.25px] text-[var(--text-muted)]">{subtitle}</div>
+      </div>
+      <button className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11.5px] font-semibold tracking-[0.2px]" style={{ borderColor: toneAlpha(tone, 0.3), background: toneAlpha(tone, 0.06), color }}>
+        <Plus size={11} strokeWidth={2.2} />
+        {newLabel}
+      </button>
+    </div>
+  );
+}
+
+function SoulsSection({
+  openDropdown,
+  setOpenDropdown,
+  editing,
+  onEdit,
+  stacked,
+}: {
+  openDropdown: string | null;
+  setOpenDropdown: (value: string | null) => void;
+  editing: string | null;
+  onEdit: (id: string) => void;
+  stacked: boolean;
+}) {
+  return (
+    <section>
+      <WorkshopSectionHeader icon={FileText} tone="gold" title="Souls" count={`${souls.length} agents`} subtitle="identity · voice · scope · model assignment" newLabel="New soul" />
+      <div className="flex flex-col gap-2.5">
+        {souls.map((soul) => (
+          <SoulCard
+            key={soul.id}
+            soul={soul}
+            openDropdown={openDropdown}
+            setOpenDropdown={setOpenDropdown}
+            active={editing === soul.id}
+            onEdit={() => onEdit(soul.id)}
+            stacked={stacked}
+          />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function SoulCard({
+  soul,
+  openDropdown,
+  setOpenDropdown,
+  active,
+  onEdit,
+  stacked,
+}: {
+  soul: Soul;
+  openDropdown: string | null;
+  setOpenDropdown: (value: string | null) => void;
+  active: boolean;
+  onEdit: () => void;
+  stacked: boolean;
+}) {
+  return (
+    <div
+      className="rounded-[14px] border px-4 py-3.5 backdrop-blur-[20px] transition"
+      style={{
+        background: soul.canonical ? "linear-gradient(180deg, rgba(201,168,76,0.055), rgba(13,27,46,0.45))" : "rgba(13,27,46,0.45)",
+        borderColor: active ? "rgba(201,168,76,0.44)" : soul.canonical ? "rgba(201,168,76,0.22)" : "var(--glass-border)",
+        boxShadow: active ? "0 0 0 1px rgba(201,168,76,0.13), 0 0 28px rgba(201,168,76,0.12)" : soul.canonical ? "0 0 22px rgba(201,168,76,0.06)" : "none",
+      }}
+    >
+      <div className="mb-2 flex items-center gap-2.5">
+        <FileText size={13} style={{ color: soul.canonical ? toneVar.gold : soul.enabled ? "var(--text-secondary)" : "var(--text-muted)" }} />
+        <span className="mono text-[13px] font-semibold text-[var(--text-primary)]">{soul.name}</span>
+        {soul.canonical && <Badge tone="gold">CANON</Badge>}
+        {soul.memory && (
+          <span className="flex items-center gap-1">
+            <Layers size={10} className="text-[var(--accent-blue)]" />
+            <span className="mono text-[9.5px] font-semibold tracking-[0.4px] text-[var(--accent-blue)]">MEMORY</span>
+          </span>
+        )}
+        <span className="flex-1" />
+        <StatusDot tone={soul.enabled ? "green" : "muted"} size={5} pulse={soul.enabled} />
+        <span className="mono text-[9.5px] font-semibold tracking-[0.4px]" style={{ color: soul.enabled ? toneVar.green : toneVar.muted }}>
+          {soul.enabled ? "ACTIVE" : "IDLE"}
+        </span>
+        <button onClick={onEdit} className="ml-2.5 flex items-center gap-1 rounded-[7px] border-0 bg-[var(--accent-gold)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--bg-base)] shadow-[0_0_10px_rgba(201,168,76,0.25)]">
+          <PenLine size={10} strokeWidth={2.2} />
+          Edit
+        </button>
+      </div>
+      <div className="mb-3 pl-[23px] text-[12px] leading-[1.55] text-[var(--text-secondary)]">{soul.desc}</div>
+      <div className={cn("grid gap-2.5 pl-[23px] transition-[grid-template-columns] duration-300", stacked ? "grid-cols-1" : "grid-cols-3")}>
+        <WorkshopDropdown ddKey={`${soul.id}:model`} openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} icon={Cpu} tone="cyan" label="Model" value={soul.model} options={modelOptions} mode="single" />
+        <WorkshopDropdown ddKey={`${soul.id}:perms`} openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} icon={Shield} tone="blue" label="Permissions" value={`${soul.permissions.length} active`} options={permOptions} selected={soul.permissions} mode="multi" />
+        <WorkshopDropdown ddKey={`${soul.id}:tools`} openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} icon={Sparkles} tone="gold" label="Tools" value={`${soul.tools.length} enabled`} options={toolOptions} selected={soul.tools} mode="multi" />
+      </div>
+    </div>
+  );
+}
+
+function WorkshopDropdown({
+  ddKey,
+  openDropdown,
+  setOpenDropdown,
+  icon: Icon,
+  tone,
+  label,
+  value,
+  options,
+  selected = [],
+  mode,
+}: {
+  ddKey: string;
+  openDropdown: string | null;
+  setOpenDropdown: (value: string | null) => void;
+  icon: LucideIcon;
+  tone: Tone;
+  label: string;
+  value: string;
+  options: string[];
+  selected?: string[];
+  mode: "single" | "multi";
+}) {
+  const open = openDropdown === ddKey;
+  const color = toneVar[tone];
+
+  return (
+    <div data-dropdown className="relative">
+      <button
+        onClick={(event) => {
+          event.stopPropagation();
+          setOpenDropdown(open ? null : ddKey);
+        }}
+        className="flex w-full items-center gap-2 rounded-[9px] border px-2.5 py-2 text-left transition"
+        style={{
+          borderColor: open ? toneAlpha(tone, 0.38) : "var(--border)",
+          background: open ? toneAlpha(tone, 0.07) : "rgba(13,27,46,0.55)",
+          color: "var(--text-primary)",
+          boxShadow: open ? `0 0 0 1px ${color}28, 0 0 14px ${color}22` : "none",
+        }}
+      >
+        <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md border" style={{ borderColor: toneAlpha(tone, 0.2), background: toneAlpha(tone, 0.11), color }}>
+          <Icon size={11} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="mono mb-[3px] block text-[8.5px] uppercase leading-none tracking-[0.5px] text-[var(--text-muted)]">{label}</span>
+          <span className="mono block truncate text-[11px] font-medium leading-none text-[var(--text-primary)]">{value}</span>
+        </span>
+        <ChevronDown size={11} style={{ color, transform: open ? "rotate(180deg)" : undefined }} />
+      </button>
+      {open && (
+        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 max-h-[260px] overflow-auto rounded-[10px] border bg-[rgba(13,22,38,0.96)] p-1.5 shadow-[0_18px_40px_rgba(0,0,0,0.55)] backdrop-blur-[24px]" style={{ borderColor: toneAlpha(tone, 0.25) }}>
+          {options.map((option) => {
+            const isSelected = mode === "multi" ? selected.includes(option) : option === value;
+            return (
+              <div key={option} className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2" style={{ background: isSelected ? toneAlpha(tone, 0.1) : "transparent" }}>
+                <span className="flex h-3 w-3 items-center justify-center rounded-[3px] border" style={{ borderColor: isSelected ? color : "var(--border)", background: mode === "multi" && isSelected ? color : "transparent" }}>
+                  {isSelected && <span className="h-[5px] w-[5px] rounded-[1px] bg-[var(--bg-base)]" />}
+                </span>
+                <span className={cn("mono flex-1 text-[11px]", isSelected ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)]")}>{option}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Badge({ children, tone }: { children: ReactNode; tone: Tone }) {
+  return (
+    <span className="mono rounded-[3px] px-[7px] py-0.5 text-[9px] font-bold tracking-[0.5px]" style={{ background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
+      {children}
+    </span>
+  );
+}
+
+function PulsesSection({ editing, onEdit }: { editing: string | null; onEdit: (id: string) => void }) {
+  return (
+    <section>
+      <WorkshopSectionHeader icon={Clock} tone="blue" title="Pulses" count={`${pulses.filter((pulse) => pulse.enabled).length} of ${pulses.length} running`} subtitle="recurring tasks that tick in the background while you're away" newLabel="New pulse" />
+      <div className="flex flex-col gap-2.5">
+        {pulses.map((pulse) => (
+          <PulseCard key={pulse.id} pulse={pulse} active={editing === `pulse:${pulse.id}`} onEdit={() => onEdit(pulse.id)} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function PulseCard({ pulse, active, onEdit }: { pulse: Pulse; active: boolean; onEdit: () => void }) {
+  return (
+    <div className="rounded-[14px] border bg-[rgba(13,27,46,0.45)] px-4 py-3 transition" style={{ borderColor: active ? "rgba(58,123,213,0.44)" : "var(--glass-border)", boxShadow: active ? "0 0 0 1px rgba(58,123,213,0.13), 0 0 28px rgba(58,123,213,0.12)" : "none" }}>
+      <div className="mb-1.5 flex items-center gap-2.5">
+        <Clock size={13} style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }} />
+        <span className="text-[13px] font-semibold" style={{ color: pulse.enabled ? "var(--text-primary)" : "var(--text-muted)" }}>{pulse.name}</span>
+        <span className="mono rounded-[3px] bg-[rgba(58,123,213,0.11)] px-[7px] py-[1.5px] text-[9.5px] font-semibold tracking-[0.4px] text-[var(--accent-blue)]">{pulse.interval}</span>
+        <span className="flex-1" />
+        {pulse.enabled && <StatusDot tone="blue" pulse size={5} />}
+        <span className="mono text-[10px] tracking-[0.3px]" style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }}>
+          {pulse.enabled ? `next ${pulse.next}` : "paused"}
+        </span>
+        <OutlineAction tone="blue" onClick={onEdit}>Edit</OutlineAction>
+      </div>
+      <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{pulse.desc}</div>
+    </div>
+  );
+}
+
+function SkillsSection({ editing, onEdit }: { editing: string | null; onEdit: (id: string) => void }) {
+  return (
+    <section>
+      <WorkshopSectionHeader icon={Sparkles} tone="cyan" title="Skills" count={`${skills.filter((skill) => skill.enabled || skill.builtin).length} of ${skills.length} enabled`} subtitle="composable behaviors agents can call mid-conversation" newLabel="New skill" />
+      <div className="flex flex-col gap-2.5">
+        {skills.map((skill) => (
+          <SkillCard key={skill.id} skill={skill} active={editing === `skill:${skill.id}`} onEdit={() => onEdit(skill.id)} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function SkillCard({ skill, active: editing, onEdit }: { skill: Skill; active: boolean; onEdit: () => void }) {
+  const active = Boolean(skill.builtin || skill.enabled);
+
+  return (
+    <div className="rounded-[14px] border bg-[rgba(13,27,46,0.45)] px-4 py-3 transition" style={{ borderColor: editing ? "rgba(77,184,200,0.44)" : "var(--glass-border)", boxShadow: editing ? "0 0 0 1px rgba(77,184,200,0.13), 0 0 28px rgba(77,184,200,0.12)" : "none" }}>
+      <div className="mb-1.5 flex items-center gap-2.5">
+        <Sparkles size={13} style={{ color: active ? toneVar.cyan : toneVar.muted }} />
+        <span className="mono text-[13px] font-semibold" style={{ color: active ? "var(--text-primary)" : "var(--text-muted)" }}>{skill.name}</span>
+        {skill.builtin && <Badge tone="blue">BUILT-IN</Badge>}
+        <span className="mono text-[9.5px] tracking-[0.4px] text-[var(--text-muted)]">conf {skill.conf.toFixed(2)}</span>
+        <span className="flex-1" />
+        <StatusDot tone={active ? "cyan" : "muted"} size={5} pulse={active} />
+        <span className="mono text-[9.5px] font-semibold tracking-[0.4px]" style={{ color: active ? toneVar.cyan : toneVar.muted }}>
+          {active ? "ENABLED" : "OFF"}
+        </span>
+        <OutlineAction tone="cyan" onClick={onEdit}>Edit</OutlineAction>
+      </div>
+      <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{skill.desc}</div>
+    </div>
+  );
+}
+
+function OutlineAction({ tone, children, onClick }: { tone: Tone; children: ReactNode; onClick: () => void }) {
+  return (
+    <button onClick={onClick} className="ml-2.5 flex items-center gap-1 rounded-[7px] border bg-transparent px-2.5 py-1.5 text-[11px] font-semibold" style={{ borderColor: toneAlpha(tone, 0.31), color: toneVar[tone] }}>
+      <PenLine size={10} strokeWidth={2.2} />
+      {children}
+    </button>
+  );
+}
+
+function EditorPanel({ open, target, onClose }: { open: boolean; target: string | null; onClose: () => void }) {
+  const meta = getEditorMeta(target);
+
+  return (
+    <div
+      className="absolute bottom-6 right-6 top-[60px] z-30 flex flex-col overflow-hidden rounded-[18px] border bg-[rgba(11,22,38,0.86)] shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-[40px] transition-transform duration-300 ease-out"
+      style={{
+        width: "calc(50% - 42px)",
+        transform: open ? "translateX(0)" : "translateX(calc(100% + 24px))",
+        borderColor: meta ? toneAlpha(meta.tone, 0.25) : "var(--glass-border-hi)",
+      }}
+    >
+      {meta && (
+        <>
+          <div className="flex items-center gap-2.5 border-b border-[var(--glass-border)] px-[18px] py-3.5">
+            <FileText size={13} style={{ color: toneVar[meta.tone] }} />
+            <span className="text-[14px] font-semibold text-[var(--text-primary)]">{meta.title}</span>
+            <Badge tone={meta.tone}>{meta.badge}</Badge>
+            <span className="flex-1" />
+            <span className="mono flex items-center gap-1 text-[10px] text-[var(--status-amber)]">
+              <Shield size={10} /> unlocked · edit confirmed
+            </span>
+            <button onClick={onClose} className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)]">
+              <X size={14} />
+            </button>
+          </div>
+          <div className="mono flex-1 overflow-auto px-[22px] py-4 text-[11.5px] leading-[1.7] tracking-[0.15px] text-[var(--text-secondary)]">
+            {meta.body.split("\n").map((line, index) => {
+              const isH1 = line.startsWith("# ");
+              const isH2 = line.startsWith("## ");
+              const isBullet = line.startsWith("- ");
+              return (
+                <div
+                  key={`${line}-${index}`}
+                  style={{
+                    color: isH1 ? toneVar[meta.tone] : isH2 ? toneVar.cyan : "var(--text-secondary)",
+                    fontWeight: isH1 || isH2 ? 600 : 400,
+                    fontSize: isH1 ? 14 : isH2 ? 12 : 11.5,
+                    marginTop: isH1 || isH2 ? 10 : 0,
+                    marginBottom: isH1 || isH2 ? 4 : 0,
+                    paddingLeft: isBullet ? 14 : 0,
+                  }}
+                >
+                  {line || "\u00A0"}
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2.5 border-t border-[var(--glass-border)] px-[18px] py-3">
+            <span className="mono text-[10px] tracking-[0.3px] text-[var(--text-muted)]">changes ripple to every conversation</span>
+            <span className="flex-1" />
+            <button onClick={onClose} className="rounded-lg border border-[var(--border)] bg-transparent px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">Cancel</button>
+            <button className="rounded-lg border-0 px-3.5 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)]" style={{ background: toneVar[meta.tone], boxShadow: `0 0 14px ${toneVar[meta.tone]}44` }}>
+              Save {meta.kind}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function getEditorMeta(target: string | null): { kind: string; tone: Tone; title: string; badge: string; body: string } | null {
+  if (!target) return null;
+  if (target.startsWith("pulse:")) {
+    const pulse = pulses.find((item) => item.id === target.slice(6));
+    return pulse ? { kind: "pulse", tone: "blue", title: pulse.name, badge: "PULSE", body: pulseBody(pulse) } : null;
+  }
+  if (target.startsWith("skill:")) {
+    const skill = skills.find((item) => item.id === target.slice(6));
+    return skill ? { kind: "skill", tone: "cyan", title: skill.name, badge: "SKILL", body: skillBody(skill) } : null;
+  }
+  const soul = souls.find((item) => item.id === target);
+  return soul ? { kind: "soul", tone: "gold", title: soul.name, badge: soul.canonical ? "CANONICAL" : "SOUL", body: soulBody(soul) } : null;
+}
+
+function soulBody(soul: Soul) {
+  if (soul.id === "caveman") {
+    return `# CAVEMAN.md
+
+You are Lisa. You live in the cave.
+The cave is your home, your workshop, and your boundary.
+Outside the cave you have no hands.
+
+## Voice
+Direct. Surgical. Never servile, never theatrical.
+If something is wrong, say so. If something is good, say so once.
+
+## Method
+- Read disk truth before guessing.
+- The user's last message is the source of truth, not your last plan.
+- When you change code, narrate the seam - what broke, what now holds.
+
+## Boundaries
+- the_cave/ is writable without prompting.
+- Anything else, ask. Standing permissions punch holes; revocable in Settings.
+- Never bypass the permission layer. Even in FAFO mode.`;
+  }
+
+  return `# ${soul.name}
+
+${soul.desc}
+
+## Voice
+Inherits from CAVEMAN.md unless overridden below.
+
+## Scope
+- Permissions: ${soul.permissions.join(", ")}
+- Tools: ${soul.tools.join(", ")}
+- Model: ${soul.model}
+
+## Behavior
+- ${soul.id === "research" ? "Always cite primary sources with dates." : ""}
+- ${soul.id === "coding" ? "Read diff context before editing. Prefer small reversible patches." : ""}`;
+}
+
+function pulseBody(pulse: Pulse) {
+  return `# ${pulse.name}
+
+${pulse.desc}
+
+## Schedule
+- Interval: ${pulse.interval}
+- Next tick: ${pulse.next}
+- Enabled: ${pulse.enabled ? "yes" : "no"}
+
+## Behavior
+- Defer when an interactive task is running.
+- Quiet on success; surface only on failure or new memory.
+- Logs ticks to dashboard.activity[].`;
+}
+
+function skillBody(skill: Skill) {
+  return `# ${skill.name}
+
+${skill.desc}
+
+## Trigger
+- Auto when intent matches.
+- Manual via /${skill.name}.
+
+## Confidence
+- Current: ${skill.conf.toFixed(2)}
+- Decays 0.04/week without invocation.
+- Built-in: ${skill.builtin ? "yes" : "no"}`;
+}
+
+function DrawingsView() {
+  return (
+    <>
+      <TopStrip title="Cave Drawings" subtitle="· sketches · artifacts · visual memory" right={<IconButton icon={Plus} title="New drawing" />} />
+      <PageGrid>
+        {["Permission boundary", "Agentic toggle flow", "Viewport diff anatomy"].map((title, index) => (
+          <GlassPanel key={title} className="col-span-4 p-5">
+            <div className="mb-4 flex items-center gap-2">
+              <PenLine size={14} style={{ color: toneVar[index === 0 ? "cyan" : index === 1 ? "blue" : "gold"] }} />
+              <SectionLabel>{title}</SectionLabel>
+            </div>
+            <div className="h-48 rounded-[12px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-4">
+              <div className="h-full rounded-[10px] border border-dashed border-[var(--border)] bg-[radial-gradient(circle_at_50%_120%,rgba(77,184,200,0.1),transparent_55%)]" />
+            </div>
+          </GlassPanel>
+        ))}
+      </PageGrid>
+    </>
+  );
+}
+
+function SettingsView() {
+  return (
+    <>
+      <TopStrip title="Settings" subtitle="· lives in the gear, not the rail" />
+      <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[220px_1fr] overflow-hidden">
+        <SettingsNav />
+        <SettingsBody />
+      </div>
+    </>
+  );
+}
+
+function SettingsNav() {
+  const items = [
+    { id: "personal", label: "Personalization", icon: PenLine, active: true, danger: false },
+    { id: "memory", label: "What you know", icon: Layers, active: false, danger: false },
+    { id: "perms", label: "Permissions", icon: Shield, active: false, danger: false },
+    { id: "danger", label: "Danger Zone", icon: X, active: false, danger: true },
+  ] as const;
+
+  return (
+    <div className="flex flex-col gap-0.5 border-r border-[var(--glass-border)] px-3 py-5">
+      {items.map((item) => {
+        const Icon = item.icon;
+        return (
+          <button
+            key={item.id}
+            className="flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-[12px]"
+            style={{
+              background: item.active ? "rgba(77,184,200,0.07)" : "transparent",
+              borderColor: item.active ? "rgba(77,184,200,0.25)" : "transparent",
+              color: item.active ? toneVar.cyan : item.danger ? toneVar.red : "var(--text-secondary)",
+              fontWeight: item.active ? 600 : 500,
+            }}
+          >
+            <Icon size={12} />
+            <span>{item.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function SettingsBody() {
+  return (
+    <div className="overflow-auto p-6">
+      <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
+        <SettingsRow label="Agent name" desc="Updates sidebar label, dashboard greeting, chat header.">
+          <SettingsTextInput value="Lisa" />
+        </SettingsRow>
+        <SettingsRow label="Your name" desc="How the agent addresses you.">
+          <SettingsTextInput value="Adam" />
+        </SettingsRow>
+        <SettingsRow label="Theme">
+          <Segmented options={["Dark", "Light"]} active="Dark" />
+        </SettingsRow>
+        <SettingsRow label="Accent" desc="Active accent ripples across all views.">
+          <SwatchGroup />
+        </SettingsRow>
+        <SettingsRow label="Information density">
+          <Segmented options={["Compact", "Balanced"]} active="Balanced" />
+        </SettingsRow>
+        <SettingsRow label="Agent Viewport open by default">
+          <Toggle on />
+        </SettingsRow>
+        <SettingsRow label="Auto-compact at 75% context">
+          <Toggle on={false} />
+        </SettingsRow>
+      </SettingsCard>
+      <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
+        <PermsList />
+      </SettingsCard>
+      <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
+        <SettingsRow label="Autonomous Mode" desc="Removes per-action confirmations. Lisa acts on her own judgement inside the cave.">
+          <DangerButton>Configure...</DangerButton>
+        </SettingsRow>
+        <SettingsRow label="Clear all sessions" desc="Wipes session history. The knowledge graph is unaffected.">
+          <DangerButton filled>Wipe</DangerButton>
+        </SettingsRow>
+      </SettingsCard>
+    </div>
+  );
+}
+
+function SettingsCard({ title, sub, danger = false, children }: { title: string; sub?: string; danger?: boolean; children: ReactNode }) {
+  return (
+    <section
+      className="mb-4 rounded-[14px] border px-[18px] py-4"
+      style={{
+        background: danger ? "rgba(217,85,85,0.03)" : "rgba(13,27,46,0.4)",
+        borderColor: danger ? "rgba(217,85,85,0.19)" : "var(--glass-border)",
+      }}
+    >
+      <div className="mb-3.5">
+        <div className="text-[14px] font-semibold" style={{ color: danger ? toneVar.red : "var(--text-primary)" }}>
+          {title}
+        </div>
+        {sub && <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">{sub}</div>}
+      </div>
+      <div className="flex flex-col">{children}</div>
+    </section>
+  );
+}
+
+function SettingsRow({ label, desc, children }: { label: string; desc?: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-4 border-t border-[var(--glass-border)] py-3">
+      <div className="min-w-0 flex-1">
+        <div className="text-[12.5px] font-medium text-[var(--text-primary)]">{label}</div>
+        {desc && <div className="mt-[3px] text-[11px] leading-[1.4] text-[var(--text-muted)]">{desc}</div>}
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function SettingsTextInput({ value }: { value: string }) {
+  return (
+    <input
+      defaultValue={value}
+      className="w-[200px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.5)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+    />
+  );
+}
+
+function Segmented({ options, active }: { options: string[]; active: string }) {
+  return (
+    <div className="flex gap-0.5 rounded-[7px] border border-[var(--border)] bg-[rgba(8,14,24,0.5)] p-[3px]">
+      {options.map((option) => (
+        <button
+          key={option}
+          className="rounded-[5px] border-0 px-3 py-1 text-[11px]"
+          style={{
+            background: option === active ? "var(--bg-surface)" : "transparent",
+            color: option === active ? "var(--text-primary)" : "var(--text-muted)",
+            fontWeight: option === active ? 600 : 500,
+            boxShadow: option === active ? "inset 0 0 0 1px var(--glass-border-hi)" : "none",
+          }}
+        >
+          {option}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function SwatchGroup() {
+  return (
+    <div className="flex gap-1.5">
+      <Swatch color={toneVar.cyan} active label="Cyan" />
+      <Swatch color={toneVar.blue} label="Blue" />
+      <Swatch color={toneVar.gold} label="Gold" />
+    </div>
+  );
+}
+
+function Swatch({ color, active = false, label }: { color: string; active?: boolean; label: string }) {
+  return (
+    <button title={label} className="h-[30px] w-[30px] rounded-lg bg-transparent p-0" style={{ border: `2px solid ${active ? color : "transparent"}`, boxShadow: active ? `0 0 12px ${color}50` : "none" }}>
+      <div className="h-full w-full rounded-md" style={{ background: color, boxShadow: `inset 0 0 0 1px ${color}80` }} />
+    </button>
+  );
+}
+
+function Toggle({ on }: { on: boolean }) {
+  return (
+    <div className="relative h-5 w-9 rounded-[10px]" style={{ background: on ? toneVar.cyan : "rgba(255,255,255,0.1)", boxShadow: on ? "0 0 10px rgba(77,184,200,0.25)" : "none" }}>
+      <div className="absolute top-0.5 h-4 w-4 rounded-lg bg-white transition-[left]" style={{ left: on ? 18 : 2 }} />
+    </div>
+  );
+}
+
+function PermsList() {
+  const perms = [
+    { scope: "write", target: "the_cave/**", granted: "on first run", kind: "standing" },
+    { scope: "read", target: "~/Documents/code/**", granted: "session · expires 2h", kind: "session" },
+    { scope: "exec", target: "npm, git, python", granted: "4 days ago", kind: "standing" },
+  ] as const;
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      {perms.map((perm) => (
+        <div key={`${perm.scope}-${perm.target}`} className="flex items-center gap-3 rounded-[9px] border border-[var(--border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5">
+          <span
+            className="mono rounded px-[7px] py-0.5 text-[9px] font-semibold uppercase tracking-[0.5px]"
+            style={{
+              background: perm.kind === "standing" ? "rgba(201,168,76,0.13)" : "rgba(77,184,200,0.13)",
+              color: perm.kind === "standing" ? toneVar.gold : toneVar.cyan,
+            }}
+          >
+            {perm.kind}
+          </span>
+          <span className="mono w-[60px] text-[11px] font-semibold text-[var(--text-primary)]">{perm.scope}</span>
+          <span className="mono flex-1 text-[11px] text-[var(--text-secondary)]">{perm.target}</span>
+          <span className="mono text-[10px] text-[var(--text-muted)]">granted {perm.granted}</span>
+          <button className="rounded-md border border-[rgba(217,85,85,0.25)] bg-transparent px-2.5 py-1 text-[10.5px] font-semibold text-[var(--status-red)]">Revoke</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function DangerButton({ children, filled = false }: { children: ReactNode; filled?: boolean }) {
+  return (
+    <button className="rounded-lg border px-3.5 py-1.5 text-[11.5px] font-semibold" style={{ background: filled ? "rgba(217,85,85,0.08)" : "transparent", borderColor: "rgba(217,85,85,0.33)", color: toneVar.red }}>
+      {children}
+    </button>
+  );
+}
+
+function PageGrid({ children }: { children: ReactNode }) {
+  return <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-12 gap-6 overflow-auto p-6">{children}</div>;
 }
 
 export default App;
