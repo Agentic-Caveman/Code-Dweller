@@ -1207,9 +1207,9 @@ function PermissionsChip() {
 function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeChange?: (mode: ChatMode) => void }) {
   const [isOpen, setIsOpen] = useState(false);
   const options = [
-    { mode: "code", label: "Code Dweller", description: "files · live diff · code writes", icon: Code2, tone: "gold" },
-    { mode: "caveman", label: "Caveman", description: "chat · cave boundary · concise", icon: MessageCircle, tone: "cyan" },
-    { mode: "agentic", label: "Agentic Caveman", description: "tasks · phases · tool runs", icon: Grid2X2, tone: "blue" },
+    { mode: "caveman", label: "Caveman", description: "chat + simple tools", icon: MessageCircle, tone: "cyan" },
+    { mode: "agentic", label: "Agentic Caveman", description: "agentic tool calling", icon: Grid2X2, tone: "blue" },
+    { mode: "code", label: "Code Dweller", description: "coding structure", icon: Code2, tone: "gold" },
   ] as const;
   const activeOption = options.find((option) => option.mode === mode) ?? options[0];
   const caveman = mode === "agentic" || mode === "caveman";
