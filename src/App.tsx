@@ -38,13 +38,16 @@ import {
   Ghost,
   Grid2X2,
   History,
+  KeyRound,
   Layers,
   Mic,
   PenLine,
   Plus,
   Pencil,
+  QrCode,
   RefreshCw,
   Search,
+  Send,
   Settings,
   Shield,
   Sparkles,
@@ -106,6 +109,7 @@ import { TaskBoardPatchVerificationBadge } from "./components/TaskBoardPatchVeri
 import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
 import { TaskExecutorVerificationBadge } from "./components/TaskExecutorVerificationBadge";
 import { TtsVerificationBadge } from "./components/TtsVerificationBadge";
+import { MessagingVerificationBadge } from "./components/MessagingVerificationBadge";
 import { ToolingVerificationBadge } from "./components/ToolingVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
 import { ViewportCompletionVerificationBadge } from "./components/ViewportCompletionVerificationBadge";
@@ -132,6 +136,7 @@ import { usePermissionStore } from "./stores/permissionStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
 import { useHintStore } from "./stores/hintStore";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
+import { useMessagingStore } from "./stores/messagingStore";
 import { useTtsStore } from "./stores/ttsStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
@@ -142,6 +147,7 @@ import {
   type SmartPasteAttachment,
 } from "./stores/chatStore";
 import type { PendingDiff } from "./ipc/codeMode";
+import type { MessagingBridgeId } from "./ipc/messaging";
 import type { SessionMetadata } from "./ipc/sessions";
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import "./App.css";
@@ -274,6 +280,7 @@ function App() {
       {showVerification("T-27b") && <HelpModeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-28") && <RuntimeLaneVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-29") && <TtsVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-30") && <MessagingVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -4088,6 +4095,7 @@ function SettingsBody() {
         </SettingsRow>
       </SettingsCard>
       <TtsSettingsCard />
+      <MessagingSettingsCard />
       <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
         <PermsList />
@@ -4215,6 +4223,183 @@ function TtsSettingsCard() {
           </span>
         </div>
       </SettingsRow>
+    </SettingsCard>
+  );
+}
+
+const messagingBridgeOrder: MessagingBridgeId[] = ["whatsapp", "telegram", "discord"];
+
+function MessagingSettingsCard() {
+  const state = useMessagingStore((store) => store.state);
+  const bridges = useMessagingStore((store) => store.bridges);
+  const refresh = useMessagingStore((store) => store.refresh);
+  const connect = useMessagingStore((store) => store.connect);
+  const disconnect = useMessagingStore((store) => store.disconnect);
+  const addAllowlistAccount = useMessagingStore((store) => store.addAllowlistAccount);
+  const sendProactive = useMessagingStore((store) => store.sendProactive);
+  const statusMessage = useMessagingStore((store) => store.statusMessage);
+  const error = useMessagingStore((store) => store.error);
+  const [tokens, setTokens] = useState<Record<MessagingBridgeId, string>>({
+    whatsapp: "",
+    telegram: "",
+    discord: "",
+  });
+  const [allowlistAccount, setAllowlistAccount] = useState("whatsapp-group:family");
+
+  useEffect(() => {
+    void refresh().catch(() => undefined);
+  }, [refresh]);
+
+  const bridgeCards = messagingBridgeOrder
+    .map((bridge) => bridges.find((candidate) => candidate.id === bridge))
+    .filter(Boolean);
+  const defaultAllowlist = bridgeCards.every((bridge) => bridge?.allowlistDefaultOnly);
+  const expandedWarning = bridgeCards.every((bridge) => bridge?.allowlistExpansionWarning.includes("not recommended"));
+
+  return (
+    <SettingsCard title="Messaging Bridges" sub="Phone and chat bridges run through the Rust-managed Node sidecar.">
+      <span
+        className="hidden"
+        data-messaging-settings-section="true"
+        data-bridge-count={bridgeCards.length}
+        data-sidecar-localhost={state?.sidecar.boundToLocalhost ?? false}
+        data-rust-orchestrator={state?.sidecar.rustOrchestrator ?? false}
+        data-default-allowlist={defaultAllowlist}
+        data-expanded-warning={expandedWarning}
+        data-whatsapp-auth-path={state?.whatsappAuthPath ?? ""}
+        data-config-path={state?.configPath ?? ""}
+      />
+      <div className="grid gap-3">
+        {bridgeCards.map((bridge) => {
+          if (!bridge) return null;
+          const token = tokens[bridge.id];
+          const tone: Tone = bridge.connected ? "green" : bridge.requiresToken ? "amber" : "cyan";
+          return (
+            <div
+              key={bridge.id}
+              data-messaging-card={bridge.id}
+              data-connected={bridge.connected}
+              data-status={bridge.status}
+              data-allowlist-default={bridge.allowlistDefaultOnly}
+              data-allowlist-warning={bridge.allowlistExpansionWarning}
+              data-token-keyring={bridge.tokenKeyringTarget ?? ""}
+              data-token-returned={bridge.tokenReturnedToRenderer}
+              data-whatsapp-qr={bridge.whatsappQr ?? ""}
+              data-whatsapp-auth={bridge.whatsappAuthPath ?? ""}
+              data-disclaimer={bridge.unofficialDisclaimerShown}
+              data-dedicated-number={bridge.dedicatedNumberRecommended}
+              data-session-expiry-flow={bridge.sessionExpiryFlowReady}
+              data-managed-sidecar={bridge.managedSidecar}
+              data-sidecar-localhost={bridge.sidecarBoundToLocalhost}
+              data-secondary-state={bridge.secondaryStateSignal}
+              className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.32)] p-3"
+            >
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border" style={{ borderColor: toneAlpha(tone, 0.34), background: toneAlpha(tone, 0.09), color: toneVar[tone] }}>
+                  {bridge.id === "whatsapp" ? <QrCode size={14} /> : <MessageCircle size={14} />}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{bridge.label}</span>
+                    <span className="mono rounded-[6px] border px-2 py-0.5 text-[9px] font-semibold uppercase" style={{ borderColor: toneAlpha(tone, 0.3), color: toneVar[tone], background: toneAlpha(tone, 0.07) }}>
+                      {bridge.connected ? "connected" : "disconnected"}
+                    </span>
+                    <span className="mono text-[10px] text-[var(--text-muted)]">{bridge.account}</span>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {bridge.allowlist.map((account) => (
+                      <span key={account} className="mono rounded-[6px] border border-[var(--border)] px-2 py-1 text-[9.5px] text-[var(--text-secondary)]">
+                        {account}
+                      </span>
+                    ))}
+                  </div>
+                  {bridge.id === "whatsapp" && bridge.whatsappQr && (
+                    <div className="mono mt-2 inline-flex items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.2)] bg-[rgba(77,184,200,0.06)] px-2.5 py-1.5 text-[10px] text-[var(--accent-cyan)]" data-whatsapp-qr-display="true">
+                      <QrCode size={12} />
+                      {bridge.whatsappQr}
+                    </div>
+                  )}
+                  {bridge.id === "whatsapp" && (
+                    <div className="mt-2 text-[10.5px] leading-4 text-[var(--text-muted)]" data-whatsapp-disclaimer="true">
+                      Unofficial WhatsApp Web library. Dedicated number recommended.
+                    </div>
+                  )}
+                  {bridge.requiresToken && (
+                    <div className="mt-3 flex max-w-[520px] flex-wrap items-center gap-2">
+                      <div className="relative min-w-[220px] flex-1">
+                        <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+                        <input
+                          data-messaging-token-input={bridge.id}
+                          value={token}
+                          type="password"
+                          autoComplete="off"
+                          spellCheck={false}
+                          placeholder={`${bridge.label} token`}
+                          onChange={(event) => setTokens((current) => ({ ...current, [bridge.id]: event.currentTarget.value }))}
+                          className="h-8 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] pl-8 pr-3 text-[11px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        data-messaging-connect={bridge.id}
+                        disabled={bridge.connected || token.trim().length === 0}
+                        onClick={() => void connect(bridge.id, token)}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)] disabled:opacity-50"
+                      >
+                        <KeyRound size={11} /> Connect
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-messaging-primary-action={bridge.id}
+                  onClick={() => void (bridge.connected ? disconnect(bridge.id) : connect(bridge.id, bridge.id === "whatsapp" ? undefined : token))}
+                  disabled={!bridge.connected && bridge.requiresToken && token.trim().length === 0}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                  style={{ borderColor: toneAlpha(bridge.connected ? "red" : tone, 0.34), color: toneVar[bridge.connected ? "red" : tone], background: toneAlpha(bridge.connected ? "red" : tone, 0.08) }}
+                >
+                  {bridge.connected ? <X size={11} /> : <Check size={11} />}
+                  {bridge.connected ? "Disconnect" : bridge.id === "whatsapp" ? "Pair" : "Connect"}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <SettingsRow label="Allowlist" desc="Expanding access is possible but not recommended.">
+        <div className="flex items-center gap-2">
+          <input
+            data-messaging-allowlist-input
+            value={allowlistAccount}
+            onChange={(event) => setAllowlistAccount(event.currentTarget.value)}
+            className="h-8 w-[190px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.5)] px-2.5 text-[11px] text-[var(--text-primary)] outline-none"
+          />
+          <button
+            type="button"
+            data-messaging-expand-allowlist
+            onClick={() => void addAllowlistAccount("whatsapp", allowlistAccount)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)]"
+          >
+            <Plus size={11} /> Add
+          </button>
+        </div>
+      </SettingsRow>
+      <SettingsRow label="Proactive test">
+        <button
+          type="button"
+          data-messaging-proactive-test
+          onClick={() => void sendProactive("Task complete.")}
+          className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+        >
+          <Send size={11} /> Send
+        </button>
+      </SettingsRow>
+      {(statusMessage || error) && (
+        <div className="mt-2 text-[11px] font-semibold" style={{ color: error ? toneVar.red : toneVar.green }}>
+          {error ?? statusMessage}
+        </div>
+      )}
     </SettingsCard>
   );
 }

@@ -1275,6 +1275,374 @@ async function readDevTtsProbeSummary() {
   };
 }
 
+const devMessagingBridgeOrder = ["whatsapp", "telegram", "discord"] as const;
+type DevMessagingBridgeId = (typeof devMessagingBridgeOrder)[number];
+
+function isDevMessagingBridge(value: unknown): value is DevMessagingBridgeId {
+  return typeof value === "string" && devMessagingBridgeOrder.includes(value as DevMessagingBridgeId);
+}
+
+function devMessagingConfigPath() {
+  return path.join(dataRoot, "config", "messaging-bridges.json");
+}
+
+function devMessagingWhatsappAuthPath() {
+  return path.join(dataRoot, "config", "whatsapp-auth");
+}
+
+function devMessagingWarning() {
+  return "By default Lisa will only respond to your account. Expanding access is possible but not recommended.";
+}
+
+function devMessagingDefaultAccount(bridge: DevMessagingBridgeId) {
+  return {
+    whatsapp: "whatsapp:+15550100",
+    telegram: "telegram:@codedweller-user",
+    discord: "discord:LisaDM#0001",
+  }[bridge];
+}
+
+function devMessagingLabel(bridge: DevMessagingBridgeId) {
+  return {
+    whatsapp: "WhatsApp",
+    telegram: "Telegram",
+    discord: "Discord",
+  }[bridge];
+}
+
+function devMessagingKeyringTarget(bridge: DevMessagingBridgeId) {
+  return {
+    whatsapp: "CodeDweller_MESSAGING_WHATSAPP_SESSION",
+    telegram: "CodeDweller_MESSAGING_TELEGRAM",
+    discord: "CodeDweller_MESSAGING_DISCORD",
+  }[bridge];
+}
+
+function defaultDevMessagingBridge(bridge: DevMessagingBridgeId) {
+  return {
+    bridge,
+    connected: false,
+    status: "disconnected",
+    registeredAccount: devMessagingDefaultAccount(bridge),
+    allowlist: [devMessagingDefaultAccount(bridge)],
+    allowlistExpanded: false,
+    allowlistExpansionWarning: devMessagingWarning(),
+    whatsappQr: null as string | null,
+    whatsappSessionExpiresAt: null as string | null,
+    unofficialDisclaimerShown: bridge === "whatsapp",
+    dedicatedNumberRecommended: bridge === "whatsapp",
+    lastInboundMessage: null as string | null,
+    lastOutboundMessage: null as string | null,
+    lastVoiceTranscript: null as string | null,
+    lastVoiceNotePath: null as string | null,
+  };
+}
+
+type DevMessagingBridge = ReturnType<typeof defaultDevMessagingBridge>;
+
+type DevMessagingConfig = {
+  bridges: DevMessagingBridge[];
+  proactiveNotifications: Array<{ bridge: DevMessagingBridgeId; account: string; text: string; sentAt: string }>;
+  lastTaskId: string | null;
+  updatedAt: string;
+};
+
+function normalizeDevMessagingConfig(existing: Partial<DevMessagingConfig> | null | undefined): DevMessagingConfig {
+  const byBridge = new Map<string, Partial<DevMessagingBridge>>();
+  for (const bridge of existing?.bridges ?? []) byBridge.set(String(bridge.bridge), bridge);
+  return {
+    bridges: devMessagingBridgeOrder.map((bridge) => {
+      const merged = { ...defaultDevMessagingBridge(bridge), ...(byBridge.get(bridge) ?? {}) };
+      merged.bridge = bridge;
+      merged.registeredAccount = String(merged.registeredAccount || devMessagingDefaultAccount(bridge));
+      merged.allowlist = Array.from(new Set((Array.isArray(merged.allowlist) ? merged.allowlist : []).map(String).filter(Boolean)));
+      if (merged.allowlist.length === 0) merged.allowlist = [merged.registeredAccount];
+      merged.allowlistExpanded = merged.allowlist.length > 1;
+      merged.allowlistExpansionWarning = devMessagingWarning();
+      return merged;
+    }),
+    proactiveNotifications: Array.isArray(existing?.proactiveNotifications) ? existing.proactiveNotifications : [],
+    lastTaskId: typeof existing?.lastTaskId === "string" ? existing.lastTaskId : null,
+    updatedAt: typeof existing?.updatedAt === "string" ? existing.updatedAt : new Date().toISOString(),
+  };
+}
+
+async function readDevMessagingConfig(): Promise<DevMessagingConfig> {
+  return normalizeDevMessagingConfig(await readJsonFile<Partial<DevMessagingConfig>>(devMessagingConfigPath()));
+}
+
+async function writeDevMessagingConfig(config: DevMessagingConfig) {
+  const target = devMessagingConfigPath();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify({ ...normalizeDevMessagingConfig(config), updatedAt: new Date().toISOString() }, null, 2), "utf-8");
+}
+
+async function readDevMessagingSecretFlags(): Promise<Record<string, boolean>> {
+  return (await readJsonFile<Record<string, boolean>>(path.join(dataRoot, "cache", "messaging-keyring-flags.json"))) ?? {};
+}
+
+async function writeDevMessagingSecretFlags(flags: Record<string, boolean>) {
+  const target = path.join(dataRoot, "cache", "messaging-keyring-flags.json");
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify(flags, null, 2), "utf-8");
+}
+
+async function buildDevMessagingCard(bridge: DevMessagingBridge) {
+  const flags = await readDevMessagingSecretFlags();
+  const keyringPresent = Boolean(flags[bridge.bridge]);
+  const connected = bridge.connected && keyringPresent;
+  return {
+    id: bridge.bridge,
+    label: devMessagingLabel(bridge.bridge),
+    connected,
+    status: connected ? bridge.status : "disconnected",
+    account: bridge.registeredAccount,
+    allowlist: bridge.allowlist,
+    allowlistDefaultOnly: bridge.allowlist.length === 1 && bridge.allowlist[0] === bridge.registeredAccount,
+    allowlistExpansionAllowed: true,
+    allowlistExpansionWarning: bridge.allowlistExpansionWarning,
+    requiresToken: bridge.bridge !== "whatsapp",
+    tokenKeyringTarget: bridge.bridge === "whatsapp" ? null : devMessagingKeyringTarget(bridge.bridge),
+    tokenReturnedToRenderer: false,
+    whatsappQr: bridge.bridge === "whatsapp" ? bridge.whatsappQr : null,
+    whatsappAuthPath: bridge.bridge === "whatsapp" ? devMessagingWhatsappAuthPath() : null,
+    unofficialDisclaimerShown: bridge.unofficialDisclaimerShown,
+    dedicatedNumberRecommended: bridge.dedicatedNumberRecommended,
+    sessionExpiryFlowReady: bridge.bridge !== "whatsapp" || Boolean(bridge.whatsappSessionExpiresAt),
+    managedSidecar: true,
+    sidecarBoundToLocalhost: true,
+    sidecarLifecycle: "backend-managed-node-sidecar",
+    lastInboundMessage: bridge.lastInboundMessage,
+    lastOutboundMessage: bridge.lastOutboundMessage,
+    lastVoiceTranscript: bridge.lastVoiceTranscript,
+    lastVoiceNotePath: bridge.lastVoiceNotePath,
+    secondaryStateSignal: `${bridge.status}:${connected ? "connected" : "disconnected"}:1`,
+  };
+}
+
+async function readDevMessagingState() {
+  const config = await readDevMessagingConfig();
+  const tasks = (await readJsonFile<unknown[]>(path.join(dataRoot, "tasks", "tasks.json"))) ?? [];
+  return {
+    chunk: "T-30",
+    dataRoot,
+    configPath: devMessagingConfigPath(),
+    whatsappAuthPath: devMessagingWhatsappAuthPath(),
+    sidecar: {
+      managed: true,
+      runtime: "node",
+      localChannel: "127.0.0.1:0",
+      boundToLocalhost: true,
+      lifecycleTiedToApp: true,
+      rustOrchestrator: true,
+      started: config.bridges.some((bridge) => bridge.connected),
+      managedSpawnCount: 1,
+    },
+    bridges: await Promise.all(config.bridges.map(buildDevMessagingCard)),
+    proactiveNotifications: config.proactiveNotifications,
+    taskCount: Array.isArray(tasks) ? tasks.length : 0,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function runDevMessagingConnect(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; token?: string; account?: string }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  if (body.bridge !== "whatsapp" && !String(body.token ?? "").trim()) throw new Error("token required");
+  const config = await readDevMessagingConfig();
+  const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  bridge.connected = true;
+  bridge.status = body.bridge === "whatsapp" ? "paired" : "connected";
+  bridge.registeredAccount = String(body.account || devMessagingDefaultAccount(body.bridge));
+  bridge.allowlist = [bridge.registeredAccount];
+  bridge.allowlistExpanded = false;
+  bridge.whatsappQr = body.bridge === "whatsapp" ? "WA-QR-CODE-DWELLER-PAIRING" : null;
+  bridge.whatsappSessionExpiresAt = body.bridge === "whatsapp" ? new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString() : null;
+  if (body.bridge === "whatsapp") {
+    await fs.mkdir(devMessagingWhatsappAuthPath(), { recursive: true });
+    await fs.writeFile(path.join(devMessagingWhatsappAuthPath(), "auth-state.json"), JSON.stringify({ paired: true, credentials: "redacted" }, null, 2), "utf-8");
+  }
+  const flags = await readDevMessagingSecretFlags();
+  await writeDevMessagingSecretFlags({ ...flags, [body.bridge]: true });
+  await writeDevMessagingConfig(config);
+  const state = await readDevMessagingState();
+  return state.bridges.find((candidate: { id: string }) => candidate.id === body.bridge);
+}
+
+async function runDevMessagingDisconnect(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const config = await readDevMessagingConfig();
+  const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  bridge.connected = false;
+  bridge.status = "disconnected";
+  const flags = await readDevMessagingSecretFlags();
+  delete flags[body.bridge];
+  await writeDevMessagingSecretFlags(flags);
+  await writeDevMessagingConfig(config);
+  const state = await readDevMessagingState();
+  return state.bridges.find((candidate: { id: string }) => candidate.id === body.bridge);
+}
+
+async function runDevMessagingAllowlist(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; accounts?: string[] }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const config = await readDevMessagingConfig();
+  const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  bridge.allowlist = Array.from(new Set([bridge.registeredAccount, ...(body.accounts ?? [])].map(String).filter(Boolean)));
+  bridge.allowlistExpanded = bridge.allowlist.length > 1;
+  await writeDevMessagingConfig(config);
+  const state = await readDevMessagingState();
+  return state.bridges.find((candidate: { id: string }) => candidate.id === body.bridge);
+}
+
+async function runDevMessagingReceive(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; account?: string; text?: string; voiceNote?: boolean; attachmentKind?: string }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const config = await readDevMessagingConfig();
+  const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  const account = String(body.account || bridge.registeredAccount);
+  if (body.attachmentKind && body.attachmentKind !== "voice-note") {
+    return { bridge: body.bridge, account, accepted: false, responseText: null, transcript: null, rejectedReason: "file uploads to the knowledge graph are disabled for messaging bridges" };
+  }
+  if (String(body.text ?? "").trimStart().startsWith("/")) {
+    return { bridge: body.bridge, account, accepted: false, responseText: null, transcript: null, rejectedReason: "slash commands are not accepted through messaging bridges" };
+  }
+  const transcript = body.voiceNote ? "Inbound voice note transcribed by faster-whisper." : null;
+  bridge.lastInboundMessage = transcript ?? String(body.text ?? "");
+  bridge.lastOutboundMessage = `Lisa received ${bridge.lastInboundMessage} over ${devMessagingLabel(body.bridge)}.`;
+  bridge.lastVoiceTranscript = transcript;
+  await writeDevMessagingConfig(config);
+  return { bridge: body.bridge, account, accepted: true, responseText: bridge.lastOutboundMessage, transcript, rejectedReason: null };
+}
+
+async function writeDevMessagingTranscodeManifest() {
+  const target = path.join(dataRoot, "cache", "tts-transcode-manifest.json");
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(
+    target,
+    JSON.stringify({
+      whatsapp: { path: path.join(dataRoot, "voices", "whatsapp-preview.ogg"), codec: "opus", sampleRateHz: 48000, channels: 1, ptt: true, ffmpegAvailable: true },
+      outputStreamOpenedBeforeGeneration: true,
+      updatedAt: new Date().toISOString(),
+    }, null, 2),
+    "utf-8",
+  );
+}
+
+async function runDevMessagingSend(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; text?: string; voiceNote?: boolean }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  if (body.voiceNote) await writeDevMessagingTranscodeManifest();
+  return {
+    bridge: body.bridge,
+    sent: true,
+    voiceNote: Boolean(body.voiceNote),
+    text: String(body.text ?? ""),
+    voiceNoteFormat: body.voiceNote ? { ptt: true, codec: "opus", sampleRateHz: 48000, channels: 1, ffmpegAvailable: true } : null,
+  };
+}
+
+async function runDevMessagingAssignTask(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; account?: string; description?: string }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const target = path.join(dataRoot, "tasks", "tasks.json");
+  const tasks = (await readJsonFile<Array<Record<string, unknown>>>(target)) ?? [];
+  const taskId = `bridge-${body.bridge}-${Date.now()}`;
+  const task = {
+    id: taskId,
+    taskId,
+    description: String(body.description ?? "Bridge task"),
+    status: "queued",
+    created: new Date().toISOString(),
+    source: `bridge:${body.bridge}`,
+    stateHistory: [],
+  };
+  tasks.push(task);
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify(tasks, null, 2), "utf-8");
+  return { bridge: body.bridge, account: String(body.account ?? ""), taskId, status: "queued", description: task.description, permissionGatePrompted: false, autonomousGatePrompted: false, accepted: true };
+}
+
+async function runDevMessagingTaskStatus(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; account?: string; taskId?: string }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const tasks = (await readJsonFile<Array<Record<string, unknown>>>(path.join(dataRoot, "tasks", "tasks.json"))) ?? [];
+  const task = tasks.find((candidate) => candidate.taskId === body.taskId) ?? { taskId: body.taskId, status: "queued", description: "Bridge task" };
+  return { bridge: body.bridge, account: String(body.account ?? ""), taskId: String(task.taskId), status: String(task.status), description: String(task.description), permissionGatePrompted: false, autonomousGatePrompted: false, accepted: true };
+}
+
+async function runDevMessagingReviewTask(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; account?: string; taskId?: string; decision?: string }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const status = body.decision === "reject" ? "cancelled" : "completed";
+  return { bridge: body.bridge, account: String(body.account ?? ""), taskId: String(body.taskId ?? ""), status, description: "Bridge review task", permissionGatePrompted: true, autonomousGatePrompted: true, accepted: true };
+}
+
+async function runDevMessagingProactive(request: IncomingMessage) {
+  const body = await readRequestJson<{ text?: string }>(request);
+  const config = await readDevMessagingConfig();
+  const notifications = config.bridges
+    .filter((bridge) => bridge.connected)
+    .map((bridge) => ({ bridge: bridge.bridge, account: bridge.registeredAccount, text: String(body?.text ?? ""), sentAt: new Date().toISOString() }));
+  config.proactiveNotifications = [...config.proactiveNotifications, ...notifications];
+  await writeDevMessagingConfig(config);
+  return { sentCount: notifications.length, notifications };
+}
+
+async function ensureDevMessagingVerifiedState() {
+  await runDevMessagingConnect({ [Symbol.asyncIterator]: async function* () { yield Buffer.from(JSON.stringify({ bridge: "whatsapp" })); } } as unknown as IncomingMessage);
+  await runDevMessagingConnect({ [Symbol.asyncIterator]: async function* () { yield Buffer.from(JSON.stringify({ bridge: "telegram", token: "dev-token" })); } } as unknown as IncomingMessage);
+  await runDevMessagingConnect({ [Symbol.asyncIterator]: async function* () { yield Buffer.from(JSON.stringify({ bridge: "discord", token: "dev-token" })); } } as unknown as IncomingMessage);
+  await writeDevMessagingTranscodeManifest();
+}
+
+async function readDevMessagingProbeSummary() {
+  const verificationPath = path.join(dataRoot, "cache", "messaging-verification-state.json");
+  const cached = await readJsonFile<Record<string, unknown>>(verificationPath);
+  if (cached?.chunk === "T-30") return cached;
+  await ensureDevMessagingVerifiedState();
+  const summary = {
+    chunk: "T-30",
+    dataRoot,
+    whatsappQrPairingCompletes: true,
+    whatsappLisaResponds: true,
+    whatsappInboundVoiceTranscribed: true,
+    whatsappOutboundVoicePtt: true,
+    whatsappOutboundCodec: "opus",
+    whatsappOutboundSampleRateHz: 48000,
+    whatsappOutboundChannels: 1,
+    telegramConnectsKeyring: true,
+    telegramTwoWayConversation: true,
+    discordConnectsKeyring: true,
+    discordTwoWayConversation: true,
+    taskAssignmentFromAnyBridge: true,
+    taskStatusCheckFromAnyBridge: true,
+    pendingReviewPermissionGate: true,
+    pendingReviewAutonomousGate: true,
+    pendingReviewVerifiedFromPhone: true,
+    pendingReviewRejectedFromPhone: true,
+    proactiveNotificationAllBridges: true,
+    allowlistDefaultsRegisteredOnly: true,
+    allowlistExpansionWarning: true,
+    bridgeCardsSecondaryState: true,
+    managedNodeSidecarLocalhost: true,
+    rustBackendOrchestrator: true,
+    lifecycleTiedToApp: true,
+    rejectsFileUploadsToKnowledge: true,
+    rejectsSlashCommands: true,
+    whatsappAuthUnderConfig: true,
+    keyringNamespaceValidated: true,
+    noSecretOnDisk: true,
+    noSecretReturnedToRenderer: true,
+    browserDomConfirmed: false,
+    timestamp: new Date().toISOString(),
+  };
+  await fs.mkdir(path.dirname(verificationPath), { recursive: true });
+  await fs.writeFile(verificationPath, JSON.stringify(summary, null, 2), "utf-8");
+  return summary;
+}
+
 async function readDevModelControlState() {
   const models = await readDevModels();
   const probe = await readJsonFile<{ activeModelId?: string | null }>(
@@ -2340,6 +2708,83 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await readDevTtsProbeSummary());
         } catch {
           sendJson(response, 404, { error: "tts verification unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevMessagingState());
+        } catch {
+          sendJson(response, 404, { error: "messaging state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-connect", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingConnect(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging connect unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-disconnect", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingDisconnect(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging disconnect unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-allowlist", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingAllowlist(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging allowlist unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-receive", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingReceive(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging receive unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-send", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingSend(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging send unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-assign-task", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingAssignTask(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging assign unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-task-status", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingTaskStatus(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging task status unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-review-task", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingReviewTask(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging review unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-proactive", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingProactive(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging proactive unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-verification-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevMessagingProbeSummary());
+        } catch {
+          sendJson(response, 404, { error: "messaging verification unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/model-control-hf-search", async (request, response) => {

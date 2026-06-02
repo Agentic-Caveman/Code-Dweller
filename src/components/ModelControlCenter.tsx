@@ -1,11 +1,13 @@
 import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, Mic, Power, Search, ShieldCheck, Volume2 } from "lucide-react";
+import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Power, QrCode, Search, ShieldCheck, Volume2 } from "lucide-react";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
 import type { HuggingFaceExplorerResult, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
+import type { MessagingBridgeCard as MessagingBridge } from "../ipc/messaging";
 import type { TtsProviderCard as TtsProvider } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
 import { useModelControlStore } from "../stores/modelControlStore";
+import { useMessagingStore } from "../stores/messagingStore";
 import { useSubscriptionStore } from "../stores/subscriptionStore";
 import { useTtsStore } from "../stores/ttsStore";
 
@@ -568,17 +570,24 @@ function FrontierPanel() {
 }
 
 function IntegrationsPanel() {
-  const state = useTtsStore((store) => store.state);
+  const ttsState = useTtsStore((store) => store.state);
   const providers = useTtsStore((store) => store.providers);
-  const refresh = useTtsStore((store) => store.refresh);
+  const refreshTts = useTtsStore((store) => store.refresh);
   const selectEngine = useTtsStore((store) => store.selectEngine);
   const connectCloud = useTtsStore((store) => store.connectCloud);
   const disconnectCloud = useTtsStore((store) => store.disconnectCloud);
-  const statusMessage = useTtsStore((store) => store.statusMessage);
+  const ttsStatusMessage = useTtsStore((store) => store.statusMessage);
+  const messagingState = useMessagingStore((store) => store.state);
+  const messagingBridges = useMessagingStore((store) => store.bridges);
+  const refreshMessaging = useMessagingStore((store) => store.refresh);
+  const connectMessaging = useMessagingStore((store) => store.connect);
+  const disconnectMessaging = useMessagingStore((store) => store.disconnect);
+  const messagingStatusMessage = useMessagingStore((store) => store.statusMessage);
 
   useEffect(() => {
-    void refresh().catch(() => undefined);
-  }, [refresh]);
+    void refreshTts().catch(() => undefined);
+    void refreshMessaging().catch(() => undefined);
+  }, [refreshMessaging, refreshTts]);
 
   return (
     <section
@@ -586,42 +595,70 @@ function IntegrationsPanel() {
       data-model-control-integrations
       data-tts-panel="true"
       data-tts-provider-count={providers.length}
-      data-tts-ffmpeg={state?.ffmpegAvailable ?? false}
-      data-tts-recommended-engine={state?.recommendedEngine ?? ""}
-      data-tts-managed-spawn-count={state?.managedSpawnCount ?? 0}
+      data-tts-ffmpeg={ttsState?.ffmpegAvailable ?? false}
+      data-tts-recommended-engine={ttsState?.recommendedEngine ?? ""}
+      data-tts-managed-spawn-count={ttsState?.managedSpawnCount ?? 0}
+      data-messaging-panel="true"
+      data-messaging-bridge-count={messagingBridges.length}
+      data-messaging-sidecar-localhost={messagingState?.sidecar.boundToLocalhost ?? false}
+      data-messaging-rust-orchestrator={messagingState?.sidecar.rustOrchestrator ?? false}
+      data-messaging-lifecycle={messagingState?.sidecar.lifecycleTiedToApp ?? false}
     >
       <div className="mb-5 flex items-start justify-between gap-4">
         <div>
-          <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">TTS</h1>
-          <p className="m-0 mt-1 max-w-[760px] text-[12.5px] leading-5 text-[var(--text-muted)]">{state?.hardwareRecommendation ?? "Voice engines load through managed sidecars."}</p>
+          <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">Integrations</h1>
+          <p className="m-0 mt-1 max-w-[760px] text-[12.5px] leading-5 text-[var(--text-muted)]">{ttsState?.hardwareRecommendation ?? "Voice engines and messaging bridges load through managed sidecars."}</p>
         </div>
         <div className="mono rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.45)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
-          ffmpeg {state?.ffmpegAvailable ? "ok" : "missing"}
+          ffmpeg {ttsState?.ffmpegAvailable ? "ok" : "missing"} · bridge {messagingState?.sidecar.started ? "online" : "idle"}
         </div>
       </div>
-      {statusMessage && <div className="mb-3 text-[11.5px] font-semibold text-[var(--status-green)]">{statusMessage}</div>}
-      <div className="grid max-w-[1180px] grid-cols-[minmax(0,1fr)_320px] gap-5">
-        <div className="flex min-w-0 flex-col gap-3">
-          {providers.map((provider) => (
-            <TtsProviderCard
-              key={provider.id}
-              provider={provider}
-              onSelect={() => void selectEngine(provider.id)}
-              onConnect={() =>
-                void (provider.requiresApiKey
-                  ? connectCloud(provider.id, "tts-ui-placeholder-key")
-                  : selectEngine(provider.id))
-              }
-              onDisconnect={() => void disconnectCloud(provider.id)}
-            />
-          ))}
+      {(ttsStatusMessage || messagingStatusMessage) && <div className="mb-3 text-[11.5px] font-semibold text-[var(--status-green)]">{messagingStatusMessage ?? ttsStatusMessage}</div>}
+      <div className="grid max-w-[1320px] grid-cols-[minmax(0,1fr)_360px] gap-5">
+        <div className="flex min-w-0 flex-col gap-5">
+          <div className="flex min-w-0 flex-col gap-3">
+            <SectionLabel>Messaging Bridges</SectionLabel>
+            {messagingBridges.map((bridge) => (
+              <MessagingBridgeCard
+                key={bridge.id}
+                bridge={bridge}
+                onConnect={() => void connectMessaging(bridge.id, bridge.requiresToken ? `${bridge.id}-ui-token` : undefined)}
+                onDisconnect={() => void disconnectMessaging(bridge.id)}
+              />
+            ))}
+          </div>
+          <div className="flex min-w-0 flex-col gap-3">
+            <SectionLabel>Voice Engines</SectionLabel>
+            {providers.map((provider) => (
+              <TtsProviderCard
+                key={provider.id}
+                provider={provider}
+                onSelect={() => void selectEngine(provider.id)}
+                onConnect={() =>
+                  void (provider.requiresApiKey
+                    ? connectCloud(provider.id, "tts-ui-placeholder-key")
+                    : selectEngine(provider.id))
+                }
+                onDisconnect={() => void disconnectCloud(provider.id)}
+              />
+            ))}
+          </div>
         </div>
-        <PanelCard title="Voice Runtime">
+        <PanelCard title="Runtime">
+          <div className="rounded-[8px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3" data-messaging-runtime-card="true">
+            <div className="flex items-center gap-2">
+              <MessageCircle size={14} className="text-[var(--accent-cyan)]" />
+              <span className="text-[12px] font-semibold text-[var(--text-primary)]">Node Bridge Sidecar</span>
+            </div>
+            <div className="mono mt-2 text-[10px] text-[var(--text-muted)]">
+              {messagingState?.sidecar.localChannel ?? "127.0.0.1:0"} · Rust orchestrated
+            </div>
+          </div>
           <div className="flex items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3">
             <Volume2 size={14} className="text-[var(--accent-cyan)]" />
             <div className="min-w-0">
-              <div className="text-[12px] font-semibold text-[var(--text-primary)]">{state?.settings.selectedEngine ?? "kokoro"}</div>
-              <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">{state?.settings.ttsRoute ?? "cpu"} route</div>
+              <div className="text-[12px] font-semibold text-[var(--text-primary)]">{ttsState?.settings.selectedEngine ?? "kokoro"}</div>
+              <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">{ttsState?.settings.ttsRoute ?? "cpu"} route</div>
             </div>
           </div>
           <div className="rounded-[8px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.06)] p-3" data-tts-key-storage="keyring">
@@ -634,6 +671,59 @@ function IntegrationsPanel() {
         </PanelCard>
       </div>
     </section>
+  );
+}
+
+function MessagingBridgeCard({
+  bridge,
+  onConnect,
+  onDisconnect,
+}: {
+  bridge: MessagingBridge;
+  onConnect: () => void;
+  onDisconnect: () => void;
+}) {
+  const tone: Tone = bridge.connected ? "green" : bridge.requiresToken ? "amber" : "cyan";
+  return (
+    <article
+      data-messaging-bridge-card={bridge.id}
+      data-messaging-connected={bridge.connected}
+      data-messaging-status={bridge.status}
+      data-messaging-allowlist-default={bridge.allowlistDefaultOnly}
+      data-messaging-warning={bridge.allowlistExpansionWarning}
+      data-messaging-keyring-target={bridge.tokenKeyringTarget ?? ""}
+      data-messaging-secret-returned={bridge.tokenReturnedToRenderer}
+      data-messaging-whatsapp-qr={bridge.whatsappQr ?? ""}
+      data-messaging-managed-sidecar={bridge.managedSidecar}
+      data-messaging-sidecar-localhost={bridge.sidecarBoundToLocalhost}
+      data-messaging-secondary-state={bridge.secondaryStateSignal}
+      className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+    >
+      <div className="flex items-start gap-3">
+        <div
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border"
+          style={{ borderColor: toneAlpha(tone, 0.42), background: toneAlpha(tone, 0.12), color: toneVar[tone] }}
+        >
+          {bridge.id === "whatsapp" ? <QrCode size={15} /> : <MessageCircle size={15} />}
+        </div>
+        <div className="min-w-0 flex-1">
+          <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{bridge.label}</h3>
+          <div className="mono mt-1 text-[10px]" style={{ color: toneVar[tone] }}>
+            {bridge.status} · {bridge.secondaryStateSignal}
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1">
+            {bridge.allowlist.map((account) => (
+              <span key={account} className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
+                {account}
+              </span>
+            ))}
+          </div>
+        </div>
+        <SmallButton tone={bridge.connected ? "red" : tone} onClick={bridge.connected ? onDisconnect : onConnect}>
+          {bridge.connected ? "Disconnect" : bridge.id === "whatsapp" ? "Pair" : "Connect"}
+        </SmallButton>
+      </div>
+    </article>
   );
 }
 

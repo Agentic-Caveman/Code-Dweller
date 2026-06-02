@@ -1469,6 +1469,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::BrowserProbeFailed(message)
         | CommandError::ConsoleFailed(message)
         | CommandError::ConsoleProbeFailed(message)
+        | CommandError::MessagingFailed(message)
+        | CommandError::MessagingProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }
