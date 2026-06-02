@@ -150,3 +150,12 @@ button {
     transform: translate(0, 0);
   }
 }
+
+@keyframes error-toast-drain {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}

@@ -16,9 +16,11 @@ pub fn run() {
             commands::ping_fail_for_verification,
             commands::execution_emit_renderer_event,
             commands::execution_emit_test_error,
+            commands::execution_emit_rapid_test_errors,
             commands::execution_record_renderer_probe,
             commands::panel_get_runtime_paths,
-            commands::panel_record_probe
+            commands::panel_record_probe,
+            commands::error_record_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;

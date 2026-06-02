@@ -337,13 +337,27 @@ pub fn emit_renderer_event(
 }
 
 pub fn test_error_event() -> ExecutionEvent {
+    test_error_event_with(
+        "T02_TEST_ERROR",
+        "T-02 execution stream test error",
+        "execution-stream",
+        "test stack",
+    )
+}
+
+pub fn test_error_event_with(
+    code: impl Into<String>,
+    message: impl Into<String>,
+    module: impl Into<String>,
+    stack: impl Into<String>,
+) -> ExecutionEvent {
     ExecutionEvent {
         event_type: ExecutionEventType::ErrorOccurred,
         payload: json!({
-            "module": "execution-stream",
-            "code": "T02_TEST_ERROR",
-            "message": "T-02 execution stream test error",
-            "stack": "test stack"
+            "module": module.into(),
+            "code": code.into(),
+            "message": message.into(),
+            "stack": stack.into()
         }),
     }
 }
@@ -370,10 +384,14 @@ pub fn write_renderer_probe_summary(
     Ok(())
 }
 
-fn daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
+pub fn current_daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths
         .logs
         .join(format!("execution-{}.log", Local::now().format("%Y-%m-%d")))
+}
+
+fn daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
+    current_daily_log_path(paths)
 }
 
 fn append_json_line<T: Serialize>(
