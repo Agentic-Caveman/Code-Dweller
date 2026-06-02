@@ -29,6 +29,8 @@ pub enum CommandError {
     SidecarProbeFailed(String),
     ModelControlFailed(String),
     ModelControlProbeFailed(String),
+    FrontierProviderFailed(String),
+    FrontierProviderProbeFailed(String),
     PermissionFailed(String),
     PermissionProbeFailed(String),
     AutonomousFailed(String),

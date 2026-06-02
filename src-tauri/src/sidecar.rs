@@ -272,7 +272,13 @@ pub async fn load_embedding_model(
     let _guard = acquire_lifecycle_lock(embedding.inner().inner()).await;
     profile.embedding_mode = Some(true);
     profile.embedding_model_id = Some(model_id.clone());
-    profile.parallel = Some(profile.parallel.or(profile.parallel_slots).unwrap_or(1).max(1));
+    profile.parallel = Some(
+        profile
+            .parallel
+            .or(profile.parallel_slots)
+            .unwrap_or(1)
+            .max(1),
+    );
     profile.parallel_slots = None;
     load_model_inner(
         &app,
@@ -302,9 +308,7 @@ pub async fn unload_embedding_model(
 }
 
 #[tauri::command]
-pub fn embedding_sidecar_get_status(
-    embedding: State<'_, EmbeddingSidecarState>,
-) -> SidecarStatus {
+pub fn embedding_sidecar_get_status(embedding: State<'_, EmbeddingSidecarState>) -> SidecarStatus {
     sidecar_status(embedding.inner().inner())
 }
 
@@ -317,7 +321,13 @@ pub async fn smart_paste_rag_sidecar_probe(
 ) -> CommandResult<SmartPasteRagSidecarProbe> {
     let _inference_guard = acquire_lifecycle_lock(sidecar.inner()).await;
     let _embedding_guard = acquire_lifecycle_lock(embedding.inner().inner()).await;
-    let _ = unload_model_inner(&app, paths.inner(), embedding.inner().inner(), SidecarKind::Embedding).await;
+    let _ = unload_model_inner(
+        &app,
+        paths.inner(),
+        embedding.inner().inner(),
+        SidecarKind::Embedding,
+    )
+    .await;
     let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
 
     let model_id = find_probe_model_id(paths.inner())?;
@@ -362,7 +372,9 @@ pub async fn smart_paste_rag_sidecar_probe(
     let embedding_status = match embedding_result {
         Ok(status) => status,
         Err(error) => {
-            let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
+            let _ =
+                unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference)
+                    .await;
             return Err(error);
         }
     };
@@ -388,7 +400,13 @@ pub async fn smart_paste_rag_sidecar_probe(
             .any(|arg| arg == "--embedding"),
     };
 
-    let _ = unload_model_inner(&app, paths.inner(), embedding.inner().inner(), SidecarKind::Embedding).await;
+    let _ = unload_model_inner(
+        &app,
+        paths.inner(),
+        embedding.inner().inner(),
+        SidecarKind::Embedding,
+    )
+    .await;
     let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
     Ok(proof)
 }
@@ -625,16 +643,15 @@ async fn run_probe_inner(
     let model_load_failed_from_spawn =
         emit_missing_sidecar_spawn_failure(app, paths, &spawn_failure_marker)?;
 
-    let first =
-        load_model_inner(
-            app,
-            paths,
-            sidecar,
-            probe_model_id.clone(),
-            profile.clone(),
-            SidecarKind::Inference,
-        )
-        .await?;
+    let first = load_model_inner(
+        app,
+        paths,
+        sidecar,
+        probe_model_id.clone(),
+        profile.clone(),
+        SidecarKind::Inference,
+    )
+    .await?;
     let first_port = first.port;
     let first_pid = first.pid;
     let first_args = first.args.clone();
@@ -1009,11 +1026,9 @@ fn handle_sidecar_exit(
 ) {
     let exit_message = sidecar_exit_message(pid, error.as_deref(), terminated.as_ref());
     let Some((was_loaded, expected, model_id)) = (match kind {
-        SidecarKind::Inference => mark_sidecar_exited(
-            &app.state::<LlamaSidecarState>(),
-            pid,
-            exit_message.clone(),
-        ),
+        SidecarKind::Inference => {
+            mark_sidecar_exited(&app.state::<LlamaSidecarState>(), pid, exit_message.clone())
+        }
         SidecarKind::Embedding => mark_sidecar_exited(
             app.state::<EmbeddingSidecarState>().inner().inner(),
             pid,
@@ -1230,7 +1245,15 @@ pub(crate) async fn load_model_for_profile_probe(
     profile: ModelProfile,
 ) -> CommandResult<SidecarStatus> {
     let _guard = acquire_lifecycle_lock(sidecar).await;
-    load_model_inner(app, paths, sidecar, model_id, profile, SidecarKind::Inference).await
+    load_model_inner(
+        app,
+        paths,
+        sidecar,
+        model_id,
+        profile,
+        SidecarKind::Inference,
+    )
+    .await
 }
 
 pub(crate) async fn load_model_for_embedding_probe(
@@ -1241,7 +1264,15 @@ pub(crate) async fn load_model_for_embedding_probe(
     profile: ModelProfile,
 ) -> CommandResult<SidecarStatus> {
     let _guard = acquire_lifecycle_lock(sidecar).await;
-    load_model_inner(app, paths, sidecar, model_id, profile, SidecarKind::Embedding).await
+    load_model_inner(
+        app,
+        paths,
+        sidecar,
+        model_id,
+        profile,
+        SidecarKind::Embedding,
+    )
+    .await
 }
 
 pub(crate) async fn unload_model_for_inference(
@@ -1427,6 +1458,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SidecarProbeFailed(message)
         | CommandError::ModelControlFailed(message)
         | CommandError::ModelControlProbeFailed(message)
+        | CommandError::FrontierProviderFailed(message)
+        | CommandError::FrontierProviderProbeFailed(message)
         | CommandError::PermissionFailed(message)
         | CommandError::PermissionProbeFailed(message)
         | CommandError::AutonomousFailed(message)

@@ -74,6 +74,55 @@ type DevModelDownloadRequest = {
   sizeBytes?: number | null;
 };
 
+type DevFrontierProviderId = "openai" | "chatgpt" | "anthropic" | "google" | "openrouter";
+type DevFrontierProviderKind = "api-key" | "subscription";
+
+type DevFrontierModel = {
+  id: string;
+  name: string;
+  provider: DevFrontierProviderId;
+  contextWindow: number;
+};
+
+type DevFrontierProviderCard = {
+  id: DevFrontierProviderId;
+  label: string;
+  description: string;
+  kind: DevFrontierProviderKind;
+  enabled: boolean;
+  connected: boolean;
+  account?: string | null;
+  models: DevFrontierModel[];
+  modelCount: number;
+  error?: string | null;
+};
+
+type DevFrontierConfig = {
+  connected?: Record<string, { account?: string | null }>;
+  modelCache?: Record<string, DevFrontierModel[]>;
+  validationErrors?: Record<string, string | null>;
+  featureFlags?: Record<string, boolean>;
+};
+
+type DevFrontierConnectRequest = {
+  provider?: DevFrontierProviderId;
+  apiKey?: string;
+};
+
+type DevFrontierEnabledRequest = {
+  provider?: DevFrontierProviderId;
+  enabled?: boolean;
+};
+
+type DevOAuthProvidersFile = {
+  providers?: {
+    chatgpt?: {
+      label?: string;
+      available_models?: Array<{ id: string; label: string; context_window: number }>;
+    };
+  };
+};
+
 function isSafeSessionId(sessionId: string) {
   return /^sess-[A-Za-z0-9_-]{1,115}$/.test(sessionId);
 }
@@ -360,6 +409,147 @@ async function runDevModelDownloadProbe(request: IncomingMessage) {
   };
   await fs.writeFile(path.join(dataRoot, "cache", "model-control-downloads.json"), JSON.stringify([progress], null, 2), "utf-8");
   return progress;
+}
+
+const devFrontierProviderOrder: DevFrontierProviderId[] = ["openai", "chatgpt", "anthropic", "google", "openrouter"];
+
+function devFrontierLabel(provider: DevFrontierProviderId) {
+  return {
+    openai: "OpenAI API",
+    chatgpt: "ChatGPT Subscription",
+    anthropic: "Anthropic",
+    google: "Google",
+    openrouter: "OpenRouter",
+  }[provider];
+}
+
+function devFrontierDescription(provider: DevFrontierProviderId) {
+  return {
+    openai: "GPT models through an OpenAI API key.",
+    chatgpt: "Existing ChatGPT subscription through OAuth device flow.",
+    anthropic: "Claude models through an Anthropic API key.",
+    google: "Gemini models through a Google AI Studio API key.",
+    openrouter: "Hosted frontier router with unified model access.",
+  }[provider];
+}
+
+function isDevFrontierProvider(value: unknown): value is DevFrontierProviderId {
+  return typeof value === "string" && devFrontierProviderOrder.includes(value as DevFrontierProviderId);
+}
+
+function devFrontierConfigPath() {
+  return path.join(dataRoot, "config", "frontier-providers.json");
+}
+
+async function readDevFrontierConfig(): Promise<DevFrontierConfig> {
+  return (await readJsonFile<DevFrontierConfig>(devFrontierConfigPath())) ?? {};
+}
+
+async function writeDevFrontierConfig(config: DevFrontierConfig) {
+  const target = devFrontierConfigPath();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify(config, null, 2), "utf-8");
+}
+
+async function readDevOauthProvider() {
+  const cached = await readJsonFile<DevOAuthProvidersFile>(path.join(dataRoot, "config", "oauth-providers.json"));
+  const bundled = await readJsonFile<DevOAuthProvidersFile>(path.resolve("config", "oauth-providers.json"));
+  const source = cached?.providers?.chatgpt ? "data-root" : "bundled";
+  const chatgpt = cached?.providers?.chatgpt ?? bundled?.providers?.chatgpt ?? null;
+  return { chatgpt, source };
+}
+
+function devFrontierSampleModel(provider: DevFrontierProviderId): DevFrontierModel {
+  return {
+    id: `${provider}-verification-model`,
+    name: `${devFrontierLabel(provider)} Verification Model`,
+    provider,
+    contextWindow: 128_000,
+  };
+}
+
+async function buildDevFrontierCard(provider: DevFrontierProviderId, config: DevFrontierConfig): Promise<DevFrontierProviderCard> {
+  const enabled = config.featureFlags?.[provider] ?? true;
+  if (provider === "chatgpt") {
+    const oauth = await readDevOauthProvider();
+    const models = (oauth.chatgpt?.available_models ?? []).map((model) => ({
+      id: model.id,
+      name: model.label,
+      provider,
+      contextWindow: model.context_window,
+    }));
+    return {
+      id: provider,
+      label: oauth.chatgpt?.label ?? devFrontierLabel(provider),
+      description: devFrontierDescription(provider),
+      kind: "subscription",
+      enabled,
+      connected: false,
+      account: models.length > 0 ? "OAuth config ready" : null,
+      models,
+      modelCount: models.length,
+      error: models.length > 0 ? null : "oauth-providers.json unavailable",
+    };
+  }
+  const connected = Boolean(config.connected?.[provider]);
+  const models = connected ? config.modelCache?.[provider] ?? [] : [];
+  return {
+    id: provider,
+    label: devFrontierLabel(provider),
+    description: devFrontierDescription(provider),
+    kind: "api-key",
+    enabled,
+    connected,
+    account: connected ? config.connected?.[provider]?.account ?? "API key active" : null,
+    models,
+    modelCount: models.length,
+    error: config.validationErrors?.[provider] ?? null,
+  };
+}
+
+async function readDevFrontierState() {
+  const config = await readDevFrontierConfig();
+  const oauth = await readDevOauthProvider();
+  const providers = await Promise.all(devFrontierProviderOrder.map((provider) => buildDevFrontierCard(provider, config)));
+  return {
+    chunk: "T-18",
+    dataRoot,
+    providers,
+    oauthConfigSource: oauth.source,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function runDevFrontierConnect(request: IncomingMessage) {
+  const body = await readRequestJson<DevFrontierConnectRequest>(request);
+  if (!isDevFrontierProvider(body?.provider) || body.provider === "chatgpt") throw new Error("unsupported provider");
+  if (!String(body.apiKey ?? "").trim()) throw new Error("API key is required.");
+  const config = await readDevFrontierConfig();
+  config.connected = { ...(config.connected ?? {}), [body.provider]: { account: "API key active" } };
+  config.modelCache = { ...(config.modelCache ?? {}), [body.provider]: [devFrontierSampleModel(body.provider)] };
+  config.validationErrors = { ...(config.validationErrors ?? {}), [body.provider]: null };
+  await writeDevFrontierConfig(config);
+  return buildDevFrontierCard(body.provider, config);
+}
+
+async function runDevFrontierDisconnect(request: IncomingMessage) {
+  const body = await readRequestJson<DevFrontierConnectRequest>(request);
+  if (!isDevFrontierProvider(body?.provider) || body.provider === "chatgpt") throw new Error("unsupported provider");
+  const config = await readDevFrontierConfig();
+  delete config.connected?.[body.provider];
+  delete config.modelCache?.[body.provider];
+  delete config.validationErrors?.[body.provider];
+  await writeDevFrontierConfig(config);
+  return buildDevFrontierCard(body.provider, config);
+}
+
+async function runDevFrontierEnabled(request: IncomingMessage) {
+  const body = await readRequestJson<DevFrontierEnabledRequest>(request);
+  if (!isDevFrontierProvider(body?.provider) || typeof body.enabled !== "boolean") throw new Error("invalid provider flag");
+  const config = await readDevFrontierConfig();
+  config.featureFlags = { ...(config.featureFlags ?? {}), [body.provider]: body.enabled };
+  await writeDevFrontierConfig(config);
+  return buildDevFrontierCard(body.provider, config);
 }
 
 function codeDwellerVerificationPlugin() {
@@ -714,6 +904,48 @@ function codeDwellerVerificationPlugin() {
           response.statusCode = 404;
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.end(JSON.stringify({ error: "tooling verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/frontier-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "frontier-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "frontier verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/frontier-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevFrontierState());
+        } catch {
+          sendJson(response, 404, { error: "frontier state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/frontier-connect", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevFrontierConnect(request));
+        } catch {
+          sendJson(response, 404, { error: "frontier connect unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/frontier-disconnect", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevFrontierDisconnect(request));
+        } catch {
+          sendJson(response, 404, { error: "frontier disconnect unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/frontier-provider-enabled", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevFrontierEnabled(request));
+        } catch {
+          sendJson(response, 404, { error: "frontier provider flag unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/model-control-state", async (_request, response) => {
