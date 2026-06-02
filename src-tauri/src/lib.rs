@@ -1,6 +1,7 @@
 mod commands;
 mod execution_stream;
 mod inference;
+mod model_profiles;
 mod paths;
 mod sidecar;
 mod snapshot;
@@ -43,7 +44,10 @@ pub fn run() {
             inference::inference_run_frontier_probe,
             inference::inference_prepare_frontier_probe_route,
             inference::inference_clear_frontier_probe_route,
-            inference::inference_record_probe_summary
+            inference::inference_record_probe_summary,
+            model_profiles::load_model_profile,
+            model_profiles::save_model_profile,
+            model_profiles::model_profile_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;

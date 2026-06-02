@@ -730,6 +730,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::ModelLoadFailed(message)
         | CommandError::SidecarProbeFailed(message)
         | CommandError::InferenceFailed(message)
-        | CommandError::InferenceProbeFailed(message) => message.clone(),
+        | CommandError::InferenceProbeFailed(message)
+        | CommandError::ModelProfileFailed(message)
+        | CommandError::ModelProfileProbeFailed(message) => message.clone(),
     }
 }

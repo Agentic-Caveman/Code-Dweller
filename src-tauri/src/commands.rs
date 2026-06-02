@@ -29,6 +29,8 @@ pub enum CommandError {
     SidecarProbeFailed(String),
     InferenceFailed(String),
     InferenceProbeFailed(String),
+    ModelProfileFailed(String),
+    ModelProfileProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
