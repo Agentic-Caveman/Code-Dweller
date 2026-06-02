@@ -729,6 +729,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::SnapshotProbeFailed(message)
         | CommandError::ModelLoadFailed(message)
         | CommandError::SidecarProbeFailed(message)
+        | CommandError::ModelControlFailed(message)
+        | CommandError::ModelControlProbeFailed(message)
         | CommandError::InferenceFailed(message)
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)
