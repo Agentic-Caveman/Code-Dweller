@@ -67,6 +67,7 @@ import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerifi
 import { SmartPasteVerificationBadge } from "./components/SmartPasteVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
+import { TaskBoardPatchVerificationBadge } from "./components/TaskBoardPatchVerificationBadge";
 import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
 import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
@@ -191,6 +192,7 @@ function App() {
       {showVerification("T-11") && <SmartPasteVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-11b") && <SmartPasteRagVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-12") && <TaskBoardVerificationBadge />}
+      {showVerification("T-12b") && <TaskBoardPatchVerificationBadge />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -1286,6 +1288,101 @@ function taskStatusOrder(status: TaskStatus): number {
   ].indexOf(status);
 }
 
+type NormalizedTaskObservation =
+  | { kind: "reasoning-group"; key: string; content: string; count: number }
+  | { kind: "tool-pair"; key: string; command: Record<string, unknown>; tool: Record<string, unknown> }
+  | { kind: "event"; key: string; event: Record<string, unknown> };
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function stableObservationKey(value: unknown, index: number): string {
+  const text = JSON.stringify(value) || String(value);
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `observation-${index}-${(hash >>> 0).toString(36)}`;
+}
+
+function compactObservationText(value: unknown, max = 520): string {
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  const compact = String(text ?? "").replace(/\s+/g, " ").trim();
+  return compact.length > max ? `${compact.slice(0, max - 14)}...[truncated]` : compact;
+}
+
+function isRunCommandTool(record: Record<string, unknown>, command: string): boolean {
+  if (record.type !== "toolExecuted") return false;
+  if (stringValue(record.toolName) !== "run_command") return false;
+  return stringValue(asRecord(record.input).command) === command;
+}
+
+function normalizeTaskObservations(observations: unknown[]): NormalizedTaskObservation[] {
+  const normalized: NormalizedTaskObservation[] = [];
+  for (let index = 0; index < observations.length; index += 1) {
+    const record = asRecord(observations[index]);
+    if (record.type === "reasoningStep") {
+      const start = index;
+      const pieces: string[] = [];
+      while (index < observations.length) {
+        const next = asRecord(observations[index]);
+        if (next.type !== "reasoningStep") break;
+        pieces.push(stringValue(next.content));
+        index += 1;
+      }
+      index -= 1;
+      normalized.push({
+        kind: "reasoning-group",
+        key: `reasoning-${start}-${index}`,
+        content: pieces.join("").trim(),
+        count: pieces.length,
+      });
+      continue;
+    }
+
+    if (record.type === "commandRan") {
+      const command = stringValue(record.command);
+      const next = asRecord(observations[index + 1]);
+      const afterNext = asRecord(observations[index + 2]);
+      if (
+        command &&
+        stringValue(record.status) === "running" &&
+        next.type === "commandRan" &&
+        stringValue(next.command) === command &&
+        isRunCommandTool(afterNext, command)
+      ) {
+        normalized.push({
+          kind: "tool-pair",
+          key: `tool-pair-${index}`,
+          command: next,
+          tool: afterNext,
+        });
+        index += 2;
+        continue;
+      }
+      if (command && isRunCommandTool(next, command)) {
+        normalized.push({
+          kind: "tool-pair",
+          key: `tool-pair-${index}`,
+          command: record,
+          tool: next,
+        });
+        index += 1;
+        continue;
+      }
+    }
+
+    normalized.push({ kind: "event", key: stableObservationKey(record, index), event: record });
+  }
+  return normalized;
+}
+
 function TaskBoardDrawer({
   mode,
   rightOffset,
@@ -1302,6 +1399,41 @@ function TaskBoardDrawer({
     const order = taskStatusOrder(left.status) - taskStatusOrder(right.status);
     return order === 0 ? left.created.localeCompare(right.created) : order;
   });
+  const sections: Array<{ id: string; label: string; statuses: TaskStatus[]; empty: string }> = [
+    { id: "active", label: "Active", statuses: ["active"], empty: "No active task." },
+    { id: "queued", label: "Queued", statuses: ["queued"], empty: "Queue empty." },
+    { id: "delegated", label: "Delegated", statuses: ["delegated"], empty: "No delegated tasks." },
+    {
+      id: "needs_planning_review",
+      label: "Planning Review",
+      statuses: ["needs_planning_review"],
+      empty: "No plans awaiting review.",
+    },
+    {
+      id: "pending_agent_review",
+      label: "Pending Agent Review",
+      statuses: ["pending_agent_review"],
+      empty: "No tasks awaiting agent review.",
+    },
+    {
+      id: "failed_pending_review",
+      label: "Failure Review",
+      statuses: ["failed_pending_review"],
+      empty: "No failed tasks awaiting review.",
+    },
+    {
+      id: "pending_user_review",
+      label: "Pending User Review",
+      statuses: ["pending_user_review"],
+      empty: "No tasks awaiting your review.",
+    },
+    {
+      id: "terminal",
+      label: "Completed / Failed / Cancelled",
+      statuses: ["completed", "failed", "cancelled"],
+      empty: "No terminal tasks.",
+    },
+  ];
 
   useEffect(() => {
     ensureTaskBoardSubscription();
@@ -1332,7 +1464,7 @@ function TaskBoardDrawer({
           <Plus size={13} />
         </button>
       </div>
-      <div data-task-board-list className="flex flex-1 flex-col gap-1.5 overflow-auto p-2.5">
+      <div data-task-board-list className="flex flex-1 flex-col gap-2 overflow-auto p-2.5">
         {loading && tasks.length === 0 ? (
           <div className="mono rounded-[8px] border border-[var(--glass-border)] px-3 py-3 text-[10px] text-[var(--text-secondary)]">
             loading tasks
@@ -1342,7 +1474,24 @@ function TaskBoardDrawer({
             No tasks queued.
           </div>
         ) : (
-          sortedTasks.map((task) => <TaskBoardCard key={task.taskId} task={task} />)
+          sections.map((section) => {
+            const sectionTasks = sortedTasks.filter((task) => section.statuses.includes(task.status));
+            return (
+              <section key={section.id} data-task-section={section.id} className="flex flex-col gap-1.5">
+                <div className="mono flex items-center justify-between px-1 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">
+                  <span>{section.label}</span>
+                  <span>{sectionTasks.length}</span>
+                </div>
+                {sectionTasks.length === 0 ? (
+                  <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.24)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                    {section.empty}
+                  </div>
+                ) : (
+                  sectionTasks.map((task) => <TaskBoardCard key={task.taskId} task={task} />)
+                )}
+              </section>
+            );
+          })
         )}
         {lastError && <div className="text-[10px] font-semibold text-[var(--status-red)]">{lastError}</div>}
       </div>
@@ -1362,8 +1511,11 @@ function TaskBoardDrawer({
 function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const [open, setOpen] = useState(false);
   const removeTask = useTaskBoardStore((state) => state.removeTask);
+  const verifyTask = useTaskBoardStore((state) => state.verifyTask);
+  const rejectTask = useTaskBoardStore((state) => state.rejectTask);
   const meta = taskStatusMeta[task.status];
   const active = task.status === "active" || task.status === "delegated";
+  const showReviewActions = task.status === "pending_user_review";
 
   return (
     <>
@@ -1380,12 +1532,18 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
     >
       <div className="mb-2 flex items-center gap-2">
         <StatusDot tone={meta.tone} pulse={active} size={5} />
+        {task.status === "active" && (
+          <span
+            data-active-task-dot="true"
+            className="h-2 w-2 rounded-full bg-[var(--accent-cyan)] shadow-[0_0_10px_rgba(77,184,200,0.75)]"
+          />
+        )}
         <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold tracking-[1px] text-[var(--text-secondary)]">{task.taskId}</span>
         <span className={cn("mono text-[8.5px] font-semibold uppercase tracking-[1px]", active ? "text-[var(--accent-blue)]" : "text-[var(--text-secondary)]")}>
           {meta.label}
         </span>
       </div>
-      <div className="line-clamp-2 text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{task.description}</div>
+      <div data-task-title className="line-clamp-2 text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{task.description}</div>
       <div className="mt-2 flex items-center gap-2">
         <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">
           {task.assignedAgent ? `${task.assignedAgent} · ` : ""}
@@ -1396,10 +1554,38 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           title="Task activity"
           data-task-activity-button
           onClick={() => setOpen(true)}
-          className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
+          className="relative flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
         >
           <History size={12} />
+          {task.hasUnreadActivity && (
+            <span
+              data-task-activity-dot="true"
+              className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-[var(--status-amber)] shadow-[0_0_8px_rgba(217,144,58,0.75)]"
+            />
+          )}
         </button>
+        {showReviewActions && (
+          <>
+            <button
+              type="button"
+              title="Verify task"
+              data-task-verify-button
+              onClick={() => void verifyTask(task.taskId)}
+              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
+            >
+              <Check size={12} />
+            </button>
+            <button
+              type="button"
+              title="Reject task"
+              data-task-reject-button
+              onClick={() => void rejectTask(task.taskId, "Rejected from task card")}
+              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+            >
+              <X size={12} />
+            </button>
+          </>
+        )}
         {isTerminalTaskStatus(task.status) && (
           <button
             type="button"
@@ -1420,6 +1606,20 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
 
 function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: () => void }) {
   const meta = taskStatusMeta[task.status];
+  const loadObservations = useTaskBoardStore((state) => state.loadObservations);
+  const [observations, setObservations] = useState<unknown[]>([]);
+  const normalizedObservations = normalizeTaskObservations(observations);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadObservations(task.taskId).then((nextObservations) => {
+      if (!cancelled) setObservations(nextObservations);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadObservations, task.taskId]);
+
   return (
     <div data-task-activity-modal className="absolute inset-0 z-[90] flex items-center justify-center bg-[rgba(3,8,14,0.58)] px-4">
       <div className="w-[min(520px,92vw)] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.96)] p-4 shadow-[0_22px_60px_rgba(0,0,0,0.48)]">
@@ -1437,6 +1637,50 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <span>created</span><span>{new Date(task.created).toLocaleString()}</span>
           <span>agent</span><span>{task.assignedAgent ?? "unbound"}</span>
         </div>
+        {normalizedObservations.length > 0 && (
+          <div
+            data-observation-list
+            data-no-raw-jsonl="true"
+            className="mt-4 flex max-h-[220px] flex-col gap-2 overflow-auto rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
+          >
+            <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Observations</div>
+            {normalizedObservations.map((entry) => {
+              if (entry.kind === "reasoning-group") {
+                return (
+                  <div key={entry.key} data-observation-kind="reasoning-group" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.48)] p-2">
+                    <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Reasoning · {entry.count} steps</div>
+                    <p className="m-0 text-[11px] font-semibold leading-[1.45] text-[var(--text-secondary)]">{entry.content}</p>
+                  </div>
+                );
+              }
+              if (entry.kind === "tool-pair") {
+                const command = stringValue(entry.command.command) || stringValue(asRecord(entry.tool.input).command);
+                const output = asRecord(entry.tool.output);
+                return (
+                  <div key={entry.key} data-observation-kind="tool-pair" className="rounded-[7px] border border-[rgba(58,123,213,0.28)] bg-[rgba(58,123,213,0.08)] p-2">
+                    <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-blue)]">Command + Tool</div>
+                    <div className="mono text-[10px] text-[var(--text-secondary)]">{command}</div>
+                    <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">
+                      status {String(entry.command.status ?? (entry.tool.ok === false ? "failed" : "succeeded"))}
+                      {output.exitCode !== undefined ? ` · exit ${String(output.exitCode)}` : ""}
+                    </div>
+                    {output.stdout !== undefined && (
+                      <div className="mt-1 text-[10px] font-semibold text-[var(--text-secondary)]">{compactObservationText(output.stdout, 180)}</div>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <div key={entry.key} data-observation-kind="event-card" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] p-2">
+                  <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">
+                    {stringValue(entry.event.type) || "Event"}
+                  </div>
+                  <div className="text-[10px] font-semibold leading-[1.45] text-[var(--text-secondary)]">{compactObservationText(entry.event, 220)}</div>
+                </div>
+              );
+            })}
+          </div>
+        )}
         <div className="mt-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3">
           <div className="mono mb-2 text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">State history</div>
           {task.stateHistory.length === 0 ? (
