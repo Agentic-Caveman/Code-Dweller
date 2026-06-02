@@ -22,6 +22,7 @@ export interface SessionData {
   compactBoundaryMessageCount: number;
   title: string;
   interactionMode: InteractionMode;
+  workspaceRoot?: string | null;
 }
 
 export interface SessionSaveInput {
@@ -32,6 +33,7 @@ export interface SessionSaveInput {
   compactBoundaryMessageCount: number;
   title: string;
   interactionMode: InteractionMode;
+  workspaceRoot?: string | null;
 }
 
 export interface SessionMetadata {
@@ -44,6 +46,7 @@ export interface SessionMetadata {
   tokenCount: number;
   contextSize: number;
   interactionMode: InteractionMode;
+  workspaceRoot?: string | null;
 }
 
 export interface DeleteSessionResult {
