@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Cpu } from "lucide-react";
 import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "../../ipc/inference";
+import { useChatStore } from "../../stores/chatStore";
 
 const SOFT_WARNING_PERCENT = 80;
 const HARD_WARNING_PERCENT = 90;
@@ -35,6 +36,7 @@ export function TokenCounter({ surface = "composer" }: TokenCounterProps) {
   const [autoCompactFired, setAutoCompactFired] = useState(false);
   const softWarningFired = useRef(false);
   const hardWarningFired = useRef(false);
+  const autoCompactStarted = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -45,8 +47,19 @@ export function TokenCounter({ surface = "composer" }: TokenCounterProps) {
       const percent = contextPercent(next.context_size, next.max);
       setData(next);
 
-      if (percent < AUTO_COMPACT_PERCENT) setAutoCompactFired(false);
-      if (percent >= AUTO_COMPACT_PERCENT) setAutoCompactFired(true);
+      if (percent < AUTO_COMPACT_PERCENT) {
+        autoCompactStarted.current = false;
+        setAutoCompactFired(false);
+      }
+      if (percent >= AUTO_COMPACT_PERCENT) {
+        setAutoCompactFired(true);
+        const chat = useChatStore.getState();
+        const hasUserMessage = chat.messages.some((message) => message.role === "user" && message.content.trim());
+        if (!autoCompactStarted.current && hasUserMessage && !chat.isStreaming) {
+          autoCompactStarted.current = true;
+          void chat.runCompact("auto", "Automatic compact at 75% context.");
+        }
+      }
 
       if (percent < SOFT_WARNING_PERCENT) {
         softWarningFired.current = false;

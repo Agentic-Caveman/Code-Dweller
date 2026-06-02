@@ -91,6 +91,7 @@ async function runNativeSlashProbe(setActiveView: (view: "chat" | "models") => v
     openModelCenter: () => setActiveView("models"),
     interrupt: () => useChatStore.getState().stopActive(),
     insertAssistantMessage: (content: string) => useChatStore.getState().insertAssistantNotice(content),
+    runCompact: (trigger: "manual", directive: string) => useChatStore.getState().runCompact(trigger, directive),
   };
 
   const help = await dispatchSlashCommand("/help", context);
