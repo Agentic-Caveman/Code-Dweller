@@ -1431,6 +1431,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::PermissionProbeFailed(message)
         | CommandError::AutonomousFailed(message)
         | CommandError::AutonomousProbeFailed(message)
+        | CommandError::ToolFailed(message)
+        | CommandError::ToolProbeFailed(message)
         | CommandError::InferenceFailed(message)
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)

@@ -382,7 +382,7 @@ impl AutonomousState {
         Ok(snapshot)
     }
 
-    fn evaluate_action(
+    pub(crate) fn evaluate_action(
         &self,
         app: &AppHandle,
         paths: &CodeDwellerPaths,

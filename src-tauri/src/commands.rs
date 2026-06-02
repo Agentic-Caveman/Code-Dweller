@@ -33,6 +33,8 @@ pub enum CommandError {
     PermissionProbeFailed(String),
     AutonomousFailed(String),
     AutonomousProbeFailed(String),
+    ToolFailed(String),
+    ToolProbeFailed(String),
     InferenceFailed(String),
     InferenceProbeFailed(String),
     ModelProfileFailed(String),
