@@ -31,6 +31,7 @@ import {
   Copy,
   Cpu,
   Diff,
+  Download,
   Eye,
   ExternalLink,
   FileText,
@@ -55,6 +56,7 @@ import {
   MessageCircle,
   Terminal,
   Trash2,
+  Upload,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -66,6 +68,7 @@ import { CompactRedesignVerificationBadge } from "./components/CompactRedesignVe
 import { CompactVerificationBadge } from "./components/CompactVerificationBadge";
 import { ConsoleVerificationBadge } from "./components/ConsoleVerificationBadge";
 import { CodeModeVerificationBadge } from "./components/CodeModeVerificationBadge";
+import { DataPortabilityVerificationBadge } from "./components/DataPortabilityVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
@@ -140,6 +143,7 @@ import { useCodeModeStore } from "./stores/codeModeStore";
 import { useHintStore } from "./stores/hintStore";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
+import { useDataPortabilityStore } from "./stores/dataPortabilityStore";
 import { useSessionTrashStore } from "./stores/sessionTrashStore";
 import { useTtsStore } from "./stores/ttsStore";
 import {
@@ -252,6 +256,7 @@ function App() {
       {showVerification("T-08") && <TokenCounterVerificationBadge />}
       {showVerification("T-09") && <SessionVerificationBadge />}
       {showVerification("T-31a") && <SessionTrashVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-31b") && <DataPortabilityVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-09b") && <IncognitoVerificationBadge />}
       {showVerification("T-10") && <SlashVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-11") && <SmartPasteVerificationBadge setActiveView={setActiveView} />}
@@ -4269,6 +4274,7 @@ function SettingsBody() {
       <TtsSettingsCard />
       <MessagingSettingsCard />
       <SessionTrashSettingsCard />
+      <DataPortabilitySettingsCard />
       <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
         <PermsList />
@@ -4464,6 +4470,146 @@ function SessionTrashSettingsCard() {
           <RefreshCw size={11} /> Run
         </button>
       </SettingsRow>
+    </SettingsCard>
+  );
+}
+
+function DataPortabilitySettingsCard() {
+  const options = useDataPortabilityStore((store) => store.options);
+  const selectedChoices = useDataPortabilityStore((store) => store.selectedChoices);
+  const loading = useDataPortabilityStore((store) => store.loading);
+  const error = useDataPortabilityStore((store) => store.error);
+  const lastExport = useDataPortabilityStore((store) => store.lastExport);
+  const lastImport = useDataPortabilityStore((store) => store.lastImport);
+  const refreshDefaults = useDataPortabilityStore((store) => store.refreshDefaults);
+  const setChoice = useDataPortabilityStore((store) => store.setChoice);
+  const exportData = useDataPortabilityStore((store) => store.exportData);
+  const fullOverwriteImport = useDataPortabilityStore((store) => store.fullOverwriteImport);
+  const selectiveImport = useDataPortabilityStore((store) => store.selectiveImport);
+
+  useEffect(() => {
+    void refreshDefaults().catch(() => undefined);
+  }, [refreshDefaults]);
+
+  const visibleOptions = options.length > 0 ? options : [];
+  const safeDefaults = visibleOptions.every((option) => {
+    if (option.category === "caveman" || option.category === "ttsVoiceReference" || option.category === "settings") {
+      return option.defaultChoice === "skip";
+    }
+    return option.defaultChoice === "add";
+  });
+  const confirmationText =
+    "This will replace all your current data with the imported archive. This cannot be undone.";
+
+  const runFullOverwrite = async () => {
+    if (!window.confirm(confirmationText)) return;
+    await fullOverwriteImport();
+  };
+
+  return (
+    <SettingsCard title="Data Portability" sub="Export a complete archive, or import with safe category choices.">
+      <section
+        data-data-portability-section="true"
+        data-dialog-plugin="true"
+        data-typed-commands="true"
+        data-archive-io="rust"
+        data-safe-defaults={safeDefaults}
+        data-category-count={visibleOptions.length}
+      >
+        <SettingsRow label="Export Data" desc={lastExport ? `${lastExport.entryCount} archive entries` : "Creates one zip archive with manifest and data categories."}>
+          <button
+            type="button"
+            data-export-data
+            data-uses-tauri-dialog="true"
+            data-typed-command="data_portability_export"
+            disabled={loading}
+            onClick={() => void exportData()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-cyan)] disabled:opacity-50"
+          >
+            <Download size={11} /> Export
+          </button>
+        </SettingsRow>
+        <SettingsRow label="Full Overwrite Import" desc="Snapshot first; overwrite aborts if snapshot fails.">
+          <button
+            type="button"
+            data-import-full-overwrite
+            data-requires-confirmation="true"
+            data-confirmation-text={confirmationText}
+            data-uses-tauri-dialog="true"
+            disabled={loading}
+            onClick={() => void runFullOverwrite()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(255,91,91,0.34)] bg-[rgba(255,91,91,0.08)] px-2.5 text-[11px] font-semibold text-[var(--status-red)] disabled:opacity-50"
+          >
+            <Upload size={11} /> Import
+          </button>
+        </SettingsRow>
+        <div className="mt-4 grid gap-2.5" data-selective-import-categories>
+          {visibleOptions.map((option) => {
+            const current = selectedChoices[option.category] ?? option.defaultChoice;
+            return (
+              <div
+                key={option.category}
+                data-import-category={option.category}
+                data-default-choice={option.defaultChoice}
+                data-current-choice={current}
+                data-choices={option.choices.join(",")}
+                className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.26)] px-3 py-2.5"
+              >
+                <div className="mb-2 flex items-center gap-2">
+                  <span className="text-[12px] font-semibold text-[var(--text-primary)]">{option.label}</span>
+                  <span className="mono rounded-[5px] border border-[var(--border)] px-1.5 py-0.5 text-[9px] uppercase text-[var(--text-muted)]">
+                    default {option.defaultChoice}
+                  </span>
+                  <span className="flex-1" />
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {option.choices.map((choice) => (
+                    <button
+                      key={choice}
+                      type="button"
+                      data-import-choice={choice}
+                      data-active={current === choice}
+                      onClick={() => setChoice(option.category, choice)}
+                      className={cn(
+                        "rounded-[7px] border px-2.5 py-1.5 text-[10.5px] font-semibold capitalize",
+                        current === choice
+                          ? "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
+                          : "border-[var(--border)] bg-[rgba(8,14,24,0.35)] text-[var(--text-secondary)]",
+                      )}
+                    >
+                      {choice}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <SettingsRow label="Selective Import" desc="Uses the selected category choices above.">
+          <button
+            type="button"
+            data-import-selective
+            data-uses-tauri-dialog="true"
+            disabled={loading || visibleOptions.length === 0}
+            onClick={() => void selectiveImport()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)] disabled:opacity-50"
+          >
+            <Upload size={11} /> Selective
+          </button>
+        </SettingsRow>
+        <div
+          data-import-report
+          data-imported-count={lastImport?.importedCount ?? 0}
+          data-skipped-count={lastImport?.skippedCount ?? 0}
+          data-conflict-count={lastImport?.conflictCount ?? 0}
+          data-post-report-accurate={lastImport?.postImportReportAccurate ?? false}
+          className="mono mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.32)] px-3 py-2 text-[10.5px] leading-5 text-[var(--text-secondary)]"
+        >
+          {lastImport
+            ? `imported ${lastImport.importedCount} · skipped ${lastImport.skippedCount} · conflicts ${lastImport.conflictCount}`
+            : error ?? "No import report yet"}
+        </div>
+      </section>
     </SettingsCard>
   );
 }

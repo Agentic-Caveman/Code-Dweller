@@ -26,6 +26,7 @@ const APP_DATA_DIRS: &[&str] = &[
     "logs",
     "config",
     "config/souls",
+    "voices",
     "boot",
     "cavemen",
     "cache",

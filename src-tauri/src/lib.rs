@@ -6,6 +6,7 @@ mod code_mode;
 mod commands;
 mod compact;
 mod console;
+mod data_portability;
 mod embeddings;
 mod execution_stream;
 mod frontier;
@@ -40,6 +41,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar::LlamaSidecarState::default())
@@ -185,6 +187,10 @@ pub fn run() {
             sessions::run_session_trash_auto_purge,
             sessions::session_record_probe,
             sessions::session_trash_run_probe,
+            data_portability::data_portability_export,
+            data_portability::data_portability_import,
+            data_portability::data_portability_selective_defaults,
+            data_portability::data_portability_run_probe,
             incognito::incognito_attempt_knowledge_write,
             incognito::incognito_complete_task_probe,
             incognito::incognito_record_probe,
@@ -272,6 +278,7 @@ pub fn run() {
             browser_controller::start_verification_probe_if_requested(app.handle());
             console::start_verification_probe_if_requested(app.handle());
             viewport::start_verification_probe_if_requested(app.handle());
+            data_portability::start_verification_probe_if_requested(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!())
