@@ -13,6 +13,7 @@ mod hints;
 mod incognito;
 mod inference;
 mod knowledge;
+mod messaging;
 mod model_control;
 mod model_profiles;
 mod paths;
@@ -49,6 +50,7 @@ pub fn run() {
         .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
         .manage(tts::TtsRuntimeState::default())
+        .manage(messaging::MessagingRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())
         .manage(console::ConsoleState::default())
         .manage(code_mode::CodeModeState::default())
@@ -117,6 +119,17 @@ pub fn run() {
             tts::tts_speak,
             tts::tts_transcribe,
             tts::tts_run_probe,
+            messaging::messaging_get_state,
+            messaging::messaging_connect_bridge,
+            messaging::messaging_disconnect_bridge,
+            messaging::messaging_update_allowlist,
+            messaging::messaging_receive_message,
+            messaging::messaging_send_message,
+            messaging::messaging_assign_task,
+            messaging::messaging_check_task_status,
+            messaging::messaging_review_task,
+            messaging::messaging_send_proactive_notification,
+            messaging::messaging_run_probe,
             frontier::frontier_list_providers,
             frontier::frontier_connect_provider,
             frontier::frontier_disconnect_provider,

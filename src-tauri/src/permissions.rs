@@ -400,7 +400,7 @@ impl PermissionBrokerState {
         })
     }
 
-    fn request_permission(
+    pub(crate) fn request_permission(
         &self,
         app: &AppHandle,
         paths: &CodeDwellerPaths,
@@ -474,7 +474,7 @@ impl PermissionBrokerState {
         })
     }
 
-    fn respond_permission(
+    pub(crate) fn respond_permission(
         &self,
         app: &AppHandle,
         paths: &CodeDwellerPaths,

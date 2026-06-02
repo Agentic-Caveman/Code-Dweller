@@ -73,6 +73,8 @@ pub enum CommandError {
     BrowserProbeFailed(String),
     ConsoleFailed(String),
     ConsoleProbeFailed(String),
+    MessagingFailed(String),
+    MessagingProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {

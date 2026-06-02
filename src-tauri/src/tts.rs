@@ -460,7 +460,7 @@ pub fn tts_transcribe(
     tts_transcribe_inner(paths.inner(), runtime.inner(), request)
 }
 
-fn tts_transcribe_inner(
+pub(crate) fn tts_transcribe_inner(
     paths: &CodeDwellerPaths,
     runtime: &TtsRuntimeState,
     request: TtsTranscribeRequest,
@@ -745,7 +745,7 @@ fn provider_card(
     })
 }
 
-fn tts_speak_inner(
+pub(crate) fn tts_speak_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     runtime: &TtsRuntimeState,
@@ -1056,6 +1056,13 @@ fn write_transcode_manifest(
     )
     .map_err(|error| CommandError::ModelControlFailed(format!("write TTS transcode manifest: {error}")))?;
     Ok(manifest)
+}
+
+pub(crate) fn tts_enable_chat_for_bridge(paths: &CodeDwellerPaths) -> CommandResult<()> {
+    let mut settings = load_settings(paths)?;
+    settings.chat_tts_enabled = true;
+    settings.updated_at = now();
+    save_settings(paths, &settings)
 }
 
 fn run_managed_spawn_probe(runtime: &TtsRuntimeState) -> CommandResult<bool> {
