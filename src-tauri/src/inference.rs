@@ -2329,6 +2329,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SubAgentProbeFailed(message)
         | CommandError::BrowserFailed(message)
         | CommandError::BrowserProbeFailed(message)
+        | CommandError::ConsoleFailed(message)
+        | CommandError::ConsoleProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }

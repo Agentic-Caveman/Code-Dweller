@@ -71,6 +71,8 @@ pub enum CommandError {
     SubAgentProbeFailed(String),
     BrowserFailed(String),
     BrowserProbeFailed(String),
+    ConsoleFailed(String),
+    ConsoleProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {

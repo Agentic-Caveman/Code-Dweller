@@ -2,7 +2,13 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": ["main", "panel-viewport", "panel-task-board", "panel-task-details"],
+  "windows": [
+    "main",
+    "panel-viewport",
+    "panel-task-board",
+    "panel-task-details",
+    "panel-console"
+  ],
   "permissions": [
     "core:default",
     "core:webview:allow-create-webview-window",

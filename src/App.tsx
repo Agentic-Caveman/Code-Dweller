@@ -57,6 +57,7 @@ import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
 import { BootVerificationBadge } from "./components/BootVerificationBadge";
 import { CompactRedesignVerificationBadge } from "./components/CompactRedesignVerificationBadge";
 import { CompactVerificationBadge } from "./components/CompactVerificationBadge";
+import { ConsoleVerificationBadge } from "./components/ConsoleVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
@@ -74,6 +75,7 @@ import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPa
 import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
 import { BrowserControllerVerificationBadge } from "./components/BrowserControllerVerificationBadge";
 import { BrowserViewportPanel } from "./components/BrowserViewportPanel";
+import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { DebugBridgeTargetFixture } from "./components/DebugBridgeTargetFixture";
 import { DebugBridgeVerificationBadge } from "./components/DebugBridgeVerificationBadge";
 import { PermissionPrompt } from "./components/PermissionPrompt";
@@ -197,6 +199,7 @@ const chatRailItems = [
 function App() {
   const [activeView, setActiveView] = useStoredView();
   const panelRoute = getDetachedPanelRoute();
+  useConsoleShortcut(panelRoute);
 
   if (panelRoute) {
     return <DetachedPanelShell panelId={panelRoute} />;
@@ -243,6 +246,7 @@ function App() {
       {showVerification("T-24") && <BrowserControllerVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-24b") && <DebugBridgeTargetFixture />}
       {showVerification("T-24b") && <DebugBridgeVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-25") && <ConsoleVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -263,6 +267,21 @@ function getDetachedPanelRoute(): PanelId | null {
 function useStoredView(): [ViewId, (view: ViewId) => void] {
   const [activeView, setActiveView] = useState<ViewId>("chat");
   return [activeView, setActiveView];
+}
+
+function useConsoleShortcut(panelRoute: PanelId | null) {
+  useEffect(() => {
+    if (panelRoute) return undefined;
+    const handler = (event: globalThis.KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.key !== "`" && event.code !== "Backquote") return;
+      event.preventDefault();
+      const mode = usePanelStore.getState().panels.console.mode;
+      void (mode === "closed" ? openPanelDocked("console") : closePanel("console"));
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [panelRoute]);
 }
 
 function Frame({
@@ -644,6 +663,7 @@ function PanelDockLayer() {
 function DockedPanel({ panelId, rightOffset }: { panelId: PanelId; rightOffset: number }) {
   if (panelId === "viewport") return <CodeViewportPanel mode="docked" rightOffset={rightOffset} />;
   if (panelId === "taskBoard") return <TaskBoardDrawer mode="docked" rightOffset={rightOffset} />;
+  if (panelId === "console") return <BuiltInConsolePanel mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
   return <TaskDetailsPanel mode="docked" rightOffset={rightOffset} />;
 }
 
@@ -657,6 +677,7 @@ function DetachedPanelShell({ panelId }: { panelId: PanelId }) {
       {panelId === "viewport" && <CodeViewportPanel mode="detached" />}
       {panelId === "taskBoard" && <TaskBoardDrawer mode="detached" />}
       {panelId === "taskDetails" && <TaskDetailsPanel mode="detached" />}
+      {panelId === "console" && <BuiltInConsolePanel mode="detached" PanelChrome={PanelChrome} />}
     </main>
   );
 }

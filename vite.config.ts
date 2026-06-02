@@ -229,6 +229,12 @@ type DevSubAgentProbeSummary = {
   parentTaskId?: string;
 };
 
+type DevConsolePreferences = {
+  shell: "powerShell" | "wslBash";
+  wslEnabled: boolean;
+  dockMode: "docked" | "detached";
+};
+
 const devSubscriptionSession: DevSubscriptionSession = {
   connected: false,
   pending: null,
@@ -478,6 +484,64 @@ async function readDevSubAgentState() {
     parentTaskId: String(parent?.taskId ?? summary?.parentTaskId ?? ""),
     planSummary: summary?.planSummary ?? null,
     timestamp: new Date().toISOString(),
+  };
+}
+
+function devConsolePreferencesPath() {
+  return path.join(dataRoot, "config", "console-preferences.json");
+}
+
+function defaultDevConsolePreferences(): DevConsolePreferences {
+  return {
+    shell: "powerShell",
+    wslEnabled: false,
+    dockMode: "docked",
+  };
+}
+
+async function readDevConsolePreferences(): Promise<DevConsolePreferences> {
+  const existing = await readJsonFile<Partial<DevConsolePreferences>>(devConsolePreferencesPath());
+  return {
+    ...defaultDevConsolePreferences(),
+    ...(existing ?? {}),
+    shell: existing?.shell === "wslBash" ? "wslBash" : "powerShell",
+    wslEnabled: existing?.wslEnabled === true,
+    dockMode: existing?.dockMode === "detached" ? "detached" : "docked",
+  };
+}
+
+async function writeDevConsolePreferences(preferences: DevConsolePreferences) {
+  const target = devConsolePreferencesPath();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify(preferences, null, 2), "utf-8");
+}
+
+async function updateDevConsolePreferences(request: IncomingMessage) {
+  const patch = await readRequestJson<Partial<DevConsolePreferences>>(request);
+  const preferences: DevConsolePreferences = {
+    shell: patch?.shell === "wslBash" ? "wslBash" : "powerShell",
+    wslEnabled: patch?.wslEnabled === true,
+    dockMode: patch?.dockMode === "detached" ? "detached" : "docked",
+  };
+  await writeDevConsolePreferences(preferences);
+  return preferences;
+}
+
+async function readDevConsoleState() {
+  const preferences = await readDevConsolePreferences();
+  const cached = await readJsonFile<{ cwd?: string; timestamp?: string }>(
+    path.join(dataRoot, "cache", "console-verification-state.json"),
+  );
+  return {
+    running: false,
+    sessionId: null,
+    shell: preferences.shell,
+    requestedShell: preferences.shell,
+    wslEnabled: preferences.wslEnabled,
+    fallbackReason: null,
+    cwd: String(cached?.cwd ?? process.cwd()),
+    output: "",
+    commands: [],
   };
 }
 
@@ -1413,6 +1477,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "debug bridge verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/console-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "console-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "console verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/debug-bridge-target-network", async (request, response) => {
         sendJson(response, 200, {
           ok: true,
@@ -1431,6 +1509,24 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, parsed.viewportState ?? {});
         } catch {
           sendJson(response, 404, { error: "browser controller state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/console-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevConsoleState());
+        } catch {
+          sendJson(response, 404, { error: "console state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/console-preferences", async (request, response) => {
+        try {
+          if (request.method === "POST") {
+            sendJson(response, 200, await updateDevConsolePreferences(request));
+            return;
+          }
+          sendJson(response, 200, await readDevConsolePreferences());
+        } catch {
+          sendJson(response, 404, { error: "console preferences unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/preferences", async (request, response) => {
