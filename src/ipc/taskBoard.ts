@@ -2,11 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 
 export const TASK_BOARD_COMMANDS = {
   snapshot: "task_board_snapshot",
+  getObservations: "task_board_get_observations",
   createTask: "task_board_create_task",
   setStatus: "task_board_set_status",
+  verifyTask: "task_board_verify_task",
+  rejectTask: "task_board_reject_task",
   issueBinding: "task_board_issue_binding",
   removeTask: "task_board_remove_task",
   runProbe: "task_board_run_probe",
+  runPatchProbe: "task_board_run_patch_probe",
 } as const;
 
 export type TaskStatus =
@@ -39,7 +43,18 @@ export interface TaskBoardTask {
   assignedAgent?: string | null;
   priority?: string | null;
   error?: string | null;
+  hasUnreadActivity?: boolean | null;
+  agentSummary?: string | null;
+  reviewerNotes?: string | null;
+  rejectionHistory?: TaskRejection[];
   stateHistory: TaskStateTransition[];
+}
+
+export interface TaskRejection {
+  rejectedAt: string;
+  rejectedBy: string;
+  reason: string;
+  summaryAtRejection: string;
 }
 
 export interface BindingSnapshot {
@@ -79,8 +94,38 @@ export interface TaskBoardProbeSummary {
   timestamp: string;
 }
 
+export interface TaskBoardPatchProbeSummary {
+  chunk: "T-12b";
+  dataRoot: string;
+  observationsGroupReasoning: boolean;
+  toolCallsPaired: boolean;
+  taskTitlesUseDescription: boolean;
+  pendingAgentUserSplit: boolean;
+  activeDotVisible: boolean;
+  cardReviewActionsAccessible: boolean;
+  acceptedArchiveReflectedFalse: boolean;
+  rejectedArchiveReflectedFalse: boolean;
+  failedArchiveReflectedFalse: boolean;
+  pendingReviewHasNoReflectedFlag: boolean;
+  reflectedPersistsAcrossRestart: boolean;
+  displayTasks: TaskBoardTask[];
+  probeObservations: Record<string, unknown[]>;
+  observationTaskId: string;
+  activeTaskId: string;
+  pendingAgentTaskId: string;
+  pendingUserTaskId: string;
+  acceptedArchivePath: string;
+  rejectedArchivePath: string;
+  failedArchivePath: string;
+  timestamp: string;
+}
+
 export function taskBoardSnapshot(): Promise<TaskBoardSnapshot> {
   return invoke<TaskBoardSnapshot>(TASK_BOARD_COMMANDS.snapshot);
+}
+
+export function taskBoardGetObservations(taskId: string): Promise<unknown[]> {
+  return invoke<unknown[]>(TASK_BOARD_COMMANDS.getObservations, { taskId });
 }
 
 export function taskBoardCreateTask(request: CreateTaskRequest): Promise<TaskBoardTask> {
@@ -89,6 +134,14 @@ export function taskBoardCreateTask(request: CreateTaskRequest): Promise<TaskBoa
 
 export function taskBoardSetStatus(taskId: string, status: TaskStatus, by?: string): Promise<TaskBoardTask> {
   return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.setStatus, { taskId, status, by });
+}
+
+export function taskBoardVerifyTask(taskId: string): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.verifyTask, { taskId });
+}
+
+export function taskBoardRejectTask(taskId: string, reason: string): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.rejectTask, { taskId, reason });
 }
 
 export function taskBoardIssueBinding(agentId: string, taskId: string): Promise<BindingSnapshot> {
@@ -101,4 +154,8 @@ export function taskBoardRemoveTask(taskId: string): Promise<TaskArchiveResult> 
 
 export function taskBoardRunProbe(): Promise<TaskBoardProbeSummary> {
   return invoke<TaskBoardProbeSummary>(TASK_BOARD_COMMANDS.runProbe);
+}
+
+export function taskBoardRunPatchProbe(): Promise<TaskBoardPatchProbeSummary> {
+  return invoke<TaskBoardPatchProbeSummary>(TASK_BOARD_COMMANDS.runPatchProbe);
 }

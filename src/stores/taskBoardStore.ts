@@ -2,14 +2,19 @@ import { create } from "zustand";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
 import {
   taskBoardCreateTask,
+  taskBoardGetObservations,
   taskBoardIssueBinding,
+  taskBoardRejectTask,
   taskBoardRemoveTask,
+  taskBoardRunPatchProbe,
   taskBoardRunProbe,
   taskBoardSetStatus,
   taskBoardSnapshot,
+  taskBoardVerifyTask,
   type BindingSnapshot,
   type CreateTaskRequest,
   type TaskArchiveResult,
+  type TaskBoardPatchProbeSummary,
   type TaskBoardProbeSummary,
   type TaskBoardTask,
   type TaskStatus,
@@ -36,12 +41,17 @@ interface TaskBoardStore {
   lastError: string | null;
   eventRefreshCount: number;
   pollingDisabled: true;
+  observationsByTask: Record<string, unknown[]>;
   loadSnapshot: () => Promise<void>;
+  loadObservations: (taskId: string) => Promise<unknown[]>;
   createTask: (request: CreateTaskRequest) => Promise<TaskBoardTask>;
   setStatus: (taskId: string, status: TaskStatus, by?: string) => Promise<TaskBoardTask>;
+  verifyTask: (taskId: string) => Promise<TaskBoardTask>;
+  rejectTask: (taskId: string, reason: string) => Promise<TaskBoardTask>;
   issueBinding: (agentId: string, taskId: string) => Promise<BindingSnapshot>;
   removeTask: (taskId: string) => Promise<TaskArchiveResult>;
   runProbe: () => Promise<TaskBoardProbeSummary>;
+  runPatchProbe: () => Promise<TaskBoardPatchProbeSummary>;
 }
 
 function errorText(error: unknown): string {
@@ -66,6 +76,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
   lastError: null,
   eventRefreshCount: 0,
   pollingDisabled: true,
+  observationsByTask: {},
 
   loadSnapshot: async () => {
     if (!hasTauriRuntime()) {
@@ -86,6 +97,23 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
     }
   },
 
+  loadObservations: async (taskId) => {
+    if (!hasTauriRuntime()) {
+      return get().observationsByTask[taskId] ?? [];
+    }
+    try {
+      const observations = await taskBoardGetObservations(taskId);
+      set((state) => ({
+        observationsByTask: { ...state.observationsByTask, [taskId]: observations },
+        lastError: null,
+      }));
+      return observations;
+    } catch (error) {
+      set({ lastError: errorText(error) });
+      return [];
+    }
+  },
+
   createTask: async (request) => {
     const task = await taskBoardCreateTask(request);
     await get().loadSnapshot();
@@ -94,6 +122,18 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
 
   setStatus: async (taskId, status, by) => {
     const task = await taskBoardSetStatus(taskId, status, by);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  verifyTask: async (taskId) => {
+    const task = await taskBoardVerifyTask(taskId);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  rejectTask: async (taskId, reason) => {
+    const task = await taskBoardRejectTask(taskId, reason);
     await get().loadSnapshot();
     return task;
   },
@@ -113,6 +153,15 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
   runProbe: async () => {
     const summary = await taskBoardRunProbe();
     await get().loadSnapshot();
+    return summary;
+  },
+
+  runPatchProbe: async () => {
+    const summary = await taskBoardRunPatchProbe();
+    await get().loadSnapshot();
+    set((state) => ({
+      observationsByTask: { ...state.observationsByTask, ...summary.probeObservations },
+    }));
     return summary;
   },
 }));

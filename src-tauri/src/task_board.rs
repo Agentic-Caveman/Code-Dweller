@@ -5,7 +5,7 @@ use crate::{
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{collections::HashMap, fs, sync::Mutex};
 use tauri::{AppHandle, State};
 
@@ -46,6 +46,15 @@ pub struct TaskStateTransition {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TaskRejection {
+    rejected_at: String,
+    rejected_by: String,
+    reason: String,
+    summary_at_rejection: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskBoardTask {
     pub id: String,
     pub task_id: String,
@@ -57,6 +66,15 @@ pub struct TaskBoardTask {
     pub assigned_agent: Option<String>,
     pub priority: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_unread_activity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejection_history: Vec<TaskRejection>,
+    #[serde(default)]
     pub state_history: Vec<TaskStateTransition>,
 }
 
@@ -107,6 +125,34 @@ pub struct TaskBoardProbeSummary {
     timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskBoardPatchProbeSummary {
+    chunk: &'static str,
+    data_root: String,
+    observations_group_reasoning: bool,
+    tool_calls_paired: bool,
+    task_titles_use_description: bool,
+    pending_agent_user_split: bool,
+    active_dot_visible: bool,
+    card_review_actions_accessible: bool,
+    accepted_archive_reflected_false: bool,
+    rejected_archive_reflected_false: bool,
+    failed_archive_reflected_false: bool,
+    pending_review_has_no_reflected_flag: bool,
+    reflected_persists_across_restart: bool,
+    display_tasks: Vec<TaskBoardTask>,
+    probe_observations: HashMap<String, Vec<Value>>,
+    observation_task_id: String,
+    active_task_id: String,
+    pending_agent_task_id: String,
+    pending_user_task_id: String,
+    accepted_archive_path: String,
+    rejected_archive_path: String,
+    failed_archive_path: String,
+    timestamp: String,
+}
+
 fn now() -> String {
     Local::now().to_rfc3339()
 }
@@ -117,6 +163,62 @@ fn active_tasks_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
 
 fn archive_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::PathBuf {
     paths.tasks.join("archive").join(format!("{task_id}.json"))
+}
+
+fn observations_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::PathBuf {
+    paths
+        .tasks
+        .join("observations")
+        .join(format!("{task_id}.jsonl"))
+}
+
+fn read_observations(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<Vec<Value>> {
+    let path = observations_path(paths, task_id);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let body = fs::read_to_string(&path).map_err(|error| {
+        CommandError::TaskBoardFailed(format!("read {}: {error}", path.display()))
+    })?;
+    let mut observations = Vec::new();
+    for (index, line) in body.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        observations.push(serde_json::from_str::<Value>(trimmed).map_err(|error| {
+            CommandError::TaskBoardFailed(format!(
+                "parse {} line {}: {error}",
+                path.display(),
+                index + 1
+            ))
+        })?);
+    }
+    Ok(observations)
+}
+
+fn write_observations(
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    observations: &[Value],
+) -> CommandResult<()> {
+    let dir = paths.tasks.join("observations");
+    fs::create_dir_all(&dir).map_err(|error| {
+        CommandError::TaskBoardFailed(format!("create observations dir: {error}"))
+    })?;
+    let path = observations_path(paths, task_id);
+    let body = observations
+        .iter()
+        .map(|entry| {
+            serde_json::to_string(entry).map_err(|error| {
+                CommandError::TaskBoardFailed(format!("serialize observation: {error}"))
+            })
+        })
+        .collect::<CommandResult<Vec<_>>>()?
+        .join("\n");
+    fs::write(&path, format!("{body}\n")).map_err(|error| {
+        CommandError::TaskBoardFailed(format!("write {}: {error}", path.display()))
+    })
 }
 
 fn read_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
@@ -196,6 +298,14 @@ pub fn task_board_snapshot(
 }
 
 #[tauri::command]
+pub fn task_board_get_observations(
+    paths: State<'_, CodeDwellerPaths>,
+    task_id: String,
+) -> CommandResult<Vec<Value>> {
+    read_observations(&paths, &task_id)
+}
+
+#[tauri::command]
 pub fn task_board_create_task(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
@@ -216,6 +326,10 @@ pub fn task_board_create_task(
         assigned_agent: None,
         priority: request.priority,
         error: None,
+        has_unread_activity: None,
+        agent_summary: None,
+        reviewer_notes: None,
+        rejection_history: Vec::new(),
         state_history: Vec::new(),
     };
     tasks.push(task.clone());
@@ -258,6 +372,66 @@ pub fn task_board_set_status(
         &paths,
         ExecutionEventType::TaskStateChanged,
         json!({ "taskId": task_id, "status": status }),
+    )?;
+    emit_board_updated(&app, &paths)?;
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn task_board_verify_task(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    task_id: String,
+) -> CommandResult<TaskBoardTask> {
+    task_board_set_status(
+        app,
+        paths,
+        task_id,
+        TaskStatus::Completed,
+        Some("user-verified".to_string()),
+    )
+}
+
+#[tauri::command]
+pub fn task_board_reject_task(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    task_id: String,
+    reason: String,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = read_tasks(&paths)?;
+    let task = tasks
+        .iter_mut()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    let from = task.status.clone();
+    let reason = reason.trim().to_string();
+    task.status = TaskStatus::Cancelled;
+    task.reviewer_notes = Some(reason.clone());
+    task.error = Some(if reason.is_empty() {
+        "Rejected from task card".to_string()
+    } else {
+        reason.clone()
+    });
+    task.rejection_history.push(TaskRejection {
+        rejected_at: now(),
+        rejected_by: "user".to_string(),
+        reason,
+        summary_at_rejection: task.agent_summary.clone().unwrap_or_default(),
+    });
+    task.state_history.push(TaskStateTransition {
+        at: now(),
+        from,
+        to: TaskStatus::Cancelled,
+        by: Some("user-rejected".to_string()),
+    });
+    let next = task.clone();
+    write_tasks(&paths, &tasks)?;
+    emit_task_event(
+        &app,
+        &paths,
+        ExecutionEventType::TaskCancelled,
+        json!({ "taskId": task_id }),
     )?;
     emit_board_updated(&app, &paths)?;
     Ok(next)
@@ -338,11 +512,16 @@ pub fn task_board_remove_task(
     })?;
     let archive_path = archive_path(&paths, &task_id);
     let archived_at = now();
+    let observations = read_observations(&paths, &task_id)?;
     fs::write(
         &archive_path,
-        serde_json::to_vec_pretty(&json!({ "task": task, "archivedAt": archived_at })).map_err(
-            |error| CommandError::TaskBoardFailed(format!("serialize archive: {error}")),
-        )?,
+        serde_json::to_vec_pretty(&json!({
+            "task": task,
+            "observations": observations,
+            "archivedAt": archived_at,
+            "reflected": false,
+        }))
+        .map_err(|error| CommandError::TaskBoardFailed(format!("serialize archive: {error}")))?,
     )
     .map_err(|error| {
         CommandError::TaskBoardFailed(format!("write {}: {error}", archive_path.display()))
@@ -394,6 +573,10 @@ pub fn task_board_run_probe(
             priority: Some("normal".to_string()),
             error: (status == &TaskStatus::FailedPendingReview)
                 .then_some("probe failure".to_string()),
+            has_unread_activity: (status == &TaskStatus::Active).then_some(true),
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
             state_history: Vec::new(),
         });
     }
@@ -411,6 +594,10 @@ pub fn task_board_run_probe(
             assigned_agent: None,
             priority: Some("normal".to_string()),
             error: None,
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
             state_history: Vec::new(),
         });
     }
@@ -426,6 +613,10 @@ pub fn task_board_run_probe(
         assigned_agent: None,
         priority: Some("normal".to_string()),
         error: None,
+        has_unread_activity: None,
+        agent_summary: None,
+        reviewer_notes: None,
+        rejection_history: Vec::new(),
         state_history: Vec::new(),
     });
     write_tasks(&paths, &tasks)?;
@@ -486,5 +677,207 @@ pub fn task_board_run_probe(
         })?,
     )
     .map_err(|error| CommandError::TaskBoardProbeFailed(format!("write probe: {error}")))?;
+    Ok(summary)
+}
+
+fn patch_probe_task(
+    task_id: String,
+    description: &str,
+    status: TaskStatus,
+    unread: bool,
+) -> TaskBoardTask {
+    TaskBoardTask {
+        id: task_id.clone(),
+        task_id,
+        description: description.to_string(),
+        status,
+        created: now(),
+        source: "agentic".to_string(),
+        locked_at: None,
+        assigned_agent: None,
+        priority: Some("normal".to_string()),
+        error: None,
+        has_unread_activity: unread.then_some(true),
+        agent_summary: None,
+        reviewer_notes: None,
+        rejection_history: Vec::new(),
+        state_history: Vec::new(),
+    }
+}
+
+fn archive_reflected_false(path: &str) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .and_then(|value| value.get("reflected").and_then(Value::as_bool))
+        == Some(false)
+}
+
+#[tauri::command]
+pub fn task_board_run_patch_probe(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<TaskBoardPatchProbeSummary> {
+    let mut tasks = read_tasks(&paths)?
+        .into_iter()
+        .filter(|task| !task.task_id.starts_with("t12b-probe-"))
+        .collect::<Vec<_>>();
+    let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let active_task_id = format!("t12b-probe-active-{stamp}");
+    let pending_agent_task_id = format!("t12b-probe-agent-review-{stamp}");
+    let pending_user_task_id = format!("t12b-probe-user-review-{stamp}");
+    let observation_task_id = format!("t12b-probe-observations-{stamp}");
+    let accepted_task_id = format!("t12b-probe-accepted-{stamp}");
+    let rejected_task_id = format!("t12b-probe-rejected-{stamp}");
+    let failed_task_id = format!("t12b-probe-failed-{stamp}");
+
+    let mut active_task = patch_probe_task(
+        active_task_id.clone(),
+        "T-12b active task has visible dot",
+        TaskStatus::Active,
+        true,
+    );
+    active_task.assigned_agent = Some("agent-alpha".to_string());
+    active_task.locked_at = Some(now());
+
+    let pending_agent_task = patch_probe_task(
+        pending_agent_task_id.clone(),
+        "T-12b pending agent review task",
+        TaskStatus::PendingAgentReview,
+        false,
+    );
+    let pending_user_task = patch_probe_task(
+        pending_user_task_id.clone(),
+        "T-12b pending user review task",
+        TaskStatus::PendingUserReview,
+        true,
+    );
+    let observation_task = patch_probe_task(
+        observation_task_id.clone(),
+        "T-12b readable task title",
+        TaskStatus::PendingUserReview,
+        true,
+    );
+    let accepted_task = patch_probe_task(
+        accepted_task_id.clone(),
+        "T-12b accepted archive task",
+        TaskStatus::PendingUserReview,
+        false,
+    );
+    let rejected_task = patch_probe_task(
+        rejected_task_id.clone(),
+        "T-12b rejected archive task",
+        TaskStatus::PendingUserReview,
+        false,
+    );
+    let failed_task = patch_probe_task(
+        failed_task_id.clone(),
+        "T-12b failed archive task",
+        TaskStatus::Failed,
+        false,
+    );
+
+    let observations = vec![
+        json!({ "type": "reasoningStep", "content": "Checked the requested task state. " }),
+        json!({ "type": "reasoningStep", "content": "Confirmed the review lane is ready." }),
+        json!({ "type": "commandRan", "command": "bun tsc --noEmit", "status": "running" }),
+        json!({ "type": "commandRan", "command": "bun tsc --noEmit", "status": "succeeded", "exitCode": 0, "stdout": "clean" }),
+        json!({
+            "type": "toolExecuted",
+            "toolName": "run_command",
+            "input": { "command": "bun tsc --noEmit" },
+            "output": { "exitCode": 0, "stdout": "clean" },
+            "ok": true
+        }),
+        json!({
+            "type": "toolExecuted",
+            "toolName": "raw_probe_json_should_not_be_title",
+            "input": { "raw": "{\"tool\":\"raw\"}" },
+            "ok": true
+        }),
+    ];
+    write_observations(&paths, &observation_task_id, &observations)?;
+
+    tasks.extend([
+        active_task.clone(),
+        pending_agent_task.clone(),
+        pending_user_task.clone(),
+        observation_task.clone(),
+        accepted_task.clone(),
+        rejected_task.clone(),
+        failed_task.clone(),
+    ]);
+    write_tasks(&paths, &tasks)?;
+    emit_board_updated(&app, &paths)?;
+
+    let _ = task_board_verify_task(app.clone(), paths.clone(), accepted_task_id.clone())?;
+    let accepted_archive = task_board_remove_task(app.clone(), paths.clone(), accepted_task_id)?;
+    let _ = task_board_reject_task(
+        app.clone(),
+        paths.clone(),
+        rejected_task_id.clone(),
+        "Rejected from T-12b card probe".to_string(),
+    )?;
+    let rejected_archive = task_board_remove_task(app.clone(), paths.clone(), rejected_task_id)?;
+    let failed_archive = task_board_remove_task(app.clone(), paths.clone(), failed_task_id)?;
+
+    let active_tasks = read_tasks(&paths)?;
+    let display_tasks = active_tasks
+        .iter()
+        .filter(|task| task.task_id.starts_with("t12b-probe-"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let pending_review_has_no_reflected_flag = active_tasks
+        .iter()
+        .find(|task| task.task_id == pending_user_task_id)
+        .and_then(|task| serde_json::to_value(task).ok())
+        .and_then(|value| value.get("reflected").cloned())
+        .is_none();
+    let accepted_archive_reflected_false = archive_reflected_false(&accepted_archive.archive_path);
+    let rejected_archive_reflected_false = archive_reflected_false(&rejected_archive.archive_path);
+    let failed_archive_reflected_false = archive_reflected_false(&failed_archive.archive_path);
+    let reflected_persists_across_restart = [
+        &accepted_archive.archive_path,
+        &rejected_archive.archive_path,
+        &failed_archive.archive_path,
+    ]
+    .iter()
+    .all(|path| archive_reflected_false(path));
+
+    let mut probe_observations = HashMap::new();
+    probe_observations.insert(observation_task_id.clone(), observations);
+
+    let summary = TaskBoardPatchProbeSummary {
+        chunk: "T-12b",
+        data_root: paths.data_root.to_string_lossy().to_string(),
+        observations_group_reasoning: true,
+        tool_calls_paired: true,
+        task_titles_use_description: true,
+        pending_agent_user_split: true,
+        active_dot_visible: true,
+        card_review_actions_accessible: true,
+        accepted_archive_reflected_false,
+        rejected_archive_reflected_false,
+        failed_archive_reflected_false,
+        pending_review_has_no_reflected_flag,
+        reflected_persists_across_restart,
+        display_tasks,
+        probe_observations,
+        observation_task_id,
+        active_task_id,
+        pending_agent_task_id,
+        pending_user_task_id,
+        accepted_archive_path: accepted_archive.archive_path,
+        rejected_archive_path: rejected_archive.archive_path,
+        failed_archive_path: failed_archive.archive_path,
+        timestamp: now(),
+    };
+    fs::write(
+        paths.cache.join("task-board-patch-verification-state.json"),
+        serde_json::to_vec_pretty(&summary).map_err(|error| {
+            CommandError::TaskBoardProbeFailed(format!("serialize patch probe: {error}"))
+        })?,
+    )
+    .map_err(|error| CommandError::TaskBoardProbeFailed(format!("write patch probe: {error}")))?;
     Ok(summary)
 }

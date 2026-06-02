@@ -81,11 +81,15 @@ pub fn run() {
             slash::slash_compact,
             slash::slash_record_probe,
             task_board::task_board_snapshot,
+            task_board::task_board_get_observations,
             task_board::task_board_create_task,
             task_board::task_board_set_status,
+            task_board::task_board_verify_task,
+            task_board::task_board_reject_task,
             task_board::task_board_issue_binding,
             task_board::task_board_remove_task,
-            task_board::task_board_run_probe
+            task_board::task_board_run_probe,
+            task_board::task_board_run_patch_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
