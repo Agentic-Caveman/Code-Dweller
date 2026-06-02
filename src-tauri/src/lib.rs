@@ -72,6 +72,7 @@ pub fn run() {
             inference::inference_run_frontier_probe,
             inference::inference_prepare_frontier_probe_route,
             inference::inference_clear_frontier_probe_route,
+            inference::inference_run_subscription_responses_probe,
             inference::inference_record_probe_summary,
             inference::inference_record_token_counter_probe,
             model_control::model_control_get_state,

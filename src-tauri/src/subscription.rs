@@ -509,6 +509,77 @@ pub(crate) fn subscription_responses_endpoint(paths: &CodeDwellerPaths) -> Comma
     Ok(load_subscription_config(paths)?.chatgpt.responses_endpoint)
 }
 
+pub(crate) async fn subscription_access_token(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &SubscriptionState,
+    force_refresh: bool,
+) -> CommandResult<String> {
+    {
+        let inner = state.inner.lock().unwrap();
+        if !force_refresh {
+            if let Some(cached) = inner.access_token.as_ref() {
+                if !cached.token.is_empty() && cached.expires_at_ms > now_ms() {
+                    return Ok(cached.token.clone());
+                }
+            }
+        }
+    }
+
+    let config = load_subscription_config(paths)?.chatgpt;
+    let refresh = {
+        let inner = state.inner.lock().unwrap();
+        inner.volatile_refresh_token.clone()
+    }
+    .or_else(|| secure_keyring::get(CREDENTIAL_TARGET).ok().flatten());
+
+    let Some(refresh) = refresh else {
+        handle_subscription_unauthorized(app, paths, state)?;
+        return Err(CommandError::SubscriptionFailed(
+            "ChatGPT Subscription is not connected.".to_string(),
+        ));
+    };
+
+    let client = subscription_client()?;
+    let response = client
+        .post(&config.token_endpoint)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("user-agent", SUBSCRIPTION_USER_AGENT)
+        .header("accept", "application/json, text/plain, */*")
+        .header("accept-language", "en-US,en;q=0.9")
+        .header("origin", "https://chat.openai.com")
+        .header("referer", "https://chat.openai.com/")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("client_id", config.client_id.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|error| {
+            CommandError::SubscriptionFailed(format!("refresh access token: {error}"))
+        })?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        if status.as_u16() == 400 || status.as_u16() == 401 {
+            handle_subscription_unauthorized(app, paths, state)?;
+        }
+        return Err(CommandError::SubscriptionFailed(format!(
+            "refresh access token failed: HTTP {status}: {}",
+            detail.chars().take(240).collect::<String>()
+        )));
+    }
+    let tokens = response.json::<TokenResponse>().await.map_err(|error| {
+        CommandError::SubscriptionFailed(format!("parse token response: {error}"))
+    })?;
+    let access_token = tokens.access_token.clone();
+    persist_tokens(app, paths, state.inner.clone(), tokens)
+        .map_err(CommandError::SubscriptionFailed)?;
+    emit_status_changed(app, paths, state)?;
+    Ok(access_token)
+}
+
 pub(crate) fn handle_subscription_unauthorized(
     app: &AppHandle,
     paths: &CodeDwellerPaths,

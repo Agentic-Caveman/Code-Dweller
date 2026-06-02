@@ -277,7 +277,10 @@ pub async fn tools_run_probe(
     let _probe_guard = runtime.probe_lock.lock().await;
     let paths = paths.inner();
     let registry = registry();
-    let all_names = registry.iter().map(|tool| tool.name.as_str()).collect::<HashSet<_>>();
+    let all_names = registry
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
     let registry_lists_all_tools = TOOL_NAMES.iter().all(|name| all_names.contains(name));
 
     let probe_dir = paths.cache.join("t16b-tools");
@@ -303,7 +306,10 @@ pub async fn tools_run_probe(
         paths,
         autonomous.inner(),
         ToolExecuteRequest {
-            call: normalized_probe_call("write_file", json!({ "path": write_path, "content": "t16b write probe" })),
+            call: normalized_probe_call(
+                "write_file",
+                json!({ "path": write_path, "content": "t16b write probe" }),
+            ),
             metadata: Some(probe_metadata("t16b-task", AutonomousMode::Fafo)),
         },
     )
@@ -330,7 +336,10 @@ pub async fn tools_run_probe(
         paths,
         autonomous.inner(),
         ToolExecuteRequest {
-            call: normalized_probe_call("run_command", json!({ "command": "cmd /C echo t16b-shell" })),
+            call: normalized_probe_call(
+                "run_command",
+                json!({ "command": "cmd /C echo t16b-shell" }),
+            ),
             metadata: Some(probe_metadata("t16b-task", AutonomousMode::Fafo)),
         },
     )
@@ -362,7 +371,10 @@ pub async fn tools_run_probe(
         model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
         responses_path: false,
     })?;
-    let envelope_text = envelope(nonce, r#"[{"id":"env-1","name":"search_files","arguments":{"path":"src","keyword":"Tool"}}]"#);
+    let envelope_text = envelope(
+        nonce,
+        r#"[{"id":"env-1","name":"search_files","arguments":{"path":"src","keyword":"Tool"}}]"#,
+    );
     let envelope_result = collect_tool_calls(CollectToolCallsInput {
         native_tool_calls: Vec::new(),
         assistant_content_this_turn: envelope_text.clone(),
@@ -374,12 +386,18 @@ pub async fn tools_run_probe(
     let malformed_cases = vec![
         "search_files(path=\"src\")".to_string(),
         format!("```text\n{envelope_text}\n```"),
-        envelope("stale", r#"[{"name":"search_files","arguments":{"path":"src","keyword":"Tool"}}]"#),
+        envelope(
+            "stale",
+            r#"[{"name":"search_files","arguments":{"path":"src","keyword":"Tool"}}]"#,
+        ),
         format!("{envelope_text}\n{envelope_text}"),
         format!("{OPEN_PREFIX}{nonce}>>>\n[]"),
         envelope(nonce, "{bad json"),
         envelope(nonce, r#"[{"name":"missing_tool","arguments":{}}]"#),
-        envelope(nonce, r#"[{"name":"search_files","arguments":{"path":"src"}}]"#),
+        envelope(
+            nonce,
+            r#"[{"name":"search_files","arguments":{"path":"src"}}]"#,
+        ),
     ];
     let malformed_results = malformed_cases
         .into_iter()
@@ -436,15 +454,24 @@ pub async fn tools_run_probe(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .contains("t16b read probe"),
-        write_file_executes: write_result.ok && fs::read_to_string(&write_path).unwrap_or_default() == "t16b write probe",
+        write_file_executes: write_result.ok
+            && fs::read_to_string(&write_path).unwrap_or_default() == "t16b write probe",
         tool_loop_resets_per_task: loop_probe.second_task_started_at_zero,
         no_progress_loop_terminates: loop_probe.first_task_no_progress_terminated,
         pass_ceiling_absent,
         soul_write_blocked: !soul_result.ok
-            && soul_result.error.as_deref().unwrap_or_default().contains("Soul file write blocked")
+            && soul_result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Soul file write blocked")
             && !blocked_probe_path.exists(),
         shell_allowlist_enforced: !shell_blocked.ok
-            && shell_blocked.error.as_deref().unwrap_or_default().contains("not allowlisted"),
+            && shell_blocked
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("not allowlisted"),
         shell_allowlist_allowed_command: shell_allowed.ok
             && shell_allowed
                 .output
@@ -461,9 +488,13 @@ pub async fn tools_run_probe(
         malformed_transport_rejected: malformed_results
             .iter()
             .all(|result| result.tool_calls.is_empty() && result.format_error.is_some()),
-        corrective_feedback_turn: malformed_results
-            .iter()
-            .all(|result| result.corrective_feedback.as_deref().unwrap_or_default().contains("[Tool format error]")),
+        corrective_feedback_turn: malformed_results.iter().all(|result| {
+            result
+                .corrective_feedback
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[Tool format error]")
+        }),
         arbitration_native_over_envelope: arbitration.source == "native"
             && arbitration.diagnostics.native_won_over_envelope,
         tools_disabled_treats_envelope_as_text: tools_disabled.source == "none"
@@ -488,7 +519,7 @@ pub async fn tools_run_probe(
     Ok(summary)
 }
 
-async fn execute_call(
+pub(crate) async fn execute_call(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     autonomous: &AutonomousState,
@@ -516,7 +547,10 @@ async fn execute_call(
                     target: tool_target(&tool_name, &call.arguments),
                     mode: metadata.autonomous_mode,
                     snapshot_available: tool_name.starts_with("write_file"),
-                    snapshot_id: metadata.task_id.as_ref().map(|task| format!("tool-snapshot:{task}")),
+                    snapshot_id: metadata
+                        .task_id
+                        .as_ref()
+                        .map(|task| format!("tool-snapshot:{task}")),
                 },
                 None,
                 true,
@@ -579,26 +613,47 @@ async fn run_tool(
         "read_json" => read_json(args),
         "run_command" => run_command(app, args).await,
         "echo_test" => Ok(json!({ "echo": args })),
-        "watch_file" | "watch_directory" | "run_process_check" | "http_request" | "tavily_search"
-        | "knowledge_search" | "knowledge_query" | "knowledge_write" | "knowledge_get_registry" => {
-            Ok(json!({ "registered": true, "tool": tool_name, "available": "deferred-to-later-chunk" }))
-        }
+        "watch_file"
+        | "watch_directory"
+        | "run_process_check"
+        | "http_request"
+        | "tavily_search"
+        | "knowledge_search"
+        | "knowledge_query"
+        | "knowledge_write"
+        | "knowledge_get_registry" => Ok(
+            json!({ "registered": true, "tool": tool_name, "available": "deferred-to-later-chunk" }),
+        ),
         _ => Err(format!("No executor implemented for {tool_name}")),
     }
 }
 
-fn collect_tool_calls(input: CollectToolCallsInput) -> CommandResult<CollectToolCallsResult> {
+pub(crate) fn collect_tool_calls(
+    input: CollectToolCallsInput,
+) -> CommandResult<CollectToolCallsResult> {
     let native_allowed = input.tools_enabled
-        && matches!(input.model_tool_transport_policy, ToolTransportPolicy::Native | ToolTransportPolicy::NativeOrEnvelope | ToolTransportPolicy::Unknown)
-        && !input.responses_path;
+        && matches!(
+            input.model_tool_transport_policy,
+            ToolTransportPolicy::Native
+                | ToolTransportPolicy::NativeOrEnvelope
+                | ToolTransportPolicy::Unknown
+        );
     let envelope_allowed = input.tools_enabled
-        && matches!(input.model_tool_transport_policy, ToolTransportPolicy::TextEnvelope | ToolTransportPolicy::NativeOrEnvelope | ToolTransportPolicy::Unknown)
+        && matches!(
+            input.model_tool_transport_policy,
+            ToolTransportPolicy::TextEnvelope
+                | ToolTransportPolicy::NativeOrEnvelope
+                | ToolTransportPolicy::Unknown
+        )
         && !input.responses_path;
     let envelope_detected = input.assistant_content_this_turn.contains(OPEN_PREFIX)
         || input.assistant_content_this_turn.contains(CLOSE_PREFIX);
     let mut diagnostics = ToolTransportDiagnostics {
         selected_policy: input.model_tool_transport_policy.clone(),
-        nonce_present: input.current_tool_nonce.as_deref().is_some_and(|nonce| !nonce.is_empty()),
+        nonce_present: input
+            .current_tool_nonce
+            .as_deref()
+            .is_some_and(|nonce| !nonce.is_empty()),
         native_tool_call_count: input.native_tool_calls.len(),
         text_envelope_detected: envelope_detected,
         text_envelope_valid: false,
@@ -610,7 +665,7 @@ fn collect_tool_calls(input: CollectToolCallsInput) -> CommandResult<CollectTool
         envelope_suppressed_from_display: false,
         warnings: Vec::new(),
     };
-    if !input.tools_enabled || input.responses_path {
+    if !input.tools_enabled {
         return Ok(CollectToolCallsResult {
             tool_calls: Vec::new(),
             source: "none".to_string(),
@@ -621,7 +676,8 @@ fn collect_tool_calls(input: CollectToolCallsInput) -> CommandResult<CollectTool
     }
     if !input.native_tool_calls.is_empty() && native_allowed {
         let normalized = normalize_native(input.native_tool_calls)?;
-        diagnostics.normalized_tool_names = normalized.iter().map(|call| call.name.clone()).collect();
+        diagnostics.normalized_tool_names =
+            normalized.iter().map(|call| call.name.clone()).collect();
         diagnostics.arbitration_result = "native".to_string();
         diagnostics.native_won_over_envelope = envelope_detected;
         diagnostics.envelope_suppressed_from_display = envelope_detected;
@@ -634,10 +690,14 @@ fn collect_tool_calls(input: CollectToolCallsInput) -> CommandResult<CollectTool
         });
     }
     if envelope_allowed {
-        match parse_envelope(&input.assistant_content_this_turn, input.current_tool_nonce.as_deref().unwrap_or("")) {
+        match parse_envelope(
+            &input.assistant_content_this_turn,
+            input.current_tool_nonce.as_deref().unwrap_or(""),
+        ) {
             Ok(calls) => {
                 diagnostics.text_envelope_valid = true;
-                diagnostics.normalized_tool_names = calls.iter().map(|call| call.name.clone()).collect();
+                diagnostics.normalized_tool_names =
+                    calls.iter().map(|call| call.name.clone()).collect();
                 diagnostics.arbitration_result = "text-envelope".to_string();
                 diagnostics.envelope_suppressed_from_display = true;
                 return Ok(CollectToolCallsResult {
@@ -674,7 +734,12 @@ fn collect_tool_calls(input: CollectToolCallsInput) -> CommandResult<CollectTool
 fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<NormalizedToolCall>> {
     let mut normalized = Vec::new();
     for (index, call) in calls.into_iter().enumerate() {
-        let name = call.function.as_ref().and_then(|function| function.name.as_deref()).unwrap_or("").trim();
+        let name = call
+            .function
+            .as_ref()
+            .and_then(|function| function.name.as_deref())
+            .unwrap_or("")
+            .trim();
         if name.is_empty() {
             return Err(CommandError::ToolFailed("native_missing_name".to_string()));
         }
@@ -683,10 +748,13 @@ fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<Normal
             .as_ref()
             .and_then(|function| function.arguments.as_deref())
             .unwrap_or("{}");
-        let parsed = parse_argument_object(raw_arguments)
-            .map_err(|message| CommandError::ToolFailed(format!("native_invalid_json: {message}")))?;
+        let parsed = parse_argument_object(raw_arguments).map_err(|message| {
+            CommandError::ToolFailed(format!("native_invalid_json: {message}"))
+        })?;
         let normalized_call = NormalizedToolCall {
-            id: call.id.unwrap_or_else(|| format!("native-tool-call-{index}")),
+            id: call
+                .id
+                .unwrap_or_else(|| format!("native-tool-call-{index}")),
             name: name.to_string(),
             arguments: parsed,
             source: ToolTransportSource::Native,
@@ -703,47 +771,121 @@ fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<Normal
 fn parse_envelope(content: &str, nonce: &str) -> Result<Vec<NormalizedToolCall>, ToolFormatError> {
     if !content.contains(OPEN_PREFIX) && !content.contains(CLOSE_PREFIX) {
         if detect_pseudo_call(content) {
-            return Err(format_error("loose_prose", "Function-call-looking prose is not executable transport.", None));
+            return Err(format_error(
+                "loose_prose",
+                "Function-call-looking prose is not executable transport.",
+                None,
+            ));
         }
         return Err(format_error("none", "No envelope present.", None));
     }
     if nonce.is_empty() {
-        return Err(format_error("missing_nonce", "Tool-call envelope was present but this turn has no nonce.", None));
+        return Err(format_error(
+            "missing_nonce",
+            "Tool-call envelope was present but this turn has no nonce.",
+            None,
+        ));
     }
-    let lines = content.replace("\r\n", "\n").split('\n').map(ToString::to_string).collect::<Vec<_>>();
+    let lines = content
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     let open = format!("{OPEN_PREFIX}{nonce}>>>");
     let close = format!("{CLOSE_PREFIX}{nonce}>>>");
-    let open_matches = lines.iter().enumerate().filter(|(_, line)| line.trim() == open).map(|(i, _)| i).collect::<Vec<_>>();
-    let any_open = lines.iter().any(|line| line.trim().starts_with(OPEN_PREFIX));
+    let open_matches = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim() == open)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    let any_open = lines
+        .iter()
+        .any(|line| line.trim().starts_with(OPEN_PREFIX));
     if open_matches.is_empty() && any_open {
-        return Err(format_error("stale_nonce", "Tool-call envelope used a stale or incorrect nonce.", None));
+        return Err(format_error(
+            "stale_nonce",
+            "Tool-call envelope used a stale or incorrect nonce.",
+            None,
+        ));
     }
-    if open_matches.len() != 1 || lines.iter().filter(|line| line.trim().starts_with(OPEN_PREFIX)).count() > 1 {
-        return Err(format_error("multiple_envelopes", "More than one tool-call envelope appeared.", None));
+    if open_matches.len() != 1
+        || lines
+            .iter()
+            .filter(|line| line.trim().starts_with(OPEN_PREFIX))
+            .count()
+            > 1
+    {
+        return Err(format_error(
+            "multiple_envelopes",
+            "More than one tool-call envelope appeared.",
+            None,
+        ));
     }
     let open_index = open_matches[0];
-    let Some(close_index) = lines.iter().enumerate().find(|(index, line)| *index > open_index && line.trim() == close).map(|(index, _)| index) else {
-        return Err(format_error("incomplete_envelope", "Tool-call envelope opened but did not close.", None));
+    let Some(close_index) = lines
+        .iter()
+        .enumerate()
+        .find(|(index, line)| *index > open_index && line.trim() == close)
+        .map(|(index, _)| index)
+    else {
+        return Err(format_error(
+            "incomplete_envelope",
+            "Tool-call envelope opened but did not close.",
+            None,
+        ));
     };
     if is_inside_fence(&lines, open_index) || is_inside_fence(&lines, close_index) {
-        return Err(format_error("markdown_code_block", "Markdown blocks are not executable transports.", None));
+        return Err(format_error(
+            "markdown_code_block",
+            "Markdown blocks are not executable transports.",
+            None,
+        ));
     }
-    if !lines[..open_index].join("\n").trim().is_empty() || !lines[close_index + 1..].join("\n").trim().is_empty() {
-        return Err(format_error("extra_text_outside_envelope", "Envelope must be the only assistant content.", None));
+    if !lines[..open_index].join("\n").trim().is_empty()
+        || !lines[close_index + 1..].join("\n").trim().is_empty()
+    {
+        return Err(format_error(
+            "extra_text_outside_envelope",
+            "Envelope must be the only assistant content.",
+            None,
+        ));
     }
     let parsed = serde_json::from_str::<Value>(&lines[open_index + 1..close_index].join("\n"))
-        .map_err(|error| format_error("invalid_json", &format!("Tool-call envelope contained invalid JSON: {error}"), None))?;
+        .map_err(|error| {
+            format_error(
+                "invalid_json",
+                &format!("Tool-call envelope contained invalid JSON: {error}"),
+                None,
+            )
+        })?;
     let Some(items) = parsed.as_array() else {
-        return Err(format_error("json_not_array", "Envelope JSON must be an array.", None));
+        return Err(format_error(
+            "json_not_array",
+            "Envelope JSON must be an array.",
+            None,
+        ));
     };
     let mut calls = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let Some(object) = item.as_object() else {
-            return Err(format_error("call_not_object", "Envelope item must be an object.", None));
+            return Err(format_error(
+                "call_not_object",
+                "Envelope item must be an object.",
+                None,
+            ));
         };
-        let name = object.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let Some(args) = object.get("arguments").and_then(Value::as_object) else {
-            return Err(format_error("missing_name_or_arguments", "Envelope item needs name and object arguments.", Some(name)));
+            return Err(format_error(
+                "missing_name_or_arguments",
+                "Envelope item needs name and object arguments.",
+                Some(name),
+            ));
         };
         let call = NormalizedToolCall {
             id: object
@@ -753,7 +895,10 @@ fn parse_envelope(content: &str, nonce: &str) -> Result<Vec<NormalizedToolCall>,
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("text-envelope-tool-call-{index}")),
             name: name.to_string(),
-            arguments: args.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+            arguments: args
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
             source: ToolTransportSource::TextEnvelope,
             raw: None,
         };
@@ -767,14 +912,29 @@ fn parse_envelope(content: &str, nonce: &str) -> Result<Vec<NormalizedToolCall>,
 
 fn validate_call(call: &NormalizedToolCall) -> Result<(), ToolFormatError> {
     if call.arguments.contains_key(RAW_ARGUMENT_KEY) {
-        return Err(format_error("raw_execution_forbidden", "Execution-time raw argument bypass is forbidden.", Some(&call.name)));
+        return Err(format_error(
+            "raw_execution_forbidden",
+            "Execution-time raw argument bypass is forbidden.",
+            Some(&call.name),
+        ));
     }
     let Some(definition) = registry().into_iter().find(|tool| tool.name == call.name) else {
-        return Err(format_error("unknown_tool", &format!("Unknown tool '{}'.", call.name), Some(&call.name)));
+        return Err(format_error(
+            "unknown_tool",
+            &format!("Unknown tool '{}'.", call.name),
+            Some(&call.name),
+        ));
     };
     for required in &definition.input_schema.required {
         if !call.arguments.contains_key(required) {
-            return Err(format_error("schema_invalid", &format!("Tool '{}' arguments are missing required key '{}'.", call.name, required), Some(&call.name)));
+            return Err(format_error(
+                "schema_invalid",
+                &format!(
+                    "Tool '{}' arguments are missing required key '{}'.",
+                    call.name, required
+                ),
+                Some(&call.name),
+            ));
         }
     }
     for (key, value) in &call.arguments {
@@ -782,7 +942,14 @@ fn validate_call(call: &NormalizedToolCall) -> Result<(), ToolFormatError> {
             continue;
         };
         if !matches_json_type(value, &property.property_type) {
-            return Err(format_error("schema_invalid", &format!("Tool '{}' argument '{}' must be {}.", call.name, key, property.property_type), Some(&call.name)));
+            return Err(format_error(
+                "schema_invalid",
+                &format!(
+                    "Tool '{}' argument '{}' must be {}.",
+                    call.name, key, property.property_type
+                ),
+                Some(&call.name),
+            ));
         }
     }
     Ok(())
@@ -794,11 +961,23 @@ async fn run_command(app: &AppHandle, args: &BTreeMap<String, Value>) -> Result<
     let Some(program) = parts.first().copied() else {
         return Err("empty command".to_string());
     };
-    let allowed = ["cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"];
+    let allowed = [
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+    ];
     if !allowed.contains(&program.to_ascii_lowercase().as_str()) {
-        return Err(format!("Shell command '{program}' is not allowlisted by the Tauri shell policy."));
+        return Err(format!(
+            "Shell command '{program}' is not allowlisted by the Tauri shell policy."
+        ));
     }
-    let args_vec = parts.drain(1..).map(ToString::to_string).collect::<Vec<_>>();
+    let args_vec = parts
+        .drain(1..)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     let output = app
         .shell()
         .command(program)
@@ -820,16 +999,29 @@ fn read_file(args: &BTreeMap<String, Value>) -> Result<Value, String> {
         return Err("file too large for read_file".to_string());
     }
     let content = fs::read_to_string(&path).map_err(|error| format!("read file: {error}"))?;
-    Ok(json!({ "path": path, "content": content, "originalContentBytes": metadata.len(), "originalContentChars": content.chars().count() }))
+    Ok(
+        json!({ "path": path, "content": content, "originalContentBytes": metadata.len(), "originalContentChars": content.chars().count() }),
+    )
 }
 
 fn read_file_range(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let start = number_arg(args, "startLine")?.max(1.0) as usize;
     let end = number_arg(args, "endLine")?.max(start as f64) as usize;
-    let lines = fs::read_to_string(&path).map_err(|error| format!("read file: {error}"))?.lines().map(ToString::to_string).collect::<Vec<_>>();
-    let selected = lines.iter().skip(start - 1).take((end - start + 1).min(MAX_RANGE_LINES)).cloned().collect::<Vec<_>>();
-    Ok(json!({ "path": path, "startLine": start, "endLine": end, "content": selected.join("\n"), "totalLines": lines.len() }))
+    let lines = fs::read_to_string(&path)
+        .map_err(|error| format!("read file: {error}"))?
+        .lines()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let selected = lines
+        .iter()
+        .skip(start - 1)
+        .take((end - start + 1).min(MAX_RANGE_LINES))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(
+        json!({ "path": path, "startLine": start, "endLine": end, "content": selected.join("\n"), "totalLines": lines.len() }),
+    )
 }
 
 fn read_around_match(args: &BTreeMap<String, Value>) -> Result<Value, String> {
@@ -844,7 +1036,11 @@ fn read_around_match(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     read_file_range(&next)
 }
 
-fn write_file(paths: &CodeDwellerPaths, args: &BTreeMap<String, Value>, chunked: bool) -> Result<Value, String> {
+fn write_file(
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    chunked: bool,
+) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     ensure_not_soul_write(paths, &path)?;
     let content = string_arg(args, "content")?;
@@ -884,8 +1080,11 @@ fn search_files(args: &BTreeMap<String, Value>) -> Result<Value, String> {
 }
 
 fn read_json(args: &BTreeMap<String, Value>) -> Result<Value, String> {
-    let value = serde_json::from_str::<Value>(&fs::read_to_string(resolve_path(&string_arg(args, "path")?)?).map_err(|error| format!("read json: {error}"))?)
-        .map_err(|error| format!("parse json: {error}"))?;
+    let value = serde_json::from_str::<Value>(
+        &fs::read_to_string(resolve_path(&string_arg(args, "path")?)?)
+            .map_err(|error| format!("read json: {error}"))?,
+    )
+    .map_err(|error| format!("parse json: {error}"))?;
     Ok(json!({ "value": value }))
 }
 
@@ -899,7 +1098,8 @@ fn run_loop_probe(state: &ToolRuntimeState) -> CommandResult<ToolLoopProbe> {
         terminated = inner.record_loop("same-output")?;
     }
     inner.reset_for_task(&second_task_id);
-    let second_task_started_at_zero = inner.pass_count == 0 && inner.consecutive_no_progress_loops == 0;
+    let second_task_started_at_zero =
+        inner.pass_count == 0 && inner.consecutive_no_progress_loops == 0;
     Ok(ToolLoopProbe {
         first_task_id,
         second_task_id,
@@ -923,13 +1123,14 @@ impl ToolLoopInner {
         if self.progress_fingerprints.insert(fingerprint.to_string()) {
             self.consecutive_no_progress_loops = 0;
         } else {
-            self.consecutive_no_progress_loops = self.consecutive_no_progress_loops.saturating_add(1);
+            self.consecutive_no_progress_loops =
+                self.consecutive_no_progress_loops.saturating_add(1);
         }
         Ok(self.consecutive_no_progress_loops >= NO_PROGRESS_LIMIT - 1)
     }
 }
 
-fn registry() -> Vec<ToolDefinition> {
+pub(crate) fn registry() -> Vec<ToolDefinition> {
     TOOL_NAMES
         .iter()
         .map(|name| tool_definition(name))
@@ -938,19 +1139,108 @@ fn registry() -> Vec<ToolDefinition> {
 
 fn tool_definition(name: &str) -> ToolDefinition {
     let (required, properties, level, network) = match name {
-        "read_file" | "list_directory" | "watch_file" | "watch_directory" | "read_json" => (vec!["path"], vec![("path", "string")], "low", false),
-        "read_file_range" => (vec!["path", "startLine", "endLine"], vec![("path", "string"), ("startLine", "number"), ("endLine", "number")], "low", false),
-        "read_around_match" => (vec!["path", "line"], vec![("path", "string"), ("line", "number"), ("before", "number"), ("after", "number")], "low", false),
-        "write_file" => (vec!["path", "content"], vec![("path", "string"), ("content", "string")], "medium", false),
-        "write_file_chunked" => (vec!["path", "content", "mode"], vec![("path", "string"), ("content", "string"), ("mode", "string")], "medium", false),
-        "run_command" => (vec!["command"], vec![("command", "string"), ("cwd", "string")], "high", true),
-        "search_files" => (vec!["path", "keyword"], vec![("path", "string"), ("keyword", "string")], "low", false),
+        "read_file" | "list_directory" | "watch_file" | "watch_directory" | "read_json" => {
+            (vec!["path"], vec![("path", "string")], "low", false)
+        }
+        "read_file_range" => (
+            vec!["path", "startLine", "endLine"],
+            vec![
+                ("path", "string"),
+                ("startLine", "number"),
+                ("endLine", "number"),
+            ],
+            "low",
+            false,
+        ),
+        "read_around_match" => (
+            vec!["path", "line"],
+            vec![
+                ("path", "string"),
+                ("line", "number"),
+                ("before", "number"),
+                ("after", "number"),
+            ],
+            "low",
+            false,
+        ),
+        "write_file" => (
+            vec!["path", "content"],
+            vec![("path", "string"), ("content", "string")],
+            "medium",
+            false,
+        ),
+        "write_file_chunked" => (
+            vec!["path", "content", "mode"],
+            vec![
+                ("path", "string"),
+                ("content", "string"),
+                ("mode", "string"),
+            ],
+            "medium",
+            false,
+        ),
+        "run_command" => (
+            vec!["command"],
+            vec![("command", "string"), ("cwd", "string")],
+            "high",
+            true,
+        ),
+        "search_files" => (
+            vec!["path", "keyword"],
+            vec![("path", "string"), ("keyword", "string")],
+            "low",
+            false,
+        ),
         "run_process_check" => (vec!["name"], vec![("name", "string")], "low", false),
-        "http_request" => (vec!["url", "method"], vec![("url", "string"), ("method", "string"), ("body", "string"), ("headers", "object")], "medium", true),
-        "tavily_search" => (vec!["query"], vec![("query", "string"), ("max_results", "number"), ("search_depth", "string")], "medium", false),
-        "knowledge_search" => (vec!["query"], vec![("query", "string"), ("limit", "number")], "low", false),
-        "knowledge_query" => (Vec::new(), vec![("context", "string"), ("type", "string"), ("limit", "number")], "low", false),
-        "knowledge_write" => (vec!["nodeId", "type", "title", "summary", "content"], vec![("nodeId", "string"), ("type", "string"), ("title", "string"), ("summary", "string"), ("content", "string")], "medium", false),
+        "http_request" => (
+            vec!["url", "method"],
+            vec![
+                ("url", "string"),
+                ("method", "string"),
+                ("body", "string"),
+                ("headers", "object"),
+            ],
+            "medium",
+            true,
+        ),
+        "tavily_search" => (
+            vec!["query"],
+            vec![
+                ("query", "string"),
+                ("max_results", "number"),
+                ("search_depth", "string"),
+            ],
+            "medium",
+            false,
+        ),
+        "knowledge_search" => (
+            vec!["query"],
+            vec![("query", "string"), ("limit", "number")],
+            "low",
+            false,
+        ),
+        "knowledge_query" => (
+            Vec::new(),
+            vec![
+                ("context", "string"),
+                ("type", "string"),
+                ("limit", "number"),
+            ],
+            "low",
+            false,
+        ),
+        "knowledge_write" => (
+            vec!["nodeId", "type", "title", "summary", "content"],
+            vec![
+                ("nodeId", "string"),
+                ("type", "string"),
+                ("title", "string"),
+                ("summary", "string"),
+                ("content", "string"),
+            ],
+            "medium",
+            false,
+        ),
         "knowledge_get_registry" => (Vec::new(), Vec::new(), "low", false),
         "echo_test" => (Vec::new(), Vec::new(), "low", false),
         _ => (Vec::new(), Vec::new(), "low", false),
@@ -975,7 +1265,10 @@ fn tool_definition(name: &str) -> ToolDefinition {
             required: required.into_iter().map(ToString::to_string).collect(),
         },
         permission_level: level.to_string(),
-        requires_permission: !matches!(name, "knowledge_search" | "knowledge_query" | "knowledge_get_registry" | "echo_test"),
+        requires_permission: !matches!(
+            name,
+            "knowledge_search" | "knowledge_query" | "knowledge_get_registry" | "echo_test"
+        ),
         requires_network_check: network,
     }
 }
@@ -984,7 +1277,12 @@ fn normalized_probe_call(name: &str, args: Value) -> NormalizedToolCall {
     NormalizedToolCall {
         id: format!("probe-{name}-{}", Uuid::new_v4()),
         name: name.to_string(),
-        arguments: args.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        arguments: args
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         source: ToolTransportSource::Native,
         raw: None,
     }
@@ -1022,7 +1320,12 @@ fn build_tool_format_correction(error: &ToolFormatError) -> String {
 }
 
 fn format_error(reason: &str, message: &str, tool_name: Option<&str>) -> ToolFormatError {
-    let expected_schema = tool_name.and_then(|name| registry().into_iter().find(|tool| tool.name == name).map(|tool| tool.input_schema));
+    let expected_schema = tool_name.and_then(|name| {
+        registry()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| tool.input_schema)
+    });
     ToolFormatError {
         reason: reason.to_string(),
         message: message.to_string(),
@@ -1038,7 +1341,10 @@ fn parse_argument_object(raw: &str) -> Result<BTreeMap<String, Value>, String> {
     let Some(object) = value.as_object() else {
         return Err("arguments JSON must be an object".to_string());
     };
-    Ok(object.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+    Ok(object
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect())
 }
 
 fn matches_json_type(value: &Value, property_type: &str) -> bool {
@@ -1059,7 +1365,12 @@ fn detect_pseudo_call(content: &str) -> bool {
 }
 
 fn is_inside_fence(lines: &[String], index: usize) -> bool {
-    lines[..index].iter().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1
+    lines[..index]
+        .iter()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count()
+        % 2
+        == 1
 }
 
 fn normalized_without_ids(calls: &[NormalizedToolCall]) -> Vec<(String, BTreeMap<String, Value>)> {
@@ -1079,7 +1390,7 @@ fn source_contains_pass_ceiling() -> bool {
         .any(|body| body.contains(&legacy_marker) || body.contains(&ceiling_marker))
 }
 
-fn emit_tool_transport_diagnostic(
+pub(crate) fn emit_tool_transport_diagnostic(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     result: &CollectToolCallsResult,
@@ -1102,11 +1413,19 @@ fn emit_tool_transport_diagnostic(
 
 fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> String {
     match tool_name {
-        "read_file" | "read_file_range" | "read_around_match" | "list_directory" | "search_files" | "read_json" => "action:read-file".to_string(),
+        "read_file" | "read_file_range" | "read_around_match" | "list_directory"
+        | "search_files" | "read_json" => "action:read-file".to_string(),
         "write_file" | "write_file_chunked" => "action:write-file".to_string(),
         "run_command" => {
-            let command = args.get("command").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
-            if command.contains("del ") || command.contains("remove-item") || command.contains("rm ") {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if command.contains("del ")
+                || command.contains("remove-item")
+                || command.contains("rm ")
+            {
                 "action:destructive-local".to_string()
             } else {
                 "action:reversible-local".to_string()
@@ -1142,7 +1461,9 @@ fn resolve_path(raw: &str) -> Result<PathBuf, String> {
     let resolved = if path.is_absolute() {
         path
     } else {
-        std::env::current_dir().map_err(|error| error.to_string())?.join(path)
+        std::env::current_dir()
+            .map_err(|error| error.to_string())?
+            .join(path)
     };
     Ok(resolved)
 }
@@ -1158,7 +1479,10 @@ fn ensure_not_soul_write(paths: &CodeDwellerPaths, path: &Path) -> Result<(), St
             || resolved_prefix == root_prefix
             || resolved_prefix.starts_with(&format!("{root_prefix}\\"))
     }) {
-        return Err("Soul file write blocked: boot/ and cavemen/ are never writable through model tools.".to_string());
+        return Err(
+            "Soul file write blocked: boot/ and cavemen/ are never writable through model tools."
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1172,7 +1496,10 @@ fn normalize_path_prefix(path: &Path) -> String {
     if let Some(stripped) = normalized.strip_prefix("\\\\?\\unc\\") {
         return format!("\\\\{stripped}");
     }
-    normalized.strip_prefix("\\\\?\\").unwrap_or(&normalized).to_string()
+    normalized
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(&normalized)
+        .to_string()
 }
 
 fn search_dir(root: &Path, keyword: &str, matches: &mut Vec<Value>) -> Result<(), String> {
@@ -1182,7 +1509,11 @@ fn search_dir(root: &Path, keyword: &str, matches: &mut Vec<Value>) -> Result<()
     for entry in fs::read_dir(root).map_err(|error| format!("read dir: {error}"))? {
         let entry = entry.map_err(|error| error.to_string())?;
         let path = entry.path();
-        if entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+        if entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
             let name = entry.file_name().to_string_lossy().to_string();
             if !["node_modules", ".git", "dist", "target"].contains(&name.as_str()) {
                 let _ = search_dir(&path, keyword, matches);
