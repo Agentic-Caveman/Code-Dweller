@@ -29,6 +29,8 @@ pub enum CommandError {
     SidecarProbeFailed(String),
     ModelControlFailed(String),
     ModelControlProbeFailed(String),
+    PermissionFailed(String),
+    PermissionProbeFailed(String),
     InferenceFailed(String),
     InferenceProbeFailed(String),
     ModelProfileFailed(String),

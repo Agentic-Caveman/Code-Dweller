@@ -6,6 +6,7 @@ mod incognito;
 mod inference;
 mod model_control;
 mod model_profiles;
+mod permissions;
 mod paths;
 mod sessions;
 mod sidecar;
@@ -71,6 +72,13 @@ pub fn run() {
             model_control::model_control_search_huggingface,
             model_control::model_control_download_huggingface,
             model_control::model_control_run_probe,
+            permissions::permission_get_state,
+            permissions::permission_request,
+            permissions::permission_respond,
+            permissions::permission_revoke_standing,
+            permissions::permission_run_probe,
+            permissions::autonomous_get_pre_approval,
+            permissions::autonomous_set_pre_approval,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
             model_profiles::model_profile_run_probe,
@@ -103,6 +111,8 @@ pub fn run() {
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
+            let permission_broker = permissions::PermissionBrokerState::initialize(&paths);
+            app.manage(permission_broker);
             app.manage(paths);
             Ok(())
         })
