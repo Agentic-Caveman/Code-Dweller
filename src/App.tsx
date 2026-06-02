@@ -36,6 +36,7 @@ import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadg
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
+import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import {
@@ -120,6 +121,7 @@ function App() {
       <ErrorVerificationBadge />
       <PanelVerificationBadge />
       <SnapshotVerificationBadge />
+      <SidecarVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />

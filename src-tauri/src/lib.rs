@@ -1,6 +1,7 @@
 mod commands;
 mod execution_stream;
 mod paths;
+mod sidecar;
 mod snapshot;
 
 use tauri::Manager;
@@ -12,6 +13,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
+        .manage(sidecar::LlamaSidecarState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
@@ -25,7 +27,11 @@ pub fn run() {
             snapshot::snapshot_create,
             snapshot::snapshot_restore,
             snapshot::snapshot_list,
-            snapshot::snapshot_run_probe
+            snapshot::snapshot_run_probe,
+            sidecar::load_model,
+            sidecar::unload_model,
+            sidecar::sidecar_get_status,
+            sidecar::sidecar_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
