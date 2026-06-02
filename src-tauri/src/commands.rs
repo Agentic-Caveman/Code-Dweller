@@ -34,6 +34,7 @@ pub enum CommandError {
     ChatFailed(String),
     ChatProbeFailed(String),
     ChatCompletionProbeFailed(String),
+    SmartPasteProbeFailed(String),
     TokenCounterProbeFailed(String),
     SessionFailed(String),
     SessionProbeFailed(String),
@@ -169,6 +170,33 @@ pub struct ChatCompletionProbeSummary {
     zero_window_bridge_calls: bool,
     typed_commands_only: bool,
     timestamp: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartPasteProbeSummary {
+    chunk: String,
+    data_root: Option<String>,
+    large_paste_triggers_modal: bool,
+    paste_as_is_raw_input: bool,
+    attach_card_input_area: bool,
+    input_clean_after_attach: bool,
+    sent_card_collapsed_timeline: bool,
+    card_expands_full_text: bool,
+    dismiss_removes_without_sending: bool,
+    multiple_cards_attach: bool,
+    code_paste_bypasses_card: bool,
+    summarize_requires_loaded_model_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_attachment_created: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_loaded_model: Option<bool>,
+    filename_generated_correctly: bool,
+    zero_window_bridge_calls: bool,
+    typed_commands_only: bool,
+    timestamp: Option<String>,
 }
 
 /// Tauri invoke template for V3 commands:
@@ -324,6 +352,26 @@ pub fn chat_record_completion_probe(
     let target = paths.cache.join("chat-completion-verification-state.json");
     fs::write(target, serde_json::to_vec_pretty(&summary)?)
         .map_err(|error| CommandError::ChatCompletionProbeFailed(error.to_string()))
+}
+
+#[tauri::command]
+pub fn smart_paste_record_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: SmartPasteProbeSummary,
+) -> CommandResult<SmartPasteProbeSummary> {
+    let next = SmartPasteProbeSummary {
+        data_root: Some(paths.data_root.to_string_lossy().to_string()),
+        timestamp: Some(Local::now().to_rfc3339()),
+        ..summary
+    };
+    let target = paths.cache.join("smart-paste-verification-state.json");
+    fs::write(
+        target,
+        serde_json::to_vec_pretty(&next)
+            .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?,
+    )
+    .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?;
+    Ok(next)
 }
 
 fn write_verification_state(

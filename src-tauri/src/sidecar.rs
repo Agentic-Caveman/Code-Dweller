@@ -1185,6 +1185,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ChatFailed(message)
         | CommandError::ChatProbeFailed(message)
         | CommandError::ChatCompletionProbeFailed(message)
+        | CommandError::SmartPasteProbeFailed(message)
         | CommandError::TokenCounterProbeFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SessionProbeFailed(message)

@@ -63,6 +63,7 @@ import { ModelProfileVerificationBadge } from "./components/ModelProfileVerifica
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
+import { SmartPasteVerificationBadge } from "./components/SmartPasteVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
@@ -82,7 +83,13 @@ import {
   type SlashCommandDefinition,
 } from "./lib/slashCommands";
 import { usePanelStore } from "./stores/panelStore";
-import { SMART_PASTE_THRESHOLD, useChatStore, type ChatTimelineMessage } from "./stores/chatStore";
+import {
+  SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
+  SMART_PASTE_THRESHOLD,
+  useChatStore,
+  type ChatTimelineMessage,
+  type SmartPasteAttachment,
+} from "./stores/chatStore";
 import type { SessionMetadata } from "./ipc/sessions";
 import "./App.css";
 
@@ -109,6 +116,17 @@ const toneVar: Record<Tone, string> = {
   amber: "var(--status-amber)",
   muted: "var(--text-muted)",
 };
+
+const verificationFilter = new Set(
+  String(import.meta.env.VITE_CODE_DWELLER_VERIFICATION_FILTER ?? "")
+    .split(",")
+    .map((chunk) => chunk.trim())
+    .filter(Boolean),
+);
+
+function showVerification(chunk: string): boolean {
+  return verificationFilter.size === 0 || verificationFilter.has(chunk);
+}
 
 const toneRgb: Record<Tone, string> = {
   cyan: "77, 184, 200",
@@ -153,20 +171,21 @@ function App() {
   return (
     <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
       <ErrorNotification />
-      <ExecutionStreamProbeBadge />
-      <ErrorVerificationBadge />
-      <PanelVerificationBadge />
-      <SnapshotVerificationBadge />
-      <SidecarVerificationBadge />
-      <InferenceVerificationBadge />
-      <ModelProfileVerificationBadge />
-      <ChatVerificationBadge />
-      <ChatCompletionVerificationBadge />
-      <TokenCounterVerificationBadge />
-      <SessionVerificationBadge />
-      <IncognitoVerificationBadge />
-      <SlashVerificationBadge setActiveView={setActiveView} />
-      <TauriVerificationBadge />
+      {showVerification("T-02") && <ExecutionStreamProbeBadge />}
+      {showVerification("T-03") && <ErrorVerificationBadge />}
+      {showVerification("T-02b") && <PanelVerificationBadge />}
+      {showVerification("T-04") && <SnapshotVerificationBadge />}
+      {showVerification("T-05") && <SidecarVerificationBadge />}
+      {showVerification("T-05b") && <InferenceVerificationBadge />}
+      {showVerification("T-06") && <ModelProfileVerificationBadge />}
+      {showVerification("T-07") && <ChatVerificationBadge />}
+      {showVerification("T-07b") && <ChatCompletionVerificationBadge />}
+      {showVerification("T-08") && <TokenCounterVerificationBadge />}
+      {showVerification("T-09") && <SessionVerificationBadge />}
+      {showVerification("T-09b") && <IncognitoVerificationBadge />}
+      {showVerification("T-10") && <SlashVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-11") && <SmartPasteVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
       ) : (
@@ -1533,6 +1552,9 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         ) : (
           <ChatMarkdown content={message.content || message.reasoningContent || ""} />
         )}
+        {isUser && message.attachments && message.attachments.length > 0 && (
+          <SmartPasteTimelineCards attachments={message.attachments} />
+        )}
         {message.status === "streaming" && <span className="ml-1 animate-[blink_1s_infinite] border-r-2 border-[var(--accent-cyan)] pr-px"> </span>}
         {!isUser && message.previousResponse && (
           <details data-chat-previous-response className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.28)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
@@ -1545,6 +1567,59 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         {actionError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{actionError}</div>}
       </div>
     </article>
+  );
+}
+
+function SmartPasteTimelineCards({ attachments }: { attachments: SmartPasteAttachment[] }) {
+  return (
+    <div data-smart-paste-timeline-card-list className="mt-3 flex flex-col gap-2">
+      {attachments.map((attachment) => (
+        <SmartPasteTimelineCard key={attachment.id} attachment={attachment} />
+      ))}
+    </div>
+  );
+}
+
+function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachment }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div
+      data-smart-paste-timeline-card
+      data-smart-paste-filename={attachment.filename}
+      data-smart-paste-mode={attachment.mode}
+      data-expanded={expanded}
+      className="min-w-[min(560px,74vw)] overflow-hidden rounded-[10px] border border-[rgba(77,184,200,0.24)] bg-[rgba(8,14,24,0.32)]"
+    >
+      <button
+        type="button"
+        data-smart-paste-card-toggle
+        onClick={() => setExpanded((value) => !value)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left"
+      >
+        <FileText size={13} className="shrink-0 text-[var(--accent-cyan)]" />
+        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--text-primary)]">
+          {attachment.filename}
+        </span>
+        <span className="mono shrink-0 text-[9.5px] font-semibold text-[var(--text-secondary)]">
+          {attachment.characterCount.toLocaleString()} chars
+        </span>
+      </button>
+      {expanded && (
+        <div
+          data-smart-paste-card-body
+          className="max-h-[260px] overflow-auto border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.46)] px-3 py-3"
+        >
+          {attachment.summary && (
+            <div className="mb-3 rounded-[8px] border border-[rgba(201,168,76,0.2)] bg-[rgba(201,168,76,0.06)] px-3 py-2 text-[12px] leading-[1.55] text-[var(--accent-gold)]">
+              {attachment.summary}
+            </div>
+          )}
+          <pre className="m-0 whitespace-pre-wrap break-words font-sans text-[12px] font-semibold leading-[1.6] text-[var(--text-secondary)]">
+            {attachment.text}
+          </pre>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1746,6 +1821,8 @@ function ChatBubble({
   const stopActive = useChatStore((state) => state.stopActive);
   const createNewSession = useChatStore((state) => state.createNewSession);
   const insertAssistantNotice = useChatStore((state) => state.insertAssistantNotice);
+  const smartPasteAttachments = useChatStore((state) => state.smartPasteAttachments);
+  const dismissSmartPasteAttachment = useChatStore((state) => state.dismissSmartPasteAttachment);
   const incognito = useChatStore((state) => state.incognito);
   const toggleIncognito = useChatStore((state) => state.toggleIncognito);
   const receiveSmartPaste = useChatStore((state) => state.receiveSmartPaste);
@@ -1756,7 +1833,7 @@ function ChatBubble({
       : isCaveman
       ? "border-[rgba(77,184,200,0.52)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.16),0_0_28px_rgba(77,184,200,0.16)]"
       : "border-[rgba(201,168,76,0.5)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(201,168,76,0.15),0_0_28px_rgba(201,168,76,0.14)]";
-  const canSend = draft.trim().length > 0;
+  const canSend = draft.trim().length > 0 || smartPasteAttachments.length > 0;
   const slashPrefix = draft.startsWith("/") && !draft.includes("\n") ? draft.slice(1).split(/\s+/)[0] : "";
   const slashMatches = draft.startsWith("/") && !draft.includes("\n") ? filterSlashCommands(slashPrefix) : [];
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
@@ -1789,8 +1866,8 @@ function ChatBubble({
       return;
     }
     const nextMessage = draft.trim();
-    if (!nextMessage) return;
-    if (nextMessage.startsWith("/") && (await dispatchDraftSlashCommand(nextMessage))) return;
+    if (!nextMessage && smartPasteAttachments.length === 0) return;
+    if (smartPasteAttachments.length === 0 && nextMessage.startsWith("/") && (await dispatchDraftSlashCommand(nextMessage))) return;
     setDraft("");
     try {
       await sendMessage(nextMessage);
@@ -1903,6 +1980,12 @@ function ChatBubble({
           isComposerFocused ? focusGlow : "border-[var(--glass-border-hi)] shadow-[0_12px_48px_rgba(0,0,0,0.5)]",
         )}
       >
+        {smartPasteAttachments.length > 0 && (
+          <ComposerSmartPasteCards
+            attachments={smartPasteAttachments}
+            onDismiss={dismissSmartPasteAttachment}
+          />
+        )}
         <textarea
           ref={composerRef}
           data-chat-composer
@@ -1976,16 +2059,69 @@ function ContextDetailsPopover() {
   );
 }
 
+function ComposerSmartPasteCards({
+  attachments,
+  onDismiss,
+}: {
+  attachments: SmartPasteAttachment[];
+  onDismiss: (attachmentId: string) => boolean;
+}) {
+  return (
+    <div data-smart-paste-input-card-list className="mb-2 flex flex-wrap gap-2">
+      {attachments.map((attachment) => (
+        <div
+          key={attachment.id}
+          data-smart-paste-input-card
+          data-smart-paste-filename={attachment.filename}
+          data-smart-paste-character-count={attachment.characterCount}
+          data-smart-paste-mode={attachment.mode}
+          className="flex min-w-0 max-w-full items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 py-1.5"
+        >
+          <FileText size={13} className="shrink-0 text-[var(--accent-cyan)]" />
+          <span className="min-w-0 truncate text-[11.5px] font-semibold text-[var(--text-primary)]">
+            {attachment.filename}
+          </span>
+          <span className="mono shrink-0 text-[9.5px] font-semibold text-[var(--text-secondary)]">
+            {attachment.characterCount.toLocaleString()}
+          </span>
+          <button
+            type="button"
+            title="Remove attached context"
+            data-smart-paste-dismiss-card={attachment.id}
+            onClick={() => onDismiss(attachment.id)}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.08)] hover:text-[var(--status-red)]"
+          >
+            <X size={11} />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
   const modal = useChatStore((state) => state.smartPasteModal);
   const closeSmartPaste = useChatStore((state) => state.closeSmartPaste);
   const acceptSmartPaste = useChatStore((state) => state.acceptSmartPaste);
+  const attachSmartPasteAsContext = useChatStore((state) => state.attachSmartPasteAsContext);
+  const summarizeSmartPaste = useChatStore((state) => state.summarizeSmartPaste);
+  const smartPasteError = useChatStore((state) => state.smartPasteError);
+  const [summarizing, setSummarizing] = useState(false);
 
   if (!modal) return null;
 
   const handleInsert = () => {
     const text = acceptSmartPaste();
     if (text) onInsert(text);
+  };
+
+  const handleSummarize = async () => {
+    setSummarizing(true);
+    try {
+      await summarizeSmartPaste();
+    } finally {
+      setSummarizing(false);
+    }
   };
 
   return (
@@ -2012,6 +2148,15 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           {modal.text.slice(0, 360)}
           {modal.text.length > 360 ? "..." : ""}
         </div>
+        {smartPasteError && (
+          <div
+            data-smart-paste-error
+            data-smart-paste-no-model-error={smartPasteError === SMART_PASTE_NO_MODEL_SUMMARY_ERROR}
+            className="mt-3 rounded-[8px] border border-[rgba(217,144,58,0.28)] bg-[rgba(217,144,58,0.08)] px-3 py-2 text-[11.5px] font-semibold text-[var(--status-amber)]"
+          >
+            {smartPasteError}
+          </div>
+        )}
         <div className="mt-3 flex flex-wrap justify-end gap-2">
           <button
             type="button"
@@ -2028,6 +2173,23 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             className="h-8 rounded-[7px] border border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-cyan)]"
           >
             Paste as-is
+          </button>
+          <button
+            type="button"
+            data-smart-paste-action="attach-context"
+            onClick={attachSmartPasteAsContext}
+            className="h-8 rounded-[7px] border border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-cyan)]"
+          >
+            Attach as context
+          </button>
+          <button
+            type="button"
+            data-smart-paste-action="summarize-first"
+            disabled={summarizing}
+            onClick={() => void handleSummarize()}
+            className="h-8 rounded-[7px] border border-[rgba(201,168,76,0.34)] bg-[rgba(201,168,76,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-gold)] disabled:cursor-wait disabled:opacity-60"
+          >
+            {summarizing ? "Summarizing" : "Summarize first"}
           </button>
         </div>
       </div>
