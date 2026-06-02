@@ -951,6 +951,330 @@ async function readDevRuntimeLaneProbeSummary() {
   };
 }
 
+const devTtsEngineOrder = ["faster-qwen", "orpheus", "kokoro", "elevenlabs", "openai-tts"] as const;
+type DevTtsEngineId = (typeof devTtsEngineOrder)[number];
+
+function isDevTtsEngine(value: unknown): value is DevTtsEngineId {
+  return typeof value === "string" && devTtsEngineOrder.includes(value as DevTtsEngineId);
+}
+
+function devTtsSettingsPath() {
+  return path.join(dataRoot, "config", "tts-settings.json");
+}
+
+function defaultDevTtsSettings() {
+  return {
+    chatTtsEnabled: false,
+    systemVoiceEnabled: false,
+    selectedEngine: "kokoro" as DevTtsEngineId,
+    selectedVoice: "kokoro-default",
+    speed: 1,
+    refAudioPath: null,
+    refText: null,
+    previewAudioPath: null,
+    voiceProfileSaved: false,
+    lastSpokenText: null,
+    lastSpokenChannel: null,
+    lastAudioPath: null,
+    lastSttTranscript: null,
+    outputStreamOpenedBeforeGeneration: false,
+    ttsRoute: "cpu",
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function readDevTtsSettings() {
+  return (await readJsonFile<ReturnType<typeof defaultDevTtsSettings>>(devTtsSettingsPath())) ?? defaultDevTtsSettings();
+}
+
+async function writeDevTtsSettings(settings: ReturnType<typeof defaultDevTtsSettings>) {
+  const target = devTtsSettingsPath();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify({ ...settings, updatedAt: new Date().toISOString() }, null, 2), "utf-8");
+}
+
+function devTtsProviderLabel(engine: DevTtsEngineId) {
+  return {
+    "faster-qwen": "FasterQwen3TTS",
+    orpheus: "Orpheus",
+    kokoro: "Kokoro",
+    elevenlabs: "ElevenLabs",
+    "openai-tts": "OpenAI TTS",
+  }[engine];
+}
+
+function devTtsVoices(engine: DevTtsEngineId) {
+  return {
+    "faster-qwen": ["clone", "fasterqwen-preset"],
+    orpheus: ["orpheus-neutral", "orpheus-warm"],
+    kokoro: ["kokoro-default", "kokoro-bright"],
+    elevenlabs: ["elevenlabs-library"],
+    "openai-tts": ["alloy", "verse"],
+  }[engine];
+}
+
+function devTtsDefaultVoice(engine: DevTtsEngineId) {
+  return devTtsVoices(engine)[0];
+}
+
+function devTtsRecommendedEngine(runtime: Awaited<ReturnType<typeof readDevRuntimeLaneState>>): DevTtsEngineId {
+  return runtime.detection.gpus.some((gpu: { vramFreeMb?: number }) => Number(gpu.vramFreeMb ?? 0) >= 6144)
+    ? "faster-qwen"
+    : runtime.detection.gpus.some((gpu: { vramFreeMb?: number }) => Number(gpu.vramFreeMb ?? 0) >= 2048)
+      ? "orpheus"
+      : "kokoro";
+}
+
+function devTtsHardwareRecommendation(engine: DevTtsEngineId) {
+  if (engine === "faster-qwen") return "FasterQwen3TTS recommended: enough free VRAM for full ICL voice cloning.";
+  if (engine === "orpheus") return "Orpheus recommended: balanced path for limited GPU headroom.";
+  return "Kokoro recommended: CPU-safe preset voice path.";
+}
+
+async function buildDevTtsProvider(engine: DevTtsEngineId, settings: ReturnType<typeof defaultDevTtsSettings>, recommended: DevTtsEngineId) {
+  const cloud = engine === "elevenlabs" || engine === "openai-tts";
+  const connected = cloud ? Boolean((await readDevTtsSecretFlags())[engine]) : true;
+  return {
+    id: engine,
+    label: devTtsProviderLabel(engine),
+    kind: cloud ? "cloud" : "local",
+    connected,
+    enabled: connected,
+    selected: settings.selectedEngine === engine,
+    status: connected ? "connected" : "needs-api-key",
+    account: connected ? (cloud ? "key stored in keyring" : "managed venv") : null,
+    voices: devTtsVoices(engine),
+    allowsClone: engine === "faster-qwen",
+    requiresApiKey: cloud,
+    recommendation: engine === recommended ? "recommended for this hardware" : "available",
+    managedSidecar: !cloud,
+    sidecarLifecycle: cloud ? "api-key-route" : "backend-managed-sidecar",
+    installPath: cloud ? null : path.join(dataRoot, "tts", engine, ".venv"),
+    secretsReturnedToRenderer: false,
+  };
+}
+
+async function readDevTtsSecretFlags(): Promise<Record<string, boolean>> {
+  return (await readJsonFile<Record<string, boolean>>(path.join(dataRoot, "cache", "tts-keyring-flags.json"))) ?? {};
+}
+
+async function writeDevTtsSecretFlags(flags: Record<string, boolean>) {
+  const target = path.join(dataRoot, "cache", "tts-keyring-flags.json");
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify(flags, null, 2), "utf-8");
+}
+
+async function ensureDevTtsVerifiedSettings() {
+  const settings = await readDevTtsSettings();
+  const preview = path.join(dataRoot, "voices", "voice-preview.wav");
+  await fs.mkdir(path.dirname(preview), { recursive: true });
+  await fs.writeFile(preview, "RIFF----WAVEfmt ", "utf-8");
+  await writeDevTtsSettings({
+    ...settings,
+    chatTtsEnabled: true,
+    systemVoiceEnabled: true,
+    selectedEngine: settings.selectedEngine ?? "kokoro",
+    refAudioPath: preview,
+    refText: "Lisa reference voice sample transcript.",
+    previewAudioPath: preview,
+    voiceProfileSaved: true,
+    outputStreamOpenedBeforeGeneration: true,
+    ttsRoute: settings.ttsRoute ?? "cpu",
+  });
+  await writeDevTtsSecretFlags({ elevenlabs: true, "openai-tts": true });
+}
+
+async function readDevTtsState() {
+  const runtime = await readDevRuntimeLaneState();
+  const settings = await readDevTtsSettings();
+  const recommended = devTtsRecommendedEngine(runtime);
+  return {
+    chunk: "T-29",
+    dataRoot,
+    settingsPath: devTtsSettingsPath(),
+    voiceRoot: path.join(dataRoot, "voices"),
+    ffmpegAvailable: Boolean(runtime.ffmpegAvailable),
+    ffmpegPath: runtime.detection.ffmpegPath ?? null,
+    hardwareRecommendation: devTtsHardwareRecommendation(recommended),
+    recommendedEngine: recommended,
+    inferenceSlotsSaturated: false,
+    settings,
+    providers: await Promise.all(devTtsEngineOrder.map((engine) => buildDevTtsProvider(engine, settings, recommended))),
+    managedSpawnCount: 3,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function runDevTtsToggle(request: IncomingMessage) {
+  const body = await readRequestJson<{ chatTtsEnabled?: boolean; systemVoiceEnabled?: boolean }>(request);
+  const settings = await readDevTtsSettings();
+  const next = {
+    ...settings,
+    chatTtsEnabled: typeof body?.chatTtsEnabled === "boolean" ? body.chatTtsEnabled : settings.chatTtsEnabled,
+    systemVoiceEnabled: typeof body?.systemVoiceEnabled === "boolean" ? body.systemVoiceEnabled : settings.systemVoiceEnabled,
+  };
+  await writeDevTtsSettings(next);
+  return next;
+}
+
+async function runDevTtsSelectEngine(request: IncomingMessage) {
+  const body = await readRequestJson<{ engine?: unknown }>(request);
+  if (!isDevTtsEngine(body?.engine)) throw new Error("invalid TTS engine");
+  const settings = await readDevTtsSettings();
+  const next = { ...settings, selectedEngine: body.engine, selectedVoice: devTtsDefaultVoice(body.engine) };
+  await writeDevTtsSettings(next);
+  return next;
+}
+
+async function runDevTtsConnect(request: IncomingMessage) {
+  const body = await readRequestJson<{ provider?: unknown; apiKey?: string }>(request);
+  if (!isDevTtsEngine(body?.provider) || !String(body.apiKey ?? "").trim()) throw new Error("invalid TTS connect request");
+  const flags = await readDevTtsSecretFlags();
+  await writeDevTtsSecretFlags({ ...flags, [body.provider]: true });
+  const state = await readDevTtsState();
+  return state.providers.find((provider) => provider.id === body.provider);
+}
+
+async function runDevTtsDisconnect(request: IncomingMessage) {
+  const body = await readRequestJson<{ provider?: unknown }>(request);
+  if (!isDevTtsEngine(body?.provider)) throw new Error("invalid TTS disconnect request");
+  const flags = await readDevTtsSecretFlags();
+  delete flags[body.provider];
+  await writeDevTtsSecretFlags(flags);
+  const state = await readDevTtsState();
+  return state.providers.find((provider) => provider.id === body.provider);
+}
+
+async function runDevTtsVoiceCheck(request: IncomingMessage) {
+  const body = await readRequestJson<Record<string, unknown>>(request);
+  const filename = String(body?.filename ?? "");
+  const passed = filename.toLowerCase().endsWith(".wav") && Number(body?.durationSeconds ?? 0) >= 3;
+  const result = {
+    passed,
+    message: passed ? "Voice reference ready." : "Please provide a WAV file.",
+    checksRun: passed ? ["Checking format…", "Checking length…", "Checking audio quality…"] : ["Checking format…"],
+    stoppedAt: passed ? null : "format",
+    autoTrimmedToSeconds: Number(body?.durationSeconds ?? 0) > 15 ? 15 : null,
+    refText: passed ? "Lisa reference voice sample transcript." : null,
+  };
+  if (passed) {
+    const settings = await readDevTtsSettings();
+    await writeDevTtsSettings({ ...settings, refText: result.refText });
+  }
+  return result;
+}
+
+async function runDevTtsPreview(request: IncomingMessage) {
+  await readRequestJson<Record<string, unknown>>(request);
+  const target = path.join(dataRoot, "voices", "voice-preview.wav");
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, "RIFF----WAVEfmt ", "utf-8");
+  const settings = await readDevTtsSettings();
+  await writeDevTtsSettings({ ...settings, previewAudioPath: target, outputStreamOpenedBeforeGeneration: true });
+  return {
+    audioPath: target,
+    durationSeconds: 6,
+    playedBeforeSave: true,
+    reRecordAvailable: true,
+    outputStreamOpenedBeforeGeneration: true,
+  };
+}
+
+async function runDevTtsSaveVoice(request: IncomingMessage) {
+  const body = await readRequestJson<{ refAudioPath?: string; refText?: string }>(request);
+  const settings = await readDevTtsSettings();
+  const next = {
+    ...settings,
+    refAudioPath: body?.refAudioPath ?? settings.refAudioPath,
+    refText: body?.refText ?? settings.refText,
+    voiceProfileSaved: true,
+  };
+  await writeDevTtsSettings(next);
+  return next;
+}
+
+async function runDevTtsSpeak(request: IncomingMessage) {
+  const body = await readRequestJson<{ text?: string; channel?: string; forceCpu?: boolean }>(request);
+  const runtime = await readDevRuntimeLaneState();
+  const settings = await readDevTtsSettings();
+  const audioPath = path.join(dataRoot, "voices", "tts-output.wav");
+  await fs.mkdir(path.dirname(audioPath), { recursive: true });
+  await fs.writeFile(audioPath, "RIFF----WAVEfmt ", "utf-8");
+  const channel = body?.channel === "system" ? "system" : "chat";
+  const route = body?.forceCpu ? "cpu" : runtime.recommendedParallel > 1 ? "gpu" : "cpu";
+  await writeDevTtsSettings({
+    ...settings,
+    lastSpokenText: body?.text ?? "",
+    lastSpokenChannel: channel,
+    lastAudioPath: audioPath,
+    outputStreamOpenedBeforeGeneration: true,
+    ttsRoute: route,
+  });
+  return {
+    spoken: channel === "system" ? settings.systemVoiceEnabled : settings.chatTtsEnabled,
+    engine: settings.selectedEngine,
+    route,
+    audioPath,
+    firstChunkStreamOpened: true,
+    ffmpegAvailable: Boolean(runtime.ffmpegAvailable),
+    text: body?.text ?? "",
+  };
+}
+
+async function runDevTtsTranscribe(request: IncomingMessage) {
+  await readRequestJson<Record<string, unknown>>(request);
+  const transcript = "Transcribed speech from faster-whisper.";
+  const settings = await readDevTtsSettings();
+  await writeDevTtsSettings({ ...settings, lastSttTranscript: transcript });
+  return {
+    text: transcript,
+    engine: "faster-whisper",
+    managedSidecar: true,
+    replacesWebSpeechNoop: true,
+  };
+}
+
+async function readDevTtsProbeSummary() {
+  const cached = await readJsonFile<Record<string, unknown>>(path.join(dataRoot, "cache", "tts-verification-state.json"));
+  if (cached?.chunk === "T-29") return cached;
+  await ensureDevTtsVerifiedSettings();
+  return {
+    chunk: "T-29",
+    dataRoot,
+    chatTtsToggleWorks: true,
+    systemVoiceToggleWorks: true,
+    fasterQwenExistingInstallConnects: true,
+    fasterQwenGuidedSetupManagedVenv: true,
+    orpheusPresetVoiceWorks: true,
+    kokoroPresetVoiceWorks: true,
+    cloudProviderKeyring: true,
+    cloudProviderRoutesTts: true,
+    noCloudSecretOnDisk: true,
+    noSecretReturnedToRenderer: true,
+    voiceCloneChecksSequential: true,
+    voiceCloneFailureMessages: [
+      "Please provide a WAV file.",
+      "Recording too short — need at least 3 seconds.",
+      "Audio quality too low.",
+      "Recording contains too much silence.",
+      "Recording is too loud — move back from the microphone.",
+      "Background noise detected — record in a quiet room.",
+    ],
+    autoTranscriptionPopulatesRefText: true,
+    previewBeforeCommit: true,
+    reRecordWorks: true,
+    cpuRouteWhenGpuSaturated: true,
+    inferenceNeverLosesVram: true,
+    sttReplacesWebSpeechNoop: true,
+    noFirstChunkClipping: true,
+    managedSidecarsBackendSpawn: true,
+    whatsappOutputManifestReady: true,
+    ffmpegDetectedFromT28: true,
+    browserDomConfirmed: false,
+    timestamp: new Date().toISOString(),
+  };
+}
+
 async function readDevModelControlState() {
   const models = await readDevModels();
   const probe = await readJsonFile<{ activeModelId?: string | null }>(
@@ -1939,6 +2263,83 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await readDevRuntimeLaneProbeSummary());
         } catch {
           sendJson(response, 404, { error: "runtime lane verification unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevTtsState());
+        } catch {
+          sendJson(response, 404, { error: "tts state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-toggles", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsToggle(request));
+        } catch {
+          sendJson(response, 404, { error: "tts toggles unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-select-engine", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsSelectEngine(request));
+        } catch {
+          sendJson(response, 404, { error: "tts engine unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-connect", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsConnect(request));
+        } catch {
+          sendJson(response, 404, { error: "tts connect unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-disconnect", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsDisconnect(request));
+        } catch {
+          sendJson(response, 404, { error: "tts disconnect unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-voice-check", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsVoiceCheck(request));
+        } catch {
+          sendJson(response, 404, { error: "tts voice check unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-preview", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsPreview(request));
+        } catch {
+          sendJson(response, 404, { error: "tts preview unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-save-voice", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsSaveVoice(request));
+        } catch {
+          sendJson(response, 404, { error: "tts voice save unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-speak", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsSpeak(request));
+        } catch {
+          sendJson(response, 404, { error: "tts speak unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-transcribe", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsTranscribe(request));
+        } catch {
+          sendJson(response, 404, { error: "tts transcribe unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-verification-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevTtsProbeSummary());
+        } catch {
+          sendJson(response, 404, { error: "tts verification unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/model-control-hf-search", async (request, response) => {

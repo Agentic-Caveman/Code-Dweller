@@ -29,6 +29,7 @@ mod subscription;
 mod task_board;
 mod task_executor;
 mod tools;
+mod tts;
 mod viewport;
 
 use tauri::Manager;
@@ -47,6 +48,7 @@ pub fn run() {
         .manage(task_executor::TaskExecutorState::default())
         .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
+        .manage(tts::TtsRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())
         .manage(console::ConsoleState::default())
         .manage(code_mode::CodeModeState::default())
@@ -104,6 +106,17 @@ pub fn run() {
             model_control::model_control_run_probe,
             runtime_lanes::runtime_lane_get_state,
             runtime_lanes::runtime_lane_run_probe,
+            tts::tts_get_state,
+            tts::tts_set_toggles,
+            tts::tts_select_engine,
+            tts::tts_connect_cloud_provider,
+            tts::tts_disconnect_cloud_provider,
+            tts::tts_run_voice_clone_check,
+            tts::tts_generate_preview,
+            tts::tts_save_voice_profile,
+            tts::tts_speak,
+            tts::tts_transcribe,
+            tts::tts_run_probe,
             frontier::frontier_list_providers,
             frontier::frontier_connect_provider,
             frontier::frontier_disconnect_provider,
