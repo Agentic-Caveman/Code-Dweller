@@ -31,6 +31,8 @@ pub enum CommandError {
     ModelControlProbeFailed(String),
     FrontierProviderFailed(String),
     FrontierProviderProbeFailed(String),
+    SubscriptionFailed(String),
+    SubscriptionProbeFailed(String),
     PermissionFailed(String),
     PermissionProbeFailed(String),
     AutonomousFailed(String),

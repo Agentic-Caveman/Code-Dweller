@@ -1,10 +1,11 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { Cpu, Download, ExternalLink, Folder, KeyRound, Power, Search, ShieldCheck } from "lucide-react";
+import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, Power, Search, ShieldCheck } from "lucide-react";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
 import type { HuggingFaceExplorerResult, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
 import { useFrontierStore } from "../stores/frontierStore";
 import { useModelControlStore } from "../stores/modelControlStore";
+import { useSubscriptionStore } from "../stores/subscriptionStore";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
@@ -483,10 +484,18 @@ function FrontierPanel() {
   const refresh = useFrontierStore((state) => state.refresh);
   const error = useFrontierStore((state) => state.error);
   const statusMessage = useFrontierStore((state) => state.statusMessage);
+  const refreshSubscription = useSubscriptionStore((state) => state.refresh);
+  const refreshSubscriptionModels = useSubscriptionStore((state) => state.refreshModels);
+  const subscriptionError = useSubscriptionStore((state) => state.error);
+  const subscriptionStatusMessage = useSubscriptionStore((state) => state.statusMessage);
+  const bannerMessage = error ?? subscriptionError ?? statusMessage ?? subscriptionStatusMessage;
+  const bannerTone = error || subscriptionError ? toneVar.red : toneVar.green;
 
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+    void refreshSubscription();
+    void refreshSubscriptionModels();
+  }, [refresh, refreshSubscription, refreshSubscriptionModels]);
 
   return (
     <section
@@ -498,9 +507,9 @@ function FrontierPanel() {
       <div className="mb-5">
         <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">Frontier Models</h1>
         <p className="m-0 mt-1 max-w-[760px] text-[12.5px] leading-5 text-[var(--text-muted)]">Connect API keys or an existing subscription while keeping local models as the default runtime.</p>
-        {(error || statusMessage) && (
-          <div className="mt-2 text-[11.5px] font-semibold" style={{ color: error ? toneVar.red : toneVar.green }}>
-            {error ?? statusMessage}
+        {bannerMessage && (
+          <div className="mt-2 text-[11.5px] font-semibold" style={{ color: bannerTone }}>
+            {bannerMessage}
           </div>
         )}
       </div>
@@ -578,25 +587,57 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
   const connect = useFrontierStore((state) => state.connect);
   const disconnect = useFrontierStore((state) => state.disconnect);
   const setEnabled = useFrontierStore((state) => state.setEnabled);
+  const subscriptionStatus = useSubscriptionStore((state) => state.status);
+  const startSubscriptionDeviceFlow = useSubscriptionStore((state) => state.startDeviceFlow);
+  const cancelSubscriptionDeviceFlow = useSubscriptionStore((state) => state.cancelDeviceFlow);
+  const disconnectSubscription = useSubscriptionStore((state) => state.disconnect);
   const tone = frontierTone[provider.id];
-  const connected = provider.connected;
+  const isSubscription = provider.kind === "subscription" && provider.id === "chatgpt";
+  const subscriptionPending = Boolean(isSubscription && subscriptionStatus?.pendingAuth);
+  const subscriptionConnected = Boolean(isSubscription && subscriptionStatus?.connected);
+  const subscriptionNeedsReauth = Boolean(isSubscription && subscriptionStatus?.needsReauth);
+  const subscriptionModelCount = isSubscription ? subscriptionStatus?.modelCount ?? provider.modelCount : provider.modelCount;
+  const subscriptionEndpoint = isSubscription ? subscriptionStatus?.responsesEndpoint ?? "" : "";
+  const connected = isSubscription ? subscriptionConnected : provider.connected;
+  const statusTone: Tone = connected ? tone : subscriptionPending ? "amber" : subscriptionNeedsReauth ? "red" : "muted";
+  const statusText = isSubscription
+    ? subscriptionPending
+      ? "Device flow pending"
+      : connected
+        ? "Connected"
+        : subscriptionNeedsReauth
+          ? "Re-auth needed"
+          : "Not connected"
+    : connected
+      ? "Connected"
+      : "Not connected";
 
   const handleConnect = async () => {
-    if (provider.kind !== "api-key") return;
     setBusy(true);
     try {
-      await connect(provider.id, apiKey);
-      setApiKey("");
+      if (isSubscription) {
+        await startSubscriptionDeviceFlow();
+      } else {
+        await connect(provider.id, apiKey);
+        setApiKey("");
+      }
     } finally {
       setBusy(false);
     }
   };
 
   const handleDisconnect = async () => {
-    if (provider.kind !== "api-key") return;
     setBusy(true);
     try {
-      await disconnect(provider.id);
+      if (isSubscription) {
+        if (subscriptionPending) {
+          await cancelSubscriptionDeviceFlow();
+        } else {
+          await disconnectSubscription();
+        }
+      } else {
+        await disconnect(provider.id);
+      }
     } finally {
       setBusy(false);
     }
@@ -608,9 +649,15 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
       data-provider-kind={provider.kind}
       data-provider-enabled={provider.enabled}
       data-provider-connected={connected}
-      data-model-count={provider.modelCount}
+      data-model-count={subscriptionModelCount}
+      data-subscription-oauth-card={isSubscription ? "chatgpt" : undefined}
+      data-subscription-connected={isSubscription ? connected : undefined}
+      data-subscription-pending={isSubscription ? subscriptionPending : undefined}
+      data-subscription-reauth={isSubscription ? subscriptionNeedsReauth : undefined}
+      data-subscription-model-count={isSubscription ? subscriptionModelCount : undefined}
+      data-subscription-responses-endpoint={isSubscription ? subscriptionEndpoint : undefined}
       className="rounded-[8px] border p-4"
-      style={{ borderColor: connected ? toneAlpha(tone, 0.32) : "var(--border)", background: connected ? toneAlpha(tone, 0.06) : "rgba(13,27,46,0.5)" }}
+      style={{ borderColor: connected || subscriptionPending ? toneAlpha(statusTone, 0.32) : "var(--border)", background: connected || subscriptionPending ? toneAlpha(statusTone, 0.06) : "rgba(13,27,46,0.5)" }}
     >
       <div className="flex items-start gap-3">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(tone, 0.45), background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
@@ -624,12 +671,29 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
           </div>
           <p className="m-0 mt-1 text-[11.5px] leading-5 text-[var(--text-muted)]">{provider.description}</p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <StatusDot tone={connected ? tone : "muted"} pulse={connected} />
-            <span className="mono text-[10.5px]" style={{ color: connected ? toneVar[tone] : toneVar.muted }}>{connected ? "Connected" : "Not connected"}</span>
+            <StatusDot tone={statusTone} pulse={connected || subscriptionPending} />
+            <span data-subscription-status={isSubscription ? statusText : undefined} className="mono text-[10.5px]" style={{ color: toneVar[statusTone] }}>{statusText}</span>
             {provider.account && <span className="mono text-[10.5px] text-[var(--text-secondary)]">{provider.account}</span>}
-            <span className="mono text-[10.5px] text-[var(--text-secondary)]">{provider.modelCount} models</span>
+            <span className="mono text-[10.5px] text-[var(--text-secondary)]">{subscriptionModelCount} models</span>
           </div>
+          {isSubscription && subscriptionStatus?.pending && (
+            <div
+              className="mt-3 flex max-w-[560px] flex-wrap items-center gap-2 rounded-[8px] border border-[rgba(217,144,58,0.22)] bg-[rgba(217,144,58,0.07)] px-3 py-2"
+              data-subscription-pending-code={subscriptionStatus.pending.userCode}
+            >
+              <span className="mono text-[11px] font-semibold text-[var(--status-amber)]">{subscriptionStatus.pending.userCode}</span>
+              <a
+                href={subscriptionStatus.pending.verificationUriComplete}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+              >
+                <ExternalLink size={10} /> Open
+              </a>
+            </div>
+          )}
           {provider.error && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{provider.error}</div>}
+          {isSubscription && subscriptionStatus?.lastError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{subscriptionStatus.lastError}</div>}
           <label className="mt-3 flex items-center gap-2 text-[11.5px] font-semibold text-[var(--text-primary)]">
             <input
               data-frontier-feature-toggle={provider.id}
@@ -666,8 +730,19 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
             <span className="inline-flex items-center gap-1.5"><Power size={11} /> Disconnect</span>
           </SmallButton>
         ) : (
-          <SmallButton tone="cyan" disabled>
-            OAuth T-19
+          <SmallButton
+            tone={subscriptionPending ? "amber" : connected ? "red" : "cyan"}
+            filled={!subscriptionPending && !connected}
+            disabled={busy}
+            onClick={subscriptionPending || connected ? handleDisconnect : handleConnect}
+            data-subscription-connect={!subscriptionPending && !connected ? "true" : undefined}
+            data-subscription-cancel={subscriptionPending ? "true" : undefined}
+            data-subscription-disconnect={connected ? "true" : undefined}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              {subscriptionPending || connected ? <Power size={11} /> : <LogIn size={11} />}
+              {subscriptionPending ? "Cancel" : connected ? "Disconnect" : "Connect"}
+            </span>
           </SmallButton>
         )}
       </div>
@@ -753,9 +828,16 @@ function Badge({ children, tone = "cyan" }: { children: ReactNode; tone?: Tone }
   );
 }
 
-function SmallButton({ children, tone = "cyan", filled = false, disabled = false, onClick }: { children: ReactNode; tone?: Tone; filled?: boolean; disabled?: boolean; onClick?: () => void }) {
+type SmallButtonProps = {
+  children: ReactNode;
+  tone?: Tone;
+  filled?: boolean;
+} & Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children" | "type">;
+
+function SmallButton({ children, tone = "cyan", filled = false, disabled = false, onClick, ...buttonProps }: SmallButtonProps) {
   return (
     <button
+      {...buttonProps}
       type="button"
       disabled={disabled}
       onClick={onClick}

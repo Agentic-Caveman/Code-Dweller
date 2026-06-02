@@ -76,6 +76,7 @@ import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge"
 import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerificationBadge";
 import { SmartPasteVerificationBadge } from "./components/SmartPasteVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
+import { SubscriptionVerificationBadge } from "./components/SubscriptionVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import { TaskBoardPatchVerificationBadge } from "./components/TaskBoardPatchVerificationBadge";
 import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
@@ -217,6 +218,7 @@ function App() {
       {showVerification("T-16b") && <ToolingVerificationBadge />}
       {showVerification("T-17") && <HuggingFaceExplorerVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-18") && <FrontierVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-19") && <SubscriptionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />

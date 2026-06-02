@@ -15,6 +15,7 @@ mod sessions;
 mod sidecar;
 mod slash;
 mod snapshot;
+mod subscription;
 mod task_board;
 mod tools;
 
@@ -83,6 +84,12 @@ pub fn run() {
             frontier::frontier_disconnect_provider,
             frontier::frontier_set_provider_enabled,
             frontier::frontier_run_probe,
+            subscription::subscription_get_status,
+            subscription::subscription_list_models,
+            subscription::subscription_start_device_flow,
+            subscription::subscription_cancel_device_flow,
+            subscription::subscription_disconnect,
+            subscription::subscription_run_probe,
             permissions::permission_get_state,
             permissions::permission_request,
             permissions::permission_respond,
@@ -133,6 +140,8 @@ pub fn run() {
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
+            let subscription_state = subscription::SubscriptionState::initialize(&paths);
+            app.manage(subscription_state);
             let permission_broker = permissions::PermissionBrokerState::initialize(&paths);
             app.manage(permission_broker);
             let autonomous_state = autonomous::AutonomousState::initialize(app.handle(), &paths);

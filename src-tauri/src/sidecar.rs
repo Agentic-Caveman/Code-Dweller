@@ -1460,6 +1460,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ModelControlProbeFailed(message)
         | CommandError::FrontierProviderFailed(message)
         | CommandError::FrontierProviderProbeFailed(message)
+        | CommandError::SubscriptionFailed(message)
+        | CommandError::SubscriptionProbeFailed(message)
         | CommandError::PermissionFailed(message)
         | CommandError::PermissionProbeFailed(message)
         | CommandError::AutonomousFailed(message)
