@@ -75,6 +75,8 @@ pub enum CommandError {
     ConsoleProbeFailed(String),
     MessagingFailed(String),
     MessagingProbeFailed(String),
+    DataPortabilityFailed(String),
+    DataPortabilityProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {

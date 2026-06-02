@@ -2333,6 +2333,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ConsoleProbeFailed(message)
         | CommandError::MessagingFailed(message)
         | CommandError::MessagingProbeFailed(message)
+        | CommandError::DataPortabilityFailed(message)
+        | CommandError::DataPortabilityProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }
