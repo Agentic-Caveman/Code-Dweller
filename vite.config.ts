@@ -8,6 +8,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 const host = process.env.TAURI_DEV_HOST;
 const dataRoot = process.env.CODE_DWELLER_APP_DATA_ROOT || path.join(os.homedir(), ".codedweller");
+const verificationFilter = new Set(
+  String(process.env.VITE_CODE_DWELLER_VERIFICATION_FILTER || "")
+    .split(",")
+    .map((chunk) => chunk.trim())
+    .filter(Boolean),
+);
 
 type DevSessionData = {
   sessionId: string;
@@ -1393,8 +1399,32 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "browser controller verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/debug-bridge-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "debug-bridge-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "debug bridge verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/debug-bridge-target-network", async (request, response) => {
+        sendJson(response, 200, {
+          ok: true,
+          stamp: new URL(request.url ?? "", "http://localhost").searchParams.get("stamp"),
+          timestamp: new Date().toISOString(),
+        });
+      });
       server.middlewares.use("/__codedweller/browser-controller-state", async (_request, response) => {
-        const verificationPath = path.join(dataRoot, "cache", "browser-controller-verification-state.json");
+        const preferredCache = verificationFilter.has("T-24b")
+          ? "debug-bridge-verification-state.json"
+          : "browser-controller-verification-state.json";
+        const verificationPath = path.join(dataRoot, "cache", preferredCache);
         try {
           const body = await fs.readFile(verificationPath, "utf-8");
           const parsed = JSON.parse(body);

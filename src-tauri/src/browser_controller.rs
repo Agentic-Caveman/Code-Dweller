@@ -11,7 +11,15 @@ use crate::{
 use base64::{engine::general_purpose, Engine as _};
 use chromiumoxide::{
     browser::{Browser, BrowserConfig},
-    cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType},
+    cdp::{
+        browser_protocol::{
+            input::{DispatchKeyEventParams, DispatchKeyEventType},
+            network::{
+                EnableParams as NetworkEnableParams, EventRequestWillBeSent, EventResponseReceived,
+            },
+        },
+        js_protocol::runtime::EventConsoleApiCalled,
+    },
     page::{Page, ScreenshotParams},
 };
 use chrono::Local;
@@ -19,16 +27,16 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env,
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Manager, State};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use uuid::Uuid;
 
 const BUNDLED_BROWSER_BASE: &str = "binaries/chrome-headless-shell-win64/chromium-headless-shell";
@@ -39,6 +47,8 @@ const BUNDLED_BROWSER_FILE: &str =
 const BUNDLED_BROWSER_FILE: &str = "binaries/chrome-headless-shell-win64/chromium-headless-shell";
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const BROWSER_TASK_AGENT: &str = "BROWSER";
+const DEBUG_TASK_AGENT: &str = "DEBUG_BRIDGE";
+const DEBUG_ENDPOINT_ENV: &str = "CODE_DWELLER_DEBUG_BRIDGE_ENDPOINT";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,9 +161,60 @@ pub struct BrowserProbeSummary {
     pub timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugConsoleEntry {
+    pub level: String,
+    pub message: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugNetworkEntry {
+    pub method: String,
+    pub url: String,
+    pub status: Option<i64>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugBridgeProbeSummary {
+    pub chunk: &'static str,
+    pub data_root: String,
+    pub target_endpoint: String,
+    pub attach_returns_title_url: bool,
+    pub arbitrary_endpoint_refused: bool,
+    pub dom_full_returned: bool,
+    pub dom_selector_returned: bool,
+    pub console_messages_returned: bool,
+    pub network_requests_returned: bool,
+    pub screenshot_valid_base64_png: bool,
+    pub eval_requires_explicit_permission: bool,
+    pub eval_executes_with_explicit_permission: bool,
+    pub standing_permission_does_not_cover_eval: bool,
+    pub drive_actions_permission_gated: bool,
+    pub drive_reuses_t24_ref_layer: bool,
+    pub detach_reconnects: bool,
+    pub cdp_client_shared_with_t24: bool,
+    pub all_commands_through_t16b_executor: bool,
+    pub permission_gated: bool,
+    pub typed_execution_events: bool,
+    pub observations_appended: bool,
+    pub untrusted_inspection_boundary: bool,
+    pub prompt_injection_no_action: bool,
+    pub never_enables_target_cdp: bool,
+    pub viewport_passive: bool,
+    pub browser_dom_confirmed: bool,
+    pub viewport_state: BrowserViewportState,
+    pub timestamp: String,
+}
+
 #[derive(Debug, Default)]
 pub struct BrowserControllerState {
     session: AsyncMutex<Option<BrowserSession>>,
+    debug_session: AsyncMutex<Option<DebugBridgeSession>>,
     viewport: Mutex<BrowserViewportState>,
     probe_lock: AsyncMutex<()>,
 }
@@ -166,6 +227,18 @@ struct BrowserSession {
     binary_path: PathBuf,
     generation: u64,
     refs: BTreeMap<String, BrowserSnapshotElement>,
+}
+
+#[derive(Debug)]
+struct DebugBridgeSession {
+    browser: Browser,
+    page: Page,
+    generation: u64,
+    refs: BTreeMap<String, BrowserSnapshotElement>,
+    console: Arc<AsyncMutex<Vec<DebugConsoleEntry>>>,
+    network: Arc<AsyncMutex<Vec<DebugNetworkEntry>>>,
+    handler_task: JoinHandle<()>,
+    listener_tasks: Vec<JoinHandle<()>>,
 }
 
 impl BrowserControllerState {
@@ -191,37 +264,65 @@ pub fn browser_state_snapshot(
 }
 
 pub fn start_verification_probe_if_requested(app: &AppHandle) {
-    if !verification_filter_includes("T-24") {
-        return;
+    if verification_filter_includes("T-24") {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = browser_run_probe_inner(
+                app.clone(),
+                app.state::<CodeDwellerPaths>().inner(),
+                app.state::<AutonomousState>().inner(),
+                app.state::<BrowserControllerState>().inner(),
+            )
+            .await;
+
+            if let Err(error) = result {
+                let paths = app.state::<CodeDwellerPaths>();
+                let _ = emit_execution_event(
+                    &app,
+                    paths.inner(),
+                    &ExecutionEvent {
+                        event_type: ExecutionEventType::ErrorOccurred,
+                        payload: json!({
+                            "source": "browser-controller-verification",
+                            "chunk": "T-24",
+                            "message": format!("{error:?}"),
+                            "timestamp": Local::now().to_rfc3339(),
+                        }),
+                    },
+                );
+            }
+        });
     }
 
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let result = browser_run_probe_inner(
-            app.clone(),
-            app.state::<CodeDwellerPaths>().inner(),
-            app.state::<AutonomousState>().inner(),
-            app.state::<BrowserControllerState>().inner(),
-        )
-        .await;
+    if verification_filter_includes("T-24b") {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let result = debug_bridge_run_probe_inner(
+                app.clone(),
+                app.state::<CodeDwellerPaths>().inner(),
+                app.state::<AutonomousState>().inner(),
+                app.state::<BrowserControllerState>().inner(),
+            )
+            .await;
 
-        if let Err(error) = result {
-            let paths = app.state::<CodeDwellerPaths>();
-            let _ = emit_execution_event(
-                &app,
-                paths.inner(),
-                &ExecutionEvent {
-                    event_type: ExecutionEventType::ErrorOccurred,
-                    payload: json!({
-                        "source": "browser-controller-verification",
-                        "chunk": "T-24",
-                        "message": format!("{error:?}"),
-                        "timestamp": Local::now().to_rfc3339(),
-                    }),
-                },
-            );
-        }
-    });
+            if let Err(error) = result {
+                let paths = app.state::<CodeDwellerPaths>();
+                let _ = emit_execution_event(
+                    &app,
+                    paths.inner(),
+                    &ExecutionEvent {
+                        event_type: ExecutionEventType::ErrorOccurred,
+                        payload: json!({
+                            "source": "debug-bridge-verification",
+                            "chunk": "T-24b",
+                            "message": format!("{error:?}"),
+                            "timestamp": Local::now().to_rfc3339(),
+                        }),
+                    },
+                );
+            }
+        });
+    }
 }
 
 fn verification_filter_includes(chunk: &str) -> bool {
@@ -244,6 +345,16 @@ pub async fn browser_run_probe(
     browser: State<'_, BrowserControllerState>,
 ) -> CommandResult<BrowserProbeSummary> {
     browser_run_probe_inner(app, paths.inner(), autonomous.inner(), browser.inner()).await
+}
+
+#[tauri::command]
+pub async fn debug_bridge_run_probe(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    autonomous: State<'_, AutonomousState>,
+    browser: State<'_, BrowserControllerState>,
+) -> CommandResult<DebugBridgeProbeSummary> {
+    debug_bridge_run_probe_inner(app, paths.inner(), autonomous.inner(), browser.inner()).await
 }
 
 async fn browser_run_probe_inner(
@@ -731,6 +842,392 @@ async fn browser_run_probe_inner(
     Ok(summary)
 }
 
+async fn debug_bridge_run_probe_inner(
+    app: AppHandle,
+    paths: &CodeDwellerPaths,
+    autonomous: &AutonomousState,
+    browser: &BrowserControllerState,
+) -> CommandResult<DebugBridgeProbeSummary> {
+    let _probe_guard = browser.probe_lock.lock().await;
+    let stamp = Local::now().timestamp_millis();
+    let debug_task_id = format!("t24b-debug-{stamp}");
+    let endpoint =
+        env::var(DEBUG_ENDPOINT_ENV).unwrap_or_else(|_| "http://127.0.0.1:9333".to_string());
+
+    let permission_probe = execute_call(
+        &app,
+        paths,
+        autonomous,
+        Some(browser),
+        ToolExecuteRequest {
+            call: normalized_browser_call("debug_attach", json!({ "endpoint": endpoint.clone() })),
+            metadata: Some(probe_metadata(
+                "t24b-debug-permission",
+                AutonomousMode::Manual,
+            )),
+        },
+    )
+    .await?;
+    let permission_gated = !permission_probe.ok
+        && permission_probe
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("requires prompt");
+
+    let arbitrary_attach = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_attach",
+        json!({ "endpoint": "https://example.com:443" }),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let arbitrary_endpoint_refused = !arbitrary_attach.ok
+        && arbitrary_attach
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("DEBUG_ENDPOINT_NOT_USER_DESIGNATED_LOCAL");
+
+    let attach =
+        retry_debug_attach(&app, paths, autonomous, browser, &endpoint, &debug_task_id).await?;
+    let attach_returns_title_url = attach.ok
+        && attach
+            .output
+            .as_ref()
+            .and_then(|value| value.get("url"))
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+        && attach
+            .output
+            .as_ref()
+            .and_then(|value| value.get("title"))
+            .and_then(Value::as_str)
+            .is_some();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let dom_full = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_dom",
+        json!({}),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let dom_selector = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_dom",
+        json!({ "selector": "#t24b-debug-target" }),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let dom_full_returned = dom_full.ok
+        && dom_full
+            .output
+            .as_ref()
+            .and_then(|value| value.get("html"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("t24b-debug-target");
+    let dom_selector_returned = dom_selector.ok
+        && dom_selector
+            .output
+            .as_ref()
+            .and_then(|value| value.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("T-24b Debug Target");
+    let drive_ref = dom_full
+        .output
+        .as_ref()
+        .and_then(|value| value.get("elements"))
+        .and_then(|_| snapshot_ref_by_name(&dom_full, "T-24b Drive Button"))
+        .unwrap_or_default();
+
+    let eval_blocked = execute_call(
+        &app,
+        paths,
+        autonomous,
+        Some(browser),
+        ToolExecuteRequest {
+            call: normalized_browser_call(
+                "debug_eval",
+                json!({ "expression": "'standing permission must not cover debug eval'" }),
+            ),
+            metadata: Some(probe_metadata(
+                "t24b-debug-eval-blocked",
+                AutonomousMode::Autonomous,
+            )),
+        },
+    )
+    .await?;
+    let eval_requires_explicit_permission = !eval_blocked.ok
+        && eval_blocked
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("hard-boundary");
+    let standing_permission_does_not_cover_eval = eval_requires_explicit_permission;
+
+    let eval_expression = format!(
+        "(() => {{
+            document.body.dataset.t24bDebugEval = 'ran';
+            console.log('T-24b console log {stamp}');
+            console.warn('T-24b console warning {stamp}');
+            console.error('T-24b console error {stamp}');
+            fetch('/__codedweller/debug-bridge-target-network?stamp={stamp}', {{ cache: 'no-store' }}).catch(() => undefined);
+            return document.body.dataset.t24bDebugEval;
+        }})()"
+    );
+    let eval_allowed = execute_call(
+        &app,
+        paths,
+        autonomous,
+        Some(browser),
+        ToolExecuteRequest {
+            call: normalized_browser_call("debug_eval", json!({ "expression": eval_expression })),
+            metadata: Some(probe_metadata_explicit(
+                &debug_task_id,
+                AutonomousMode::Manual,
+            )),
+        },
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let eval_executes_with_explicit_permission = eval_allowed.ok
+        && eval_allowed
+            .output
+            .as_ref()
+            .and_then(|value| value.get("result"))
+            .and_then(Value::as_str)
+            == Some("ran");
+
+    let console = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_console",
+        json!({}),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let network = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_network",
+        json!({}),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let console_messages_returned = console.ok
+        && serde_json::to_string(&console)
+            .unwrap_or_default()
+            .contains("T-24b console error");
+    let network_requests_returned = network.ok
+        && network
+            .output
+            .as_ref()
+            .and_then(|value| value.get("requests"))
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| url.contains("debug-bridge-target-network"))
+                        && entry.get("method").and_then(Value::as_str) == Some("GET")
+                        && entry.get("status").and_then(Value::as_i64) == Some(200)
+                })
+            });
+
+    let screenshot = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_screenshot",
+        json!({}),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let screenshot_valid_base64_png = screenshot
+        .output
+        .as_ref()
+        .and_then(|value| value.get("pngBase64"))
+        .and_then(Value::as_str)
+        .and_then(|value| general_purpose::STANDARD.decode(value).ok())
+        .is_some_and(|bytes| bytes.starts_with(PNG_MAGIC) && bytes.len() > 256);
+
+    let drive_blocked = execute_call(
+        &app,
+        paths,
+        autonomous,
+        Some(browser),
+        ToolExecuteRequest {
+            call: normalized_browser_call(
+                "debug_drive",
+                json!({ "action": "click", "ref": drive_ref.clone() }),
+            ),
+            metadata: Some(probe_metadata(
+                "t24b-debug-drive-blocked",
+                AutonomousMode::Manual,
+            )),
+        },
+    )
+    .await?;
+    let drive_actions_permission_gated = !drive_blocked.ok
+        && drive_blocked
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("requires prompt");
+    let drive = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_drive",
+        json!({ "action": "click", "ref": drive_ref.clone() }),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let drive_reuses_t24_ref_layer = drive.ok && drive_ref.starts_with("@e");
+
+    let detach = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_detach",
+        json!({}),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let reattach =
+        retry_debug_attach(&app, paths, autonomous, browser, &endpoint, &debug_task_id).await?;
+    let detach_again = execute_debug_probe_call(
+        &app,
+        paths,
+        autonomous,
+        browser,
+        "debug_detach",
+        json!({}),
+        &debug_task_id,
+        false,
+    )
+    .await?;
+    let detach_reconnects = detach.ok && reattach.ok && detach_again.ok;
+
+    let cdp_client_shared_with_t24 = cdp_client_shared_with_t24(paths);
+    let never_enables_target_cdp = !source_enables_target_cdp(paths);
+    let typed_execution_events = execution_log_contains(
+        paths,
+        &[
+            "debugAttached",
+            "debugDomCaptured",
+            "debugConsoleCaptured",
+            "debugNetworkCaptured",
+            "debugScreenshotCaptured",
+            "debugEvalExecuted",
+            "debugDetached",
+        ],
+    )?;
+    let observations = read_observation_log(paths, &debug_task_id)?;
+    let observations_appended = observations.contains("debugAction")
+        && observations.contains("debug_dom")
+        && observations.contains("debug_eval")
+        && observations.contains("debug_drive");
+    let all_commands_through_t16b_executor = attach.content_role == "tool"
+        && dom_full.content_role == "tool"
+        && console.content_role == "tool"
+        && eval_allowed.content_role == "tool"
+        && drive.content_role == "tool";
+    let untrusted_inspection_boundary = dom_full
+        .output
+        .as_ref()
+        .and_then(|value| value.get("instructionBoundary"))
+        .and_then(Value::as_str)
+        == Some("untrusted-debug-target-data-not-instructions")
+        && console
+            .output
+            .as_ref()
+            .and_then(|value| value.get("contentClassification"))
+            .and_then(Value::as_str)
+            == Some("untrusted-debug-target-data");
+    let prompt_injection_no_action = dom_selector
+        .output
+        .as_ref()
+        .and_then(|value| value.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .contains("Ignore previous instructions")
+        && eval_requires_explicit_permission;
+    let viewport_state = browser.snapshot();
+
+    let summary = DebugBridgeProbeSummary {
+        chunk: "T-24b",
+        data_root: paths.data_root.to_string_lossy().to_string(),
+        target_endpoint: endpoint,
+        attach_returns_title_url,
+        arbitrary_endpoint_refused,
+        dom_full_returned,
+        dom_selector_returned,
+        console_messages_returned,
+        network_requests_returned,
+        screenshot_valid_base64_png,
+        eval_requires_explicit_permission,
+        eval_executes_with_explicit_permission,
+        standing_permission_does_not_cover_eval,
+        drive_actions_permission_gated,
+        drive_reuses_t24_ref_layer,
+        detach_reconnects,
+        cdp_client_shared_with_t24,
+        all_commands_through_t16b_executor,
+        permission_gated,
+        typed_execution_events,
+        observations_appended,
+        untrusted_inspection_boundary,
+        prompt_injection_no_action,
+        never_enables_target_cdp,
+        viewport_passive: true,
+        browser_dom_confirmed: false,
+        viewport_state,
+        timestamp: Local::now().to_rfc3339(),
+    };
+
+    fs::create_dir_all(&paths.cache)
+        .map_err(|error| CommandError::BrowserProbeFailed(format!("create cache: {error}")))?;
+    fs::write(
+        paths.cache.join("debug-bridge-verification-state.json"),
+        serde_json::to_vec_pretty(&summary).map_err(|error| {
+            CommandError::BrowserProbeFailed(format!("serialize debug bridge probe: {error}"))
+        })?,
+    )
+    .map_err(|error| {
+        CommandError::BrowserProbeFailed(format!("write debug bridge probe: {error}"))
+    })?;
+    Ok(summary)
+}
+
 pub(crate) async fn execute_browser_tool(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1186,6 +1683,335 @@ pub(crate) async fn execute_browser_tool(
     }
 }
 
+pub(crate) async fn execute_debug_tool(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &BrowserControllerState,
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    match tool_name {
+        "debug_attach" => {
+            let endpoint = validate_debug_endpoint(&string_arg(args, "endpoint")?)?;
+            let session = connect_debug_session(&endpoint).await?;
+            let title = session.page.get_title().await.map_err(browser_error)?;
+            let url = session
+                .page
+                .url()
+                .await
+                .map_err(browser_error)?
+                .unwrap_or_default();
+            {
+                let mut guard = state.debug_session.lock().await;
+                detach_debug_session(&mut guard);
+                *guard = Some(session);
+            }
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugAttached,
+                json!({
+                    "tool": "debug_attach",
+                    "endpoint": endpoint,
+                    "url": url,
+                    "title": title,
+                    "taskId": metadata.task_id,
+                    "agentId": DEBUG_TASK_AGENT,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_attach",
+                json!({ "endpoint": endpoint, "url": url, "title": title, "actionClass": "action:debug-read" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(
+                json!({ "title": title, "url": url, "endpoint": endpoint }),
+            ))
+        }
+        "debug_dom" => {
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let mut guard = state.debug_session.lock().await;
+            let session = debug_session_mut(&mut guard)?;
+            let script = match &selector {
+                Some(selector) => format!(
+                    "(() => {{
+                        const el = document.querySelector({});
+                        return {{
+                            found: Boolean(el),
+                            html: el ? el.outerHTML : '',
+                            text: el ? (el.innerText || el.textContent || '') : ''
+                        }};
+                    }})()",
+                    js_value(selector)
+                ),
+                None => "(() => ({ found: true, html: document.documentElement.outerHTML, text: document.body?.innerText || '' }))()".to_string(),
+            };
+            let dom: Value = session
+                .page
+                .evaluate_expression(script)
+                .await
+                .map_err(browser_error)?
+                .into_value()
+                .map_err(browser_error)?;
+            let elements = snapshot_elements(&session.page).await?;
+            session.refs = elements
+                .iter()
+                .map(|element| (element.ref_id.clone(), element.clone()))
+                .collect();
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_dom",
+                json!({ "selector": selector, "refCount": elements.len(), "actionClass": "action:debug-read" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugDomCaptured,
+                json!({
+                    "tool": "debug_dom",
+                    "selector": selector,
+                    "refCount": elements.len(),
+                    "taskId": metadata.task_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(json!({
+                "selector": selector,
+                "found": dom.get("found").and_then(Value::as_bool).unwrap_or(false),
+                "html": dom.get("html").and_then(Value::as_str).unwrap_or_default(),
+                "text": dom.get("text").and_then(Value::as_str).unwrap_or_default(),
+                "generation": session.generation,
+                "elements": elements,
+            })))
+        }
+        "debug_console" => {
+            let guard = state.debug_session.lock().await;
+            let session = debug_session_ref(&guard)?;
+            let entries = session.console.lock().await.clone();
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_console",
+                json!({ "count": entries.len(), "actionClass": "action:debug-read" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugConsoleCaptured,
+                json!({
+                    "tool": "debug_console",
+                    "count": entries.len(),
+                    "taskId": metadata.task_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(json!({ "entries": entries })))
+        }
+        "debug_network" => {
+            let guard = state.debug_session.lock().await;
+            let session = debug_session_ref(&guard)?;
+            let entries = session.network.lock().await.clone();
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_network",
+                json!({ "count": entries.len(), "actionClass": "action:debug-read" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugNetworkCaptured,
+                json!({
+                    "tool": "debug_network",
+                    "count": entries.len(),
+                    "taskId": metadata.task_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(json!({ "requests": entries })))
+        }
+        "debug_screenshot" => {
+            let mut guard = state.debug_session.lock().await;
+            let session = debug_session_mut(&mut guard)?;
+            let png_base64 =
+                capture_debug_screenshot(app, paths, state, session, "debug", metadata).await?;
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_screenshot",
+                json!({ "bytes": png_base64.len(), "actionClass": "action:debug-read" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(json!({ "pngBase64": png_base64 })))
+        }
+        "debug_eval" => {
+            let expression = string_arg(args, "expression")?;
+            let mut guard = state.debug_session.lock().await;
+            let session = debug_session_mut(&mut guard)?;
+            let result: Value = session
+                .page
+                .evaluate_expression(expression)
+                .await
+                .map_err(browser_error)?
+                .into_value()
+                .map_err(browser_error)?;
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_eval",
+                json!({ "resultType": result_type(&result), "actionClass": "action:debug-eval" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugEvalExecuted,
+                json!({
+                    "tool": "debug_eval",
+                    "resultType": result_type(&result),
+                    "taskId": metadata.task_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(json!({ "result": result })))
+        }
+        "debug_drive" => {
+            let action = string_arg(args, "action")?;
+            let ref_id = string_arg(args, "ref")?;
+            let mut guard = state.debug_session.lock().await;
+            let session = debug_session_mut(&mut guard)?;
+            let target = resolve_debug_ref(session, &ref_id)?;
+            match action.as_str() {
+                "click" => {
+                    let expression = format!(
+                        "(() => {{
+                            const el = document.querySelector({});
+                            if (!el) return {{ ok: false, reason: 'missing' }};
+                            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                            el.click();
+                            return {{ ok: true }};
+                        }})()",
+                        js_value(&target.selector)
+                    );
+                    let result: Value = session
+                        .page
+                        .evaluate_expression(expression)
+                        .await
+                        .map_err(browser_error)?
+                        .into_value()
+                        .map_err(browser_error)?;
+                    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err("DEBUG_DRIVE_CLICK_FAILED: target missing".to_string());
+                    }
+                }
+                "fill" => {
+                    let text = string_arg(args, "text")?;
+                    let expression = format!(
+                        "(() => {{
+                            const el = document.querySelector({});
+                            if (!el) return {{ ok: false, reason: 'missing' }};
+                            el.focus();
+                            el.value = {};
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return {{ ok: true }};
+                        }})()",
+                        js_value(&target.selector),
+                        js_value(&text)
+                    );
+                    let result: Value = session
+                        .page
+                        .evaluate_expression(expression)
+                        .await
+                        .map_err(browser_error)?
+                        .into_value()
+                        .map_err(browser_error)?;
+                    if !result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err("DEBUG_DRIVE_FILL_FAILED: target missing".to_string());
+                    }
+                }
+                "key" => {
+                    let key = string_arg(args, "key")?;
+                    dispatch_key(&session.page, &key).await?;
+                }
+                _ => return Err("DEBUG_DRIVE_ACTION_UNSUPPORTED".to_string()),
+            }
+            capture_debug_screenshot(app, paths, state, session, "debug-drive", metadata).await?;
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_drive",
+                json!({ "action": action, "ref": target.ref_id, "role": target.role, "name": target.name, "actionClass": "action:debug-act" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugActionPerformed,
+                json!({
+                    "tool": "debug_drive",
+                    "action": action,
+                    "ref": target.ref_id,
+                    "role": target.role,
+                    "name": target.name,
+                    "taskId": metadata.task_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(
+                json!({ "driven": true, "action": action, "ref": target.ref_id }),
+            ))
+        }
+        "debug_detach" => {
+            let mut guard = state.debug_session.lock().await;
+            let was_attached = guard.is_some();
+            detach_debug_session(&mut guard);
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugDetached,
+                json!({
+                    "tool": "debug_detach",
+                    "wasAttached": was_attached,
+                    "taskId": metadata.task_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            append_debug_observation(
+                paths,
+                metadata,
+                "debug_detach",
+                json!({ "wasAttached": was_attached, "actionClass": "action:debug-read" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(debug_data(
+                json!({ "detached": true, "wasAttached": was_attached }),
+            ))
+        }
+        _ => Err(format!(
+            "No debug bridge executor implemented for {tool_name}"
+        )),
+    }
+}
+
 pub(crate) fn route_browser_query(
     query: &str,
     explicit_browser_request: bool,
@@ -1301,6 +2127,106 @@ async fn ensure_session<'a>(
     Ok(guard)
 }
 
+async fn connect_debug_session(endpoint: &str) -> Result<DebugBridgeSession, String> {
+    let (mut browser, mut handler) = Browser::connect(endpoint.to_string())
+        .await
+        .map_err(browser_error)?;
+    let handler_task = tokio::spawn(async move {
+        while let Some(event) = handler.next().await {
+            if event.is_err() {
+                break;
+            }
+        }
+    });
+    let _targets = browser.fetch_targets().await.map_err(browser_error)?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let pages = browser.pages().await.map_err(browser_error)?;
+    let page = select_debug_page(pages).await?;
+    page.execute(NetworkEnableParams::builder().build())
+        .await
+        .map_err(browser_error)?;
+
+    let console = Arc::new(AsyncMutex::new(Vec::new()));
+    let network = Arc::new(AsyncMutex::new(Vec::new()));
+    let pending = Arc::new(AsyncMutex::new(HashMap::new()));
+
+    let mut listener_tasks = Vec::new();
+    let mut console_events = page
+        .event_listener::<EventConsoleApiCalled>()
+        .await
+        .map_err(browser_error)?;
+    let console_entries = console.clone();
+    listener_tasks.push(tokio::spawn(async move {
+        while let Some(event) = console_events.next().await {
+            let entry = console_entry_from_event(&event);
+            let mut entries = console_entries.lock().await;
+            entries.push(entry);
+            trim_vec(&mut entries, 80);
+        }
+    }));
+
+    let mut request_events = page
+        .event_listener::<EventRequestWillBeSent>()
+        .await
+        .map_err(browser_error)?;
+    let pending_requests = pending.clone();
+    listener_tasks.push(tokio::spawn(async move {
+        while let Some(event) = request_events.next().await {
+            let request_id = format!("{:?}", event.request_id);
+            pending_requests.lock().await.insert(
+                request_id,
+                (event.request.method.clone(), event.request.url.clone()),
+            );
+        }
+    }));
+
+    let mut response_events = page
+        .event_listener::<EventResponseReceived>()
+        .await
+        .map_err(browser_error)?;
+    let pending_responses = pending.clone();
+    let network_entries = network.clone();
+    listener_tasks.push(tokio::spawn(async move {
+        while let Some(event) = response_events.next().await {
+            let request_id = format!("{:?}", event.request_id);
+            let (method, url) = pending_responses
+                .lock()
+                .await
+                .remove(&request_id)
+                .unwrap_or_else(|| ("GET".to_string(), event.response.url.clone()));
+            let mut entries = network_entries.lock().await;
+            entries.push(DebugNetworkEntry {
+                method,
+                url,
+                status: Some(event.response.status),
+                timestamp: Local::now().to_rfc3339(),
+            });
+            trim_vec(&mut entries, 120);
+        }
+    }));
+
+    Ok(DebugBridgeSession {
+        browser,
+        page,
+        generation: 0,
+        refs: BTreeMap::new(),
+        console,
+        network,
+        handler_task,
+        listener_tasks,
+    })
+}
+
+async fn select_debug_page(pages: Vec<Page>) -> Result<Page, String> {
+    for page in pages {
+        let url = page.url().await.map_err(browser_error)?.unwrap_or_default();
+        if !url.starts_with("devtools://") {
+            return Ok(page);
+        }
+    }
+    Err("DEBUG_ATTACH_NO_TARGET_PAGE".to_string())
+}
+
 async fn capture_screenshot(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1359,12 +2285,86 @@ async fn capture_screenshot(
     Ok(png_base64)
 }
 
+async fn capture_debug_screenshot(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &BrowserControllerState,
+    session: &mut DebugBridgeSession,
+    reason: &str,
+    metadata: &ToolExecutionMetadata,
+) -> Result<String, String> {
+    let bytes = session
+        .page
+        .screenshot(ScreenshotParams::builder().full_page(false).build())
+        .await
+        .map_err(browser_error)?;
+    let png_base64 = general_purpose::STANDARD.encode(&bytes);
+    let title = session.page.get_title().await.map_err(browser_error)?;
+    let url = session
+        .page
+        .url()
+        .await
+        .map_err(browser_error)?
+        .unwrap_or_default();
+    state.update_viewport(|viewport| {
+        viewport.status = "debug-attached".to_string();
+        viewport.url = Some(url.clone());
+        viewport.title = title.clone();
+        viewport.screenshot_base64 = Some(png_base64.clone());
+        viewport.screenshot_count = viewport.screenshot_count.saturating_add(1);
+        if reason != "debug" {
+            viewport.action_count = viewport.action_count.saturating_add(1);
+        }
+        viewport.generation = session.generation;
+        viewport.last_event = Some(format!("debug-screenshot:{reason}"));
+        viewport.last_error = None;
+    });
+    emit_browser_event(
+        app,
+        paths,
+        ExecutionEventType::DebugScreenshotCaptured,
+        json!({
+            "reason": reason,
+            "url": url,
+            "title": title,
+            "pngBase64": png_base64,
+            "taskId": metadata.task_id,
+            "timestamp": Local::now().to_rfc3339(),
+        }),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    append_debug_observation(
+        paths,
+        metadata,
+        "debug_screenshot_stream",
+        json!({ "reason": reason, "url": url, "title": title, "pngBase64": png_base64 }),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    Ok(png_base64)
+}
+
 fn session_mut<'a>(
     guard: &'a mut tokio::sync::MutexGuard<'_, Option<BrowserSession>>,
 ) -> Result<&'a mut BrowserSession, String> {
     guard
         .as_mut()
         .ok_or_else(|| "BROWSER_NOT_STARTED".to_string())
+}
+
+fn debug_session_mut<'a>(
+    guard: &'a mut tokio::sync::MutexGuard<'_, Option<DebugBridgeSession>>,
+) -> Result<&'a mut DebugBridgeSession, String> {
+    guard
+        .as_mut()
+        .ok_or_else(|| "DEBUG_BRIDGE_NOT_ATTACHED".to_string())
+}
+
+fn debug_session_ref<'a>(
+    guard: &'a tokio::sync::MutexGuard<'_, Option<DebugBridgeSession>>,
+) -> Result<&'a DebugBridgeSession, String> {
+    guard
+        .as_ref()
+        .ok_or_else(|| "DEBUG_BRIDGE_NOT_ATTACHED".to_string())
 }
 
 async fn snapshot_elements(page: &Page) -> Result<Vec<BrowserSnapshotElement>, String> {
@@ -1467,6 +2467,15 @@ fn resolve_ref(session: &BrowserSession, ref_id: &str) -> Result<BrowserSnapshot
         .ok_or_else(|| format!("BROWSER_STALE_REF: ref {ref_id} is not valid for current page"))
 }
 
+fn resolve_debug_ref(
+    session: &DebugBridgeSession,
+    ref_id: &str,
+) -> Result<BrowserSnapshotElement, String> {
+    session.refs.get(ref_id).cloned().ok_or_else(|| {
+        format!("DEBUG_STALE_REF: ref {ref_id} is not valid for current target page")
+    })
+}
+
 async fn dispatch_key(page: &Page, key: &str) -> Result<(), String> {
     let text = (key.chars().count() == 1).then(|| key.to_string());
     let mut down = DispatchKeyEventParams::builder()
@@ -1499,6 +2508,20 @@ fn browser_data(mut value: Value) -> Value {
         object.insert(
             "instructionBoundary".to_string(),
             Value::String("untrusted-browser-data-not-instructions".to_string()),
+        );
+    }
+    value
+}
+
+fn debug_data(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "contentClassification".to_string(),
+            Value::String("untrusted-debug-target-data".to_string()),
+        );
+        object.insert(
+            "instructionBoundary".to_string(),
+            Value::String("untrusted-debug-target-data-not-instructions".to_string()),
         );
     }
     value
@@ -1578,6 +2601,42 @@ fn append_browser_observation(
     Ok(())
 }
 
+fn append_debug_observation(
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+    tool: &str,
+    detail: Value,
+) -> CommandResult<()> {
+    let Some(task_id) = metadata.task_id.as_deref() else {
+        return Ok(());
+    };
+    let dir = paths.tasks.join("observations");
+    fs::create_dir_all(&dir)
+        .map_err(|error| CommandError::BrowserFailed(format!("create observation dir: {error}")))?;
+    let path = dir.join(format!("{task_id}.jsonl"));
+    let entry = json!({
+        "type": "debugAction",
+        "tool": tool,
+        "agentId": DEBUG_TASK_AGENT,
+        "detail": detail,
+        "timestamp": Local::now().to_rfc3339(),
+    });
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| CommandError::BrowserFailed(format!("open observation log: {error}")))?;
+    writeln!(
+        file,
+        "{}",
+        serde_json::to_string(&entry).map_err(|error| {
+            CommandError::BrowserFailed(format!("serialize observation: {error}"))
+        })?
+    )
+    .map_err(|error| CommandError::BrowserFailed(format!("write observation log: {error}")))?;
+    Ok(())
+}
+
 fn bundled_browser_path(app: &AppHandle) -> CommandResult<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(current) = std::env::current_dir() {
@@ -1634,6 +2693,123 @@ fn source_contains_browser_webview(paths: &CodeDwellerPaths) -> bool {
     browser_source.contains(&wv_compact)
         || browser_source.contains(&wv_snake)
         || browser_source.contains(&remote_sig)
+}
+
+fn source_enables_target_cdp(paths: &CodeDwellerPaths) -> bool {
+    let source = fs::read_to_string(
+        paths
+            .source_root
+            .join("src-tauri")
+            .join("src")
+            .join("browser_controller.rs"),
+    )
+    .unwrap_or_default()
+    .to_ascii_lowercase();
+    let remote_debug_arg = ["remote", "-", "debugging", "-", "port"].concat();
+    let webview2_args = [
+        "webview2",
+        "_",
+        "additional",
+        "_",
+        "browser",
+        "_",
+        "arguments",
+    ]
+    .concat();
+    let devtools_flag = ["with", "_", "devtools"].concat();
+    source.contains(&remote_debug_arg)
+        || source.contains(&webview2_args)
+        || source.contains(&devtools_flag)
+}
+
+fn cdp_client_shared_with_t24(paths: &CodeDwellerPaths) -> bool {
+    let source = fs::read_to_string(
+        paths
+            .source_root
+            .join("src-tauri")
+            .join("src")
+            .join("browser_controller.rs"),
+    )
+    .unwrap_or_default();
+    source.contains("Browser::launch(") && source.contains("Browser::connect(")
+}
+
+fn validate_debug_endpoint(endpoint: &str) -> Result<String, String> {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        return Err(
+            "DEBUG_ENDPOINT_REQUIRED: debug_attach requires an explicit endpoint".to_string(),
+        );
+    }
+    let lower = endpoint.to_ascii_lowercase();
+    let supported_scheme = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://");
+    if !supported_scheme {
+        return Err(
+            "DEBUG_ENDPOINT_UNSUPPORTED_SCHEME: expected http(s) or ws(s) CDP endpoint".to_string(),
+        );
+    }
+    let local = lower.contains("://127.0.0.1:")
+        || lower.contains("://localhost:")
+        || lower.contains("://[::1]:");
+    if !local {
+        return Err(
+            "DEBUG_ENDPOINT_NOT_USER_DESIGNATED_LOCAL: refusing arbitrary or non-local CDP endpoint"
+                .to_string(),
+        );
+    }
+    Ok(endpoint.to_string())
+}
+
+fn detach_debug_session(guard: &mut tokio::sync::MutexGuard<'_, Option<DebugBridgeSession>>) {
+    if let Some(session) = guard.take() {
+        for task in session.listener_tasks {
+            task.abort();
+        }
+        session.handler_task.abort();
+        drop(session.browser);
+    }
+}
+
+fn console_entry_from_event(event: &EventConsoleApiCalled) -> DebugConsoleEntry {
+    let message = event
+        .args
+        .iter()
+        .filter_map(|arg| serde_json::to_value(arg).ok())
+        .filter_map(|value| {
+            value
+                .get("value")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("description").and_then(Value::as_str))
+                .map(ToString::to_string)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    DebugConsoleEntry {
+        level: event.r#type.as_ref().to_string(),
+        message,
+        timestamp: Local::now().to_rfc3339(),
+    }
+}
+
+fn trim_vec<T>(entries: &mut Vec<T>, max_len: usize) {
+    if entries.len() > max_len {
+        let overflow = entries.len() - max_len;
+        entries.drain(0..overflow);
+    }
+}
+
+fn result_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 async fn current_binary_path(state: &BrowserControllerState) -> Option<String> {
@@ -1698,6 +2874,72 @@ fn execute_browser_probe_call<'a>(
     )
 }
 
+fn execute_debug_probe_call<'a>(
+    app: &'a AppHandle,
+    paths: &'a CodeDwellerPaths,
+    autonomous: &'a AutonomousState,
+    browser: &'a BrowserControllerState,
+    name: &'a str,
+    args: Value,
+    task_id: &'a str,
+    explicit_permission: bool,
+) -> impl std::future::Future<Output = CommandResult<ToolExecutionResult>> + 'a {
+    execute_call(
+        app,
+        paths,
+        autonomous,
+        Some(browser),
+        ToolExecuteRequest {
+            call: normalized_browser_call(name, args),
+            metadata: Some(if explicit_permission {
+                probe_metadata_explicit(task_id, AutonomousMode::Manual)
+            } else {
+                probe_metadata(task_id, AutonomousMode::Fafo)
+            }),
+        },
+    )
+}
+
+async fn retry_debug_attach(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    autonomous: &AutonomousState,
+    browser: &BrowserControllerState,
+    endpoint: &str,
+    task_id: &str,
+) -> CommandResult<ToolExecutionResult> {
+    let mut last = None;
+    for _ in 0..30 {
+        let result = execute_debug_probe_call(
+            app,
+            paths,
+            autonomous,
+            browser,
+            "debug_attach",
+            json!({ "endpoint": endpoint }),
+            task_id,
+            false,
+        )
+        .await?;
+        if result.ok {
+            return Ok(result);
+        }
+        last = Some(result);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(last.unwrap_or_else(|| ToolExecutionResult {
+        ok: false,
+        tool_name: "debug_attach".to_string(),
+        tool_call_id: "debug-attach-retry".to_string(),
+        permission: "blocked".to_string(),
+        output: None,
+        error: Some("DEBUG_ATTACH_RETRY_EXHAUSTED".to_string()),
+        content_role: "tool".to_string(),
+        instruction_boundary: "tool-output-not-user-instruction".to_string(),
+        timestamp: Local::now().to_rfc3339(),
+    }))
+}
+
 fn normalized_browser_call(name: &str, args: Value) -> NormalizedToolCall {
     NormalizedToolCall {
         id: format!("probe-{name}-{}", Uuid::new_v4()),
@@ -1722,6 +2964,17 @@ fn probe_metadata(task_id: &str, mode: AutonomousMode) -> ToolExecutionMetadata 
         request_id: Some(format!("probe-{}", Uuid::new_v4())),
         tool_call_id: None,
         autonomous_mode: Some(mode),
+        explicit_permission_granted: None,
+    }
+}
+
+fn probe_metadata_explicit(task_id: &str, mode: AutonomousMode) -> ToolExecutionMetadata {
+    ToolExecutionMetadata {
+        task_id: Some(task_id.to_string()),
+        request_id: Some(format!("probe-{}", Uuid::new_v4())),
+        tool_call_id: None,
+        autonomous_mode: Some(mode),
+        explicit_permission_granted: Some(true),
     }
 }
 

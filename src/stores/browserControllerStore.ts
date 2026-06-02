@@ -11,7 +11,10 @@ interface BrowserControllerStore {
 }
 
 function isBrowserEvent(event: ExecutionEvent) {
-  return typeof event.type === "string" && event.type.startsWith("browser");
+  return (
+    typeof event.type === "string" &&
+    (event.type.startsWith("browser") || event.type.startsWith("debug"))
+  );
 }
 
 let subscribed = false;

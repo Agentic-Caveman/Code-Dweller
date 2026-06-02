@@ -74,6 +74,8 @@ import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPa
 import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
 import { BrowserControllerVerificationBadge } from "./components/BrowserControllerVerificationBadge";
 import { BrowserViewportPanel } from "./components/BrowserViewportPanel";
+import { DebugBridgeTargetFixture } from "./components/DebugBridgeTargetFixture";
+import { DebugBridgeVerificationBadge } from "./components/DebugBridgeVerificationBadge";
 import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PermissionVerificationBadge } from "./components/PermissionVerificationBadge";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
@@ -239,6 +241,8 @@ function App() {
       {showVerification("T-21") && <KnowledgeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-23") && <SubAgentVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-24") && <BrowserControllerVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-24b") && <DebugBridgeTargetFixture />}
+      {showVerification("T-24b") && <DebugBridgeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />

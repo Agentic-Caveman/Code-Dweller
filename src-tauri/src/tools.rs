@@ -56,6 +56,14 @@ const TOOL_NAMES: &[&str] = &[
     "browser_scroll",
     "browser_press_key",
     "browser_wait_for",
+    "debug_attach",
+    "debug_dom",
+    "debug_console",
+    "debug_network",
+    "debug_screenshot",
+    "debug_eval",
+    "debug_drive",
+    "debug_detach",
     "echo_test",
 ];
 
@@ -185,6 +193,8 @@ pub struct ToolExecutionMetadata {
     pub request_id: Option<String>,
     pub tool_call_id: Option<String>,
     pub autonomous_mode: Option<AutonomousMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_permission_granted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -560,10 +570,13 @@ pub(crate) async fn execute_call(
         request_id: None,
         tool_call_id: None,
         autonomous_mode: None,
+        explicit_permission_granted: None,
     });
     let result = match validate_call(&call) {
         Ok(()) => {
             let action_type = action_class_for_tool(&tool_name, &call.arguments);
+            let explicit_debug_eval_grant = metadata.explicit_permission_granted == Some(true)
+                && action_type == "action:debug-eval";
             let gate = autonomous.evaluate_action(
                 app,
                 paths,
@@ -580,10 +593,10 @@ pub(crate) async fn execute_call(
                         .map(|task| format!("tool-snapshot:{task}")),
                 },
                 None,
-                true,
+                !explicit_debug_eval_grant,
                 true,
             )?;
-            if gate.prompt_required {
+            if gate.prompt_required && !explicit_debug_eval_grant {
                 Err(format!("Tool call requires prompt: {}", gate.reason))
             } else {
                 run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await
@@ -658,6 +671,16 @@ async fn run_tool(
                 "Browser Controller state unavailable for browser tool execution".to_string()
             })?;
             crate::browser_controller::execute_browser_tool(
+                app, paths, browser, tool_name, args, metadata,
+            )
+            .await
+        }
+        "debug_attach" | "debug_dom" | "debug_console" | "debug_network" | "debug_screenshot"
+        | "debug_eval" | "debug_drive" | "debug_detach" => {
+            let browser = browser.ok_or_else(|| {
+                "Browser Controller state unavailable for debug bridge tool execution".to_string()
+            })?;
+            crate::browser_controller::execute_debug_tool(
                 app, paths, browser, tool_name, args, metadata,
             )
             .await
@@ -1330,6 +1353,28 @@ fn tool_definition(name: &str) -> ToolDefinition {
             "medium",
             false,
         ),
+        "debug_attach" => (vec!["endpoint"], vec![("endpoint", "string")], "high", true),
+        "debug_dom" => (Vec::new(), vec![("selector", "string")], "medium", false),
+        "debug_console" | "debug_network" | "debug_screenshot" | "debug_detach" => {
+            (Vec::new(), Vec::new(), "medium", false)
+        }
+        "debug_eval" => (
+            vec!["expression"],
+            vec![("expression", "string")],
+            "high",
+            false,
+        ),
+        "debug_drive" => (
+            vec!["action", "ref"],
+            vec![
+                ("action", "string"),
+                ("ref", "string"),
+                ("text", "string"),
+                ("key", "string"),
+            ],
+            "high",
+            false,
+        ),
         "echo_test" => (Vec::new(), Vec::new(), "low", false),
         _ => (Vec::new(), Vec::new(), "low", false),
     };
@@ -1382,6 +1427,7 @@ fn probe_metadata(task_id: &str, autonomous_mode: AutonomousMode) -> ToolExecuti
         request_id: Some(format!("probe-{}", Uuid::new_v4())),
         tool_call_id: None,
         autonomous_mode: Some(autonomous_mode),
+        explicit_permission_granted: None,
     }
 }
 
@@ -1515,6 +1561,10 @@ fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> Str
         },
         "browser_fill" | "browser_select" | "browser_scroll" | "browser_press_key"
         | "browser_wait_for" => "action:browser-act".to_string(),
+        "debug_attach" | "debug_dom" | "debug_console" | "debug_network" | "debug_screenshot"
+        | "debug_detach" => "action:debug-read".to_string(),
+        "debug_drive" => "action:debug-act".to_string(),
+        "debug_eval" => "action:debug-eval".to_string(),
         "run_command" => {
             let command = args
                 .get("command")
