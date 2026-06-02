@@ -18,6 +18,7 @@ import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 import {
   ArrowUp,
+  ArchiveRestore,
   BookOpen,
   Box,
   Brain,
@@ -53,6 +54,7 @@ import {
   Sparkles,
   MessageCircle,
   Terminal,
+  Trash2,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -115,6 +117,7 @@ import { TokenCounterVerificationBadge } from "./components/TokenCounterVerifica
 import { ViewportCompletionVerificationBadge } from "./components/ViewportCompletionVerificationBadge";
 import { ViewportVerificationBadge } from "./components/ViewportVerificationBadge";
 import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
+import { SessionTrashVerificationBadge } from "./components/SessionTrashVerificationBadge";
 import { ActiveModelIndicator } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
 import { TokenCounter } from "./components/chat/TokenCounter";
@@ -137,6 +140,7 @@ import { useCodeModeStore } from "./stores/codeModeStore";
 import { useHintStore } from "./stores/hintStore";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
+import { useSessionTrashStore } from "./stores/sessionTrashStore";
 import { useTtsStore } from "./stores/ttsStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
@@ -148,7 +152,7 @@ import {
 } from "./stores/chatStore";
 import type { PendingDiff } from "./ipc/codeMode";
 import type { MessagingBridgeId } from "./ipc/messaging";
-import type { SessionMetadata } from "./ipc/sessions";
+import type { SessionMetadata, TrashSessionMetadata } from "./ipc/sessions";
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import "./App.css";
 
@@ -247,6 +251,7 @@ function App() {
       {showVerification("T-07b") && <ChatCompletionVerificationBadge />}
       {showVerification("T-08") && <TokenCounterVerificationBadge />}
       {showVerification("T-09") && <SessionVerificationBadge />}
+      {showVerification("T-31a") && <SessionTrashVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-09b") && <IncognitoVerificationBadge />}
       {showVerification("T-10") && <SlashVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-11") && <SmartPasteVerificationBadge setActiveView={setActiveView} />}
@@ -3263,8 +3268,14 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
   const deleteSessionById = useChatStore((state) => state.deleteSessionById);
   const deleteAllSessions = useChatStore((state) => state.deleteAllSessions);
   const listSessions = useChatStore((state) => state.listSessions);
+  const trashedSessions = useSessionTrashStore((state) => state.trashedSessions);
+  const refreshTrash = useSessionTrashStore((state) => state.refresh);
+  const restoreTrash = useSessionTrashStore((state) => state.restore);
+  const permanentlyDeleteTrash = useSessionTrashStore((state) => state.permanentlyDelete);
+  const emptyTrash = useSessionTrashStore((state) => state.emptyTrash);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [query, setQuery] = useState("");
+  const [trashOpen, setTrashOpen] = useState(false);
 
   const reloadSessions = async () => {
     setSessions(await listSessions());
@@ -3280,6 +3291,10 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
     };
   }, [listSessions, refreshToken]);
 
+  useEffect(() => {
+    void refreshTrash().catch(() => undefined);
+  }, [refreshTrash, refreshToken]);
+
   const filtered = filterSessions(sessions, query);
   const totalTokens = sessions.reduce((sum, session) => sum + session.tokenCount, 0);
 
@@ -3288,6 +3303,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
     if (!window.confirm(`Delete session "${session.title}"?`)) return;
     await deleteSessionById(session.sessionId);
     await reloadSessions();
+    await refreshTrash();
   };
 
   const handleDeleteAll = async () => {
@@ -3295,6 +3311,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
     if (!window.confirm(`Delete all ${sessions.length} sessions?`)) return;
     await deleteAllSessions();
     await reloadSessions();
+    await refreshTrash();
   };
 
   const handleNewSession = async () => {
@@ -3306,6 +3323,22 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
   const handleLoadSession = async (sessionId: string) => {
     await loadSessionById(sessionId);
     setActiveView("chat");
+  };
+
+  const handleRestoreTrash = async (trashId: string) => {
+    await restoreTrash(trashId);
+    await reloadSessions();
+  };
+
+  const handlePermanentDeleteTrash = async (session: TrashSessionMetadata) => {
+    if (!window.confirm(`Permanently delete "${session.title}"? This cannot be undone.`)) return;
+    await permanentlyDeleteTrash(session.trashId);
+  };
+
+  const handleEmptyTrash = async () => {
+    if (!trashedSessions.length) return;
+    if (!window.confirm(`Permanently delete all ${trashedSessions.length} trashed sessions?`)) return;
+    await emptyTrash();
   };
 
   return (
@@ -3374,6 +3407,14 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
             </div>
           )}
         </section>
+        <SessionTrashSection
+          open={trashOpen}
+          trashedSessions={trashedSessions}
+          onToggle={() => setTrashOpen((current) => !current)}
+          onRestore={(trashId) => void handleRestoreTrash(trashId)}
+          onPermanentDelete={(session) => void handlePermanentDeleteTrash(session)}
+          onEmpty={() => void handleEmptyTrash()}
+        />
       </div>
     </>
   );
@@ -3451,6 +3492,137 @@ function SessionCard({
           className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-muted)] opacity-70 transition hover:bg-[rgba(255,91,91,0.12)] hover:text-[var(--status-red)] group-hover:opacity-100"
         >
           <X size={13} />
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function SessionTrashSection({
+  open,
+  trashedSessions,
+  onToggle,
+  onRestore,
+  onPermanentDelete,
+  onEmpty,
+}: {
+  open: boolean;
+  trashedSessions: TrashSessionMetadata[];
+  onToggle: () => void;
+  onRestore: (trashId: string) => void;
+  onPermanentDelete: (session: TrashSessionMetadata) => void;
+  onEmpty: () => void;
+}) {
+  const totalBytes = trashedSessions.reduce((sum, session) => sum + session.sizeBytes, 0);
+
+  return (
+    <section
+      className="mt-7"
+      data-session-trash-section="true"
+      data-collapsed={!open}
+      data-trash-count={trashedSessions.length}
+      data-trash-total-bytes={totalBytes}
+    >
+      <div className="mb-2.5 flex items-center gap-2">
+        <button
+          type="button"
+          data-session-trash-toggle
+          aria-expanded={open}
+          onClick={onToggle}
+          className="flex items-center gap-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-1.5 text-left"
+        >
+          <ChevronDown
+            size={11}
+            className={cn("text-[var(--text-muted)] transition-transform", !open && "-rotate-90")}
+          />
+          <SectionLabel>trash · {trashedSessions.length}</SectionLabel>
+        </button>
+        <div className="h-px flex-1 bg-[var(--glass-border)]" />
+        <button
+          type="button"
+          data-empty-trash
+          data-requires-confirmation="true"
+          disabled={trashedSessions.length === 0}
+          onClick={onEmpty}
+          className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(255,91,91,0.32)] bg-[rgba(255,91,91,0.06)] px-2.5 text-[11px] font-semibold text-[var(--status-red)] disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Trash2 size={12} /> Empty
+        </button>
+      </div>
+      {open && (
+        <div className="grid grid-cols-3 gap-2.5" data-session-trash-list="library">
+          {trashedSessions.map((session) => (
+            <SessionTrashCard
+              key={session.trashId}
+              session={session}
+              onRestore={() => onRestore(session.trashId)}
+              onPermanentDelete={() => onPermanentDelete(session)}
+            />
+          ))}
+          {trashedSessions.length === 0 && (
+            <div className="mono col-span-3 rounded-[10px] border border-[var(--glass-border)] px-4 py-7 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
+              Trash is empty
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function SessionTrashCard({
+  session,
+  onRestore,
+  onPermanentDelete,
+}: {
+  session: TrashSessionMetadata;
+  onRestore: () => void;
+  onPermanentDelete: () => void;
+}) {
+  return (
+    <article
+      data-trash-session-card
+      data-trash-id={session.trashId}
+      data-session-id={session.sessionId}
+      data-session-title={session.title}
+      data-deleted-at={session.deletedAt}
+      data-size-bytes={session.sizeBytes}
+      data-approximate-size={session.approximateSize}
+      className="flex min-h-[118px] flex-col gap-[7px] rounded-[11px] border border-[rgba(255,91,91,0.2)] bg-[rgba(54,20,24,0.22)] px-3.5 py-3"
+    >
+      <div className="flex items-center gap-2">
+        <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--status-red)]">
+          Trashed
+        </span>
+        <span className="mono rounded-[3px] border border-[rgba(255,91,91,0.22)] px-1.5 py-px text-[8.5px] tracking-[0.3px] text-[var(--text-muted)]">
+          {session.approximateSize}
+        </span>
+        <span className="flex-1" />
+        <span title={session.deletedAt} className="mono text-[9.5px] text-[var(--text-muted)]">
+          {formatSessionTimestamp(session.deletedAt)}
+        </span>
+      </div>
+      <div className="line-clamp-2 text-[13px] font-medium leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
+      <div className="mono line-clamp-2 text-[10px] leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]">{session.preview}</div>
+      <div className="mt-auto flex items-center gap-1.5">
+        <button
+          type="button"
+          data-trash-restore
+          onClick={onRestore}
+          className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2 text-[10.5px] font-semibold text-[var(--accent-cyan)]"
+        >
+          <ArchiveRestore size={12} /> Restore
+        </button>
+        <span className="flex-1" />
+        <button
+          type="button"
+          title="Permanently delete"
+          data-trash-permanent-delete
+          data-requires-confirmation="true"
+          onClick={onPermanentDelete}
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--status-red)] transition hover:bg-[rgba(255,91,91,0.12)]"
+        >
+          <Trash2 size={13} />
         </button>
       </div>
     </article>
@@ -4096,6 +4268,7 @@ function SettingsBody() {
       </SettingsCard>
       <TtsSettingsCard />
       <MessagingSettingsCard />
+      <SessionTrashSettingsCard />
       <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
         <PermsList />
@@ -4222,6 +4395,74 @@ function TtsSettingsCard() {
             {settings?.voiceProfileSaved ? "saved" : "unsaved"}
           </span>
         </div>
+      </SettingsRow>
+    </SettingsCard>
+  );
+}
+
+function SessionTrashSettingsCard() {
+  const settings = useSessionTrashStore((store) => store.settings);
+  const trashedSessions = useSessionTrashStore((store) => store.trashedSessions);
+  const lastResult = useSessionTrashStore((store) => store.lastResult);
+  const refresh = useSessionTrashStore((store) => store.refresh);
+  const refreshSettings = useSessionTrashStore((store) => store.refreshSettings);
+  const setAutoPurge = useSessionTrashStore((store) => store.setAutoPurge);
+  const runAutoPurge = useSessionTrashStore((store) => store.runAutoPurge);
+
+  useEffect(() => {
+    void refreshSettings().catch(() => undefined);
+    void refresh().catch(() => undefined);
+  }, [refresh, refreshSettings]);
+
+  const days = settings.autoPurgeDays;
+
+  return (
+    <SettingsCard title="Session Trash" sub="Deleted sessions stay recoverable until permanent delete or auto-purge.">
+      <span
+        className="hidden"
+        data-session-trash-settings-section="true"
+        data-auto-purge-enabled={settings.autoPurgeEnabled}
+        data-auto-purge-days={settings.autoPurgeDays}
+        data-trash-count={trashedSessions.length}
+      />
+      <SettingsRow label="Auto-purge" desc="Off by default. When enabled, old trashed sessions are permanently deleted after the selected age.">
+        <Toggle
+          on={settings.autoPurgeEnabled}
+          dataKey="session-trash-auto-purge"
+          label="Session trash auto-purge"
+          onClick={() => void setAutoPurge(!settings.autoPurgeEnabled, days)}
+        />
+      </SettingsRow>
+      <SettingsRow label="Purge age">
+        <div className="flex gap-1" data-session-trash-auto-purge-options>
+          {([7, 30, 90] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              data-session-trash-auto-purge-days={option}
+              data-active={days === option}
+              onClick={() => void setAutoPurge(settings.autoPurgeEnabled, option)}
+              className={cn(
+                "rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold",
+                days === option
+                  ? "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
+                  : "border-[var(--border)] bg-[rgba(8,14,24,0.35)] text-[var(--text-secondary)]",
+              )}
+            >
+              {option}d
+            </button>
+          ))}
+        </div>
+      </SettingsRow>
+      <SettingsRow label="Run purge now" desc={lastResult ?? `${trashedSessions.length} trashed sessions waiting.`}>
+        <button
+          type="button"
+          data-session-trash-run-auto-purge
+          onClick={() => void runAutoPurge()}
+          className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)]"
+        >
+          <RefreshCw size={11} /> Run
+        </button>
       </SettingsRow>
     </SettingsCard>
   );
