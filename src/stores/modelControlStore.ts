@@ -184,19 +184,20 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   },
 
   downloadExplorerModel: async (model) => {
+    const downloadId = `download-${Date.now()}`;
     set({
       activeDownload: {
-        downloadId: `download-${Date.now()}`,
-        status: "downloading",
+        downloadId,
+        status: "resolving",
         downloadedBytes: 0,
         totalBytes: model.sizeBytes,
-        percent: 12,
+        percent: 0,
         modelName: model.name,
         filename: model.filename,
       },
     });
     const progress = await downloadHuggingFaceModel({
-      downloadId: `download-${Date.now()}`,
+      downloadId,
       hfRepo: model.hfRepo,
       modelName: model.name,
       filename: model.filename,
