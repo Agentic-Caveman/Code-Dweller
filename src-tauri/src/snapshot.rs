@@ -736,6 +736,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::ChatFailed(message)
         | CommandError::ChatProbeFailed(message)
         | CommandError::ChatCompletionProbeFailed(message)
-        | CommandError::TokenCounterProbeFailed(message) => message.clone(),
+        | CommandError::TokenCounterProbeFailed(message)
+        | CommandError::SessionFailed(message)
+        | CommandError::SessionProbeFailed(message) => message.clone(),
     }
 }

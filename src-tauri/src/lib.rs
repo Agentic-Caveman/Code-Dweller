@@ -3,6 +3,7 @@ mod execution_stream;
 mod inference;
 mod model_profiles;
 mod paths;
+mod sessions;
 mod sidecar;
 mod snapshot;
 
@@ -42,6 +43,7 @@ pub fn run() {
             inference::inference_cancel,
             inference::inference_get_status,
             inference::inference_set_context_used,
+            inference::inference_rebase_token_counter,
             inference::guard_inference_generate,
             inference::inference_prepare_probe_model,
             inference::inference_unload_probe_model,
@@ -52,7 +54,14 @@ pub fn run() {
             inference::inference_record_token_counter_probe,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
-            model_profiles::model_profile_run_probe
+            model_profiles::model_profile_run_probe,
+            sessions::create_session,
+            sessions::load_session,
+            sessions::save_session,
+            sessions::list_sessions,
+            sessions::delete_session,
+            sessions::delete_all_sessions,
+            sessions::session_record_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;

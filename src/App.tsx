@@ -64,6 +64,7 @@ import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge"
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
+import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
 import { TokenCounter } from "./components/chat/TokenCounter";
 import {
   closePanel,
@@ -75,6 +76,7 @@ import {
 import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types";
 import { usePanelStore } from "./stores/panelStore";
 import { SMART_PASTE_THRESHOLD, useChatStore, type ChatTimelineMessage } from "./stores/chatStore";
+import type { SessionMetadata } from "./ipc/sessions";
 import "./App.css";
 
 type ViewId =
@@ -154,6 +156,7 @@ function App() {
       <ChatVerificationBadge />
       <ChatCompletionVerificationBadge />
       <TokenCounterVerificationBadge />
+      <SessionVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -322,7 +325,7 @@ function ViewContent({
 }) {
   if (view === "dashboard") return <Dashboard setActiveView={setActiveView} />;
   if (view === "models") return <ModelCenter setActiveView={setActiveView} />;
-  if (view === "sessions") return <SessionsView />;
+  if (view === "sessions") return <SessionsView setActiveView={setActiveView} />;
   if (view === "workshop") return <WorkshopView />;
   if (view === "drawings") return <DrawingsView />;
   return <SettingsView />;
@@ -950,23 +953,88 @@ function ActiveAgenticCavemanSession() {
   );
 }
 
+function filterSessions(sessions: SessionMetadata[], query: string): SessionMetadata[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return sessions;
+  return sessions.filter((session) =>
+    [session.title, session.preview, session.updatedAt, String(session.messageCount)]
+      .join(" ")
+      .toLowerCase()
+      .includes(normalized),
+  );
+}
+
+function formatSessionTimestamp(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "unknown";
+  const diffMs = Date.now() - date.getTime();
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d`;
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function formatSessionTokenCount(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(tokens);
+}
+
+function formatSessionMeta(session: SessionMetadata): string {
+  const messageLabel = session.messageCount === 1 ? "msg" : "msgs";
+  return `${session.messageCount} ${messageLabel} · ${formatSessionTokenCount(session.tokenCount)} tokens`;
+}
+
 function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
-  const sessions = [
-    { title: "wire Tauri data root", meta: "Code Dweller · 2h · 24 msgs", tone: "gold", active: true },
-    { title: "wire the agentic toggle", meta: "Agentic · 5h · 18 msgs", tone: "blue" },
-    { title: "brief the cave boundary", meta: "Caveman · 1d · 6 msgs", tone: "cyan" },
-    { title: "audit modelsIpc cache", meta: "Code Dweller · 2d · 12 msgs", tone: "gold" },
-    { title: "plan the souls page", meta: "Agentic · 3d · 9 msgs", tone: "blue" },
-    { title: "fix permission diff log", meta: "Code Dweller · 4d · 31 msgs", tone: "gold" },
-    { title: "spec the pulse system", meta: "Caveman · 6d · 7 msgs", tone: "cyan" },
-    { title: "archived · 2026-04", meta: "Archive · group · 22", tone: "muted" },
-  ] as const;
+  const activeSessionId = useChatStore((state) => state.sessionId);
+  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
+  const createNewSession = useChatStore((state) => state.createNewSession);
+  const loadSessionById = useChatStore((state) => state.loadSessionById);
+  const deleteSessionById = useChatStore((state) => state.deleteSessionById);
+  const listSessions = useChatStore((state) => state.listSessions);
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+  const [query, setQuery] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSessions().then((nextSessions) => {
+      if (!cancelled) setSessions(nextSessions);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [listSessions, refreshToken]);
+
+  const filtered = filterSessions(sessions, query);
+
+  const handleNewSession = async () => {
+    await createNewSession();
+    setSessions(await listSessions());
+    onClose();
+  };
+
+  const handleLoad = async (sessionId: string) => {
+    await loadSessionById(sessionId);
+    onClose();
+  };
+
+  const handleDelete = async (session: SessionMetadata, event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (!window.confirm(`Delete session "${session.title}"?`)) return;
+    await deleteSessionById(session.sessionId);
+    setSessions(await listSessions());
+  };
 
   return (
     <motion.aside
       initial={{ x: -22, opacity: 0 }}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
+      data-session-sidebar="chat"
       className="absolute bottom-4 left-[76px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.78)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
@@ -977,7 +1045,11 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
         </button>
       </div>
       <div className="flex-1 overflow-auto px-4 py-4">
-        <button className="mb-5 flex w-full items-center gap-4 rounded-[14px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-4 py-3 text-left">
+        <button
+          onClick={handleNewSession}
+          data-session-new
+          className="mb-5 flex w-full items-center gap-4 rounded-[14px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-4 py-3 text-left"
+        >
           <span className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-[rgba(201,168,76,0.35)] bg-[rgba(201,168,76,0.1)] text-[var(--accent-gold)]">
             <Plus size={18} />
           </span>
@@ -987,30 +1059,66 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
         <SectionLabel>Recent</SectionLabel>
         <div className="mt-3 mb-3 flex items-center rounded-[11px] border border-[rgba(148,176,212,0.35)] bg-[rgba(8,14,24,0.28)] px-4 py-2.5">
           <Search size={15} className="text-[var(--text-secondary)]" />
-          <span className="mono ml-3 text-[14px] tracking-[1.4px] text-[var(--text-primary)]">filter sessions...</span>
-          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">⌘K</span>
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            placeholder="filter sessions..."
+            className="mono ml-3 min-w-0 flex-1 border-0 bg-transparent text-[13px] tracking-[1.1px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+          />
         </div>
-        <div className="flex flex-col gap-1.5">
-          {sessions.map((session) => (
+        <div className="flex flex-col gap-1.5" data-session-list="drawer">
+          {filtered.map((session) => (
             <button
-              key={session.title}
+              key={session.sessionId}
+              onClick={() => void handleLoad(session.sessionId)}
+              data-session-row
+              data-session-id={session.sessionId}
+              data-session-title={session.title}
+              data-session-updated-at={session.updatedAt}
+              data-active={session.sessionId === activeSessionId}
               className={cn(
-                "flex items-start gap-4 rounded-[12px] px-4 py-3 text-left transition hover:bg-[rgba(77,184,200,0.06)]",
-                "active" in session && session.active && "bg-[rgba(77,184,200,0.07)]",
+                "group flex items-start gap-4 rounded-[12px] px-4 py-3 text-left transition hover:bg-[rgba(77,184,200,0.06)]",
+                session.sessionId === activeSessionId && "bg-[rgba(77,184,200,0.07)]",
               )}
             >
-              <StatusDot tone={session.tone as Tone} size={7} />
-              <span className="min-w-0">
+              <StatusDot tone={session.sessionId === activeSessionId ? "cyan" : "muted"} size={7} />
+              <span className="min-w-0 flex-1">
                 <span className="block truncate text-[17px] font-semibold text-[var(--text-primary)]">{session.title}</span>
-                <span className="mono mt-1 block truncate text-[12px] tracking-[1.2px] text-[var(--text-secondary)]">{session.meta}</span>
+                <span className="mono mt-1 block truncate text-[12px] tracking-[1.2px] text-[var(--text-secondary)]">
+                  {formatSessionMeta(session)}
+                </span>
+              </span>
+              <span title={session.updatedAt} className="mono mt-0.5 shrink-0 text-[10px] text-[var(--text-muted)]">
+                {formatSessionTimestamp(session.updatedAt)}
+              </span>
+              <span
+                role="button"
+                tabIndex={0}
+                title="Delete session"
+                data-session-delete
+                data-requires-confirmation="true"
+                onClick={(event) => void handleDelete(session, event as unknown as MouseEvent<HTMLButtonElement>)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    void handleDelete(session, event as unknown as MouseEvent<HTMLButtonElement>);
+                  }
+                }}
+                className="ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-[var(--text-muted)] opacity-0 transition hover:bg-[rgba(255,91,91,0.12)] hover:text-[var(--status-red)] group-hover:opacity-100"
+              >
+                <X size={13} />
               </span>
             </button>
           ))}
+          {filtered.length === 0 && (
+            <div className="mono rounded-[10px] border border-[var(--glass-border)] px-4 py-5 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
+              No sessions found
+            </div>
+          )}
         </div>
       </div>
       <div className="mono flex items-center border-t border-[var(--glass-border)] px-5 py-4 text-[13px] tracking-[1.4px] text-[var(--text-secondary)]">
         <History size={14} className="mr-3" />
-        12 sessions · 4 pinned
+        {sessions.length} sessions
         <span className="ml-auto">library -&gt;</span>
       </div>
     </motion.aside>
@@ -1486,11 +1594,22 @@ function ChatMarkdown({ content }: { content: string }) {
 }
 
 function NewSessionEmptyState() {
-  const recentSessions = [
-    { title: "wire Tauri data root", meta: "2h · code dweller", tone: "gold" },
-    { title: "wire the agentic toggle", meta: "5h · agentic", tone: "blue" },
-    { title: "brief the cave boundary", meta: "1d · caveman", tone: "cyan" },
-  ] as const;
+  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
+  const listSessions = useChatStore((state) => state.listSessions);
+  const loadSessionById = useChatStore((state) => state.loadSessionById);
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSessions().then((nextSessions) => {
+      if (!cancelled) setSessions(nextSessions);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [listSessions, refreshToken]);
+
+  const recentSessions = sessions.slice(0, 3);
 
   return (
     <section className="absolute inset-y-0 left-[60px] right-0 z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]">
@@ -1511,11 +1630,15 @@ function NewSessionEmptyState() {
         </div>
         <div className="mt-4 grid w-full grid-cols-[repeat(3,minmax(0,1fr))_120px] gap-2.5 max-[860px]:grid-cols-2 max-[560px]:grid-cols-1">
           {recentSessions.map((session) => (
-            <RecentSessionChip key={session.title} {...session} />
+            <RecentSessionChip
+              key={session.sessionId}
+              session={session}
+              onLoad={() => void loadSessionById(session.sessionId)}
+            />
           ))}
           <button className="mono flex min-h-[64px] items-center justify-center rounded-[10px] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.2)] px-4 text-[11px] tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.06)] hover:text-[var(--accent-cyan)]">
             <History size={12} className="mr-2" />
-            all 12 -&gt;
+            all {sessions.length} -&gt;
           </button>
         </div>
       </div>
@@ -1523,12 +1646,20 @@ function NewSessionEmptyState() {
   );
 }
 
-function RecentSessionChip({ title, meta, tone }: { title: string; meta: string; tone: Tone }) {
+function RecentSessionChip({ session, onLoad }: { session: SessionMetadata; onLoad: () => void }) {
   return (
-    <button className="group min-h-[64px] rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.52)] px-3.5 py-3 text-left shadow-[0_12px_24px_rgba(0,0,0,0.16)] transition hover:border-[rgba(77,184,200,0.32)] hover:bg-[rgba(20,34,54,0.68)]">
-      <StatusDot tone={tone} size={5} />
-      <div className="mt-2 truncate text-[13px] font-semibold text-[var(--text-primary)]">{title}</div>
-      <div className="mono mt-1 truncate text-[10px] tracking-[0.6px] text-[var(--text-secondary)]">{meta}</div>
+    <button
+      onClick={onLoad}
+      data-session-row
+      data-session-id={session.sessionId}
+      data-session-updated-at={session.updatedAt}
+      className="group min-h-[64px] rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.52)] px-3.5 py-3 text-left shadow-[0_12px_24px_rgba(0,0,0,0.16)] transition hover:border-[rgba(77,184,200,0.32)] hover:bg-[rgba(20,34,54,0.68)]"
+    >
+      <StatusDot tone="cyan" size={5} />
+      <div className="mt-2 truncate text-[13px] font-semibold text-[var(--text-primary)]">{session.title}</div>
+      <div className="mono mt-1 truncate text-[10px] tracking-[0.6px] text-[var(--text-secondary)]">
+        {formatSessionTimestamp(session.updatedAt)} · {session.messageCount} msgs
+      </div>
     </button>
   );
 }
@@ -2146,22 +2277,47 @@ function PulsePanel() {
 }
 
 function RecentSessions() {
+  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
+  const listSessions = useChatStore((state) => state.listSessions);
+  const loadSessionById = useChatStore((state) => state.loadSessionById);
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSessions().then((nextSessions) => {
+      if (!cancelled) setSessions(nextSessions.slice(0, 3));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [listSessions, refreshToken]);
+
   return (
     <PanelBlock label="recent sessions" right="View all ->">
-      {[
-        ["Code", "wire the agentic toggle", "2h ago", "8.2k"],
-        ["Code", "wire Tauri data root", "yesterday", "24k"],
-        ["Research", "research: Tauri security boundaries", "2d ago", "18k"],
-      ].map(([kind, title, when, tokens]) => (
-        <div key={title} className="rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5">
+      {sessions.map((session) => (
+        <button
+          key={session.sessionId}
+          onClick={() => void loadSessionById(session.sessionId)}
+          data-session-row
+          data-session-id={session.sessionId}
+          data-session-updated-at={session.updatedAt}
+          className="rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5 text-left"
+        >
           <div className="mb-1 flex items-center gap-2">
-            <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-gold)]">{kind}</span>
-            <span className="ml-auto mono text-[9.5px] text-[var(--text-muted)]">{when}</span>
+            <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-gold)]">Session</span>
+            <span title={session.updatedAt} className="ml-auto mono text-[9.5px] text-[var(--text-muted)]">
+              {formatSessionTimestamp(session.updatedAt)}
+            </span>
           </div>
-          <div className="text-[12.5px] leading-[1.4] text-[var(--text-primary)]">{title}</div>
-          <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">{tokens} tokens</div>
-        </div>
+          <div className="text-[12.5px] leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
+          <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">{formatSessionTokenCount(session.tokenCount)} tokens</div>
+        </button>
       ))}
+      {sessions.length === 0 && (
+        <div className="mono rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.24)] px-3 py-4 text-center text-[10.5px] tracking-[0.6px] text-[var(--text-muted)]">
+          No saved sessions
+        </div>
+      )}
     </PanelBlock>
   );
 }
@@ -2870,68 +3026,138 @@ function IntegrationProviderCard({ item }: { item: IntegrationItem }) {
   );
 }
 
-function SessionsView() {
+function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  const activeSessionId = useChatStore((state) => state.sessionId);
+  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
+  const createNewSession = useChatStore((state) => state.createNewSession);
+  const loadSessionById = useChatStore((state) => state.loadSessionById);
+  const deleteSessionById = useChatStore((state) => state.deleteSessionById);
+  const deleteAllSessions = useChatStore((state) => state.deleteAllSessions);
+  const listSessions = useChatStore((state) => state.listSessions);
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+  const [query, setQuery] = useState("");
+
+  const reloadSessions = async () => {
+    setSessions(await listSessions());
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSessions().then((nextSessions) => {
+      if (!cancelled) setSessions(nextSessions);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [listSessions, refreshToken]);
+
+  const filtered = filterSessions(sessions, query);
+  const totalTokens = sessions.reduce((sum, session) => sum + session.tokenCount, 0);
+
+  const handleDelete = async (session: SessionMetadata, event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (!window.confirm(`Delete session "${session.title}"?`)) return;
+    await deleteSessionById(session.sessionId);
+    await reloadSessions();
+  };
+
+  const handleDeleteAll = async () => {
+    if (!sessions.length) return;
+    if (!window.confirm(`Delete all ${sessions.length} sessions?`)) return;
+    await deleteAllSessions();
+    await reloadSessions();
+  };
+
+  const handleNewSession = async () => {
+    await createNewSession();
+    await reloadSessions();
+    setActiveView("chat");
+  };
+
+  const handleLoadSession = async (sessionId: string) => {
+    await loadSessionById(sessionId);
+    setActiveView("chat");
+  };
+
   return (
     <>
       <TopStrip
         title="Sessions"
-        subtitle="· 142 sessions · 1.8M tokens total · 23 compacted"
-        right={<SmallButton tone="cyan" filled>+ New Session</SmallButton>}
+        subtitle={`· ${sessions.length} sessions · ${formatSessionTokenCount(totalTokens)} tokens total`}
+        right={
+          <>
+            <button
+              onClick={handleDeleteAll}
+              data-session-delete-all
+              data-requires-confirmation="true"
+              className="rounded-[7px] border border-[rgba(255,91,91,0.34)] px-3 py-1.5 text-[11px] font-semibold tracking-[0.2px] text-[var(--status-red)]"
+            >
+              Delete All
+            </button>
+            <SmallButton tone="cyan" filled onClick={handleNewSession}>
+              + New Session
+            </SmallButton>
+          </>
+        }
       />
-      <div className="absolute bottom-0 left-[60px] right-0 top-12 overflow-auto px-6 py-5">
-        <SessionToolbar />
-        <PinnedSection />
-        <AllSessions />
+      <div className="absolute bottom-0 left-[60px] right-0 top-12 overflow-auto px-6 py-5" data-session-library>
+        <div className="mb-[22px] flex items-center gap-3.5">
+          <div className="flex h-[38px] w-80 items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.6)] px-3">
+            <Search size={12} className="text-[var(--text-muted)]" />
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              placeholder="Search sessions..."
+              className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+          </div>
+          <div className="flex gap-1.5">
+            <SessionFilterPill active>All</SessionFilterPill>
+          </div>
+          <div className="flex-1" />
+          <div className="flex items-center gap-1.5">
+            <span className="mono text-[10.5px] tracking-[0.4px] text-[var(--text-muted)]">SORT</span>
+            <button className="flex items-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[rgba(13,27,46,0.6)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
+              Recent <ChevronDown size={9} />
+            </button>
+          </div>
+        </div>
+
+        <section>
+          <div className="mb-2.5 flex items-center gap-2">
+            <SectionLabel>all sessions · {filtered.length}</SectionLabel>
+            <div className="h-px flex-1 bg-[var(--glass-border)]" />
+          </div>
+          <div className="grid grid-cols-3 gap-2.5" data-session-list="library">
+            {filtered.map((session) => (
+              <SessionCard
+                key={session.sessionId}
+                session={session}
+                active={session.sessionId === activeSessionId}
+                onLoad={() => void handleLoadSession(session.sessionId)}
+                onDelete={(event) => void handleDelete(session, event)}
+              />
+            ))}
+          </div>
+          {filtered.length === 0 && (
+            <div className="mono rounded-[10px] border border-[var(--glass-border)] px-4 py-8 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
+              No sessions found
+            </div>
+          )}
+        </section>
       </div>
     </>
   );
 }
 
-type SessionItem = {
-  archetype: "Code" | "Research" | "General";
-  title: string;
-  tags: string[];
-  msgs: number;
-  tokens: string;
-  when: string;
-  compact: boolean;
-};
-
-function SessionToolbar() {
-  return (
-    <div className="mb-[22px] flex items-center gap-3.5">
-      <div className="flex h-[38px] w-80 items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.6)] px-3">
-        <Search size={12} className="text-[var(--text-muted)]" />
-        <input
-          placeholder="Search sessions, archetypes, content..."
-          className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-        />
-      </div>
-      <div className="flex gap-1.5">
-        <FilterPill active>All</FilterPill>
-        <FilterPill tone="cyan">General</FilterPill>
-        <FilterPill tone="gold">Code</FilterPill>
-        <FilterPill tone="blue">Research</FilterPill>
-      </div>
-      <div className="flex-1" />
-      <div className="flex items-center gap-1.5">
-        <span className="mono text-[10.5px] tracking-[0.4px] text-[var(--text-muted)]">SORT</span>
-        <button className="flex items-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[rgba(13,27,46,0.6)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
-          Recent <ChevronDown size={9} />
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function FilterPill({ children, active, tone = "cyan" }: { children: ReactNode; active?: boolean; tone?: Tone }) {
+function SessionFilterPill({ children, active }: { children: ReactNode; active?: boolean }) {
   return (
     <button
       className="mono rounded-[7px] border px-3 py-1.5 text-[10.5px] font-semibold tracking-[0.4px]"
       style={{
-        borderColor: active ? toneVar.cyan : toneAlpha(tone, 0.34),
+        borderColor: active ? toneVar.cyan : toneAlpha("cyan", 0.34),
         background: active ? "rgba(77,184,200,0.13)" : "rgba(13,27,46,0.4)",
-        color: active ? toneVar.cyan : toneVar[tone],
+        color: active ? toneVar.cyan : toneVar.cyan,
       }}
     >
       {children}
@@ -2939,82 +3165,66 @@ function FilterPill({ children, active, tone = "cyan" }: { children: ReactNode; 
   );
 }
 
-function PinnedSection() {
-  const pinned: SessionItem[] = [
-    { archetype: "Code", title: "wire the agentic toggle", tags: ["planning", "feature-flag"], msgs: 18, tokens: "8.2k", when: "2h ago", compact: false },
-    { archetype: "Research", title: "Tauri architecture boundary deep-dive", tags: ["research", "arch"], msgs: 46, tokens: "38k", when: "4d ago", compact: true },
-  ];
-
+function SessionCard({
+  session,
+  active,
+  onLoad,
+  onDelete,
+}: {
+  session: SessionMetadata;
+  active: boolean;
+  onLoad: () => void;
+  onDelete: (event: MouseEvent<HTMLButtonElement>) => void;
+}) {
   return (
-    <section className="mb-[22px]">
-      <div className="mb-2.5 flex items-center gap-2">
-        <SectionLabel tone="gold">* pinned</SectionLabel>
-        <div className="h-px flex-1 bg-[var(--glass-border)]" />
-      </div>
-      <div className="grid grid-cols-3 gap-2.5">
-        {pinned.map((session) => (
-          <SessionCard key={session.title} session={session} pinned />
-        ))}
-      </div>
-    </section>
-  );
-}
-
-function AllSessions() {
-  const sessions: SessionItem[] = [
-    { archetype: "Code", title: "wire Tauri data-root override", tags: ["security", "refactor"], msgs: 12, tokens: "24k", when: "yesterday", compact: true },
-    { archetype: "Code", title: "compact MCC integrations sub-tabs", tags: ["ui"], msgs: 28, tokens: "14k", when: "2 days ago", compact: false },
-    { archetype: "General", title: "soul edit - give CAVEMAN.md more bite", tags: ["soul"], msgs: 7, tokens: "3.4k", when: "2 days ago", compact: false },
-    { archetype: "Research", title: "survey: local TTS quality vs latency", tags: ["research", "tts"], msgs: 22, tokens: "18k", when: "3 days ago", compact: true },
-    { archetype: "Code", title: "GPU detection panel restoration", tags: ["ui", "security"], msgs: 14, tokens: "9.1k", when: "5 days ago", compact: false },
-    { archetype: "General", title: "pulse setup - nightly memory compaction", tags: ["pulse"], msgs: 5, tokens: "2.1k", when: "6 days ago", compact: false },
-  ];
-
-  return (
-    <section>
-      <div className="mb-2.5 flex items-center gap-2">
-        <SectionLabel>all sessions · 142</SectionLabel>
-        <div className="h-px flex-1 bg-[var(--glass-border)]" />
-      </div>
-      <div className="grid grid-cols-3 gap-2.5">
-        {sessions.map((session) => (
-          <SessionCard key={session.title} session={session} />
-        ))}
-      </div>
-    </section>
-  );
-}
-
-function SessionCard({ session, pinned = false }: { session: SessionItem; pinned?: boolean }) {
-  const archTone: Record<SessionItem["archetype"], Tone> = { Code: "gold", Research: "blue", General: "cyan" };
-  const archColor = toneVar[archTone[session.archetype]];
-
-  return (
-    <div className="flex min-h-[110px] cursor-pointer flex-col gap-[7px] rounded-[11px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3.5 py-3">
-      <div className="flex items-center gap-2">
-        <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px]" style={{ color: archColor }}>
-          {session.archetype}
+    <article
+      data-session-row
+      data-session-id={session.sessionId}
+      data-session-title={session.title}
+      data-session-updated-at={session.updatedAt}
+      data-active={active}
+      className={cn(
+        "group flex min-h-[118px] flex-col gap-[7px] rounded-[11px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3.5 py-3 transition hover:border-[rgba(77,184,200,0.34)] hover:bg-[rgba(20,34,54,0.56)]",
+        active && "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.08)]",
+      )}
+    >
+      <button onClick={onLoad} className="flex min-h-0 flex-1 flex-col gap-[7px] text-left">
+        <div className="flex items-center gap-2">
+          <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-cyan)]">
+            Session
+          </span>
+          {session.contextSize > 0 && (
+            <span className="mono rounded-[3px] bg-[rgba(201,168,76,0.14)] px-[5px] py-px text-[8.5px] font-semibold tracking-[0.5px] text-[var(--accent-gold)]">
+              {formatSessionTokenCount(session.contextSize)} ctx
+            </span>
+          )}
+          <span className="flex-1" />
+          <span title={session.updatedAt} className="mono text-[9.5px] text-[var(--text-muted)]">
+            {formatSessionTimestamp(session.updatedAt)}
+          </span>
+        </div>
+        <div className="line-clamp-2 text-[13px] font-medium leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
+        <div className="mono line-clamp-2 text-[10px] leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]">{session.preview}</div>
+      </button>
+      <div className="mt-auto flex items-center gap-1.5">
+        <span className="mono rounded-[3px] border border-[var(--border)] px-1.5 py-px text-[9px] tracking-[0.3px] text-[var(--text-muted)]">
+          {session.messageCount} msgs
         </span>
-        {session.compact && (
-          <span className="mono rounded-[3px] bg-[rgba(201,168,76,0.14)] px-[5px] py-px text-[8.5px] font-semibold tracking-[0.5px] text-[var(--accent-gold)]">
-            COMPACT
-          </span>
-        )}
-        {pinned && <span className="text-[10px] text-[var(--accent-gold)]">*</span>}
+        <span className="mono rounded-[3px] border border-[var(--border)] px-1.5 py-px text-[9px] tracking-[0.3px] text-[var(--text-muted)]">
+          {formatSessionTokenCount(session.tokenCount)} tokens
+        </span>
         <span className="flex-1" />
-        <span className="mono text-[9.5px] text-[var(--text-muted)]">{session.when}</span>
+        <button
+          title="Delete session"
+          onClick={onDelete}
+          data-session-delete
+          data-requires-confirmation="true"
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-muted)] opacity-70 transition hover:bg-[rgba(255,91,91,0.12)] hover:text-[var(--status-red)] group-hover:opacity-100"
+        >
+          <X size={13} />
+        </button>
       </div>
-      <div className="text-[13px] font-medium leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
-      <div className="mt-auto flex flex-wrap items-center gap-1.5">
-        {session.tags.map((tag) => (
-          <span key={tag} className="mono rounded-[3px] border border-[var(--border)] px-1.5 py-px text-[9px] tracking-[0.3px] text-[var(--text-muted)]">
-            {tag}
-          </span>
-        ))}
-        <span className="flex-1" />
-        <span className="mono text-[9.5px] text-[var(--text-muted)]">{session.msgs}m · {session.tokens}</span>
-      </div>
-    </div>
+    </article>
   );
 }
 

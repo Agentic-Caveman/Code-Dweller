@@ -8,6 +8,64 @@ import path from "node:path";
 const host = process.env.TAURI_DEV_HOST;
 const dataRoot = process.env.CODE_DWELLER_APP_DATA_ROOT || path.join(os.homedir(), ".codedweller");
 
+type DevSessionData = {
+  sessionId: string;
+  createdAt: string;
+  updatedAt: string;
+  messages?: Array<{ content?: string }>;
+  tokenCount?: number;
+  contextSize?: number;
+  title?: string;
+};
+
+function isSafeSessionId(sessionId: string) {
+  return /^sess-[A-Za-z0-9_-]{1,115}$/.test(sessionId);
+}
+
+function sessionPreview(session: DevSessionData) {
+  const message = [...(session.messages ?? [])]
+    .reverse()
+    .find((candidate) => String(candidate.content ?? "").trim());
+  return String(message?.content ?? "No messages yet").trim().slice(0, 120);
+}
+
+async function readDevSession(sessionId: string): Promise<DevSessionData | null> {
+  if (!isSafeSessionId(sessionId)) return null;
+  const sessionPath = path.join(dataRoot, "sessions", `${sessionId}.json`);
+  try {
+    return JSON.parse(await fs.readFile(sessionPath, "utf-8")) as DevSessionData;
+  } catch {
+    return null;
+  }
+}
+
+async function readDevSessionList() {
+  const sessionsDir = path.join(dataRoot, "sessions");
+  const entries = await fs.readdir(sessionsDir, { withFileTypes: true }).catch(() => []);
+  const sessions = await Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+      .map(async (entry) => {
+        const sessionId = entry.name.replace(/\.json$/, "");
+        const session = await readDevSession(sessionId);
+        if (!session) return null;
+        return {
+          sessionId: session.sessionId,
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt,
+          messageCount: session.messages?.length ?? 0,
+          preview: sessionPreview(session),
+          title: session.title || "New session",
+          tokenCount: session.tokenCount ?? 0,
+          contextSize: session.contextSize ?? 0,
+        };
+      }),
+  );
+  return sessions
+    .filter((session) => session !== null)
+    .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
+}
+
 function codeDwellerVerificationPlugin() {
   return {
     name: "code-dweller-verification-state",
@@ -165,6 +223,47 @@ function codeDwellerVerificationPlugin() {
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.end(JSON.stringify({ error: "token counter verification state unavailable" }));
         }
+      });
+      server.middlewares.use("/__codedweller/session-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "session-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "session verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/session-list", async (_request, response) => {
+        try {
+          const sessions = await readDevSessionList();
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(JSON.stringify(sessions));
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "session list unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/session/", async (request, response) => {
+        const sessionId = decodeURIComponent((request.url ?? "").replace(/^\/+/, ""));
+        const session = await readDevSession(sessionId);
+        if (!session) {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "session unavailable" }));
+          return;
+        }
+        response.statusCode = 200;
+        response.setHeader("content-type", "application/json; charset=utf-8");
+        response.setHeader("cache-control", "no-store");
+        response.end(JSON.stringify(session));
       });
     },
   };

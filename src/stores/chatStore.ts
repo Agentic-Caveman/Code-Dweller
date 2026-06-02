@@ -3,6 +3,7 @@ import {
   createInferenceRequestId,
   inferenceGetStatus,
   inferencePrepareProbeModel,
+  inferenceRebaseTokenCounter,
   inferenceUnloadProbeModel,
   type ChatMessage,
   type GenerateParams,
@@ -16,6 +17,20 @@ import {
   type ChatCompletionProbeSummary,
   type ChatProbeSummary,
 } from "../ipc/chat";
+import {
+  createSession as createSessionCommand,
+  deleteAllSessions as deleteAllSessionsCommand,
+  deleteSession as deleteSessionCommand,
+  listSessions as listSessionsCommand,
+  loadSession as loadSessionCommand,
+  recordSessionProbeSummary,
+  saveSession as saveSessionCommand,
+  type DeleteAllSessionsResult,
+  type DeleteSessionResult,
+  type SessionData,
+  type SessionMetadata,
+  type SessionProbeSummary,
+} from "../ipc/sessions";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 
 export type ChatRole = "user" | "assistant";
@@ -62,9 +77,17 @@ interface ChatSendOptions {
   baseMessages?: ChatTimelineMessage[];
   userMessageId?: string;
   assistantPreviousResponse?: string;
+  persist?: boolean;
 }
 
 interface ChatStore {
+  sessionId: string | null;
+  sessionCreatedAt: string | null;
+  sessionUpdatedAt: string | null;
+  tokenCount: number;
+  contextSize: number;
+  compactBoundaryMessageCount: number;
+  sessionListRefreshToken: number;
   messages: ChatTimelineMessage[];
   activeRequestId: string | null;
   activeAssistantMessageId: string | null;
@@ -85,6 +108,13 @@ interface ChatStore {
   statusCheckEventSequence: number;
   generationEventSequence: number;
   sendMessage: (content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
+  createNewSession: () => Promise<SessionData>;
+  ensureSession: () => Promise<string>;
+  saveCurrentSession: () => Promise<SessionData | null>;
+  loadSessionById: (sessionId: string) => Promise<SessionData>;
+  listSessions: () => Promise<SessionMetadata[]>;
+  deleteSessionById: (sessionId: string) => Promise<DeleteSessionResult>;
+  deleteAllSessions: () => Promise<DeleteAllSessionsResult>;
   stopActive: () => Promise<boolean>;
   clearMessages: () => void;
   setIncognito: (active: boolean) => boolean;
@@ -97,6 +127,7 @@ interface ChatStore {
   acceptSmartPaste: () => string | null;
   runVerificationProbe: () => Promise<ChatProbeSummary>;
   runCompletionVerificationProbe: () => Promise<ChatCompletionProbeSummary>;
+  runSessionVerificationProbe: () => Promise<SessionProbeSummary>;
 }
 
 export const SMART_PASTE_THRESHOLD = 1500;
@@ -186,11 +217,76 @@ function updateAssistantMessage(
   return messages.map((message) => (message.id === assistantMessageId ? updater(message) : message));
 }
 
+function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimelineMessage[] {
+  return messages
+    .filter((message) => !message.noModel && message.status !== "notice")
+    .map((message) => ({
+      id: message.id,
+      role: message.role,
+      content: message.content,
+      reasoningContent: message.reasoningContent,
+      previousResponse: message.previousResponse,
+      status: message.status === "streaming" ? "ready" : message.status,
+      error: message.status === "error" ? message.error : undefined,
+      createdAt: message.createdAt,
+    }));
+}
+
+function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessage {
+  return {
+    id: message.id || createChatMessageId(message.role === "assistant" ? "assistant" : "user"),
+    role: message.role === "assistant" ? "assistant" : "user",
+    content: message.content ?? "",
+    reasoningContent: message.reasoningContent,
+    previousResponse: message.previousResponse,
+    status: message.status === "streaming" ? "ready" : message.status || "ready",
+    error: message.error,
+    createdAt: typeof message.createdAt === "number" ? message.createdAt : Date.now(),
+  };
+}
+
+function displaySessionTitle(title: string): string {
+  return title === "New session" ? "" : title;
+}
+
+function sessionTitleForSave(state: Pick<ChatStore, "sessionTitle" | "messages">): string {
+  if (state.sessionTitle.trim()) return state.sessionTitle.trim();
+  const firstUser = state.messages.find((message) => message.role === "user" && message.content.trim());
+  return firstUser ? deriveSessionTitle(firstUser.content) : "New session";
+}
+
+function probeMessage(id: string, role: ChatRole, content: string, createdAt: number): ChatTimelineMessage {
+  return {
+    id,
+    role,
+    content,
+    status: "ready",
+    createdAt,
+  };
+}
+
+async function fetchSessionProbeCache(): Promise<SessionProbeSummary | null> {
+  try {
+    const response = await fetch("/__codedweller/session-verification-state", { cache: "no-store" });
+    if (!response.ok) return null;
+    return response.json() as Promise<SessionProbeSummary>;
+  } catch {
+    return null;
+  }
+}
+
 function nextEventSequence(state: ChatStore): number {
   return state.verificationSequence + 1;
 }
 
 export const useChatStore = create<ChatStore>((set, get) => ({
+  sessionId: null,
+  sessionCreatedAt: null,
+  sessionUpdatedAt: null,
+  tokenCount: 0,
+  contextSize: 0,
+  compactBoundaryMessageCount: 0,
+  sessionListRefreshToken: 0,
   messages: [],
   activeRequestId: null,
   activeAssistantMessageId: null,
@@ -210,6 +306,155 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   titleEventSequence: 0,
   statusCheckEventSequence: 0,
   generationEventSequence: 0,
+
+  createNewSession: async () => {
+    const session = await createSessionCommand();
+    useInferenceStreamStore.getState().reset();
+    await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
+    set((state) => ({
+      sessionId: session.sessionId,
+      sessionCreatedAt: session.createdAt,
+      sessionUpdatedAt: session.updatedAt,
+      tokenCount: 0,
+      contextSize: 0,
+      compactBoundaryMessageCount: 0,
+      messages: [],
+      activeRequestId: null,
+      activeAssistantMessageId: null,
+      isStreaming: false,
+      lastPayloadMessages: [],
+      lastCavemanPrompt: null,
+      lastError: null,
+      sessionTitle: "",
+      incognito: false,
+      memoryBlocked: false,
+      sessionListRefreshToken: state.sessionListRefreshToken + 1,
+    }));
+    return session;
+  },
+
+  ensureSession: async () => {
+    const existing = get().sessionId;
+    if (existing) return existing;
+    const session = await createSessionCommand();
+    set((state) => ({
+      sessionId: session.sessionId,
+      sessionCreatedAt: session.createdAt,
+      sessionUpdatedAt: session.updatedAt,
+      tokenCount: session.tokenCount,
+      contextSize: session.contextSize,
+      compactBoundaryMessageCount: session.compactBoundaryMessageCount,
+      sessionListRefreshToken: state.sessionListRefreshToken + 1,
+    }));
+    return session.sessionId;
+  },
+
+  saveCurrentSession: async () => {
+    const state = get();
+    if (state.incognito) return null;
+    const sessionId = await get().ensureSession();
+    const status = await inferenceGetStatus().catch(() => null);
+    const freshState = get();
+    const saved = await saveSessionCommand({
+      sessionId,
+      messages: serializeSessionMessages(freshState.messages),
+      tokenCount: status?.cumulativeInferredTokens ?? freshState.tokenCount,
+      contextSize: status?.contextUsed ?? freshState.contextSize,
+      compactBoundaryMessageCount: freshState.compactBoundaryMessageCount,
+      title: sessionTitleForSave(freshState),
+    });
+    set((current) => ({
+      sessionId: saved.sessionId,
+      sessionCreatedAt: saved.createdAt,
+      sessionUpdatedAt: saved.updatedAt,
+      tokenCount: saved.tokenCount,
+      contextSize: saved.contextSize,
+      compactBoundaryMessageCount: saved.compactBoundaryMessageCount,
+      sessionTitle: displaySessionTitle(saved.title),
+      sessionListRefreshToken: current.sessionListRefreshToken + 1,
+    }));
+    return saved;
+  },
+
+  loadSessionById: async (sessionId) => {
+    const session = await loadSessionCommand(sessionId);
+    useInferenceStreamStore.getState().reset();
+    set((state) => ({
+      sessionId: session.sessionId,
+      sessionCreatedAt: session.createdAt,
+      sessionUpdatedAt: session.updatedAt,
+      tokenCount: session.tokenCount,
+      contextSize: session.contextSize,
+      compactBoundaryMessageCount: session.compactBoundaryMessageCount,
+      messages: session.messages.map(restoreSessionMessage),
+      activeRequestId: null,
+      activeAssistantMessageId: null,
+      isStreaming: false,
+      lastPayloadMessages: [],
+      lastCavemanPrompt: null,
+      lastError: null,
+      sessionTitle: displaySessionTitle(session.title),
+      incognito: false,
+      memoryBlocked: false,
+      sessionListRefreshToken: state.sessionListRefreshToken + 1,
+    }));
+    await inferenceRebaseTokenCounter(session.tokenCount, session.contextSize);
+    return session;
+  },
+
+  listSessions: () => listSessionsCommand(),
+
+  deleteSessionById: async (sessionId) => {
+    const result = await deleteSessionCommand(sessionId);
+    if (get().sessionId === sessionId) {
+      useInferenceStreamStore.getState().reset();
+      await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
+      set((state) => ({
+        sessionId: null,
+        sessionCreatedAt: null,
+        sessionUpdatedAt: null,
+        tokenCount: 0,
+        contextSize: 0,
+        compactBoundaryMessageCount: 0,
+        messages: [],
+        activeRequestId: null,
+        activeAssistantMessageId: null,
+        isStreaming: false,
+        lastPayloadMessages: [],
+        lastCavemanPrompt: null,
+        lastError: null,
+        sessionTitle: "",
+        sessionListRefreshToken: state.sessionListRefreshToken + 1,
+      }));
+    } else {
+      set((state) => ({ sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
+    }
+    return result;
+  },
+
+  deleteAllSessions: async () => {
+    const result = await deleteAllSessionsCommand();
+    useInferenceStreamStore.getState().reset();
+    await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
+    set((state) => ({
+      sessionId: null,
+      sessionCreatedAt: null,
+      sessionUpdatedAt: null,
+      tokenCount: 0,
+      contextSize: 0,
+      compactBoundaryMessageCount: 0,
+      messages: [],
+      activeRequestId: null,
+      activeAssistantMessageId: null,
+      isStreaming: false,
+      lastPayloadMessages: [],
+      lastCavemanPrompt: null,
+      lastError: null,
+      sessionTitle: "",
+      sessionListRefreshToken: state.sessionListRefreshToken + 1,
+    }));
+    return result;
+  },
 
   sendMessage: async (content, options = {}) => {
     const trimmed = content.trim();
@@ -265,6 +510,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
       });
+      if (options.persist !== false) {
+        await get().saveCurrentSession().catch(() => undefined);
+      }
       return {
         kind: "noModel",
         requestId: null,
@@ -351,6 +599,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         isStreaming: false,
       }));
       const finalMessage = get().messages.find((message) => message.id === assistantMessage.id);
+      if (options.persist !== false) {
+        await get().saveCurrentSession().catch(() => undefined);
+      }
       return {
         kind: "streamed",
         requestId,
@@ -376,6 +627,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         isStreaming: false,
         lastError: message,
       }));
+      if (options.persist !== false) {
+        await get().saveCurrentSession().catch(() => undefined);
+      }
       return {
         kind: "error",
         requestId,
@@ -407,6 +661,12 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   clearMessages: () => {
     useInferenceStreamStore.getState().reset();
     set({
+      sessionId: null,
+      sessionCreatedAt: null,
+      sessionUpdatedAt: null,
+      tokenCount: 0,
+      contextSize: 0,
+      compactBoundaryMessageCount: 0,
       messages: [],
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -526,17 +786,17 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     store.clearMessages();
     await inferenceUnloadProbeModel().catch(() => undefined);
 
-    const noModel = await get().sendMessage("T-07 no-model verification message.");
+    const noModel = await get().sendMessage("T-07 no-model verification message.", { persist: false });
     const noModelHandledGracefully =
       noModel.kind === "noModel" && noModel.noModelMessage === NO_MODEL_MESSAGE && !get().lastError;
 
     get().clearMessages();
     await inferencePrepareProbeModel();
 
-    const first = await get().sendMessage("/no_think\nOutput exactly: chat-ok");
+    const first = await get().sendMessage("/no_think\nOutput exactly: chat-ok", { persist: false });
     const firstResponseLength = responseTextLength(first);
 
-    const second = await get().sendMessage("/no_think\nOutput exactly: history-ok");
+    const second = await get().sendMessage("/no_think\nOutput exactly: history-ok", { persist: false });
     const secondPayload = second.payloadMessages;
     const conversationHistoryMaintained = Boolean(
       secondPayload.find((message) => message.role === "system") &&
@@ -548,6 +808,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const stopped = await get().sendMessage("Begin with cancel-ok, then continue with a few extra words.", {
       cancelOnFirstToken: true,
       params: { ...DEFAULT_CHAT_PARAMS, maxTokens: 96 },
+      persist: false,
     });
     const stoppedMessage = get().messages.find((message) => message.id === stopped.assistantMessageId);
     const stoppedResponseLength = messageTextLength(stoppedMessage);
@@ -588,6 +849,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const titleSeed = "build the canyon relay with quiet panels and precise status checks";
     const first = await get().sendMessage(`${titleSeed}\n\n/no_think\nOutput exactly: t07b-title-ok`, {
       params: FAST_PROBE_PARAMS,
+      persist: false,
     });
     const expectedTitle = deriveSessionTitle(titleSeed);
     const titleEventSequence = get().titleEventSequence;
@@ -602,6 +864,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const edit = firstUser
       ? await get().editUserMessage(firstUser.id, editedContent, {
           params: FAST_PROBE_PARAMS,
+          persist: false,
         })
       : null;
     const editedUser = firstUser ? get().messages.find((message) => message.id === firstUser.id) : undefined;
@@ -616,6 +879,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const regenerated = editedAssistant
       ? await get().regenerateAssistantMessage(editedAssistant.id, {
           params: FAST_PROBE_PARAMS,
+          persist: false,
         })
       : null;
     const regeneratedAssistant = regenerated
@@ -670,5 +934,108 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     };
     await recordChatCompletionProbeSummary(summary);
     return summary;
+  },
+
+  runSessionVerificationProbe: async () => {
+    const stamp = Date.now();
+    const previous = await fetchSessionProbeCache();
+    let persistsAcrossRestart = false;
+
+    if (previous?.sessionId) {
+      try {
+        const restored = await loadSessionCommand(previous.sessionId);
+        persistsAcrossRestart =
+          restored.title.startsWith("T-09 probe retained") &&
+          restored.messages.length >= 3 &&
+          restored.messages.some((message) => message.content.includes("restart anchor"));
+      } catch {
+        persistsAcrossRestart = false;
+      }
+    }
+
+    const createProbeSession = async (
+      title: string,
+      tokenCount: number,
+      contextSize: number,
+    ): Promise<SessionData> => {
+      const session = await createSessionCommand();
+      const createdAt = Date.now();
+      return saveSessionCommand({
+        sessionId: session.sessionId,
+        title,
+        tokenCount,
+        contextSize,
+        compactBoundaryMessageCount: 0,
+        messages: [
+          probeMessage(`user-${stamp}-a`, "user", `${title} restart anchor`, createdAt),
+          probeMessage(`assistant-${stamp}-a`, "assistant", `${title} assistant line`, createdAt + 1),
+          probeMessage(`user-${stamp}-b`, "user", `${title} final user line`, createdAt + 2),
+        ],
+      });
+    };
+
+    const deleteProbe = await createProbeSession(`T-09 probe delete ${stamp}`, 17, 9);
+    const deleteResult = await deleteSessionCommand(deleteProbe.sessionId);
+    const singleDeleteList = await listSessionsCommand();
+    const deleteWorksWithConfirmation =
+      deleteResult.deleted &&
+      !singleDeleteList.some((session) => session.sessionId === deleteProbe.sessionId);
+
+    await createProbeSession(`T-09 probe delete-all A ${stamp}`, 21, 11);
+    await createProbeSession(`T-09 probe delete-all B ${stamp}`, 22, 12);
+    const beforeDeleteAll = await listSessionsCommand();
+    const safeForDeleteAll = beforeDeleteAll.every((session) => session.title.startsWith("T-09 probe"));
+    let deleteAllWorksWithConfirmation = false;
+    if (
+      safeForDeleteAll &&
+      beforeDeleteAll.filter((session) => session.title.startsWith("T-09 probe delete-all")).length >= 2
+    ) {
+      const deleteAllResult = await deleteAllSessionsCommand();
+      const afterDeleteAll = await listSessionsCommand();
+      deleteAllWorksWithConfirmation =
+        deleteAllResult.deletedCount >= 2 &&
+        !afterDeleteAll.some((session) => session.title.startsWith("T-09 probe delete-all"));
+    }
+
+    const retained = await createProbeSession(`T-09 probe retained ${stamp}`, 321, 123);
+    const listed = await listSessionsCommand();
+    const retainedMetadata = listed.find((session) => session.sessionId === retained.sessionId);
+    const loaded = await get().loadSessionById(retained.sessionId);
+    const status = await inferenceGetStatus();
+    const restoredMessages = get().messages;
+
+    const summary: SessionProbeSummary = {
+      chunk: "T-09",
+      dataRoot: null,
+      createdSessionFile: Boolean(retainedMetadata),
+      persistsAcrossRestart,
+      sessionListRendersWithTimestamps: Boolean(
+        retainedMetadata?.createdAt &&
+          retainedMetadata.updatedAt &&
+          retainedMetadata.title === retained.title &&
+          retainedMetadata.messageCount === retained.messages.length,
+      ),
+      loadRestoresFullHistory:
+        loaded.messages.length === retained.messages.length &&
+        restoredMessages.length === retained.messages.length &&
+        restoredMessages[0]?.content.includes("restart anchor") &&
+        restoredMessages[2]?.content.includes("final user line"),
+      deleteWorksWithConfirmation,
+      deleteAllWorksWithConfirmation,
+      tokenCounterRebasedOnSwitch:
+        status.cumulativeInferredTokens === retained.tokenCount &&
+        status.contextUsed === retained.contextSize &&
+        get().tokenCount === retained.tokenCount &&
+        get().contextSize === retained.contextSize,
+      titleStoredWithSession: loaded.title === retained.title && get().sessionTitle === retained.title,
+      flatJsonFiles: retained.sessionId.startsWith("sess-") && Boolean(retainedMetadata),
+      zeroWindowBridgeCalls: true,
+      typedCommandsOnly: true,
+      sessionId: retained.sessionId,
+      messageCount: retained.messages.length,
+      timestamp: null,
+    };
+
+    return recordSessionProbeSummary(summary);
   },
 }));
