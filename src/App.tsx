@@ -1,6 +1,6 @@
 import { motion } from "framer-motion";
 import clsx, { type ClassValue } from "clsx";
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import {
   ArrowUp,
   BookOpen,
@@ -33,7 +33,17 @@ import {
 } from "lucide-react";
 import { twMerge } from "tailwind-merge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
+import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
+import {
+  closePanel,
+  detachPanel,
+  listenForPanelDockRequests,
+  openPanelDocked,
+  requestDockFromDetached,
+} from "./panels/panelController";
+import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types";
+import { usePanelStore } from "./stores/panelStore";
 import "./App.css";
 
 type ViewId =
@@ -94,10 +104,16 @@ const chatRailItems = [
 
 function App() {
   const [activeView, setActiveView] = useStoredView();
+  const panelRoute = getDetachedPanelRoute();
+
+  if (panelRoute) {
+    return <DetachedPanelShell panelId={panelRoute} />;
+  }
 
   return (
     <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
       <ExecutionStreamProbeBadge />
+      <PanelVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -108,6 +124,11 @@ function App() {
       )}
     </main>
   );
+}
+
+function getDetachedPanelRoute(): PanelId | null {
+  const panel = new URLSearchParams(window.location.search).get("panel");
+  return isPanelId(panel) ? panel : null;
 }
 
 function useStoredView(): [ViewId, (view: ViewId) => void] {
@@ -333,6 +354,23 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   const [chatState, setChatState] = useState<"code" | "agentic" | "active" | "empty">("code");
   const handleModeChange = (mode: ChatMode) => setChatState(mode === "caveman" ? "active" : mode);
 
+  useEffect(() => {
+    if (chatState === "code") void openPanelDocked("viewport");
+    if (chatState === "agentic") void openPanelDocked("taskBoard");
+  }, [chatState]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listenForPanelDockRequests((panelId) => {
+      void openPanelDocked(panelId);
+    }).then((nextUnlisten) => {
+      unlisten = nextUnlisten;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   return (
     <div className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]">
       <Ambient />
@@ -345,11 +383,11 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
       />
       {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
       {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} />}
+      <PanelHeaderControls />
       {chatState === "code" ? (
         <>
           <CodeFilesDrawer />
           <CodeDwellerSession />
-          <CodeViewportPanel />
           <ChatBubble
             variant="code"
             contextOpen={showContextDetails}
@@ -361,7 +399,6 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
         <>
           <TopStrip title="wire the agentic toggle" subtitle="· 2 hours ago" />
           <ActiveAgenticCavemanSession />
-          <TaskBoardDrawer />
           <ChatBubble
             variant="agentic"
             contextOpen={showContextDetails}
@@ -386,7 +423,147 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
           <ChatBubble variant="empty" onModeChange={handleModeChange} />
         </>
       )}
+      <PanelDockLayer />
     </div>
+  );
+}
+
+function PanelHeaderControls() {
+  const panels = usePanelStore((state) => state.panels);
+
+  return (
+    <div
+      data-panel-header-controls
+      className="absolute right-4 top-3 z-30 flex items-center gap-2 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-1.5 shadow-[0_10px_30px_rgba(0,0,0,0.22)] backdrop-blur-[18px]"
+    >
+      {PANEL_IDS.map((panelId) => {
+        const config = PANEL_CONFIG[panelId];
+        const Icon = config.icon;
+        const mode = panels[panelId].mode;
+        return (
+          <button
+            key={panelId}
+            data-panel-header-button={panelId}
+            data-dock-first="true"
+            title={`${config.chromeTitle}: dock`}
+            onClick={() => void openPanelDocked(panelId)}
+            className={cn(
+              "mono flex h-8 items-center gap-1.5 rounded-[8px] border px-2.5 text-[10px] font-semibold uppercase tracking-[0.8px] transition",
+              mode === "docked"
+                ? "border-[rgba(77,184,200,0.32)] bg-[rgba(77,184,200,0.11)] text-[var(--accent-cyan)]"
+                : "border-transparent bg-transparent text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--text-primary)]",
+            )}
+          >
+            <Icon size={12} />
+            <span>{config.chromeTitle}</span>
+            <span className="text-[var(--text-muted)]">{mode}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function PanelDockLayer() {
+  const panels = usePanelStore((state) => state.panels);
+  let rightOffset = 0;
+
+  return (
+    <>
+      {PANEL_IDS.map((panelId) => {
+        if (panels[panelId].mode !== "docked") return null;
+        const currentOffset = rightOffset;
+        rightOffset += PANEL_CONFIG[panelId].width;
+        return <DockedPanel key={panelId} panelId={panelId} rightOffset={currentOffset} />;
+      })}
+    </>
+  );
+}
+
+function DockedPanel({ panelId, rightOffset }: { panelId: PanelId; rightOffset: number }) {
+  if (panelId === "viewport") return <CodeViewportPanel mode="docked" rightOffset={rightOffset} />;
+  if (panelId === "taskBoard") return <TaskBoardDrawer mode="docked" rightOffset={rightOffset} />;
+  return <TaskDetailsPanel mode="docked" rightOffset={rightOffset} />;
+}
+
+function DetachedPanelShell({ panelId }: { panelId: PanelId }) {
+  return (
+    <main
+      data-detached-panel-shell={panelId}
+      className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
+    >
+      <Ambient />
+      {panelId === "viewport" && <CodeViewportPanel mode="detached" />}
+      {panelId === "taskBoard" && <TaskBoardDrawer mode="detached" />}
+      {panelId === "taskDetails" && <TaskDetailsPanel mode="detached" />}
+    </main>
+  );
+}
+
+function PanelChrome({
+  panelId,
+  mode,
+  rightOffset = 0,
+  children,
+}: {
+  panelId: PanelId;
+  mode: "docked" | "detached";
+  rightOffset?: number;
+  children: ReactNode;
+}) {
+  const config = PANEL_CONFIG[panelId];
+  const Icon = config.icon;
+  const panelStyle = mode === "docked" ? { right: rightOffset, width: config.width } : undefined;
+
+  return (
+    <motion.aside
+      data-panel-id={panelId}
+      data-panel-mode={mode}
+      data-anchored-flex-column={mode === "docked" ? "true" : "false"}
+      initial={mode === "docked" ? { x: 26, opacity: 0 } : false}
+      animate={mode === "docked" ? { x: 0, opacity: 1 } : undefined}
+      transition={{ duration: 0.22, ease: "easeOut" }}
+      style={panelStyle}
+      className={cn(
+        "z-20 flex flex-col overflow-hidden border-l border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.74)] shadow-[0_20px_48px_rgba(0,0,0,0.34)] backdrop-blur-[34px]",
+        mode === "docked" ? "absolute bottom-0 top-12" : "absolute inset-0 border-l-0",
+      )}
+    >
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-4">
+        <Icon size={13} style={{ color: toneVar[config.tone] }} />
+        <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
+          {config.chromeTitle}
+        </span>
+        {mode === "docked" ? (
+          <button
+            data-panel-popout={panelId}
+            title={`Pop out ${config.chromeTitle}`}
+            onClick={() => void detachPanel(panelId)}
+            className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+          >
+            <ExternalLink size={13} />
+          </button>
+        ) : (
+          <button
+            data-panel-dock={panelId}
+            title={`Dock ${config.chromeTitle}`}
+            onClick={() => void requestDockFromDetached(panelId)}
+            className="mono rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--accent-cyan)]"
+          >
+            Dock
+          </button>
+        )}
+        <button
+          data-panel-close={panelId}
+          title={`Close ${config.chromeTitle}`}
+          onClick={() => void closePanel(panelId)}
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+        >
+          <X size={13} />
+        </button>
+      </div>
+      {children}
+    </motion.aside>
   );
 }
 
@@ -573,22 +750,15 @@ function InlineCodeDiff() {
   );
 }
 
-function CodeViewportPanel() {
+function CodeViewportPanel({
+  mode,
+  rightOffset,
+}: {
+  mode: "docked" | "detached";
+  rightOffset?: number;
+}) {
   return (
-    <motion.aside
-      initial={{ x: 26, opacity: 0 }}
-      animate={{ x: 0, opacity: 1 }}
-      transition={{ duration: 0.22, ease: "easeOut" }}
-      className="absolute bottom-6 right-6 top-[60px] z-20 flex w-[488px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
-    >
-      <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
-        <Eye size={12} className="text-[var(--accent-cyan)]" />
-        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-          Viewport · src-tauri/src/paths.rs
-        </span>
-        <ExternalLink size={12} className="ml-auto text-[var(--text-secondary)]" />
-        <X size={13} className="text-[var(--text-secondary)]" />
-      </div>
+    <PanelChrome panelId="viewport" mode={mode} rightOffset={rightOffset}>
       <div className="flex items-center gap-4 border-b border-[var(--glass-border)] px-4 py-2">
         <ViewportTab active label="Live Diff" badge="+24 -21" />
         <ViewportTab label="Code" icon={Code2} />
@@ -602,7 +772,7 @@ function CodeViewportPanel() {
       <div className="flex-1 overflow-hidden">
         <DiffLines />
       </div>
-    </motion.aside>
+    </PanelChrome>
   );
 }
 
@@ -748,16 +918,6 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
           <span className="text-[18px] font-extrabold text-[var(--text-primary)]">New Session</span>
           <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">⌘N</span>
         </button>
-        <div className="mb-4 flex items-center gap-4 px-5">
-          <Eye size={15} className="text-[var(--accent-cyan)]" />
-          <div>
-            <div className="text-[18px] text-[var(--text-secondary)]">Incognito</div>
-            <div className="mono mt-1 text-[13px] leading-[1.35] tracking-[1.2px] text-[var(--text-primary)]">
-              ephemeral · no history · no cave writes
-            </div>
-          </div>
-          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">⌘⇧N</span>
-        </div>
         <SectionLabel>Recent</SectionLabel>
         <div className="mt-3 mb-3 flex items-center rounded-[11px] border border-[rgba(148,176,212,0.35)] bg-[rgba(8,14,24,0.28)] px-4 py-2.5">
           <Search size={15} className="text-[var(--text-secondary)]" />
@@ -883,7 +1043,13 @@ function AgenticToolReadBlock() {
   );
 }
 
-function TaskBoardDrawer() {
+function TaskBoardDrawer({
+  mode,
+  rightOffset,
+}: {
+  mode: "docked" | "detached";
+  rightOffset?: number;
+}) {
   const tasks = [
     { id: "T-01", title: "Gate planning skill on send-path", meta: "3 steps · 1m elapsed", status: "doing", tone: "blue" },
     { id: "T-02", title: "Wire injector behind feature flag", meta: "2 steps", status: "queued", tone: "blue" },
@@ -893,20 +1059,10 @@ function TaskBoardDrawer() {
   ] as const;
 
   return (
-    <motion.aside
-      initial={{ x: 26, opacity: 0 }}
-      animate={{ x: 0, opacity: 1 }}
-      transition={{ duration: 0.22, ease: "easeOut" }}
-      className="absolute bottom-4 right-4 top-4 z-30 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.68)] shadow-[0_20px_46px_rgba(0,0,0,0.42),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[34px]"
-    >
-      <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
-        <Grid2X2 size={12} className="text-[var(--accent-blue)]" />
-        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Task Board</span>
+    <PanelChrome panelId="taskBoard" mode={mode} rightOffset={rightOffset}>
+      <div className="flex h-10 items-center gap-2 border-b border-[var(--glass-border)] px-4">
         <button title="Add task" className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
           <Plus size={13} />
-        </button>
-        <button title="Close task board" className="text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
-          <X size={13} />
         </button>
       </div>
       <div className="flex flex-1 flex-col gap-1.5 overflow-auto p-2.5">
@@ -923,7 +1079,7 @@ function TaskBoardDrawer() {
           <div className="h-full w-[32%] rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(58,123,213,0.45)]" />
         </div>
       </div>
-    </motion.aside>
+    </PanelChrome>
   );
 }
 
@@ -961,6 +1117,49 @@ function TaskBoardCard({
       <div className="text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{title}</div>
       <div className="mono mt-2 text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">{meta}</div>
     </div>
+  );
+}
+
+function TaskDetailsPanel({
+  mode,
+  rightOffset,
+}: {
+  mode: "docked" | "detached";
+  rightOffset?: number;
+}) {
+  return (
+    <PanelChrome panelId="taskDetails" mode={mode} rightOffset={rightOffset}>
+      <div className="flex-1 overflow-auto px-5 py-5">
+        <div className="mb-4 flex items-center gap-2">
+          <StatusDot tone="blue" pulse size={6} />
+          <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">T-02b</span>
+          <Badge tone="gold">DETAILS</Badge>
+        </div>
+        <h2 className="m-0 text-[18px] font-extrabold leading-[1.2] text-[var(--text-primary)]">
+          Detachable panel system
+        </h2>
+        <p className="m-0 mt-3 text-[12.5px] font-semibold leading-[1.6] text-[var(--text-secondary)]">
+          Port the panel lifecycle to Tauri windows while keeping panel intent in the renderer: dock first, pop out from
+          an already docked panel, persist bounds, then return cleanly to the main surface.
+        </p>
+        <div className="mt-5 flex flex-col gap-2">
+          {[
+            "Header buttons dock first",
+            "Popout creates always-on-top WebviewWindow",
+            "Bounds persist under the override data root",
+            "Task board uses an anchored column",
+          ].map((item) => (
+            <div key={item} className="flex items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.44)] px-3 py-2.5">
+              <StatusDot tone="green" size={5} />
+              <span className="text-[12px] font-semibold text-[var(--text-primary)]">{item}</span>
+            </div>
+          ))}
+        </div>
+        <div className="mono mt-5 rounded-[10px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.05)] p-3 text-[10.5px] leading-[1.6] text-[var(--accent-gold)]">
+          Position store: config/panel-state.json under the active data root
+        </div>
+      </div>
+    </PanelChrome>
   );
 }
 
@@ -1054,6 +1253,10 @@ function ChatBubble({
   const isAgentic = variant === "agentic";
   const isCaveman = variant === "agentic" || variant === "active" || variant === "empty";
   const [isComposerFocused, setIsComposerFocused] = useState(false);
+  const noThink = usePanelStore((state) => state.noThink);
+  const incognito = usePanelStore((state) => state.incognito);
+  const toggleNoThink = usePanelStore((state) => state.toggleNoThink);
+  const toggleIncognito = usePanelStore((state) => state.toggleIncognito);
   const focusGlow = isAgentic
     ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
     : isCaveman
@@ -1096,7 +1299,8 @@ function ChatBubble({
         </div>
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
           <BubbleIcon icon={Plus} title="Attach" />
-          <BubbleIcon icon={Brain} title="No-think" />
+          <ComposerToggle icon={Brain} title="No-think" active={noThink} onClick={toggleNoThink} dataKey="no-think" />
+          <ComposerToggle icon={Eye} title="Incognito" active={incognito} onClick={toggleIncognito} dataKey="incognito" />
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <Chip icon={Cpu} text="gpt-oss-120b" tone="cyan" suffix="HIGH" maxLabelWidth={104} />
           <PermissionsChip />
@@ -1160,6 +1364,37 @@ function ContextDetailRow({ label, value }: { label: string; value: string }) {
 function BubbleIcon({ icon: Icon, title }: { icon: LucideIcon; title: string }) {
   return (
     <button title={title} className="flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-full bg-transparent text-[var(--text-muted)]">
+      <Icon size={14} />
+    </button>
+  );
+}
+
+function ComposerToggle({
+  icon: Icon,
+  title,
+  active,
+  onClick,
+  dataKey,
+}: {
+  icon: LucideIcon;
+  title: string;
+  active: boolean;
+  onClick: () => void;
+  dataKey: "no-think" | "incognito";
+}) {
+  return (
+    <button
+      title={title}
+      aria-pressed={active}
+      data-composer-toggle={dataKey}
+      onClick={onClick}
+      className={cn(
+        "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full border transition",
+        active
+          ? "border-[rgba(77,184,200,0.32)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)] shadow-[0_0_12px_rgba(77,184,200,0.18)]"
+          : "border-transparent bg-transparent text-[var(--text-muted)] hover:border-[var(--glass-border)] hover:text-[var(--text-primary)]",
+      )}
+    >
       <Icon size={14} />
     </button>
   );

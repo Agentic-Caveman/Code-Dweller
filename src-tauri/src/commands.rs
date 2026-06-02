@@ -6,7 +6,7 @@ use crate::{
     paths::CodeDwellerPaths,
 };
 use chrono::Local;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{fs, io};
 use tauri::{AppHandle, State};
 
@@ -21,6 +21,7 @@ pub enum CommandError {
     EventEmitFailed(String),
     ExecutionLogWriteFailed(String),
     SerializationFailed(String),
+    PanelStateWriteFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -42,6 +43,29 @@ struct VerificationState<'a> {
     typed_error_code: Option<&'a str>,
     invoked_via: &'a str,
     data_root: String,
+    timestamp: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelRuntimePaths {
+    data_root: String,
+    panel_store_path: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelProbeSummary {
+    chunk: String,
+    data_root: String,
+    panel_store_path: String,
+    dock_first_header: bool,
+    no_think_in_composer: bool,
+    incognito_in_composer: bool,
+    anchored_task_board: bool,
+    detached_always_on_top: bool,
+    position_persisted: bool,
+    panels: serde_json::Value,
     timestamp: String,
 }
 
@@ -90,6 +114,28 @@ pub fn execution_record_renderer_probe(
     summary: RendererProbeSummary,
 ) -> CommandResult<()> {
     write_renderer_probe_summary(&paths, summary)
+}
+
+#[tauri::command]
+pub fn panel_get_runtime_paths(paths: State<'_, CodeDwellerPaths>) -> PanelRuntimePaths {
+    PanelRuntimePaths {
+        data_root: paths.data_root.to_string_lossy().to_string(),
+        panel_store_path: paths
+            .config
+            .join("panel-state.json")
+            .to_string_lossy()
+            .to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn panel_record_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: PanelProbeSummary,
+) -> CommandResult<()> {
+    let target = paths.cache.join("panel-verification-state.json");
+    fs::write(target, serde_json::to_vec_pretty(&summary)?)
+        .map_err(|error| CommandError::PanelStateWriteFailed(error.to_string()))
 }
 
 fn write_verification_state(
