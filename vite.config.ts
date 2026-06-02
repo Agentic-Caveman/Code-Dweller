@@ -23,6 +23,7 @@ type DevSessionData = {
   tokenCount?: number;
   contextSize?: number;
   title?: string;
+  interactionMode?: "caveman" | "agentic" | "code";
 };
 
 type DevModelLibraryEntry = {
@@ -257,7 +258,14 @@ async function readDevSession(sessionId: string): Promise<DevSessionData | null>
   if (!isSafeSessionId(sessionId)) return null;
   const sessionPath = path.join(dataRoot, "sessions", `${sessionId}.json`);
   try {
-    return JSON.parse(await fs.readFile(sessionPath, "utf-8")) as DevSessionData;
+    const session = JSON.parse(await fs.readFile(sessionPath, "utf-8")) as DevSessionData;
+    return {
+      ...session,
+      interactionMode:
+        session.interactionMode === "agentic" || session.interactionMode === "code"
+          ? session.interactionMode
+          : "caveman",
+    };
   } catch {
     return null;
   }
@@ -1097,6 +1105,20 @@ function codeDwellerVerificationPlugin() {
           response.statusCode = 404;
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.end(JSON.stringify({ error: "chat completion verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/interaction-mode-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "interaction-mode-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "interaction mode verification state unavailable" }));
         }
       });
       server.middlewares.use("/__codedweller/token-counter-verification-state", async (_request, response) => {

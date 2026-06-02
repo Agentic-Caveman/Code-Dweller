@@ -399,6 +399,32 @@ pub fn chat_record_completion_probe(
 }
 
 #[tauri::command]
+pub fn interaction_mode_record_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: serde_json::Value,
+) -> CommandResult<serde_json::Value> {
+    let mut next = summary;
+    if let Some(object) = next.as_object_mut() {
+        object.insert(
+            "dataRoot".to_string(),
+            serde_json::Value::String(paths.data_root.to_string_lossy().to_string()),
+        );
+        object.insert(
+            "timestamp".to_string(),
+            serde_json::Value::String(Local::now().to_rfc3339()),
+        );
+    }
+    let target = paths.cache.join("interaction-mode-verification-state.json");
+    fs::write(
+        target,
+        serde_json::to_vec_pretty(&next)
+            .map_err(|error| CommandError::ChatProbeFailed(error.to_string()))?,
+    )
+    .map_err(|error| CommandError::ChatProbeFailed(error.to_string()))?;
+    Ok(next)
+}
+
+#[tauri::command]
 pub fn smart_paste_record_probe(
     paths: State<'_, CodeDwellerPaths>,
     summary: SmartPasteProbeSummary,
