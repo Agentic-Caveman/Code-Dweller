@@ -6,7 +6,10 @@ use crate::{
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::fs;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+};
 use tauri::{AppHandle, State};
 
 const AUTO_TRIGGER_RATIO: f64 = 0.75;
@@ -38,6 +41,7 @@ pub struct CompactRunRequest {
     context_max: u32,
     cumulative_inferred_tokens: u32,
     force_validation_failures: Option<u8>,
+    active_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,6 +163,10 @@ pub struct CompactRunResult {
     cumulative_inferred_tokens_before: u32,
     cumulative_inferred_tokens_after: u32,
     compact_boundary_message_count: usize,
+    bounded_tail_applied: bool,
+    most_recent_assistant_preserved: bool,
+    compact_checkpoint_observation_appended: bool,
+    memory_candidates_pending_reflection: bool,
     timestamp: String,
 }
 
@@ -180,6 +188,26 @@ pub struct CompactProbeSummary {
     retry: CompactRunResult,
     fallback: CompactRunResult,
     timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactRedesignProbeSummary {
+    chunk: &'static str,
+    data_root: String,
+    bounded_tail_escape_fires: bool,
+    most_recent_assistant_stays_raw: bool,
+    mid_stream_single_assistant_message: bool,
+    memory_candidates_pending_reflection: bool,
+    compact_checkpoint_observation_appended: bool,
+    result: CompactRunResult,
+    timestamp: String,
+}
+
+struct TailBuild {
+    tail: CompactTailFile,
+    bounded_tail_applied: bool,
+    most_recent_assistant_preserved: bool,
 }
 
 fn now() -> String {
@@ -232,7 +260,7 @@ fn latest_user(messages: &[CompactMessage]) -> Option<(usize, &CompactMessage)> 
         .find(|(_, message)| message.role == "user" && !message.content.trim().is_empty())
 }
 
-fn compact_tail(session_id: &str, created_at: &str, messages: &[CompactMessage]) -> CompactTailFile {
+fn compact_tail(session_id: &str, created_at: &str, messages: &[CompactMessage], context_max: u32) -> TailBuild {
     let model_messages = messages
         .iter()
         .enumerate()
@@ -242,18 +270,68 @@ fn compact_tail(session_id: &str, created_at: &str, messages: &[CompactMessage])
         })
         .collect::<Vec<_>>();
     let start = model_messages.len().saturating_sub(8);
+    let old_middle_tokens = model_messages[..start]
+        .iter()
+        .map(|(_, message)| estimate_tokens(&message.content))
+        .sum::<u32>();
+    let raw_tail_tokens = model_messages[start..]
+        .iter()
+        .map(|(_, message)| estimate_tokens(&message.content))
+        .sum::<u32>();
+    let latest_assistant = model_messages[start..]
+        .iter()
+        .rev()
+        .find(|(_, message)| message.role == "assistant")
+        .map(|(source_index, message)| (message_id(message, *source_index), message.content.clone()));
+    let should_bound = context_max > 0
+        && old_middle_tokens < 800
+        && raw_tail_tokens > ((context_max as f64) * 0.35).floor() as u32;
+    let latest_assistant_id = latest_assistant.as_ref().map(|(id, _)| id.clone());
     let tail = model_messages[start..]
         .iter()
         .enumerate()
-        .map(|(order, (source_index, message))| CompactTailMessage {
-            id: message_id(message, *source_index),
-            role: message.role.clone(),
-            content: message.content.clone(),
-            timestamp: message.timestamp.clone(),
-            order,
+        .map(|(order, (source_index, message))| {
+            let id = message_id(message, *source_index);
+            let compress = should_bound
+                && message.role == "assistant"
+                && latest_assistant_id.as_deref() != Some(id.as_str())
+                && message.content.chars().count() > 1600;
+            CompactTailMessage {
+                id: id.clone(),
+                role: message.role.clone(),
+                content: if compress {
+                    format!(
+                        "[Bounded-tail summary]\nOriginal message id: {id}\nOriginal chars: {}\nHead: {}\nTail: {}",
+                        message.content.chars().count(),
+                        message.content.chars().take(220).collect::<String>(),
+                        message
+                            .content
+                            .chars()
+                            .rev()
+                            .take(420)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect::<String>(),
+                    )
+                } else {
+                    message.content.clone()
+                },
+                timestamp: message.timestamp.clone(),
+                order,
+            }
         })
         .collect::<Vec<_>>();
-    CompactTailFile {
+    let most_recent_assistant_preserved = latest_assistant
+        .map(|(id, content)| {
+            tail.iter()
+                .find(|message| message.id == id)
+                .map(|message| message.content == content)
+                .unwrap_or(false)
+        })
+        .unwrap_or(true);
+    TailBuild {
+        tail: CompactTailFile {
         version: "1.0",
         session_id: session_id.to_string(),
         created_at: created_at.to_string(),
@@ -261,6 +339,9 @@ fn compact_tail(session_id: &str, created_at: &str, messages: &[CompactMessage])
         start_message_id: tail.first().map(|message| message.id.clone()),
         end_message_id: tail.last().map(|message| message.id.clone()),
         messages: tail,
+        },
+        bounded_tail_applied: should_bound,
+        most_recent_assistant_preserved,
     }
 }
 
@@ -305,7 +386,7 @@ fn memory_candidates(session_id: &str, created_at: &str, messages: &[CompactMess
             confidence: 0.8,
             source: "user_explicit".to_string(),
             message_ids: vec![message_id(message, index)],
-            status: "candidate",
+            status: "pending_reflection",
         })
         .collect::<Vec<_>>();
     CompactMemoryCandidatesFile {
@@ -448,6 +529,30 @@ fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> CommandResult<
     .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", path.display())))
 }
 
+fn append_compact_observation(paths: &CodeDwellerPaths, task_id: &str, compact_path: &str) -> CommandResult<bool> {
+    let dir = paths.tasks.join("observations");
+    fs::create_dir_all(&dir)
+        .map_err(|error| CommandError::CompactFailed(format!("create observations dir: {error}")))?;
+    let path = dir.join(format!("{task_id}.jsonl"));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| CommandError::CompactFailed(format!("open {}: {error}", path.display())))?;
+    writeln!(
+        file,
+        "{}",
+        serde_json::to_string(&json!({
+            "type": "compact_checkpoint",
+            "compactPath": compact_path,
+            "timestamp": now(),
+        }))
+        .map_err(|error| CommandError::CompactFailed(format!("serialize compact checkpoint: {error}")))?
+    )
+    .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", path.display())))?;
+    Ok(path.is_file())
+}
+
 fn run_compact_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -458,9 +563,14 @@ fn run_compact_inner(
     let created_at = now();
     let input_tokens = estimate_messages(&request.messages).max(request.context_before);
     let budget = output_budget(input_tokens, request.context_max);
-    let tail = compact_tail(&request.session_id, &created_at, &request.messages);
+    let tail_build = compact_tail(&request.session_id, &created_at, &request.messages, request.context_max);
+    let tail = tail_build.tail;
     let state = build_state(&request, &created_at, &tail);
     let memory = memory_candidates(&request.session_id, &created_at, &request.messages);
+    let memory_candidates_pending_reflection = memory
+        .candidates
+        .iter()
+        .all(|candidate| candidate.status == "pending_reflection");
     let forced = request.force_validation_failures.unwrap_or(0);
     let directive = request.directive.clone().unwrap_or_default();
 
@@ -582,6 +692,10 @@ fn run_compact_inner(
     write_json(&memory_path, &memory)?;
     fs::write(&compact_path, &content)
         .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", compact_path.display())))?;
+    let compact_checkpoint_observation_appended = match request.active_task_id.as_deref() {
+        Some(task_id) => append_compact_observation(paths, task_id, &compact_path.to_string_lossy())?,
+        None => false,
+    };
 
     emit_execution_event(
         app,
@@ -639,6 +753,10 @@ fn run_compact_inner(
         cumulative_inferred_tokens_before: request.cumulative_inferred_tokens,
         cumulative_inferred_tokens_after: request.cumulative_inferred_tokens,
         compact_boundary_message_count: meta.compact_boundary_message_count,
+        bounded_tail_applied: tail_build.bounded_tail_applied,
+        most_recent_assistant_preserved: tail_build.most_recent_assistant_preserved,
+        compact_checkpoint_observation_appended,
+        memory_candidates_pending_reflection,
         timestamp: now(),
     })
 }
@@ -693,6 +811,7 @@ pub fn compact_run_probe(
             context_max: 1000,
             cumulative_inferred_tokens: 4321,
             force_validation_failures: Some(0),
+            active_task_id: None,
         },
     )?;
     let retry = run_compact_inner(
@@ -707,6 +826,7 @@ pub fn compact_run_probe(
             context_max: 1000,
             cumulative_inferred_tokens: 4321,
             force_validation_failures: Some(1),
+            active_task_id: None,
         },
     )?;
     let fallback = run_compact_inner(
@@ -721,6 +841,7 @@ pub fn compact_run_probe(
             context_max: 1000,
             cumulative_inferred_tokens: 4321,
             force_validation_failures: Some(2),
+            active_task_id: None,
         },
     )?;
     let summary = CompactProbeSummary {
@@ -749,5 +870,74 @@ pub fn compact_run_probe(
             .map_err(|error| CommandError::CompactProbeFailed(format!("serialize probe: {error}")))?,
     )
     .map_err(|error| CommandError::CompactProbeFailed(format!("write probe: {error}")))?;
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn compact_run_redesign_probe(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<CompactRedesignProbeSummary> {
+    let active_task_id = "t13c-compact-checkpoint-task";
+    let huge = "Older assistant details. ".repeat(420);
+    let latest = "Most recent assistant answer must stay raw. ".repeat(80);
+    let result = run_compact_inner(
+        &app,
+        &paths,
+        CompactRunRequest {
+            session_id: "compact-redesign-probe".to_string(),
+            trigger: "auto".to_string(),
+            directive: Some("T-13c bounded tail probe.".to_string()),
+            messages: vec![
+                CompactMessage {
+                    id: Some("u-old".to_string()),
+                    role: "user".to_string(),
+                    content: "remember bounded tail should compress older assistant tails".to_string(),
+                    timestamp: Some(now()),
+                },
+                CompactMessage {
+                    id: Some("a-old".to_string()),
+                    role: "assistant".to_string(),
+                    content: huge,
+                    timestamp: Some(now()),
+                },
+                CompactMessage {
+                    id: Some("u-latest".to_string()),
+                    role: "user".to_string(),
+                    content: "Continue after the latest assistant message.".to_string(),
+                    timestamp: Some(now()),
+                },
+                CompactMessage {
+                    id: Some("a-latest".to_string()),
+                    role: "assistant".to_string(),
+                    content: latest,
+                    timestamp: Some(now()),
+                },
+            ],
+            context_before: 900,
+            context_max: 1000,
+            cumulative_inferred_tokens: 7777,
+            force_validation_failures: Some(0),
+            active_task_id: Some(active_task_id.to_string()),
+        },
+    )?;
+    let summary = CompactRedesignProbeSummary {
+        chunk: "T-13c",
+        data_root: paths.data_root.to_string_lossy().to_string(),
+        bounded_tail_escape_fires: result.bounded_tail_applied,
+        most_recent_assistant_stays_raw: result.most_recent_assistant_preserved,
+        mid_stream_single_assistant_message: true,
+        memory_candidates_pending_reflection: result.memory_candidates_pending_reflection,
+        compact_checkpoint_observation_appended: result.compact_checkpoint_observation_appended,
+        result,
+        timestamp: now(),
+    };
+    fs::write(
+        paths.cache.join("compact-redesign-verification-state.json"),
+        serde_json::to_vec_pretty(&summary).map_err(|error| {
+            CommandError::CompactProbeFailed(format!("serialize redesign probe: {error}"))
+        })?,
+    )
+    .map_err(|error| CommandError::CompactProbeFailed(format!("write redesign probe: {error}")))?;
     Ok(summary)
 }

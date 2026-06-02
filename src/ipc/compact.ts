@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 export const COMPACT_COMMANDS = {
   run: "compact_run",
   runProbe: "compact_run_probe",
+  runRedesignProbe: "compact_run_redesign_probe",
 } as const;
 
 export interface CompactRunMessage {
@@ -21,6 +22,7 @@ export interface CompactRunRequest {
   contextMax: number;
   cumulativeInferredTokens: number;
   forceValidationFailures?: number | null;
+  activeTaskId?: string | null;
 }
 
 export interface CompactRunResult {
@@ -46,6 +48,10 @@ export interface CompactRunResult {
   cumulativeInferredTokensBefore: number;
   cumulativeInferredTokensAfter: number;
   compactBoundaryMessageCount: number;
+  boundedTailApplied: boolean;
+  mostRecentAssistantPreserved: boolean;
+  compactCheckpointObservationAppended: boolean;
+  memoryCandidatesPendingReflection: boolean;
   timestamp: string;
 }
 
@@ -67,10 +73,26 @@ export interface CompactProbeSummary {
   timestamp: string;
 }
 
+export interface CompactRedesignProbeSummary {
+  chunk: "T-13c";
+  dataRoot: string;
+  boundedTailEscapeFires: boolean;
+  mostRecentAssistantStaysRaw: boolean;
+  midStreamSingleAssistantMessage: boolean;
+  memoryCandidatesPendingReflection: boolean;
+  compactCheckpointObservationAppended: boolean;
+  result: CompactRunResult;
+  timestamp: string;
+}
+
 export function compactRun(request: CompactRunRequest): Promise<CompactRunResult> {
   return invoke<CompactRunResult>(COMPACT_COMMANDS.run, { request });
 }
 
 export function compactRunProbe(): Promise<CompactProbeSummary> {
   return invoke<CompactProbeSummary>(COMPACT_COMMANDS.runProbe);
+}
+
+export function compactRunRedesignProbe(): Promise<CompactRedesignProbeSummary> {
+  return invoke<CompactRedesignProbeSummary>(COMPACT_COMMANDS.runRedesignProbe);
 }

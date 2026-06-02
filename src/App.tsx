@@ -54,6 +54,7 @@ import {
 import { twMerge } from "tailwind-merge";
 import { ChatCompletionVerificationBadge } from "./components/ChatCompletionVerificationBadge";
 import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
+import { CompactRedesignVerificationBadge } from "./components/CompactRedesignVerificationBadge";
 import { CompactVerificationBadge } from "./components/CompactVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
@@ -195,6 +196,7 @@ function App() {
       {showVerification("T-12") && <TaskBoardVerificationBadge />}
       {showVerification("T-12b") && <TaskBoardPatchVerificationBadge />}
       {showVerification("T-13") && <CompactVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-13c") && <CompactRedesignVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
