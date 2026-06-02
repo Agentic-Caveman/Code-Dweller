@@ -39,7 +39,14 @@ import {
 } from "../ipc/incognito";
 import { embeddingEmbedTexts } from "../ipc/embeddings";
 import { getEmbeddingSidecarStatus } from "../ipc/sidecar";
-import { compactRun, compactRunProbe, type CompactProbeSummary, type CompactRunResult } from "../ipc/compact";
+import {
+  compactRun,
+  compactRunProbe,
+  compactRunRedesignProbe,
+  type CompactProbeSummary,
+  type CompactRedesignProbeSummary,
+  type CompactRunResult,
+} from "../ipc/compact";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 
 export type ChatRole = "user" | "assistant";
@@ -196,6 +203,8 @@ interface ChatStore {
   runIncognitoVerificationProbe: () => Promise<IncognitoProbeSummary>;
   runCompact: (trigger?: "manual" | "auto", directive?: string, forceValidationFailures?: number) => Promise<CompactRunResult>;
   runCompactVerificationProbe: () => Promise<CompactProbeSummary>;
+  runCompactRedesignVerificationProbe: () => Promise<CompactRedesignProbeSummary>;
+  appendCompactContinuation: (assistantMessageId: string, continuation: string) => string;
 }
 
 export const SMART_PASTE_THRESHOLD = 1500;
@@ -595,6 +604,23 @@ function serializeCompactMessages(messages: ChatTimelineMessage[]) {
   }));
 }
 
+function trimDuplicateContinuationPrefix(partialContent: string, continuation: string): string {
+  const max = Math.min(partialContent.length, continuation.length, 400);
+  for (let length = max; length >= 4; length -= 1) {
+    const end = partialContent.slice(partialContent.length - length).replace(/\s+/g, " ").trim().toLowerCase();
+    const start = continuation.slice(0, length).replace(/\s+/g, " ").trim().toLowerCase();
+    const beforeOverlap = partialContent.charAt(partialContent.length - length - 1);
+    const afterOverlap = continuation.charAt(length);
+    const shortOverlapIsBounded =
+      length >= 4 &&
+      /[a-z0-9]/.test(end) &&
+      (!beforeOverlap || /[\s"'`([{.,!?;:]/.test(beforeOverlap)) &&
+      (!afterOverlap || /[\s"'`)\]}.,!?;:]/.test(afterOverlap));
+    if (end && end === start && (length >= 12 || shortOverlapIsBounded)) return continuation.slice(length);
+  }
+  return continuation;
+}
+
 function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessage {
   return {
     id: message.id || createChatMessageId(message.role === "assistant" ? "assistant" : "user"),
@@ -931,6 +957,24 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   },
 
   runCompactVerificationProbe: () => compactRunProbe(),
+
+  runCompactRedesignVerificationProbe: () => compactRunRedesignProbe(),
+
+  appendCompactContinuation: (assistantMessageId, continuation) => {
+    let finalContent = "";
+    set((state) => ({
+      messages: updateAssistantMessage(state.messages, assistantMessageId, (message) => {
+        const suffix = trimDuplicateContinuationPrefix(message.content, continuation);
+        finalContent = `${message.content}${suffix}`;
+        return {
+          ...message,
+          content: finalContent,
+          status: "ready",
+        };
+      }),
+    }));
+    return finalContent;
+  },
 
   sendMessage: async (content, options = {}) => {
     const trimmed = content.trim();
