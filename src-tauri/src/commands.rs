@@ -63,6 +63,8 @@ pub enum CommandError {
     BootFailed(String),
     BootProbeFailed(String),
     PreferencesFailed(String),
+    PulseFailed(String),
+    PulseProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {

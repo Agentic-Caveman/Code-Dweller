@@ -173,6 +173,20 @@ type DevBootContext = {
   timestamp: string;
 };
 
+type DevPulseState = {
+  pulses: unknown[];
+  runs: unknown[];
+  behaviors: Array<{
+    id: string;
+    title: string;
+    description: string;
+    defaultIntervalSeconds: number;
+    requiresCapability?: string;
+    available: boolean;
+    unavailableReason?: string;
+  }>;
+};
+
 const devSubscriptionSession: DevSubscriptionSession = {
   connected: false,
   pending: null,
@@ -337,6 +351,47 @@ async function readDevBootContext(): Promise<DevBootContext> {
     seededCaveman: false,
     repairedCavemanPaths: false,
     timestamp: new Date().toISOString(),
+  };
+}
+
+async function readDevPulseState(): Promise<DevPulseState> {
+  const pulsesDoc = await readJsonFile<{ pulses?: unknown[] }>(path.join(dataRoot, "pulse", "pulses.json"));
+  const runsDoc = await readJsonFile<{ runs?: unknown[] }>(path.join(dataRoot, "pulse", "runs.json"));
+  return {
+    pulses: Array.isArray(pulsesDoc?.pulses) ? pulsesDoc.pulses : [],
+    runs: Array.isArray(runsDoc?.runs) ? [...runsDoc.runs].reverse().slice(0, 200) : [],
+    behaviors: [
+      {
+        id: "task_board_cleanup",
+        title: "Task board cleanup",
+        description: "Review archived tasks and surface stale or stuck ones for review.",
+        defaultIntervalSeconds: 21600,
+        available: true,
+      },
+      {
+        id: "local_project_status_summary",
+        title: "Local project status summary",
+        description: "Summarize recent local project activity and outstanding work.",
+        defaultIntervalSeconds: 86400,
+        available: true,
+      },
+      {
+        id: "browser_research_pulse",
+        title: "Browser research pulse",
+        description: "Periodic web research run.",
+        defaultIntervalSeconds: 43200,
+        requiresCapability: "browser_controller",
+        available: false,
+        unavailableReason: "Browser Controller is scheduled for T-24.",
+      },
+      {
+        id: "custom_task",
+        title: "Custom task",
+        description: "Run a user-defined scheduled task.",
+        defaultIntervalSeconds: 3600,
+        available: true,
+      },
+    ],
   };
 }
 
@@ -1202,6 +1257,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "task executor verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/pulse-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "pulse-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "pulse verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/preferences", async (request, response) => {
         try {
           if (request.method === "POST") {
@@ -1218,6 +1287,13 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await readDevBootContext());
         } catch {
           sendJson(response, 404, { error: "boot context unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/pulse-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevPulseState());
+        } catch {
+          sendJson(response, 404, { error: "pulse state unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/subscription-status", async (_request, response) => {

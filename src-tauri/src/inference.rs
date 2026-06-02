@@ -1752,6 +1752,17 @@ fn inference_status(sidecar: &LlamaSidecarState, inference: &InferenceState) -> 
     inference_status_with_context_max(sidecar, inference, None)
 }
 
+pub(crate) fn inference_status_snapshot(
+    sidecar: &LlamaSidecarState,
+    inference: &InferenceState,
+) -> InferenceStatus {
+    inference_status(sidecar, inference)
+}
+
+pub(crate) fn inference_has_active_requests(inference: &InferenceState) -> bool {
+    !inference.inner.lock().unwrap().active_requests.is_empty()
+}
+
 fn inference_status_with_context_max(
     sidecar: &LlamaSidecarState,
     inference: &InferenceState,
@@ -2308,6 +2319,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SlashProbeFailed(message)
         | CommandError::BootFailed(message)
         | CommandError::BootProbeFailed(message)
+        | CommandError::PulseFailed(message)
+        | CommandError::PulseProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }

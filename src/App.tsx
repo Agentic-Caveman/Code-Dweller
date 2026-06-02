@@ -72,6 +72,8 @@ import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPa
 import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
 import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PermissionVerificationBadge } from "./components/PermissionVerificationBadge";
+import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
+import { PulseVerificationBadge } from "./components/PulseVerificationBadge";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
@@ -227,6 +229,7 @@ function App() {
       {showVerification("T-19b") && <SubscriptionResponsesVerificationBadge />}
       {showVerification("T-20") && <BootVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-20b") && <TaskExecutorVerificationBadge />}
+      {showVerification("T-20c") && <PulseVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -2870,7 +2873,7 @@ function Dashboard({ setActiveView }: { setActiveView: (view: ViewId) => void })
         </div>
         <div className="ml-[-4px] flex min-w-0 flex-col gap-5 overflow-hidden border-l border-[var(--glass-border)] pl-6">
           <SystemPanel />
-          <PulsePanel />
+          <LivePulsePanel />
           <RecentSessions />
         </div>
       </div>
@@ -2986,24 +2989,6 @@ function SystemPanel() {
       <MetricBar label="GPU 1 · RTX 4090" used="18.2" total="24 GB" pct={76} tone="cyan" />
       <MetricBar label="GPU 2 · RTX 3090" used="9.4" total="24 GB" pct={39} tone="blue" />
       <MetricBar label="Context" used="8.2k" total="128k" pct={6} tone="gold" />
-    </PanelBlock>
-  );
-}
-
-function PulsePanel() {
-  return (
-    <PanelBlock label="pulse log" pulse>
-      {[
-        ["4:12 ago", "edited inferenceModule.ts (+24 -21)"],
-        ["11m ago", "compacted session · saved 4.2k tokens"],
-        ["38m ago", "nightly memory pulse · 3 facts added"],
-        ["2h ago", "standing perm: granted write to the_cave"],
-      ].map(([time, text]) => (
-        <div key={time} className="flex gap-2.5 text-[11.5px] leading-[1.4]">
-          <span className="mono w-[60px] shrink-0 text-[9.5px] tracking-[0.3px] text-[var(--text-muted)]">{time}</span>
-          <span className="text-[var(--text-secondary)]">{text}</span>
-        </div>
-      ))}
     </PanelBlock>
   );
 }

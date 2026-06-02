@@ -448,6 +448,15 @@ pub fn task_executor_run_probe(
     Ok(summary)
 }
 
+pub(crate) fn task_executor_has_in_flight(state: &TaskExecutorState) -> bool {
+    state
+        .runtime
+        .lock()
+        .unwrap()
+        .caveman_task_in_flight
+        .is_some()
+}
+
 fn wake_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -696,6 +705,7 @@ fn probe_task(
         assigned_agent: assigned_agent.map(ToString::to_string),
         priority: Some("normal".to_string()),
         error: None,
+        task_type: None,
         intake_status: Some(intake_status),
         activation_policy: Some(activation_policy),
         completion_criteria: Some(
