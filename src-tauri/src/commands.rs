@@ -33,6 +33,7 @@ pub enum CommandError {
     ModelProfileProbeFailed(String),
     ChatFailed(String),
     ChatProbeFailed(String),
+    ChatCompletionProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -136,6 +137,30 @@ pub struct ChatProbeSummary {
     second_payload_message_count: usize,
     stopped_response_length: usize,
     no_model_message: String,
+    timestamp: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCompletionProbeSummary {
+    chunk: String,
+    data_root: String,
+    copy_edit_regenerate_work: bool,
+    copy_worked: bool,
+    edit_worked: bool,
+    regenerate_worked: bool,
+    incognito_toggle_works: bool,
+    system_message_injected: bool,
+    memory_blocking_active: bool,
+    session_title_appeared_immediately: bool,
+    title_inference_calls: usize,
+    session_title: String,
+    right_click_paste_same_sink: bool,
+    ctrl_v_paste_triggered: bool,
+    right_click_paste_triggered: bool,
+    smart_paste_sink_hits: usize,
+    zero_window_bridge_calls: bool,
+    typed_commands_only: bool,
     timestamp: String,
 }
 
@@ -282,6 +307,18 @@ pub fn chat_record_probe(
     let target = paths.cache.join("chat-verification-state.json");
     fs::write(target, serde_json::to_vec_pretty(&summary)?)
         .map_err(|error| CommandError::ChatProbeFailed(error.to_string()))
+}
+
+#[tauri::command]
+pub fn chat_record_completion_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: ChatCompletionProbeSummary,
+) -> CommandResult<()> {
+    let target = paths
+        .cache
+        .join("chat-completion-verification-state.json");
+    fs::write(target, serde_json::to_vec_pretty(&summary)?)
+        .map_err(|error| CommandError::ChatCompletionProbeFailed(error.to_string()))
 }
 
 fn write_verification_state(

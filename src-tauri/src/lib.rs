@@ -29,6 +29,7 @@ pub fn run() {
             commands::error_record_probe,
             commands::chat_read_caveman,
             commands::chat_record_probe,
+            commands::chat_record_completion_probe,
             snapshot::snapshot_create,
             snapshot::snapshot_restore,
             snapshot::snapshot_list,

@@ -11,6 +11,7 @@ import {
   type InferenceProbeSummary,
 } from "../ipc/inference";
 import { useInferenceStreamStore, type InferenceStreamRun } from "../stores/inferenceStreamStore";
+import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
 const CACHE_WAIT_MS = 180 * 1000;
@@ -43,17 +44,13 @@ async function fetchBrowserSidecarState(): Promise<SidecarProbeState | null> {
 }
 
 function isFresh(summary: InferenceProbeSummary | null) {
-  if (!summary?.timestamp) return false;
-  const timestamp = Date.parse(summary.timestamp);
-  return Number.isFinite(timestamp) && Date.now() - timestamp < CACHE_MAX_AGE_MS;
+  return isFreshVerificationTimestamp(summary?.timestamp, CACHE_MAX_AGE_MS);
 }
 
 function sidecarStateIsReady(summary: SidecarProbeState | null) {
-  if (!summary?.timestamp) return false;
-  const timestamp = Date.parse(summary.timestamp);
+  if (!summary) return false;
   return Boolean(
-    Number.isFinite(timestamp) &&
-      Date.now() - timestamp < CACHE_MAX_AGE_MS &&
+    isFreshVerificationTimestamp(summary?.timestamp, CACHE_MAX_AGE_MS) &&
       summary.randomPorts &&
       summary.healthReadyBeforeModelLoaded &&
       summary.unloadKilledSidecar &&

@@ -1,6 +1,16 @@
 import { motion } from "framer-motion";
 import clsx, { type ClassValue } from "clsx";
-import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ClipboardEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
@@ -10,9 +20,12 @@ import {
   BookOpen,
   Box,
   Brain,
+  Check,
+  ClipboardPaste,
   ChevronDown,
   Clock,
   Code2,
+  Copy,
   Cpu,
   Diff,
   Eye,
@@ -20,12 +33,15 @@ import {
   FileText,
   Folder,
   GitBranch,
+  Ghost,
   Grid2X2,
   History,
   Layers,
   Mic,
   PenLine,
   Plus,
+  Pencil,
+  RefreshCw,
   Search,
   Settings,
   Shield,
@@ -36,6 +52,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { twMerge } from "tailwind-merge";
+import { ChatCompletionVerificationBadge } from "./components/ChatCompletionVerificationBadge";
 import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
@@ -55,7 +72,7 @@ import {
 } from "./panels/panelController";
 import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types";
 import { usePanelStore } from "./stores/panelStore";
-import { useChatStore, type ChatTimelineMessage } from "./stores/chatStore";
+import { SMART_PASTE_THRESHOLD, useChatStore, type ChatTimelineMessage } from "./stores/chatStore";
 import "./App.css";
 
 type ViewId =
@@ -133,6 +150,7 @@ function App() {
       <InferenceVerificationBadge />
       <ModelProfileVerificationBadge />
       <ChatVerificationBadge />
+      <ChatCompletionVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -282,7 +300,9 @@ function TopStrip({
   return (
     <header className="absolute left-[60px] right-0 top-0 z-10 flex h-12 items-center justify-between bg-[rgba(8,14,24,0.35)] px-6 backdrop-blur-[20px]">
       <div className="flex items-center gap-3">
-        <span className="text-[14.5px] font-semibold tracking-[0.1px] text-[var(--text-primary)]">{title}</span>
+        <span data-session-title={title} className="text-[14.5px] font-semibold tracking-[0.1px] text-[var(--text-primary)]">
+          {title}
+        </span>
         {subtitle && <span className="mono text-[11px] tracking-[0.4px] text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
       </div>
       <div className="flex items-center gap-2.5">{right}</div>
@@ -318,6 +338,18 @@ function StatusDot({ tone = "green", pulse = false, size = 6 }: { tone?: Tone; p
         boxShadow: `0 0 ${size}px ${toneVar[tone]}`,
       }}
     />
+  );
+}
+
+function IncognitoBadge() {
+  return (
+    <div
+      data-chat-incognito-badge
+      className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]"
+    >
+      <Ghost size={12} />
+      private
+    </div>
   );
 }
 
@@ -371,6 +403,8 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   const [showContextDetails, setShowContextDetails] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
   const [chatState, setChatState] = useState<"code" | "agentic" | "active" | "empty">("active");
+  const sessionTitle = useChatStore((state) => state.sessionTitle);
+  const incognito = useChatStore((state) => state.incognito);
   const handleModeChange = (mode: ChatMode) => setChatState(mode === "caveman" ? "active" : mode);
 
   useEffect(() => {
@@ -433,7 +467,11 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
         </>
       ) : chatState === "active" ? (
         <>
-          <TopStrip title="brief the cave boundary" subtitle="· 2 hours ago" />
+          <TopStrip
+            title={sessionTitle || "New session"}
+            subtitle={incognito ? "· private" : "· active"}
+            right={incognito ? <IncognitoBadge /> : undefined}
+          />
           <ActiveCavemanSession />
           <ChatBubble
             variant="active"
@@ -1217,6 +1255,13 @@ function ActiveCavemanSession() {
 
 function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const isUser = message.role === "user";
+  const copyMessage = useChatStore((state) => state.copyMessage);
+  const editUserMessage = useChatStore((state) => state.editUserMessage);
+  const regenerateAssistantMessage = useChatStore((state) => state.regenerateAssistantMessage);
+  const isStreaming = useChatStore((state) => state.isStreaming);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+  const [actionError, setActionError] = useState<string | null>(null);
   const statusText =
     message.status === "streaming"
       ? "streaming"
@@ -1227,6 +1272,34 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           : message.status === "error"
             ? "error"
             : "";
+
+  useEffect(() => {
+    if (!editing) setDraft(message.content);
+  }, [editing, message.content]);
+
+  const handleCopy = async () => {
+    setActionError(null);
+    const copied = await copyMessage(message.id);
+    if (!copied) setActionError("Nothing to copy.");
+  };
+
+  const handleEditConfirm = async () => {
+    const nextContent = draft.trim();
+    if (!nextContent) {
+      setActionError("Message cannot be empty.");
+      return;
+    }
+    setActionError(null);
+    setEditing(false);
+    const result = await editUserMessage(message.id, nextContent);
+    if (result.kind === "error") setActionError("Edit rerun failed.");
+  };
+
+  const handleRegenerate = async () => {
+    setActionError(null);
+    const result = await regenerateAssistantMessage(message.id);
+    if (result.kind === "error") setActionError("Regenerate failed.");
+  };
 
   return (
     <article
@@ -1242,6 +1315,45 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           </div>
           <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">CAVEMAN</span>
           {statusText && <span className="mono text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
+          <div className="ml-1 flex items-center gap-1">
+            <button
+              type="button"
+              title="Copy"
+              data-chat-copy-button
+              disabled={message.status === "streaming"}
+              onClick={() => void handleCopy()}
+              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Copy size={12} />
+            </button>
+            <button
+              type="button"
+              title="Regenerate"
+              data-chat-regenerate-button
+              disabled={isStreaming || message.noModel}
+              onClick={() => void handleRegenerate()}
+              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RefreshCw size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+      {isUser && (
+        <div className="mb-1 flex items-center justify-end gap-1">
+          <button
+            type="button"
+            title="Edit"
+            data-chat-edit-button
+            disabled={isStreaming}
+            onClick={() => {
+              setDraft(message.content);
+              setEditing(true);
+            }}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Pencil size={12} />
+          </button>
         </div>
       )}
       <div
@@ -1259,8 +1371,55 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             {message.reasoningContent}
           </div>
         )}
-        {isUser || message.noModel ? <span className="whitespace-pre-wrap">{message.content}</span> : <ChatMarkdown content={message.content || message.reasoningContent || ""} />}
+        {editing && isUser ? (
+          <div className="flex min-w-[min(560px,74vw)] flex-col gap-2">
+            <textarea
+              data-chat-edit-input
+              value={draft}
+              rows={4}
+              onChange={(event) => setDraft(event.currentTarget.value)}
+              className="min-h-[104px] w-full resize-none rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] px-3 py-2 text-[13px] font-semibold leading-[1.5] text-[var(--text-primary)] outline-none focus:border-[rgba(77,184,200,0.42)]"
+            />
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                title="Cancel"
+                data-chat-edit-cancel
+                onClick={() => {
+                  setDraft(message.content);
+                  setEditing(false);
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X size={13} />
+              </button>
+              <button
+                type="button"
+                title="Save"
+                data-chat-edit-confirm
+                disabled={isStreaming}
+                onClick={() => void handleEditConfirm()}
+                className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(77,184,200,0.35)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Check size={13} />
+              </button>
+            </div>
+          </div>
+        ) : isUser || message.noModel ? (
+          <span className="whitespace-pre-wrap">{message.content}</span>
+        ) : (
+          <ChatMarkdown content={message.content || message.reasoningContent || ""} />
+        )}
         {message.status === "streaming" && <span className="ml-1 animate-[blink_1s_infinite] border-r-2 border-[var(--accent-cyan)] pr-px"> </span>}
+        {!isUser && message.previousResponse && (
+          <details data-chat-previous-response className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.28)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+            <summary className="mono cursor-pointer text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
+              previous response
+            </summary>
+            <div className="mt-2 max-h-[160px] overflow-auto whitespace-pre-wrap">{message.previousResponse}</div>
+          </details>
+        )}
+        {actionError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{actionError}</div>}
       </div>
     </article>
   );
@@ -1388,13 +1547,15 @@ function ChatBubble({
   const [isComposerFocused, setIsComposerFocused] = useState(false);
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const isStreaming = useChatStore((state) => state.isStreaming);
   const sendMessage = useChatStore((state) => state.sendMessage);
   const stopActive = useChatStore((state) => state.stopActive);
+  const incognito = useChatStore((state) => state.incognito);
+  const toggleIncognito = useChatStore((state) => state.toggleIncognito);
+  const receiveSmartPaste = useChatStore((state) => state.receiveSmartPaste);
   const noThink = usePanelStore((state) => state.noThink);
-  const incognito = usePanelStore((state) => state.incognito);
   const toggleNoThink = usePanelStore((state) => state.toggleNoThink);
-  const toggleIncognito = usePanelStore((state) => state.toggleIncognito);
   const focusGlow = isAgentic
     ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
       : isCaveman
@@ -1427,6 +1588,37 @@ function ChatBubble({
     }
   };
 
+  const insertDraftText = (text: string) => {
+    const target = composerRef.current;
+    const current = target?.value ?? draft;
+    const start = target?.selectionStart ?? current.length;
+    const end = target?.selectionEnd ?? start;
+    const nextDraft = `${current.slice(0, start)}${text}${current.slice(end)}`;
+    setDraft(nextDraft);
+    window.requestAnimationFrame(() => {
+      target?.focus();
+      const cursor = start + text.length;
+      target?.setSelectionRange(cursor, cursor);
+    });
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const text = event.clipboardData.getData("text/plain");
+    if (receiveSmartPaste(text, "native")) event.preventDefault();
+  };
+
+  const handleContextMenu = (event: MouseEvent<HTMLTextAreaElement>) => {
+    if (!navigator.clipboard?.readText) return;
+    event.preventDefault();
+    void navigator.clipboard
+      .readText()
+      .then((text) => {
+        if (!text) return;
+        if (!receiveSmartPaste(text, "context-menu")) insertDraftText(text);
+      })
+      .catch(() => undefined);
+  };
+
   return (
     <div
       className={cn(
@@ -1439,6 +1631,7 @@ function ChatBubble({
       )}
     >
       {contextOpen && <ContextDetailsPopover />}
+      <SmartPasteModal onInsert={insertDraftText} />
       <form
         onSubmit={(event) => void handleSubmit(event)}
         onBlur={(event) => {
@@ -1452,11 +1645,14 @@ function ChatBubble({
         )}
       >
         <textarea
+          ref={composerRef}
           data-chat-composer
           value={draft}
           rows={2}
           onChange={(event) => setDraft(event.currentTarget.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          onContextMenu={handleContextMenu}
           placeholder={isEmpty ? "what are we breaking today" : "message CAVEMAN"}
           className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
@@ -1464,7 +1660,7 @@ function ChatBubble({
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
           <BubbleIcon icon={Plus} title="Attach" />
           <ComposerToggle icon={Brain} title="No-think" active={noThink} onClick={toggleNoThink} dataKey="no-think" />
-          <ComposerToggle icon={Eye} title="Incognito" active={incognito} onClick={toggleIncognito} dataKey="incognito" />
+          <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={toggleIncognito} dataKey="incognito" />
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <Chip icon={Cpu} text="gpt-oss-120b" tone="cyan" suffix="HIGH" maxLabelWidth={104} />
           <PermissionsChip />
@@ -1522,6 +1718,65 @@ function ContextDetailsPopover() {
   );
 }
 
+function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
+  const modal = useChatStore((state) => state.smartPasteModal);
+  const closeSmartPaste = useChatStore((state) => state.closeSmartPaste);
+  const acceptSmartPaste = useChatStore((state) => state.acceptSmartPaste);
+
+  if (!modal) return null;
+
+  const handleInsert = () => {
+    const text = acceptSmartPaste();
+    if (text) onInsert(text);
+  };
+
+  return (
+    <div className="fixed inset-0 z-[70] flex items-end justify-center bg-[rgba(4,8,14,0.46)] px-5 pb-[152px] backdrop-blur-[8px]">
+      <div
+        data-smart-paste-modal
+        data-smart-paste-source={modal.source}
+        data-smart-paste-sink={modal.sink}
+        data-smart-paste-threshold={SMART_PASTE_THRESHOLD}
+        className="w-full max-w-[520px] rounded-[14px] border border-[rgba(77,184,200,0.28)] bg-[rgba(8,14,24,0.94)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
+      >
+        <div className="mb-3 flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(77,184,200,0.26)] bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)]">
+            <ClipboardPaste size={15} />
+          </div>
+          <div>
+            <div className="text-[13px] font-semibold text-[var(--text-primary)]">Smart Paste</div>
+            <div className="mono mt-0.5 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]">
+              {modal.characterCount.toLocaleString()} chars · {modal.source}
+            </div>
+          </div>
+        </div>
+        <div className="max-h-[120px] overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] px-3 py-2 text-[12px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
+          {modal.text.slice(0, 360)}
+          {modal.text.length > 360 ? "..." : ""}
+        </div>
+        <div className="mt-3 flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            data-smart-paste-action="close"
+            onClick={closeSmartPaste}
+            className="h-8 rounded-[7px] border border-[var(--glass-border)] px-3 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+          >
+            Close
+          </button>
+          <button
+            type="button"
+            data-smart-paste-action="paste-as-is"
+            onClick={handleInsert}
+            className="h-8 rounded-[7px] border border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-cyan)]"
+          >
+            Paste as-is
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ContextDetailRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="mono mt-3 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px]">
@@ -1533,7 +1788,11 @@ function ContextDetailRow({ label, value }: { label: string; value: string }) {
 
 function BubbleIcon({ icon: Icon, title }: { icon: LucideIcon; title: string }) {
   return (
-    <button title={title} className="flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-full bg-transparent text-[var(--text-muted)]">
+    <button
+      type="button"
+      title={title}
+      className="flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-full bg-transparent text-[var(--text-muted)]"
+    >
       <Icon size={14} />
     </button>
   );
@@ -1554,6 +1813,7 @@ function ComposerToggle({
 }) {
   return (
     <button
+      type="button"
       title={title}
       aria-pressed={active}
       data-composer-toggle={dataKey}
@@ -1635,6 +1895,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
   return (
     <div className="relative">
       <button
+        type="button"
         aria-expanded={isOpen}
         aria-haspopup="menu"
         onClick={() => setIsOpen((value) => !value)}
@@ -1661,6 +1922,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
             const selected = option.mode === mode;
             return (
               <button
+                type="button"
                 key={option.mode}
                 role="menuitemradio"
                 aria-checked={selected}
@@ -1699,6 +1961,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
 function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: () => void }) {
   return (
     <button
+      type="button"
       title="Context, cost, session tokens"
       aria-expanded={active}
       onClick={onClick}
