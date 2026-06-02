@@ -61,6 +61,7 @@ import { InferenceVerificationBadge } from "./components/InferenceVerificationBa
 import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
 import { ModelProfileVerificationBadge } from "./components/ModelProfileVerificationBadge";
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
+import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
@@ -75,6 +76,11 @@ import {
   requestDockFromDetached,
 } from "./panels/panelController";
 import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types";
+import {
+  dispatchSlashCommand,
+  filterSlashCommands,
+  type SlashCommandDefinition,
+} from "./lib/slashCommands";
 import { usePanelStore } from "./stores/panelStore";
 import { SMART_PASTE_THRESHOLD, useChatStore, type ChatTimelineMessage } from "./stores/chatStore";
 import type { SessionMetadata } from "./ipc/sessions";
@@ -159,6 +165,7 @@ function App() {
       <TokenCounterVerificationBadge />
       <SessionVerificationBadge />
       <IncognitoVerificationBadge />
+      <SlashVerificationBadge setActiveView={setActiveView} />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -460,6 +467,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
             contextOpen={showContextDetails}
             onContextToggle={() => setShowContextDetails((value) => !value)}
             onModeChange={handleModeChange}
+            onOpenModelCenter={() => setActiveView("models")}
           />
         </>
       ) : chatState === "agentic" ? (
@@ -471,6 +479,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
             contextOpen={showContextDetails}
             onContextToggle={() => setShowContextDetails((value) => !value)}
             onModeChange={handleModeChange}
+            onOpenModelCenter={() => setActiveView("models")}
           />
         </>
       ) : chatState === "active" ? (
@@ -486,12 +495,13 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
             contextOpen={showContextDetails}
             onContextToggle={() => setShowContextDetails((value) => !value)}
             onModeChange={handleModeChange}
+            onOpenModelCenter={() => setActiveView("models")}
           />
         </>
       ) : (
         <>
           <NewSessionEmptyState />
-          <ChatBubble variant="empty" onModeChange={handleModeChange} />
+          <ChatBubble variant="empty" onModeChange={handleModeChange} onOpenModelCenter={() => setActiveView("models")} />
         </>
       )}
       <PanelDockLayer />
@@ -1666,16 +1676,63 @@ function RecentSessionChip({ session, onLoad }: { session: SessionMetadata; onLo
   );
 }
 
+function SlashCommandPopup({
+  commands,
+  selectedIndex,
+  onSelect,
+}: {
+  commands: SlashCommandDefinition[];
+  selectedIndex: number;
+  onSelect: (command: SlashCommandDefinition) => void;
+}) {
+  return (
+    <div
+      data-slash-command-popup
+      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      role="listbox"
+      aria-label="Slash commands"
+    >
+      {commands.map((command, index) => (
+        <button
+          key={command.displayName ?? command.name}
+          type="button"
+          data-slash-command-option={command.name}
+          data-selected={index === selectedIndex}
+          role="option"
+          aria-selected={index === selectedIndex}
+          onMouseDown={(event) => {
+            event.preventDefault();
+            onSelect(command);
+          }}
+          className={cn(
+            "flex w-full items-center gap-3 rounded-[8px] px-3 py-2 text-left transition",
+            index === selectedIndex ? "bg-[rgba(77,184,200,0.13)]" : "hover:bg-[rgba(77,184,200,0.07)]",
+          )}
+        >
+          <span className="mono w-[150px] shrink-0 text-[12px] font-semibold text-[var(--accent-cyan)]">
+            /{command.displayName ?? command.name}
+          </span>
+          <span className="min-w-0 truncate text-[12px] font-semibold text-[var(--text-secondary)]">
+            {command.description}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function ChatBubble({
   variant = "active",
   contextOpen = false,
   onContextToggle,
   onModeChange,
+  onOpenModelCenter,
 }: {
   variant?: "agentic" | "active" | "empty" | "code";
   contextOpen?: boolean;
   onContextToggle?: () => void;
   onModeChange?: (mode: ChatMode) => void;
+  onOpenModelCenter?: () => void;
 }) {
   const isEmpty = variant === "empty";
   const isAgentic = variant === "agentic";
@@ -1687,6 +1744,8 @@ function ChatBubble({
   const isStreaming = useChatStore((state) => state.isStreaming);
   const sendMessage = useChatStore((state) => state.sendMessage);
   const stopActive = useChatStore((state) => state.stopActive);
+  const createNewSession = useChatStore((state) => state.createNewSession);
+  const insertAssistantNotice = useChatStore((state) => state.insertAssistantNotice);
   const incognito = useChatStore((state) => state.incognito);
   const toggleIncognito = useChatStore((state) => state.toggleIncognito);
   const receiveSmartPaste = useChatStore((state) => state.receiveSmartPaste);
@@ -1698,6 +1757,29 @@ function ChatBubble({
       ? "border-[rgba(77,184,200,0.52)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.16),0_0_28px_rgba(77,184,200,0.16)]"
       : "border-[rgba(201,168,76,0.5)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(201,168,76,0.15),0_0_28px_rgba(201,168,76,0.14)]";
   const canSend = draft.trim().length > 0;
+  const slashPrefix = draft.startsWith("/") && !draft.includes("\n") ? draft.slice(1).split(/\s+/)[0] : "";
+  const slashMatches = draft.startsWith("/") && !draft.includes("\n") ? filterSlashCommands(slashPrefix) : [];
+  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+
+  useEffect(() => {
+    setSlashSelectedIndex(0);
+  }, [slashPrefix]);
+
+  const slashContext = {
+    startNewSession: async () => {
+      await createNewSession();
+    },
+    openModelCenter: () => onOpenModelCenter?.(),
+    interrupt: stopActive,
+    insertAssistantMessage: insertAssistantNotice,
+  };
+
+  const dispatchDraftSlashCommand = async (input: string) => {
+    const result = await dispatchSlashCommand(input, slashContext);
+    if (!result.handled) return false;
+    if (!result.keepInput) setDraft("");
+    return true;
+  };
 
   const handleSubmit = async (event?: FormEvent) => {
     event?.preventDefault();
@@ -1708,6 +1790,7 @@ function ChatBubble({
     }
     const nextMessage = draft.trim();
     if (!nextMessage) return;
+    if (nextMessage.startsWith("/") && (await dispatchDraftSlashCommand(nextMessage))) return;
     setDraft("");
     try {
       await sendMessage(nextMessage);
@@ -1718,6 +1801,33 @@ function ChatBubble({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMatches.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setSlashSelectedIndex((index) => (index + 1) % slashMatches.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setSlashSelectedIndex((index) => (index - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDraft("");
+        return;
+      }
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        const command = slashMatches[slashSelectedIndex] ?? slashMatches[0];
+        if (command.fillInput) {
+          setDraft(command.fillInput);
+          return;
+        }
+        void dispatchDraftSlashCommand(`/${command.name}`);
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void handleSubmit();
@@ -1768,6 +1878,19 @@ function ChatBubble({
     >
       {contextOpen && <ContextDetailsPopover />}
       <SmartPasteModal onInsert={insertDraftText} />
+      {slashMatches.length > 0 && (
+        <SlashCommandPopup
+          commands={slashMatches}
+          selectedIndex={slashSelectedIndex}
+          onSelect={(command) => {
+            if (command.fillInput) {
+              setDraft(command.fillInput);
+              return;
+            }
+            void dispatchDraftSlashCommand(`/${command.name}`);
+          }}
+        />
+      )}
       <form
         onSubmit={(event) => void handleSubmit(event)}
         onBlur={(event) => {
@@ -2375,7 +2498,12 @@ function ModelCenter({ setActiveView }: { setActiveView: (view: ViewId) => void 
       <LeftRail activeView="models" setActiveView={setActiveView} />
       <div className="ml-[60px] flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex h-16 shrink-0 items-center gap-5 bg-[rgba(8,14,24,0.35)] px-5">
-          <div className="min-w-[260px] text-[14.5px] font-semibold text-[var(--text-primary)]">Model Control Center</div>
+          <div
+            data-session-title="Model Control Center"
+            className="min-w-[260px] text-[14.5px] font-semibold text-[var(--text-primary)]"
+          >
+            Model Control Center
+          </div>
           <MccTabs activeTab={activeTab} onChange={setActiveTab} />
           <div className="ml-auto flex items-center gap-2 rounded-lg bg-[rgba(61,186,110,0.04)] px-3 py-2">
             <StatusDot tone="green" pulse size={6} />

@@ -39,6 +39,8 @@ pub enum CommandError {
     SessionProbeFailed(String),
     IncognitoBlocked(String),
     IncognitoProbeFailed(String),
+    SlashCommandFailed(String),
+    SlashProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
