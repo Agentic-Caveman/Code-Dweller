@@ -733,6 +733,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::ModelControlProbeFailed(message)
         | CommandError::PermissionFailed(message)
         | CommandError::PermissionProbeFailed(message)
+        | CommandError::AutonomousFailed(message)
+        | CommandError::AutonomousProbeFailed(message)
         | CommandError::InferenceFailed(message)
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)

@@ -65,8 +65,10 @@ import { ModelProfileVerificationBadge } from "./components/ModelProfileVerifica
 import { ModelControlVerificationBadge } from "./components/ModelControlVerificationBadge";
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
+import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
 import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PermissionVerificationBadge } from "./components/PermissionVerificationBadge";
+import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
 import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerificationBadge";
@@ -185,6 +187,7 @@ function App() {
   return (
     <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
       <ErrorNotification />
+      <SecurityTamperBanner />
       <PermissionPrompt />
       {showVerification("T-02") && <ExecutionStreamProbeBadge />}
       {showVerification("T-03") && <ErrorVerificationBadge />}
@@ -207,6 +210,7 @@ function App() {
       {showVerification("T-13c") && <CompactRedesignVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-14") && <ModelControlVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-15") && <PermissionVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-16") && <AutonomousVerificationBadge />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
