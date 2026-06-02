@@ -1487,6 +1487,9 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::IncognitoBlocked(message)
         | CommandError::IncognitoProbeFailed(message)
         | CommandError::SlashCommandFailed(message)
-        | CommandError::SlashProbeFailed(message) => message.clone(),
+        | CommandError::SlashProbeFailed(message)
+        | CommandError::BootFailed(message)
+        | CommandError::BootProbeFailed(message)
+        | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }

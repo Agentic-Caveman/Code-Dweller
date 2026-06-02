@@ -148,6 +148,31 @@ type DevSubscriptionSession = {
   lastError: string | null;
 };
 
+type DevPreferences = {
+  agentName: string;
+  userName: string;
+  firstRun: boolean;
+  [key: string]: unknown;
+};
+
+type DevBootContext = {
+  content: string;
+  path: string;
+  bootPath: string;
+  cavemanPath: string;
+  dataRoot: string;
+  exists: boolean;
+  source: "first-run" | "caveman";
+  firstRunBefore: boolean;
+  firstRunAfter: boolean;
+  agentName: string;
+  userName: string;
+  seededBoot: boolean;
+  seededCaveman: boolean;
+  repairedCavemanPaths: boolean;
+  timestamp: string;
+};
+
 const devSubscriptionSession: DevSubscriptionSession = {
   connected: false,
   pending: null,
@@ -229,6 +254,90 @@ async function readRequestJson<T>(request: IncomingMessage): Promise<T | null> {
   } catch {
     return null;
   }
+}
+
+function devPreferencesPath() {
+  return path.join(dataRoot, "config", "app.json");
+}
+
+function defaultDevPreferences(): DevPreferences {
+  return {
+    agentName: "Agent",
+    userName: "User",
+    firstRun: true,
+  };
+}
+
+async function readDevPreferencesDocument(): Promise<DevPreferences> {
+  const existing = await readJsonFile<Record<string, unknown>>(devPreferencesPath());
+  return {
+    ...defaultDevPreferences(),
+    ...(existing ?? {}),
+    agentName: String(existing?.agentName || "Agent"),
+    userName: String(existing?.userName || "User"),
+    firstRun: typeof existing?.firstRun === "boolean" ? existing.firstRun : true,
+  };
+}
+
+async function writeDevPreferencesDocument(preferences: DevPreferences) {
+  const target = devPreferencesPath();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, JSON.stringify(preferences, null, 2), "utf-8");
+}
+
+async function updateDevPreferences(request: IncomingMessage) {
+  const patch = await readRequestJson<Partial<DevPreferences>>(request);
+  const preferences = await readDevPreferencesDocument();
+  const next: DevPreferences = { ...preferences };
+  if (typeof patch?.agentName === "string") next.agentName = patch.agentName.trim() || "Agent";
+  if (typeof patch?.userName === "string") next.userName = patch.userName.trim() || "User";
+  if (typeof patch?.firstRun === "boolean") next.firstRun = patch.firstRun;
+  await writeDevPreferencesDocument(next);
+  return next;
+}
+
+function renderDevIdentity(content: string, preferences: DevPreferences) {
+  return content
+    .replace(/\{\{agentName\}\}/g, preferences.agentName || "Agent")
+    .replace(/\{\{userName\}\}/g, preferences.userName || "User");
+}
+
+async function readDevBootContext(): Promise<DevBootContext> {
+  const preferences = await readDevPreferencesDocument();
+  const firstRunBefore = preferences.firstRun;
+  const bootPath = path.join(dataRoot, "boot", "BOOT.md");
+  const cavemanPath = path.join(dataRoot, "boot", "CAVEMAN.md");
+  const boot = await fs.readFile(bootPath, "utf-8").catch(() => "");
+  const caveman = await fs.readFile(cavemanPath, "utf-8").catch(() => "");
+  let source: "first-run" | "caveman" = "caveman";
+  let content = renderDevIdentity(caveman, preferences);
+  let firstRunAfter = firstRunBefore;
+  if (firstRunBefore) {
+    source = "first-run";
+    firstRunAfter = false;
+    await writeDevPreferencesDocument({ ...preferences, firstRun: false });
+    content = [
+      boot ? `# One-Time Boot\n\n${renderDevIdentity(boot, preferences)}` : null,
+      caveman ? `# Ongoing Agent Context\n\n${renderDevIdentity(caveman, preferences)}` : null,
+    ].filter(Boolean).join("\n\n---\n\n");
+  }
+  return {
+    content,
+    path: cavemanPath,
+    bootPath,
+    cavemanPath,
+    dataRoot,
+    exists: Boolean(caveman),
+    source,
+    firstRunBefore,
+    firstRunAfter,
+    agentName: preferences.agentName || "Agent",
+    userName: preferences.userName || "User",
+    seededBoot: false,
+    seededCaveman: false,
+    repairedCavemanPaths: false,
+    timestamp: new Date().toISOString(),
+  };
 }
 
 async function collectDevModels(dir: string, modelsRoot: string, entries: DevModelLibraryEntry[]) {
@@ -1063,6 +1172,38 @@ function codeDwellerVerificationPlugin() {
           response.statusCode = 404;
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.end(JSON.stringify({ error: "subscription responses verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/boot-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "boot-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "boot verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/preferences", async (request, response) => {
+        try {
+          if (request.method === "POST") {
+            sendJson(response, 200, await updateDevPreferences(request));
+            return;
+          }
+          sendJson(response, 200, await readDevPreferencesDocument());
+        } catch {
+          sendJson(response, 404, { error: "preferences unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/boot-context", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevBootContext());
+        } catch {
+          sendJson(response, 404, { error: "boot context unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/subscription-status", async (_request, response) => {

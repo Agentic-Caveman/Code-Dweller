@@ -54,11 +54,13 @@ import {
 import { twMerge } from "tailwind-merge";
 import { ChatCompletionVerificationBadge } from "./components/ChatCompletionVerificationBadge";
 import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
+import { BootVerificationBadge } from "./components/BootVerificationBadge";
 import { CompactRedesignVerificationBadge } from "./components/CompactRedesignVerificationBadge";
 import { CompactVerificationBadge } from "./components/CompactVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
+import { FirstRunFlow } from "./components/FirstRunFlow";
 import { InferenceVerificationBadge } from "./components/InferenceVerificationBadge";
 import { HuggingFaceExplorerVerificationBadge } from "./components/HuggingFaceExplorerVerificationBadge";
 import { FrontierVerificationBadge } from "./components/FrontierVerificationBadge";
@@ -194,6 +196,7 @@ function App() {
       <ErrorNotification />
       <SecurityTamperBanner />
       <PermissionPrompt />
+      <FirstRunFlow setActiveView={setActiveView} />
       {showVerification("T-02") && <ExecutionStreamProbeBadge />}
       {showVerification("T-03") && <ErrorVerificationBadge />}
       {showVerification("T-02b") && <PanelVerificationBadge />}
@@ -221,6 +224,7 @@ function App() {
       {showVerification("T-18") && <FrontierVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-19") && <SubscriptionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-19b") && <SubscriptionResponsesVerificationBadge />}
+      {showVerification("T-20") && <BootVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -1264,7 +1268,7 @@ function AgenticToolReadBlock() {
       </div>
       <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
         <div className="mono mb-2 flex items-center gap-2 text-[10px]">
-          <span className="text-[var(--text-secondary)]">&gt; E:\code_dweller\src-tauri\src\lib.rs</span>
+          <span className="text-[var(--text-secondary)]">&gt; src-tauri\src\lib.rs</span>
           <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
         </div>
         <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
@@ -1273,7 +1277,7 @@ function AgenticToolReadBlock() {
           <span className="text-[var(--status-green)]">allowed</span>
         </div>
         <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
-          &quot;path&quot;: &quot;E:\\code_dweller\\src-tauri\\src\\lib.rs&quot;
+          &quot;path&quot;: &quot;src-tauri\\src\\lib.rs&quot;
         </div>
         <pre className="mono m-0 max-h-[178px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
           {codeLines.join("\n")}
@@ -2441,7 +2445,7 @@ function ChatBubble({
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <ActiveModelIndicator compact />
           <PermissionsChip />
-          {variant === "code" && <Chip icon={Folder} text="code_dweller_dev" tone="gold" maxLabelWidth={112} />}
+          {variant === "code" && <Chip icon={Folder} text="source_root" tone="gold" maxLabelWidth={112} />}
           <div className="flex-1" />
           <ModePicker mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"} onModeChange={onModeChange} />
           <ContextRing active={contextOpen} onClick={onContextToggle} />

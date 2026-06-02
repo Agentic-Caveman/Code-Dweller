@@ -1,4 +1,5 @@
 use crate::{
+    boot,
     execution_stream::{
         current_daily_log_path, emit_execution_event, emit_renderer_event, test_error_event,
         test_error_event_with, write_renderer_probe_summary, ExecutionEvent, RendererProbeSummary,
@@ -59,6 +60,9 @@ pub enum CommandError {
     IncognitoProbeFailed(String),
     SlashCommandFailed(String),
     SlashProbeFailed(String),
+    BootFailed(String),
+    BootProbeFailed(String),
+    PreferencesFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -353,23 +357,14 @@ pub fn error_record_probe(
 
 #[tauri::command]
 pub fn chat_read_caveman(paths: State<'_, CodeDwellerPaths>) -> CommandResult<CavemanPrompt> {
-    let path = paths.boot.join("CAVEMAN.md");
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(CommandError::ChatFailed(format!(
-                "read {}: {error}",
-                path.display()
-            )))
-        }
-    };
+    let context = boot::boot_context_for_paths(paths.inner())
+        .map_err(|error| CommandError::ChatFailed(format!("boot context failed: {error:?}")))?;
     Ok(CavemanPrompt {
-        exists: !content.is_empty(),
-        content,
-        path: path.to_string_lossy().to_string(),
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        timestamp: Local::now().to_rfc3339(),
+        exists: context.exists,
+        content: context.content,
+        path: context.caveman_path,
+        data_root: context.data_root,
+        timestamp: context.timestamp,
     })
 }
 
