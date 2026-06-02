@@ -33,10 +33,89 @@ export interface ModelGpuInfo {
   vramFreeMb: number;
 }
 
+export type RuntimeLane = "cuda-blackwell" | "cuda-modern" | "cuda-legacy" | "cpu-only" | "wsl2";
+
+export interface RuntimeGpuInfo extends ModelGpuInfo {
+  computeCapability?: string | null;
+  sm?: number | null;
+}
+
+export interface RuntimeCpuCapabilities {
+  architecture: string;
+  logicalCores: number;
+  avx2: boolean;
+  avx512f: boolean;
+}
+
+export interface RuntimeDetection {
+  gpus: RuntimeGpuInfo[];
+  totalVramMb: number;
+  cudaVersion?: string | null;
+  cudaMajor?: number | null;
+  cudaMinor?: number | null;
+  cpu: RuntimeCpuCapabilities;
+  wslAvailable: boolean;
+  runningUnderWsl: boolean;
+  wslOptInEnabled: boolean;
+  ffmpegAvailable: boolean;
+  ffmpegPath?: string | null;
+  nvidiaSmiStatus: string;
+  os: string;
+  recommendedParallel: number;
+  detectedAt: string;
+}
+
+export interface RuntimeLaneResolution {
+  lane: RuntimeLane;
+  laneLabel: string;
+  sidecarName: string;
+  binaryFile: string;
+  externalBin: string;
+  reason: string;
+  compatibleFallbacks: RuntimeLane[];
+  wslBlockedByOptIn: boolean;
+  migrationNoticeRequired: boolean;
+}
+
+export interface RuntimeProbeState {
+  systemChanged: boolean;
+  probeRan: boolean;
+  probeSkipped: boolean;
+  probeSucceeded: boolean;
+  fallbackUsed: boolean;
+  primaryLane: RuntimeLane;
+  finalLane: RuntimeLane;
+  notice?: string | null;
+  updateSuggestion?: string | null;
+  latencyMs: number;
+}
+
+export interface RuntimeLaneState {
+  chunk: "T-28";
+  dataRoot: string;
+  storePath: string;
+  modelLaunchConfigPath: string;
+  detection: RuntimeDetection;
+  resolved: RuntimeLaneResolution;
+  lastKnownCuda?: string | null;
+  lastKnownGpus: RuntimeGpuInfo[];
+  lastKnownLane: RuntimeLane;
+  recommendedParallel: number;
+  ffmpegAvailable: boolean;
+  signature: string;
+  probe: RuntimeProbeState;
+  timestamp: string;
+}
+
 export interface ModelHardwareSummary {
   gpus: ModelGpuInfo[];
   totalVramMb: number;
   nvidiaSmiStatus: string;
+  cudaVersion?: string | null;
+  ffmpegAvailable: boolean;
+  ffmpegPath?: string | null;
+  runtimeLane: RuntimeLane | string;
+  recommendedParallel: number;
 }
 
 export interface HuggingFaceExplorerResult {
@@ -85,6 +164,7 @@ export interface ModelControlState {
   embeddingModels: ModelLibraryEntry[];
   mmprojModels: ModelLibraryEntry[];
   hardware: ModelHardwareSummary;
+  runtime: RuntimeLaneState;
   inferenceStatus: SidecarStatus;
   embeddingStatus: SidecarStatus;
   explorerResults: HuggingFaceExplorerResult[];

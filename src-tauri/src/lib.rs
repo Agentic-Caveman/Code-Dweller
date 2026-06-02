@@ -18,6 +18,7 @@ mod model_profiles;
 mod paths;
 mod permissions;
 mod pulse;
+mod runtime_lanes;
 mod secure_keyring;
 mod sessions;
 mod sidecar;
@@ -101,6 +102,8 @@ pub fn run() {
             model_control::model_control_download_huggingface,
             model_control::model_control_run_huggingface_probe,
             model_control::model_control_run_probe,
+            runtime_lanes::runtime_lane_get_state,
+            runtime_lanes::runtime_lane_run_probe,
             frontier::frontier_list_providers,
             frontier::frontier_connect_provider,
             frontier::frontier_disconnect_provider,
@@ -221,6 +224,9 @@ pub fn run() {
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
+            runtime_lanes::initialize_runtime_lane(app.handle(), &paths).map_err(|error| {
+                std::io::Error::other(format!("initialize runtime lane: {error:?}"))
+            })?;
             let subscription_state = subscription::SubscriptionState::initialize(&paths);
             app.manage(subscription_state);
             let permission_broker = permissions::PermissionBrokerState::initialize(&paths);
