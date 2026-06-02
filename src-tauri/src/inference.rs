@@ -1271,6 +1271,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SidecarProbeFailed(message)
         | CommandError::ModelControlFailed(message)
         | CommandError::ModelControlProbeFailed(message)
+        | CommandError::FrontierProviderFailed(message)
+        | CommandError::FrontierProviderProbeFailed(message)
         | CommandError::PermissionFailed(message)
         | CommandError::PermissionProbeFailed(message)
         | CommandError::AutonomousFailed(message)

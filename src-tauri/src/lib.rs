@@ -3,12 +3,14 @@ mod commands;
 mod compact;
 mod embeddings;
 mod execution_stream;
+mod frontier;
 mod incognito;
 mod inference;
 mod model_control;
 mod model_profiles;
 mod paths;
 mod permissions;
+mod secure_keyring;
 mod sessions;
 mod sidecar;
 mod slash;
@@ -76,6 +78,11 @@ pub fn run() {
             model_control::model_control_download_huggingface,
             model_control::model_control_run_huggingface_probe,
             model_control::model_control_run_probe,
+            frontier::frontier_list_providers,
+            frontier::frontier_connect_provider,
+            frontier::frontier_disconnect_provider,
+            frontier::frontier_set_provider_enabled,
+            frontier::frontier_run_probe,
             permissions::permission_get_state,
             permissions::permission_request,
             permissions::permission_respond,

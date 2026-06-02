@@ -2,10 +2,10 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    secure_keyring,
 };
 use chrono::Local;
 use hmac::{Hmac, Mac};
-use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
@@ -15,15 +15,12 @@ use std::{
     io::Write,
     path::Path,
     sync::Mutex,
-    thread,
-    time::Duration,
 };
 use tauri::{AppHandle, State};
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const KEYRING_SERVICE: &str = "CodeDweller";
 const BROKER_KEY_TARGET: &str = "CodeDweller_PermissionBrokerKey";
 const SEQUENCE_TARGET: &str = "CodeDweller_PermissionStoreSequence";
 const FIELD_SEP: &str = "\0";
@@ -253,12 +250,18 @@ impl PermissionBrokerState {
     fn initialize_inner(&self, paths: &CodeDwellerPaths) {
         let mut inner = self.inner.lock().unwrap();
         if std::env::var("CODE_DWELLER_FORCE_PERMISSION_BROKER_DEGRADED").is_ok() {
-            enter_degraded(&mut inner, "forced degraded mode from CODE_DWELLER_FORCE_PERMISSION_BROKER_DEGRADED");
+            enter_degraded(
+                &mut inner,
+                "forced degraded mode from CODE_DWELLER_FORCE_PERMISSION_BROKER_DEGRADED",
+            );
             return;
         }
 
         if let Err(error) = ensure_permissions_file(paths) {
-            enter_degraded(&mut inner, &format!("create permissions store failed: {error:?}"));
+            enter_degraded(
+                &mut inner,
+                &format!("create permissions store failed: {error:?}"),
+            );
             return;
         }
 
@@ -277,13 +280,19 @@ impl PermissionBrokerState {
                 if let Err(error) = keyring_set(BROKER_KEY_TARGET, &fresh)
                     .and_then(|_| keyring_set(SEQUENCE_TARGET, "0"))
                 {
-                    enter_degraded(&mut inner, &format!("keyring unavailable during broker init: {error}"));
+                    enter_degraded(
+                        &mut inner,
+                        &format!("keyring unavailable during broker init: {error}"),
+                    );
                     return;
                 }
                 fresh
             }
             Err(error) => {
-                enter_degraded(&mut inner, &format!("keyring unavailable during broker init: {error}"));
+                enter_degraded(
+                    &mut inner,
+                    &format!("keyring unavailable during broker init: {error}"),
+                );
                 return;
             }
         };
@@ -302,14 +311,20 @@ impl PermissionBrokerState {
 
         if let Err(error) = self.initialize_store(paths) {
             let mut inner = self.inner.lock().unwrap();
-            enter_degraded(&mut inner, &format!("permission store init failed: {error:?}"));
+            enter_degraded(
+                &mut inner,
+                &format!("permission store init failed: {error:?}"),
+            );
         }
     }
 
     fn initialize_store(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
         let parsed = read_raw_file(paths).unwrap_or_else(empty_persisted_file);
         let has_standing = !parsed.standing.is_empty();
-        let looks_signed = parsed.standing.values().all(|entry| !entry.hmac.trim().is_empty());
+        let looks_signed = parsed
+            .standing
+            .values()
+            .all(|entry| !entry.hmac.trim().is_empty());
         if has_standing && !looks_signed {
             self.persist_standing_change(paths, BTreeMap::new(), BTreeMap::new())?;
             return Ok(());
@@ -332,7 +347,12 @@ impl PermissionBrokerState {
             "beforeWindow": true,
             "timestamp": Local::now().to_rfc3339(),
         });
-        append_json_line(&paths.logs.join(format!("execution-{}.log", Local::now().format("%Y-%m-%d"))), &event)
+        append_json_line(
+            &paths
+                .logs
+                .join(format!("execution-{}.log", Local::now().format("%Y-%m-%d"))),
+            &event,
+        )
     }
 
     fn security_state(&self) -> PermissionSecurityState {
@@ -467,7 +487,9 @@ impl PermissionBrokerState {
             });
         };
 
-        if input.decision == PermissionResponseDecision::Standing && self.security_state().mode != BrokerMode::Healthy {
+        if input.decision == PermissionResponseDecision::Standing
+            && self.security_state().mode != BrokerMode::Healthy
+        {
             emit_permission_event(
                 app,
                 paths,
@@ -489,7 +511,11 @@ impl PermissionBrokerState {
 
         match input.decision {
             PermissionResponseDecision::Standing => {
-                self.set_standing(paths, &pending.action_type, PermissionStandingScope::Persistent)?;
+                self.set_standing(
+                    paths,
+                    &pending.action_type,
+                    PermissionStandingScope::Persistent,
+                )?;
                 self.reset_allow_count(paths, &pending.action_type)?;
                 emit_permission_event(
                     app,
@@ -510,7 +536,11 @@ impl PermissionBrokerState {
                 })
             }
             PermissionResponseDecision::Session => {
-                self.set_standing(paths, &pending.action_type, PermissionStandingScope::Session)?;
+                self.set_standing(
+                    paths,
+                    &pending.action_type,
+                    PermissionStandingScope::Session,
+                )?;
                 emit_permission_event(
                     app,
                     paths,
@@ -587,7 +617,10 @@ impl PermissionBrokerState {
                 return Ok(false);
             }
         }
-        Ok(self.read_permissions(paths)?.standing.contains_key(action_type))
+        Ok(self
+            .read_permissions(paths)?
+            .standing
+            .contains_key(action_type))
     }
 
     fn set_standing(
@@ -689,7 +722,10 @@ impl PermissionBrokerState {
             return Ok(empty);
         }
         if !verify_all_entries(&key, &parsed.standing, parsed.sequence) {
-            self.raise_tamper("permission-store", "permission store HMAC verification failed")?;
+            self.raise_tamper(
+                "permission-store",
+                "permission store HMAC verification failed",
+            )?;
             return Ok(empty);
         }
         if parsed.sequence > stored_sequence {
@@ -697,7 +733,13 @@ impl PermissionBrokerState {
         }
 
         let allow_counts = match parsed.counts_hmac.as_deref() {
-            Some(hmac) if verify_hmac(&key, &counts_payload(parsed.sequence, &parsed.allow_counts), hmac) => {
+            Some(hmac)
+                if verify_hmac(
+                    &key,
+                    &counts_payload(parsed.sequence, &parsed.allow_counts),
+                    hmac,
+                ) =>
+            {
                 parsed.allow_counts
             }
             _ => BTreeMap::new(),
@@ -730,10 +772,9 @@ impl PermissionBrokerState {
                 return Ok(());
             }
             (
-                inner
-                    .key
-                    .clone()
-                    .ok_or_else(|| CommandError::PermissionFailed("broker key unavailable".to_string()))?,
+                inner.key.clone().ok_or_else(|| {
+                    CommandError::PermissionFailed("broker key unavailable".to_string())
+                })?,
                 inner.sequence,
             )
         };
@@ -741,7 +782,10 @@ impl PermissionBrokerState {
         let mut signed = BTreeMap::new();
         for (action_type, granted_at) in standing {
             let nonce = Uuid::new_v4().to_string();
-            let hmac = sign_hmac(&key, &entry_payload(&action_type, &granted_at, &nonce, next_sequence));
+            let hmac = sign_hmac(
+                &key,
+                &entry_payload(&action_type, &granted_at, &nonce, next_sequence),
+            );
             signed.insert(
                 action_type,
                 StoredStanding {
@@ -756,7 +800,10 @@ impl PermissionBrokerState {
             sequence: next_sequence,
             standing: signed,
             allow_counts: allow_counts.clone(),
-            counts_hmac: Some(sign_hmac(&key, &counts_payload(next_sequence, &allow_counts))),
+            counts_hmac: Some(sign_hmac(
+                &key,
+                &counts_payload(next_sequence, &allow_counts),
+            )),
         };
         write_permissions_file(paths, &file)?;
         self.commit_sequence(next_sequence)
@@ -773,10 +820,9 @@ impl PermissionBrokerState {
                 return Ok(());
             }
             (
-                inner
-                    .key
-                    .clone()
-                    .ok_or_else(|| CommandError::PermissionFailed("broker key unavailable".to_string()))?,
+                inner.key.clone().ok_or_else(|| {
+                    CommandError::PermissionFailed("broker key unavailable".to_string())
+                })?,
                 inner.sequence,
             )
         };
@@ -790,11 +836,19 @@ impl PermissionBrokerState {
         write_permissions_file(paths, &file)
     }
 
-    fn increment_allow_count(&self, paths: &CodeDwellerPaths, action_type: &str) -> CommandResult<()> {
+    fn increment_allow_count(
+        &self,
+        paths: &CodeDwellerPaths,
+        action_type: &str,
+    ) -> CommandResult<()> {
         let mut current = self.read_verified_file(paths)?.allow_counts;
         current.insert(
             action_type.to_string(),
-            current.get(action_type).copied().unwrap_or(0).saturating_add(1),
+            current
+                .get(action_type)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1),
         );
         self.persist_allow_counts_only(paths, current)
     }
@@ -876,7 +930,9 @@ pub fn permission_revoke_standing(
 }
 
 #[tauri::command]
-pub fn autonomous_get_pre_approval(paths: State<'_, CodeDwellerPaths>) -> CommandResult<PreApprovalState> {
+pub fn autonomous_get_pre_approval(
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<PreApprovalState> {
     read_preapproval(paths.inner())
 }
 
@@ -894,15 +950,15 @@ pub fn autonomous_set_pre_approval(
     next.dedup();
     let path = preapproval_path(paths.inner());
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::PermissionFailed(format!("create preapproval dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::PermissionFailed(format!("create preapproval dir: {error}"))
+        })?;
     }
     fs::write(
         &path,
-        serde_json::to_vec_pretty(&PreApprovalFile {
-            pre_approved: next,
-        })
-        .map_err(|error| CommandError::PermissionFailed(format!("serialize preapproval: {error}")))?,
+        serde_json::to_vec_pretty(&PreApprovalFile { pre_approved: next }).map_err(|error| {
+            CommandError::PermissionFailed(format!("serialize preapproval: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::PermissionFailed(format!("write preapproval: {error}")))?;
     read_preapproval(paths.inner())
@@ -914,10 +970,9 @@ pub fn permission_run_probe(
     paths: State<'_, CodeDwellerPaths>,
     broker: State<'_, PermissionBrokerState>,
 ) -> CommandResult<PermissionProbeSummary> {
-    let _probe_guard = broker
-        .probe_lock
-        .lock()
-        .map_err(|_| CommandError::PermissionProbeFailed("permission probe lock poisoned".to_string()))?;
+    let _probe_guard = broker.probe_lock.lock().map_err(|_| {
+        CommandError::PermissionProbeFailed("permission probe lock poisoned".to_string())
+    })?;
     let paths = paths.inner();
     let stamp = Local::now().timestamp_millis();
     let once_action = format!("permission:t15-once:{stamp}");
@@ -943,7 +998,10 @@ pub fn permission_run_probe(
         },
     )?;
     let once_permission_not_persisted = !broker.check_standing(paths, &once_action)?
-        && !broker.read_permissions(paths)?.standing.contains_key(&once_action);
+        && !broker
+            .read_permissions(paths)?
+            .standing
+            .contains_key(&once_action);
 
     let session_request = broker.request_permission(
         &app,
@@ -962,7 +1020,8 @@ pub fn permission_run_probe(
             context: None,
         },
     )?;
-    let session_permission_persists_during_session = broker.check_standing(paths, &session_action)?;
+    let session_permission_persists_during_session =
+        broker.check_standing(paths, &session_action)?;
     let session_permission_gone_on_restart = !broker
         .read_permissions(paths)?
         .standing
@@ -1050,8 +1109,8 @@ pub fn permission_run_probe(
             context: None,
         },
     )?;
-    let degraded_mode_disables_standing =
-        degraded_standing_result.degraded && degraded_standing_result.reason.as_deref() == Some("standing-disabled");
+    let degraded_mode_disables_standing = degraded_standing_result.degraded
+        && degraded_standing_result.reason.as_deref() == Some("standing-disabled");
 
     let before_gate_count = broker.prompt_count();
     let run_command_request = broker.request_permission(
@@ -1076,16 +1135,19 @@ pub fn permission_run_probe(
     let run_command_single_permission_gate = run_command_gate_count == 1;
 
     let startup_log = fs::read_to_string(current_log_path(paths)).unwrap_or_default();
-    let broker_initializes_before_window =
-        startup_log.contains("\"event\":\"permissionBrokerInitialized\"")
-            && startup_log.contains("\"beforeWindow\":true");
+    let broker_initializes_before_window = startup_log
+        .contains("\"event\":\"permissionBrokerInitialized\"")
+        && startup_log.contains("\"beforeWindow\":true");
     let key_for_scan = broker.inner.lock().unwrap().key.clone().unwrap_or_default();
     let hmac_key_absent_from_logs = key_for_scan.is_empty() || !startup_log.contains(&key_for_scan);
 
-    let preapproval_panel_uses_commands = autonomous_set_pre_approval_inner(paths, vec![
-        "action:network-access".to_string(),
-        "action:runtime-bypass".to_string(),
-    ])?
+    let preapproval_panel_uses_commands = autonomous_set_pre_approval_inner(
+        paths,
+        vec![
+            "action:network-access".to_string(),
+            "action:runtime-bypass".to_string(),
+        ],
+    )?
     .pre_approved
     .contains(&"action:network-access".to_string());
 
@@ -1113,8 +1175,9 @@ pub fn permission_run_probe(
         .map_err(|error| CommandError::PermissionProbeFailed(format!("create cache: {error}")))?;
     fs::write(
         paths.cache.join("permission-verification-state.json"),
-        serde_json::to_vec_pretty(&summary)
-            .map_err(|error| CommandError::PermissionProbeFailed(format!("serialize probe: {error}")))?,
+        serde_json::to_vec_pretty(&summary).map_err(|error| {
+            CommandError::PermissionProbeFailed(format!("serialize probe: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::PermissionProbeFailed(format!("write probe: {error}")))?;
     Ok(summary)
@@ -1133,15 +1196,15 @@ fn autonomous_set_pre_approval_inner(
     next.dedup();
     let path = preapproval_path(paths);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::PermissionFailed(format!("create preapproval dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::PermissionFailed(format!("create preapproval dir: {error}"))
+        })?;
     }
     fs::write(
         &path,
-        serde_json::to_vec_pretty(&PreApprovalFile {
-            pre_approved: next,
-        })
-        .map_err(|error| CommandError::PermissionFailed(format!("serialize preapproval: {error}")))?,
+        serde_json::to_vec_pretty(&PreApprovalFile { pre_approved: next }).map_err(|error| {
+            CommandError::PermissionFailed(format!("serialize preapproval: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::PermissionFailed(format!("write preapproval: {error}")))?;
     read_preapproval(paths)
@@ -1173,7 +1236,14 @@ fn emit_permission_event(
     event_type: ExecutionEventType,
     payload: serde_json::Value,
 ) -> CommandResult<()> {
-    emit_execution_event(app, paths, &ExecutionEvent { event_type, payload })
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type,
+            payload,
+        },
+    )
 }
 
 fn enter_degraded(inner: &mut PermissionInner, reason: &str) {
@@ -1213,35 +1283,46 @@ fn ensure_permissions_file(paths: &CodeDwellerPaths) -> CommandResult<()> {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::PermissionFailed(format!("create permissions dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::PermissionFailed(format!("create permissions dir: {error}"))
+        })?;
     }
     fs::write(
         path,
-        serde_json::to_vec_pretty(&empty_persisted_file())
-            .map_err(|error| CommandError::PermissionFailed(format!("serialize permissions: {error}")))?,
+        serde_json::to_vec_pretty(&empty_persisted_file()).map_err(|error| {
+            CommandError::PermissionFailed(format!("serialize permissions: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::PermissionFailed(format!("write permissions: {error}")))
 }
 
-fn write_permissions_file(paths: &CodeDwellerPaths, file: &PersistedPermissionsFile) -> CommandResult<()> {
+fn write_permissions_file(
+    paths: &CodeDwellerPaths,
+    file: &PersistedPermissionsFile,
+) -> CommandResult<()> {
     let path = permissions_path(paths);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::PermissionFailed(format!("create permissions dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::PermissionFailed(format!("create permissions dir: {error}"))
+        })?;
     }
     let tmp = path.with_extension("json.tmp");
     fs::write(
         &tmp,
-        serde_json::to_vec_pretty(file)
-            .map_err(|error| CommandError::PermissionFailed(format!("serialize permissions: {error}")))?,
+        serde_json::to_vec_pretty(file).map_err(|error| {
+            CommandError::PermissionFailed(format!("serialize permissions: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::PermissionFailed(format!("write temp permissions: {error}")))?;
     fs::rename(&tmp, &path)
         .map_err(|error| CommandError::PermissionFailed(format!("commit permissions: {error}")))
 }
 
-fn verify_all_entries(key: &str, standing: &BTreeMap<String, StoredStanding>, sequence: u64) -> bool {
+fn verify_all_entries(
+    key: &str,
+    standing: &BTreeMap<String, StoredStanding>,
+    sequence: u64,
+) -> bool {
     standing.iter().all(|(action_type, entry)| {
         entry.scope == "persistent"
             && !entry.granted_at.is_empty()
@@ -1255,7 +1336,15 @@ fn verify_all_entries(key: &str, standing: &BTreeMap<String, StoredStanding>, se
 }
 
 fn entry_payload(action_type: &str, granted_at: &str, nonce: &str, sequence: u64) -> String {
-    ["standing", action_type, "persistent", granted_at, nonce, &sequence.to_string()].join(FIELD_SEP)
+    [
+        "standing",
+        action_type,
+        "persistent",
+        granted_at,
+        nonce,
+        &sequence.to_string(),
+    ]
+    .join(FIELD_SEP)
 }
 
 fn counts_payload(sequence: u64, allow_counts: &BTreeMap<String, u32>) -> String {
@@ -1293,151 +1382,11 @@ fn broker_secret() -> String {
 }
 
 fn keyring_get(target: &str) -> Result<Option<String>, String> {
-    let entry = explicit_keyring_entry(target)?;
-    match read_keyring_entry(&entry)? {
-        Some(value) => Ok(Some(value)),
-        None => {
-            let legacy = Entry::new(KEYRING_SERVICE, target).map_err(|error| error.to_string())?;
-            match read_keyring_entry(&legacy)? {
-                Some(value) => {
-                    let _ = keyring_set(target, &value);
-                    Ok(Some(value))
-                }
-                None => credential_manager_get(target),
-            }
-        }
-    }
+    secure_keyring::get(target)
 }
 
 fn keyring_set(target: &str, value: &str) -> Result<(), String> {
-    let entry = explicit_keyring_entry(target)?;
-    entry.set_password(value).map_err(|error| error.to_string())?;
-    credential_manager_set(target, value)
-}
-
-fn explicit_keyring_entry(target: &str) -> Result<Entry, String> {
-    Entry::new_with_target(target, KEYRING_SERVICE, target).map_err(|error| error.to_string())
-}
-
-fn read_keyring_entry(entry: &Entry) -> Result<Option<String>, String> {
-    for attempt in 0..6 {
-        match entry.get_password() {
-            Ok(value) => return Ok(Some(value)),
-            Err(keyring::Error::NoEntry) if attempt < 5 => thread::sleep(Duration::from_millis(50)),
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(not(windows))]
-fn credential_manager_get(_target: &str) -> Result<Option<String>, String> {
-    Ok(None)
-}
-
-#[cfg(not(windows))]
-fn credential_manager_set(_target: &str, _value: &str) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(windows)]
-fn credential_manager_get(target: &str) -> Result<Option<String>, String> {
-    use std::{ptr, slice};
-    use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_NOT_FOUND},
-        Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC},
-    };
-
-    assert_broker_credential_target(target)?;
-    let target_w = wide_null(target);
-    let mut credential: *mut CREDENTIALW = ptr::null_mut();
-    let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        if code == ERROR_NOT_FOUND {
-            return Ok(None);
-        }
-        return Err(format!("CredReadW failed for permission broker target: {code}"));
-    }
-    if credential.is_null() {
-        return Ok(None);
-    }
-
-    let result = unsafe {
-        let credential_ref = &*credential;
-        let blob_size = credential_ref.CredentialBlobSize as usize;
-        let blob = credential_ref.CredentialBlob;
-        if blob_size == 0 || blob.is_null() {
-            Ok(Some(String::new()))
-        } else {
-            let bytes = slice::from_raw_parts(blob, blob_size);
-            let mut units = Vec::with_capacity(bytes.len() / 2);
-            for chunk in bytes.chunks_exact(2) {
-                units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            String::from_utf16(&units)
-                .map(Some)
-                .map_err(|error| format!("decode permission broker credential: {error}"))
-        }
-    };
-    unsafe { CredFree(credential.cast()) };
-    result
-}
-
-#[cfg(windows)]
-fn credential_manager_set(target: &str, value: &str) -> Result<(), String> {
-    use std::ptr;
-    use windows_sys::Win32::{
-        Foundation::GetLastError,
-        Security::Credentials::{
-            CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
-        },
-    };
-
-    assert_broker_credential_target(target)?;
-    let mut target_w = wide_null(target);
-    let mut user_w = wide_null("broker");
-    let mut value_units = value.encode_utf16().collect::<Vec<_>>();
-    let mut blob = Vec::with_capacity(value_units.len() * 2);
-    for unit in &value_units {
-        blob.extend_from_slice(&unit.to_le_bytes());
-    }
-    let credential = CREDENTIALW {
-        Flags: 0,
-        Type: CRED_TYPE_GENERIC,
-        TargetName: target_w.as_mut_ptr(),
-        Comment: ptr::null_mut(),
-        LastWritten: Default::default(),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        AttributeCount: 0,
-        Attributes: ptr::null_mut(),
-        TargetAlias: ptr::null_mut(),
-        UserName: user_w.as_mut_ptr(),
-    };
-    let ok = unsafe { CredWriteW(&credential, 0) };
-    value_units.fill(0);
-    blob.fill(0);
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        return Err(format!("CredWriteW failed for permission broker target: {code}"));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn assert_broker_credential_target(target: &str) -> Result<(), String> {
-    if target == BROKER_KEY_TARGET || target == SEQUENCE_TARGET {
-        return Ok(());
-    }
-    Err("refusing non-broker credential target".to_string())
-}
-
-#[cfg(windows)]
-fn wide_null(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
+    secure_keyring::set(target, value)
 }
 
 fn append_json_line(path: &Path, value: &serde_json::Value) -> CommandResult<()> {
@@ -1446,8 +1395,9 @@ fn append_json_line(path: &Path, value: &serde_json::Value) -> CommandResult<()>
         .append(true)
         .open(path)
         .map_err(|error| CommandError::PermissionFailed(format!("open startup log: {error}")))?;
-    let line = serde_json::to_string(value)
-        .map_err(|error| CommandError::PermissionFailed(format!("serialize startup log: {error}")))?;
+    let line = serde_json::to_string(value).map_err(|error| {
+        CommandError::PermissionFailed(format!("serialize startup log: {error}"))
+    })?;
     writeln!(file, "{line}")
         .map_err(|error| CommandError::PermissionFailed(format!("write startup log: {error}")))?;
     Ok(())

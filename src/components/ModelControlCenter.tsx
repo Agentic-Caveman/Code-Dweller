@@ -1,7 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Cpu, Download, ExternalLink, Folder, Search, Settings } from "lucide-react";
+import { Cpu, Download, ExternalLink, Folder, KeyRound, Power, Search, ShieldCheck } from "lucide-react";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
+import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
 import type { HuggingFaceExplorerResult, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
+import { useFrontierStore } from "../stores/frontierStore";
 import { useModelControlStore } from "../stores/modelControlStore";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
@@ -41,6 +43,17 @@ export function ModelControlCenter({ rail }: ModelControlCenterProps) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const tab = (event as CustomEvent).detail;
+      if (tab === "Local" || tab === "Explorer" || tab === "Frontier" || tab === "Integrations") {
+        setActiveTab(tab);
+      }
+    };
+    window.addEventListener("codedweller:model-control-tab", handler);
+    return () => window.removeEventListener("codedweller:model-control-tab", handler);
+  }, []);
 
   return (
     <div className="absolute inset-0 z-40 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
@@ -466,30 +479,43 @@ function ExplorerModelCard({ model, onDownload }: { model: HuggingFaceExplorerRe
 }
 
 function FrontierPanel() {
-  const providers = [
-    { tone: "amber" as Tone, letter: "A", name: "Anthropic", desc: "Claude Sonnet and Opus", connected: false },
-    { tone: "green" as Tone, letter: "O", name: "OpenAI", desc: "GPT models via API key", connected: false },
-    { tone: "blue" as Tone, letter: "G", name: "Google", desc: "Gemini models", connected: false },
-    { tone: "gold" as Tone, letter: "R", name: "OpenRouter", desc: "Hosted frontier router", connected: true },
-  ];
+  const providers = useFrontierStore((state) => state.providers);
+  const refresh = useFrontierStore((state) => state.refresh);
+  const error = useFrontierStore((state) => state.error);
+  const statusMessage = useFrontierStore((state) => state.statusMessage);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
   return (
-    <section className="min-h-0 flex-1 overflow-auto px-7 py-6" data-model-control-frontier>
+    <section
+      className="min-h-0 flex-1 overflow-auto px-7 py-6"
+      data-model-control-frontier
+      data-frontier-panel
+      data-frontier-card-count={providers.length}
+    >
       <div className="mb-5">
         <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">Frontier Models</h1>
         <p className="m-0 mt-1 max-w-[760px] text-[12.5px] leading-5 text-[var(--text-muted)]">Connect API keys or an existing subscription while keeping local models as the default runtime.</p>
+        {(error || statusMessage) && (
+          <div className="mt-2 text-[11.5px] font-semibold" style={{ color: error ? toneVar.red : toneVar.green }}>
+            {error ?? statusMessage}
+          </div>
+        )}
       </div>
       <div className="grid max-w-[1180px] grid-cols-[minmax(0,1fr)_320px] gap-5">
         <div className="flex min-w-0 flex-col gap-3">
           {providers.map((provider) => (
-            <ProviderCard key={provider.name} {...provider} />
+            <ProviderCard key={provider.id} provider={provider} />
           ))}
         </div>
         <PanelCard title="Routing Policy">
           <SelectRow label="Default" value="local-first" options={["local-first", "frontier-first"]} labels={["Local first", "Frontier first"]} onChange={() => undefined} />
           <SelectRow label="Fallback" value="openrouter" options={["openrouter", "none"]} labels={["OpenRouter", "None"]} onChange={() => undefined} />
-          <div className="rounded-[10px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3">
+          <div className="rounded-[8px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3" data-frontier-key-storage="keyring">
             <div className="flex items-center gap-2">
-              <Settings size={13} className="text-[var(--accent-cyan)]" />
+              <ShieldCheck size={13} className="text-[var(--accent-cyan)]" />
               <span className="text-[12px] font-semibold text-[var(--text-primary)]">Key Storage</span>
             </div>
             <p className="m-0 mt-2 text-[11.5px] leading-5 text-[var(--text-secondary)]">Provider credentials are surfaced here only as connection state.</p>
@@ -530,22 +556,120 @@ function IntegrationsPanel() {
   );
 }
 
-function ProviderCard({ tone, letter, name, desc, connected }: { tone: Tone; letter: string; name: string; desc: string; connected: boolean }) {
+const frontierTone: Record<FrontierProviderId, Tone> = {
+  openai: "green",
+  chatgpt: "cyan",
+  anthropic: "amber",
+  google: "blue",
+  openrouter: "gold",
+};
+
+const frontierLetter: Record<FrontierProviderId, string> = {
+  openai: "O",
+  chatgpt: "C",
+  anthropic: "A",
+  google: "G",
+  openrouter: "R",
+};
+
+function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
+  const [apiKey, setApiKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const connect = useFrontierStore((state) => state.connect);
+  const disconnect = useFrontierStore((state) => state.disconnect);
+  const setEnabled = useFrontierStore((state) => state.setEnabled);
+  const tone = frontierTone[provider.id];
+  const connected = provider.connected;
+
+  const handleConnect = async () => {
+    if (provider.kind !== "api-key") return;
+    setBusy(true);
+    try {
+      await connect(provider.id, apiKey);
+      setApiKey("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (provider.kind !== "api-key") return;
+    setBusy(true);
+    try {
+      await disconnect(provider.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <article className="rounded-[12px] border p-4" style={{ borderColor: connected ? toneAlpha(tone, 0.32) : "var(--border)", background: connected ? toneAlpha(tone, 0.06) : "rgba(13,27,46,0.5)" }}>
+    <article
+      data-frontier-card={provider.id}
+      data-provider-kind={provider.kind}
+      data-provider-enabled={provider.enabled}
+      data-provider-connected={connected}
+      data-model-count={provider.modelCount}
+      className="rounded-[8px] border p-4"
+      style={{ borderColor: connected ? toneAlpha(tone, 0.32) : "var(--border)", background: connected ? toneAlpha(tone, 0.06) : "rgba(13,27,46,0.5)" }}
+    >
       <div className="flex items-start gap-3">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(tone, 0.45), background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
-          {letter}
+          {frontierLetter[provider.id]}
         </div>
         <div className="min-w-0 flex-1">
-          <h2 className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">{name}</h2>
-          <p className="m-0 mt-1 text-[11.5px] text-[var(--text-muted)]">{desc}</p>
-          <div className="mt-2 flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">{provider.label}</h2>
+            <Badge tone={provider.kind === "subscription" ? "cyan" : tone}>{provider.kind === "subscription" ? "subscription" : "api key"}</Badge>
+            <Badge tone={provider.enabled ? "green" : "muted"}>{provider.enabled ? "enabled" : "disabled"}</Badge>
+          </div>
+          <p className="m-0 mt-1 text-[11.5px] leading-5 text-[var(--text-muted)]">{provider.description}</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <StatusDot tone={connected ? tone : "muted"} pulse={connected} />
             <span className="mono text-[10.5px]" style={{ color: connected ? toneVar[tone] : toneVar.muted }}>{connected ? "Connected" : "Not connected"}</span>
+            {provider.account && <span className="mono text-[10.5px] text-[var(--text-secondary)]">{provider.account}</span>}
+            <span className="mono text-[10.5px] text-[var(--text-secondary)]">{provider.modelCount} models</span>
           </div>
+          {provider.error && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{provider.error}</div>}
+          <label className="mt-3 flex items-center gap-2 text-[11.5px] font-semibold text-[var(--text-primary)]">
+            <input
+              data-frontier-feature-toggle={provider.id}
+              type="checkbox"
+              checked={provider.enabled}
+              onChange={(event) => void setEnabled(provider.id, event.currentTarget.checked).catch(() => undefined)}
+              className="h-4 w-4 accent-[var(--accent-gold)]"
+            />
+            Feature flag
+          </label>
+          {provider.kind === "api-key" && (
+            <div className="mt-3 flex max-w-[560px] flex-wrap items-center gap-2">
+              <div className="relative min-w-[220px] flex-1">
+                <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+                <input
+                  data-frontier-key-input={provider.id}
+                  value={apiKey}
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={`${provider.label} key`}
+                  onChange={(event) => setApiKey(event.currentTarget.value)}
+                  className="h-9 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] pl-8 pr-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                />
+              </div>
+              <SmallButton tone={tone} filled disabled={busy || apiKey.trim().length === 0} onClick={handleConnect}>
+                <span className="inline-flex items-center gap-1.5"><KeyRound size={11} /> Connect</span>
+              </SmallButton>
+            </div>
+          )}
         </div>
-        <SmallButton tone={tone} filled={!connected}>{connected ? "Disconnect" : "Connect"}</SmallButton>
+        {provider.kind === "api-key" ? (
+          <SmallButton tone={connected ? "red" : tone} disabled={busy || !connected} onClick={handleDisconnect}>
+            <span className="inline-flex items-center gap-1.5"><Power size={11} /> Disconnect</span>
+          </SmallButton>
+        ) : (
+          <SmallButton tone="cyan" disabled>
+            OAuth T-19
+          </SmallButton>
+        )}
       </div>
     </article>
   );

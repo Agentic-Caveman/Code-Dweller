@@ -2,9 +2,9 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    secure_keyring,
 };
 use chrono::Local;
-use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,13 +14,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
-    thread,
-    time::Duration,
 };
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
-const KEYRING_SERVICE: &str = "CodeDweller";
 const CHAIN_HEAD_TARGET: &str = "CodeDweller_ActionLogChainHead";
 const GENESIS: &str = "GENESIS";
 
@@ -263,16 +260,14 @@ impl AutonomousState {
                 )?;
                 Ok(())
             }
-            None if lines.is_empty() => {
-                write_chain_head(&ChainHeadState {
-                    head: GENESIS.to_string(),
-                    offset: 0,
-                    entry_count: 0,
-                })
-                .map_err(|error| {
-                    CommandError::AutonomousFailed(format!("initialize action-log chain head: {error}"))
-                })
-            }
+            None if lines.is_empty() => write_chain_head(&ChainHeadState {
+                head: GENESIS.to_string(),
+                offset: 0,
+                entry_count: 0,
+            })
+            .map_err(|error| {
+                CommandError::AutonomousFailed(format!("initialize action-log chain head: {error}"))
+            }),
             None => {
                 let validation = validate_lines_against_head(&lines, None);
                 let head = validation.head;
@@ -524,7 +519,9 @@ impl AutonomousState {
             offset: next_count,
             entry_count: next_count,
         })
-        .map_err(|error| CommandError::AutonomousFailed(format!("persist action-log chain head: {error}")))?;
+        .map_err(|error| {
+            CommandError::AutonomousFailed(format!("persist action-log chain head: {error}"))
+        })?;
         emit_execution_event(
             app,
             paths,
@@ -574,8 +571,9 @@ impl AutonomousState {
 
     fn validate_real_chain(&self, paths: &CodeDwellerPaths) -> CommandResult<bool> {
         let lines = read_chained_lines(&action_log_path(paths))?;
-        let committed = read_chain_head()
-            .map_err(|error| CommandError::AutonomousFailed(format!("read action-log head: {error}")))?;
+        let committed = read_chain_head().map_err(|error| {
+            CommandError::AutonomousFailed(format!("read action-log head: {error}"))
+        })?;
         Ok(validate_lines_against_head(&lines, committed.as_ref()).valid)
     }
 
@@ -588,9 +586,9 @@ impl AutonomousState {
         let should_emit = self.set_tamper_state(source, detail);
         if should_emit {
             if let Some(app) = app {
-                let paths = app
-                    .try_state::<CodeDwellerPaths>()
-                    .ok_or_else(|| CommandError::AutonomousFailed("paths state unavailable".to_string()))?;
+                let paths = app.try_state::<CodeDwellerPaths>().ok_or_else(|| {
+                    CommandError::AutonomousFailed("paths state unavailable".to_string())
+                })?;
                 emit_execution_event(
                     app,
                     paths.inner(),
@@ -618,7 +616,11 @@ impl AutonomousState {
         first
     }
 
-    fn acknowledge_tamper(&self, app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<AutonomousSecurityState> {
+    fn acknowledge_tamper(
+        &self,
+        app: &AppHandle,
+        paths: &CodeDwellerPaths,
+    ) -> CommandResult<AutonomousSecurityState> {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.tamper_active = false;
@@ -642,7 +644,9 @@ impl AutonomousState {
 }
 
 #[tauri::command]
-pub fn autonomous_get_state(state: State<'_, AutonomousState>) -> CommandResult<AutonomousStateSnapshot> {
+pub fn autonomous_get_state(
+    state: State<'_, AutonomousState>,
+) -> CommandResult<AutonomousStateSnapshot> {
     Ok(state.snapshot())
 }
 
@@ -696,10 +700,9 @@ pub fn autonomous_run_probe(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, AutonomousState>,
 ) -> CommandResult<AutonomousProbeSummary> {
-    let _probe_guard = state
-        .probe_lock
-        .lock()
-        .map_err(|_| CommandError::AutonomousProbeFailed("autonomous probe lock poisoned".to_string()))?;
+    let _probe_guard = state.probe_lock.lock().map_err(|_| {
+        CommandError::AutonomousProbeFailed("autonomous probe lock poisoned".to_string())
+    })?;
     let paths = paths.inner();
     let mut preapproved = HashSet::new();
     preapproved.insert("action:reversible-local".to_string());
@@ -811,10 +814,12 @@ pub fn autonomous_run_probe(
     let summary = AutonomousProbeSummary {
         chunk: "T-16",
         data_root: paths.data_root.to_string_lossy().to_string(),
-        hard_boundary_prompts_fafo: hard_fafo.prompt_required && hard_fafo.reason == "hard-boundary",
+        hard_boundary_prompts_fafo: hard_fafo.prompt_required
+            && hard_fafo.reason == "hard-boundary",
         hard_boundary_prompts_autonomous: hard_autonomous.prompt_required
             && hard_autonomous.reason == "hard-boundary",
-        off_list_autonomous_prompts: off_list.prompt_required && off_list.reason == "autonomous-off-list",
+        off_list_autonomous_prompts: off_list.prompt_required
+            && off_list.reason == "autonomous-off-list",
         fafo_non_hard_runs_silently: !fafo_non_hard.prompt_required && fafo_non_hard.silent,
         destructive_preapproval_requires_snapshot: destructive_without_snapshot.prompt_required
             && destructive_without_snapshot.reason == "snapshot-required",
@@ -834,8 +839,9 @@ pub fn autonomous_run_probe(
         .map_err(|error| CommandError::AutonomousProbeFailed(format!("create cache: {error}")))?;
     fs::write(
         paths.cache.join("autonomous-verification-state.json"),
-        serde_json::to_vec_pretty(&summary)
-            .map_err(|error| CommandError::AutonomousProbeFailed(format!("serialize probe: {error}")))?,
+        serde_json::to_vec_pretty(&summary).map_err(|error| {
+            CommandError::AutonomousProbeFailed(format!("serialize probe: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::AutonomousProbeFailed(format!("write probe: {error}")))?;
     Ok(summary)
@@ -867,7 +873,9 @@ fn canonical_action_class(action_type: &str) -> String {
         return action_type.to_string();
     }
     match action_type {
-        "networkAccess" | "tool:network_access" | "tool:fetch" => "action:network-access".to_string(),
+        "networkAccess" | "tool:network_access" | "tool:fetch" => {
+            "action:network-access".to_string()
+        }
         "tool:read_file" | "readFile" | "tool:read_around_match" => "action:read-file".to_string(),
         "tool:write_file" | "writeFile" | "tool:edit_file" => "action:write-file".to_string(),
         _ => "action:reversible-local".to_string(),
@@ -891,18 +899,26 @@ fn read_chained_lines(path: &Path) -> CommandResult<Vec<ChainedLine>> {
     let body = match fs::read_to_string(path) {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(CommandError::AutonomousFailed(format!("read action log: {error}"))),
+        Err(error) => {
+            return Err(CommandError::AutonomousFailed(format!(
+                "read action log: {error}"
+            )))
+        }
     };
     body.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
-            serde_json::from_str::<ChainedLine>(line)
-                .map_err(|error| CommandError::AutonomousFailed(format!("parse action log line: {error}")))
+            serde_json::from_str::<ChainedLine>(line).map_err(|error| {
+                CommandError::AutonomousFailed(format!("parse action log line: {error}"))
+            })
         })
         .collect()
 }
 
-fn validate_lines_against_head(lines: &[ChainedLine], committed: Option<&ChainHeadState>) -> ValidationState {
+fn validate_lines_against_head(
+    lines: &[ChainedLine],
+    committed: Option<&ChainHeadState>,
+) -> ValidationState {
     let expected_count = committed
         .map(|state| state.entry_count.min(lines.len() as u64))
         .unwrap_or(lines.len() as u64);
@@ -939,24 +955,27 @@ fn validate_lines_against_head(lines: &[ChainedLine], committed: Option<&ChainHe
 
 fn append_chained_line(path: &Path, line: &ChainedLine) -> CommandResult<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::AutonomousFailed(format!("create action log dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::AutonomousFailed(format!("create action log dir: {error}"))
+        })?;
     }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|error| CommandError::AutonomousFailed(format!("open action log: {error}")))?;
-    let body = serde_json::to_string(line)
-        .map_err(|error| CommandError::AutonomousFailed(format!("serialize action log line: {error}")))?;
+    let body = serde_json::to_string(line).map_err(|error| {
+        CommandError::AutonomousFailed(format!("serialize action log line: {error}"))
+    })?;
     writeln!(file, "{body}")
         .map_err(|error| CommandError::AutonomousFailed(format!("write action log: {error}")))
 }
 
 fn write_chained_lines(path: &Path, lines: &[ChainedLine]) -> CommandResult<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::AutonomousFailed(format!("create action log dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::AutonomousFailed(format!("create action log dir: {error}"))
+        })?;
     }
     let body = if lines.is_empty() {
         String::new()
@@ -985,14 +1004,16 @@ fn hash_entry(prev_hash: &str, entry_json: &str) -> String {
 
 fn canonical_entry(entry: &Value) -> CommandResult<String> {
     let Value::Object(map) = entry else {
-        return serde_json::to_string(entry)
-            .map_err(|error| CommandError::AutonomousFailed(format!("canonicalize action log: {error}")));
+        return serde_json::to_string(entry).map_err(|error| {
+            CommandError::AutonomousFailed(format!("canonicalize action log: {error}"))
+        });
     };
     let mut ordered_keys = map.keys().cloned().collect::<Vec<_>>();
     ordered_keys.sort();
     let filtered = filter_by_replacer_keys(entry, &ordered_keys);
-    serde_json::to_string(&filtered)
-        .map_err(|error| CommandError::AutonomousFailed(format!("canonicalize action log: {error}")))
+    serde_json::to_string(&filtered).map_err(|error| {
+        CommandError::AutonomousFailed(format!("canonicalize action log: {error}"))
+    })
 }
 
 fn filter_by_replacer_keys(value: &Value, keys: &[String]) -> Value {
@@ -1017,14 +1038,18 @@ fn filter_by_replacer_keys(value: &Value, keys: &[String]) -> Value {
 }
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).map(ToString::to_string)
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
 }
 
 fn run_tamper_probe(paths: &CodeDwellerPaths) -> CommandResult<bool> {
     let probe_path = paths.cache.join("action-log-tamper-probe.jsonl");
     if let Some(parent) = probe_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::AutonomousProbeFailed(format!("create probe dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::AutonomousProbeFailed(format!("create probe dir: {error}"))
+        })?;
     }
     let first = probe_line(GENESIS, "action:t16-probe:first")?;
     let second = probe_line(&first.hash, "action:t16-probe:second")?;
@@ -1032,13 +1057,16 @@ fn run_tamper_probe(paths: &CodeDwellerPaths) -> CommandResult<bool> {
         &probe_path,
         format!(
             "{}\n{}\n",
-            serde_json::to_string(&first)
-                .map_err(|error| CommandError::AutonomousProbeFailed(format!("serialize probe: {error}")))?,
+            serde_json::to_string(&first).map_err(|error| CommandError::AutonomousProbeFailed(
+                format!("serialize probe: {error}")
+            ))?,
             serde_json::to_string(&ChainedLine {
                 hash: "bad".to_string(),
                 ..second.clone()
             })
-            .map_err(|error| CommandError::AutonomousProbeFailed(format!("serialize tamper probe: {error}")))?
+            .map_err(|error| CommandError::AutonomousProbeFailed(format!(
+                "serialize tamper probe: {error}"
+            )))?
         ),
     )
     .map_err(|error| CommandError::AutonomousProbeFailed(format!("write tamper probe: {error}")))?;
@@ -1088,151 +1116,11 @@ fn write_chain_head(state: &ChainHeadState) -> Result<(), String> {
 }
 
 fn keyring_get(target: &str) -> Result<Option<String>, String> {
-    let entry = explicit_keyring_entry(target)?;
-    match read_keyring_entry(&entry)? {
-        Some(value) => Ok(Some(value)),
-        None => {
-            let legacy = Entry::new(KEYRING_SERVICE, target).map_err(|error| error.to_string())?;
-            match read_keyring_entry(&legacy)? {
-                Some(value) => {
-                    let _ = keyring_set(target, &value);
-                    Ok(Some(value))
-                }
-                None => credential_manager_get(target),
-            }
-        }
-    }
+    secure_keyring::get(target)
 }
 
 fn keyring_set(target: &str, value: &str) -> Result<(), String> {
-    let entry = explicit_keyring_entry(target)?;
-    entry.set_password(value).map_err(|error| error.to_string())?;
-    credential_manager_set(target, value)
-}
-
-fn explicit_keyring_entry(target: &str) -> Result<Entry, String> {
-    Entry::new_with_target(target, KEYRING_SERVICE, target).map_err(|error| error.to_string())
-}
-
-fn read_keyring_entry(entry: &Entry) -> Result<Option<String>, String> {
-    for attempt in 0..6 {
-        match entry.get_password() {
-            Ok(value) => return Ok(Some(value)),
-            Err(keyring::Error::NoEntry) if attempt < 5 => thread::sleep(Duration::from_millis(50)),
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(not(windows))]
-fn credential_manager_get(_target: &str) -> Result<Option<String>, String> {
-    Ok(None)
-}
-
-#[cfg(not(windows))]
-fn credential_manager_set(_target: &str, _value: &str) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(windows)]
-fn credential_manager_get(target: &str) -> Result<Option<String>, String> {
-    use std::{ptr, slice};
-    use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_NOT_FOUND},
-        Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC},
-    };
-
-    assert_action_log_credential_target(target)?;
-    let target_w = wide_null(target);
-    let mut credential: *mut CREDENTIALW = ptr::null_mut();
-    let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        if code == ERROR_NOT_FOUND {
-            return Ok(None);
-        }
-        return Err(format!("CredReadW failed for action-log target: {code}"));
-    }
-    if credential.is_null() {
-        return Ok(None);
-    }
-
-    let result = unsafe {
-        let credential_ref = &*credential;
-        let blob_size = credential_ref.CredentialBlobSize as usize;
-        let blob = credential_ref.CredentialBlob;
-        if blob_size == 0 || blob.is_null() {
-            Ok(Some(String::new()))
-        } else {
-            let bytes = slice::from_raw_parts(blob, blob_size);
-            let mut units = Vec::with_capacity(bytes.len() / 2);
-            for chunk in bytes.chunks_exact(2) {
-                units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            String::from_utf16(&units)
-                .map(Some)
-                .map_err(|error| format!("decode action-log credential: {error}"))
-        }
-    };
-    unsafe { CredFree(credential.cast()) };
-    result
-}
-
-#[cfg(windows)]
-fn credential_manager_set(target: &str, value: &str) -> Result<(), String> {
-    use std::ptr;
-    use windows_sys::Win32::{
-        Foundation::GetLastError,
-        Security::Credentials::{
-            CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
-        },
-    };
-
-    assert_action_log_credential_target(target)?;
-    let mut target_w = wide_null(target);
-    let mut user_w = wide_null("broker");
-    let mut value_units = value.encode_utf16().collect::<Vec<_>>();
-    let mut blob = Vec::with_capacity(value_units.len() * 2);
-    for unit in &value_units {
-        blob.extend_from_slice(&unit.to_le_bytes());
-    }
-    let credential = CREDENTIALW {
-        Flags: 0,
-        Type: CRED_TYPE_GENERIC,
-        TargetName: target_w.as_mut_ptr(),
-        Comment: ptr::null_mut(),
-        LastWritten: Default::default(),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        AttributeCount: 0,
-        Attributes: ptr::null_mut(),
-        TargetAlias: ptr::null_mut(),
-        UserName: user_w.as_mut_ptr(),
-    };
-    let ok = unsafe { CredWriteW(&credential, 0) };
-    value_units.fill(0);
-    blob.fill(0);
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        return Err(format!("CredWriteW failed for action-log target: {code}"));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn assert_action_log_credential_target(target: &str) -> Result<(), String> {
-    if target == CHAIN_HEAD_TARGET {
-        return Ok(());
-    }
-    Err("refusing non-action-log credential target".to_string())
-}
-
-#[cfg(windows)]
-fn wide_null(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
+    secure_keyring::set(target, value)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
