@@ -914,6 +914,7 @@ fn format_model_name(model_id: &str) -> String {
 }
 
 fn load_oauth_config(paths: &CodeDwellerPaths) -> CommandResult<OAuthConfigLoad> {
+    ensure_oauth_config_cache(paths)?;
     let cached = paths.config.join(OAUTH_CONFIG_FILE);
     if let Ok(raw) = fs::read_to_string(&cached) {
         if let Ok(config) = parse_oauth_config(&raw, "data-root") {
@@ -921,6 +922,24 @@ fn load_oauth_config(paths: &CodeDwellerPaths) -> CommandResult<OAuthConfigLoad>
         }
     }
     parse_oauth_config(BUNDLED_OAUTH_PROVIDERS, "bundled")
+}
+
+fn ensure_oauth_config_cache(paths: &CodeDwellerPaths) -> CommandResult<()> {
+    fs::create_dir_all(&paths.config).map_err(|error| {
+        CommandError::FrontierProviderFailed(format!("create oauth config cache dir: {error}"))
+    })?;
+    let cache_path = paths.config.join(OAUTH_CONFIG_FILE);
+    let cache_is_valid = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| parse_oauth_config(&raw, "data-root").ok())
+        .is_some();
+    if cache_is_valid {
+        return Ok(());
+    }
+    parse_oauth_config(BUNDLED_OAUTH_PROVIDERS, "bundled")?;
+    fs::write(&cache_path, BUNDLED_OAUTH_PROVIDERS).map_err(|error| {
+        CommandError::FrontierProviderFailed(format!("write oauth config cache: {error}"))
+    })
 }
 
 fn parse_oauth_config(raw: &str, source: &str) -> CommandResult<OAuthConfigLoad> {

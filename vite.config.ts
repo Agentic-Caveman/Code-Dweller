@@ -117,10 +117,42 @@ type DevFrontierEnabledRequest = {
 type DevOAuthProvidersFile = {
   providers?: {
     chatgpt?: {
+      id?: string;
       label?: string;
+      client_id?: string;
+      device_authorization_endpoint?: string;
+      token_poll_endpoint?: string;
+      token_endpoint?: string;
+      device_redirect_uri?: string;
+      verification_uri?: string;
+      responses_endpoint?: string;
+      default_model?: string;
       available_models?: Array<{ id: string; label: string; context_window: number }>;
+      default_poll_interval_seconds?: number;
+      default_expires_in_seconds?: number;
     };
   };
+};
+
+type DevSubscriptionPendingStatus = {
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string;
+  expiresAt: string;
+};
+
+type DevSubscriptionSession = {
+  connected: boolean;
+  pending: DevSubscriptionPendingStatus | null;
+  needsReauth: boolean;
+  lastError: string | null;
+};
+
+const devSubscriptionSession: DevSubscriptionSession = {
+  connected: false,
+  pending: null,
+  needsReauth: false,
+  lastError: null,
 };
 
 function isSafeSessionId(sessionId: string) {
@@ -552,6 +584,63 @@ async function runDevFrontierEnabled(request: IncomingMessage) {
   return buildDevFrontierCard(body.provider, config);
 }
 
+async function readDevSubscriptionStatus() {
+  const oauth = await readDevOauthProvider();
+  const chatgpt = oauth.chatgpt;
+  return {
+    chunk: "T-19",
+    dataRoot,
+    connected: devSubscriptionSession.connected,
+    pendingAuth: Boolean(devSubscriptionSession.pending),
+    needsReauth: devSubscriptionSession.needsReauth,
+    lastError: devSubscriptionSession.lastError,
+    persistenceDegraded: false,
+    accessTokenCached: false,
+    pending: devSubscriptionSession.pending,
+    configSource: oauth.source,
+    responsesEndpoint: chatgpt?.responses_endpoint ?? null,
+    defaultModel: chatgpt?.default_model ?? null,
+    modelCount: chatgpt?.available_models?.length ?? 0,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function readDevSubscriptionModels() {
+  const oauth = await readDevOauthProvider();
+  return oauth.chatgpt?.available_models ?? [];
+}
+
+async function runDevSubscriptionStartDeviceFlow() {
+  const oauth = await readDevOauthProvider();
+  const provider = oauth.chatgpt;
+  if (!provider?.verification_uri) throw new Error("subscription OAuth provider unavailable");
+  const userCode = "CDWELLER-T19";
+  const verificationUriComplete = `${provider.verification_uri}?user_code=${encodeURIComponent(userCode)}`;
+  devSubscriptionSession.connected = false;
+  devSubscriptionSession.pending = {
+    userCode,
+    verificationUri: provider.verification_uri,
+    verificationUriComplete,
+    expiresAt: new Date(Date.now() + (provider.default_expires_in_seconds ?? 900) * 1000).toISOString(),
+  };
+  devSubscriptionSession.needsReauth = false;
+  devSubscriptionSession.lastError = null;
+  return readDevSubscriptionStatus();
+}
+
+async function runDevSubscriptionCancelDeviceFlow() {
+  devSubscriptionSession.pending = null;
+  return readDevSubscriptionStatus();
+}
+
+async function runDevSubscriptionDisconnect() {
+  devSubscriptionSession.connected = false;
+  devSubscriptionSession.pending = null;
+  devSubscriptionSession.needsReauth = false;
+  devSubscriptionSession.lastError = null;
+  return readDevSubscriptionStatus();
+}
+
 function codeDwellerVerificationPlugin() {
   return {
     name: "code-dweller-verification-state",
@@ -946,6 +1035,55 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await runDevFrontierEnabled(request));
         } catch {
           sendJson(response, 404, { error: "frontier provider flag unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/subscription-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "subscription-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "subscription verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/subscription-status", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevSubscriptionStatus());
+        } catch {
+          sendJson(response, 404, { error: "subscription status unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/subscription-models", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevSubscriptionModels());
+        } catch {
+          sendJson(response, 404, { error: "subscription models unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/subscription-start-device-flow", async (_request, response) => {
+        try {
+          sendJson(response, 200, await runDevSubscriptionStartDeviceFlow());
+        } catch {
+          sendJson(response, 404, { error: "subscription device flow unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/subscription-cancel-device-flow", async (_request, response) => {
+        try {
+          sendJson(response, 200, await runDevSubscriptionCancelDeviceFlow());
+        } catch {
+          sendJson(response, 404, { error: "subscription cancel unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/subscription-disconnect", async (_request, response) => {
+        try {
+          sendJson(response, 200, await runDevSubscriptionDisconnect());
+        } catch {
+          sendJson(response, 404, { error: "subscription disconnect unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/model-control-state", async (_request, response) => {
