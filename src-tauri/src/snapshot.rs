@@ -726,6 +726,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::PanelStateWriteFailed(message)
         | CommandError::ErrorProbeFailed(message)
         | CommandError::SnapshotFailed(message)
-        | CommandError::SnapshotProbeFailed(message) => message.clone(),
+        | CommandError::SnapshotProbeFailed(message)
+        | CommandError::ModelLoadFailed(message)
+        | CommandError::SidecarProbeFailed(message) => message.clone(),
     }
 }

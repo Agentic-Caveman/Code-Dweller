@@ -25,6 +25,8 @@ pub enum CommandError {
     ErrorProbeFailed(String),
     SnapshotFailed(String),
     SnapshotProbeFailed(String),
+    ModelLoadFailed(String),
+    SidecarProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
