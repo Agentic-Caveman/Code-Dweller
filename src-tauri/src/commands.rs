@@ -34,6 +34,7 @@ pub enum CommandError {
     ChatFailed(String),
     ChatProbeFailed(String),
     ChatCompletionProbeFailed(String),
+    TokenCounterProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -314,9 +315,7 @@ pub fn chat_record_completion_probe(
     paths: State<'_, CodeDwellerPaths>,
     summary: ChatCompletionProbeSummary,
 ) -> CommandResult<()> {
-    let target = paths
-        .cache
-        .join("chat-completion-verification-state.json");
+    let target = paths.cache.join("chat-completion-verification-state.json");
     fs::write(target, serde_json::to_vec_pretty(&summary)?)
         .map_err(|error| CommandError::ChatCompletionProbeFailed(error.to_string()))
 }
