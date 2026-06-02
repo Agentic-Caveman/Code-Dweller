@@ -27,6 +27,9 @@ use tokio::sync::Notify;
 pub const INFERENCE_TOKEN_EVENT: &str = "inference-token";
 pub const INFERENCE_DONE_EVENT: &str = "inference-done";
 pub const INFERENCE_ERROR_EVENT: &str = "inference-error";
+pub const TOKEN_COUNT_EVENT: &str = "tokenCount";
+const AUTO_COMPACT_THRESHOLD_PERCENT: u32 = 75;
+const IMAGE_TOKEN_ESTIMATE: u32 = 768;
 
 #[derive(Default)]
 pub struct InferenceState {
@@ -35,7 +38,10 @@ pub struct InferenceState {
 
 #[derive(Default)]
 struct InferenceInner {
-    context_used: u32,
+    authoritative_context_used: u32,
+    cumulative_inferred_tokens: u32,
+    frontier_cost_usd: f64,
+    auto_compact_emitted: bool,
     active_requests: HashMap<String, Arc<ActiveRequest>>,
     frontier_route: Option<FrontierRoute>,
     frontier_probe_hit: Option<Arc<AtomicBool>>,
@@ -141,6 +147,16 @@ pub struct InferenceStatus {
     pub route: String,
     pub context_used: u32,
     pub context_max: u32,
+    pub cumulative_inferred_tokens: u32,
+    pub frontier_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenCountPayload {
+    pub current: u32,
+    pub max: u32,
+    pub context_size: u32,
+    pub frontier_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +206,18 @@ pub struct FrontierProbeRoute {
     pub context_max: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextGuardResult {
+    pub allowed: bool,
+    pub reason: String,
+    pub context_used: u32,
+    pub context_max: u32,
+    pub payload_tokens: u32,
+    pub percent: u32,
+    pub auto_compact_recommended: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InferenceProbeSummary {
@@ -210,6 +238,28 @@ pub struct InferenceProbeSummary {
     pub local_token_count: usize,
     pub cancel_token_count: usize,
     pub frontier_token_count: usize,
+    pub timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenCounterProbeSummary {
+    pub chunk: String,
+    pub data_root: Option<String>,
+    pub event_payload_shape_correct: bool,
+    pub primary_display_known_payload: bool,
+    pub secondary_display_cumulative_spend: bool,
+    pub warning_80_fired: bool,
+    pub warning_90_fired: bool,
+    pub warnings_independent: bool,
+    pub guard_blocks_oversized_payload: bool,
+    pub auto_compact_fired_at_75: bool,
+    pub token_count_percent_absent: bool,
+    pub reasoning_excluded_from_authoritative: bool,
+    pub image_accounting_fixed: bool,
+    pub known_context_size: u32,
+    pub known_context_max: u32,
+    pub cumulative_spend: u32,
     pub timestamp: Option<String>,
 }
 
@@ -251,15 +301,34 @@ pub fn inference_get_status(
 
 #[tauri::command]
 pub fn inference_set_context_used(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
     sidecar: State<'_, LlamaSidecarState>,
     inference: State<'_, InferenceState>,
     tokens: u32,
-) -> InferenceStatus {
-    {
+) -> CommandResult<InferenceStatus> {
+    let context_max = {
         let mut inner = inference.inner.lock().unwrap();
-        inner.context_used = tokens;
-    }
-    inference_status(sidecar.inner(), inference.inner())
+        let context_max = current_context_max(sidecar.inner(), &inner);
+        set_authoritative_context_used(&mut inner, tokens, context_max);
+        maybe_emit_auto_compact(&app, &paths, &mut inner, context_max)?;
+        emit_token_count_for_inner(&app, &paths, &inner, context_max)?;
+        context_max
+    };
+    Ok(inference_status_with_context_max(
+        sidecar.inner(),
+        inference.inner(),
+        Some(context_max),
+    ))
+}
+
+#[tauri::command]
+pub fn guard_inference_generate(
+    messages: Vec<Value>,
+    context_used: u32,
+    context_max: u32,
+) -> ContextGuardResult {
+    build_context_guard_result(&messages, context_used, context_max)
 }
 
 #[tauri::command]
@@ -406,6 +475,24 @@ pub fn inference_record_probe_summary(
     Ok(recorded)
 }
 
+#[tauri::command]
+pub fn inference_record_token_counter_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: TokenCounterProbeSummary,
+) -> CommandResult<TokenCounterProbeSummary> {
+    let mut recorded = summary;
+    recorded.data_root = Some(paths.data_root.to_string_lossy().to_string());
+    recorded.timestamp = Some(Local::now().to_rfc3339());
+    fs::write(
+        paths.cache.join("token-counter-verification-state.json"),
+        serde_json::to_vec_pretty(&recorded).map_err(|error| {
+            CommandError::TokenCounterProbeFailed(format!("serialize probe: {error}"))
+        })?,
+    )
+    .map_err(|error| CommandError::TokenCounterProbeFailed(format!("write probe: {error}")))?;
+    Ok(recorded)
+}
+
 async fn generate_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -421,6 +508,18 @@ async fn generate_inner(
         ));
     }
     let route = resolve_route(sidecar, inference)?;
+    let payload_tokens = estimate_payload_tokens(&messages);
+    let guard = build_context_guard_result(&messages, 0, route.context_max());
+    if !guard.allowed {
+        return Err(CommandError::InferenceFailed(guard.reason));
+    }
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        set_authoritative_context_used(&mut inner, payload_tokens, route.context_max());
+        add_cumulative_inferred_tokens(&mut inner, payload_tokens);
+        maybe_emit_auto_compact(app, paths, &mut inner, route.context_max())?;
+        emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
+    }
     let cancel = register_active_request(inference, &request_id)?;
     let result = stream_chat_completion(
         app,
@@ -431,6 +530,7 @@ async fn generate_inner(
         params,
         request_id.clone(),
         cancel.clone(),
+        payload_tokens,
     )
     .await;
     remove_active_request(inference, &request_id);
@@ -477,6 +577,7 @@ async fn stream_chat_completion(
     params: GenerateParams,
     request_id: String,
     cancel: Arc<ActiveRequest>,
+    _payload_tokens: u32,
 ) -> CommandResult<InferenceDonePayload> {
     let client = reqwest::Client::new();
     let mut body = json!({
@@ -586,17 +687,6 @@ async fn stream_chat_completion(
         }
     }
 
-    let context_used = estimate_messages_tokens(&generated_content, &generated_reasoning);
-    {
-        let mut inner = inference.inner.lock().unwrap();
-        let next_context_used = inner.context_used.saturating_add(context_used);
-        inner.context_used = if route.context_max() == 0 {
-            next_context_used
-        } else {
-            next_context_used.min(route.context_max())
-        };
-    }
-
     Ok(InferenceDonePayload {
         request_id,
         finish_reason,
@@ -611,7 +701,7 @@ async fn stream_chat_completion(
 fn process_sse_line(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
-    _inference: &InferenceState,
+    inference: &InferenceState,
     request_id: &str,
     route: &GenerationRoute,
     cancel: &Arc<ActiveRequest>,
@@ -650,6 +740,14 @@ fn process_sse_line(
             CommandError::InferenceFailed(format!("serialize tool call delta: {error}"))
         })?;
         generated_tool_calls.push_str(&serialized);
+        apply_stream_token_accounting(
+            app,
+            paths,
+            inference,
+            estimate_text_tokens(&serialized),
+            estimate_text_tokens(&serialized),
+            route.context_max(),
+        )?;
         emit_token(
             app,
             &InferenceTokenPayload {
@@ -665,6 +763,14 @@ fn process_sse_line(
         .and_then(Value::as_str)
     {
         generated_reasoning.push_str(reasoning);
+        apply_stream_token_accounting(
+            app,
+            paths,
+            inference,
+            estimate_text_tokens(reasoning),
+            0,
+            route.context_max(),
+        )?;
         emit_token(
             app,
             &InferenceTokenPayload {
@@ -689,6 +795,14 @@ fn process_sse_line(
     if let Some(token) = delta.get("content").and_then(Value::as_str) {
         if !token.is_empty() {
             generated_content.push_str(token);
+            apply_stream_token_accounting(
+                app,
+                paths,
+                inference,
+                estimate_text_tokens(token),
+                estimate_text_tokens(token),
+                route.context_max(),
+            )?;
             emit_token(
                 app,
                 &InferenceTokenPayload {
@@ -697,6 +811,13 @@ fn process_sse_line(
                     kind: "content".to_string(),
                 },
             )?;
+            if route.context_max() > 0
+                && inference.inner.lock().unwrap().authoritative_context_used >= route.context_max()
+            {
+                *finish_reason = Some("live_context_overflow".to_string());
+                cancel.cancel();
+                return Ok(true);
+            }
         }
     }
     Ok(cancel.is_cancelled())
@@ -758,14 +879,24 @@ fn resolve_route(
 }
 
 fn inference_status(sidecar: &LlamaSidecarState, inference: &InferenceState) -> InferenceStatus {
+    inference_status_with_context_max(sidecar, inference, None)
+}
+
+fn inference_status_with_context_max(
+    sidecar: &LlamaSidecarState,
+    inference: &InferenceState,
+    context_max_override: Option<u32>,
+) -> InferenceStatus {
     let inner = inference.inner.lock().unwrap();
     if let Some(frontier) = &inner.frontier_route {
         return InferenceStatus {
             model_id: frontier.model_id.clone(),
             loaded: true,
             route: "frontier".to_string(),
-            context_used: inner.context_used,
-            context_max: frontier.context_max,
+            context_used: inner.authoritative_context_used,
+            context_max: context_max_override.unwrap_or(frontier.context_max),
+            cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
+            frontier_cost_usd: inner.frontier_cost_usd,
         };
     }
     let sidecar_status = sidecar::sidecar_status_snapshot(sidecar);
@@ -773,8 +904,10 @@ fn inference_status(sidecar: &LlamaSidecarState, inference: &InferenceState) -> 
         model_id: sidecar_status.model_id,
         loaded: sidecar_status.loaded,
         route: "local".to_string(),
-        context_used: inner.context_used,
-        context_max: sidecar_status.context_max,
+        context_used: inner.authoritative_context_used,
+        context_max: context_max_override.unwrap_or(sidecar_status.context_max),
+        cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
+        frontier_cost_usd: inner.frontier_cost_usd,
     }
 }
 
@@ -791,6 +924,105 @@ fn emit_done(app: &AppHandle, payload: &InferenceDonePayload) -> CommandResult<(
 fn emit_error(app: &AppHandle, payload: &InferenceErrorPayload) -> CommandResult<()> {
     app.emit(INFERENCE_ERROR_EVENT, payload)
         .map_err(|error| CommandError::EventEmitFailed(error.to_string()))
+}
+
+fn emit_token_count_for_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inner: &InferenceInner,
+    context_max: u32,
+) -> CommandResult<()> {
+    let payload = TokenCountPayload {
+        current: inner.cumulative_inferred_tokens,
+        max: context_max,
+        context_size: inner.authoritative_context_used,
+        frontier_cost_usd: inner.frontier_cost_usd,
+    };
+    app.emit(TOKEN_COUNT_EVENT, &payload)
+        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))?;
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::TokenCount,
+            payload: serde_json::to_value(&payload)
+                .map_err(|error| CommandError::SerializationFailed(error.to_string()))?,
+        },
+    )
+}
+
+fn current_context_max(sidecar: &LlamaSidecarState, inner: &InferenceInner) -> u32 {
+    if let Some(frontier) = &inner.frontier_route {
+        return frontier.context_max;
+    }
+    sidecar::sidecar_status_snapshot(sidecar).context_max
+}
+
+fn set_authoritative_context_used(inner: &mut InferenceInner, tokens: u32, context_max: u32) {
+    inner.authoritative_context_used = tokens;
+    if context_max > 0 && tokens < auto_compact_threshold(context_max) {
+        inner.auto_compact_emitted = false;
+    }
+}
+
+fn add_cumulative_inferred_tokens(inner: &mut InferenceInner, tokens: u32) {
+    inner.cumulative_inferred_tokens = inner.cumulative_inferred_tokens.saturating_add(tokens);
+}
+
+fn auto_compact_threshold(context_max: u32) -> u32 {
+    context_max.saturating_mul(AUTO_COMPACT_THRESHOLD_PERCENT) / 100
+}
+
+fn maybe_emit_auto_compact(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inner: &mut InferenceInner,
+    context_max: u32,
+) -> CommandResult<()> {
+    if context_max == 0 {
+        return Ok(());
+    }
+    let threshold = auto_compact_threshold(context_max);
+    if inner.authoritative_context_used < threshold {
+        inner.auto_compact_emitted = false;
+        return Ok(());
+    }
+    if inner.auto_compact_emitted {
+        return Ok(());
+    }
+    inner.auto_compact_emitted = true;
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::CompactFired,
+            payload: json!({
+                "trigger": "auto",
+                "thresholdPercent": AUTO_COMPACT_THRESHOLD_PERCENT,
+                "contextSize": inner.authoritative_context_used,
+                "contextMax": context_max,
+            }),
+        },
+    )
+}
+
+fn apply_stream_token_accounting(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    spend_tokens: u32,
+    retained_context_tokens: u32,
+    context_max: u32,
+) -> CommandResult<()> {
+    let mut inner = inference.inner.lock().unwrap();
+    add_cumulative_inferred_tokens(&mut inner, spend_tokens);
+    if retained_context_tokens > 0 {
+        inner.authoritative_context_used = inner
+            .authoritative_context_used
+            .saturating_add(retained_context_tokens);
+    }
+    maybe_emit_auto_compact(app, paths, &mut inner, context_max)?;
+    emit_token_count_for_inner(app, paths, &inner, context_max)
 }
 
 fn emit_inference_error(
@@ -824,9 +1056,113 @@ fn emit_inference_error(
     )
 }
 
-fn estimate_messages_tokens(content: &str, reasoning: &str) -> u32 {
-    let chars = content.chars().count() + reasoning.chars().count();
-    ((chars.max(1) + 3) / 4) as u32
+fn build_context_guard_result(
+    messages: &[Value],
+    context_used: u32,
+    context_max: u32,
+) -> ContextGuardResult {
+    let payload_tokens = estimate_payload_tokens(messages);
+    let percent = if context_max > 0 {
+        ((context_used as f64 / context_max as f64) * 100.0).round() as u32
+    } else {
+        0
+    };
+    let auto_compact_recommended =
+        context_max > 0 && context_used >= auto_compact_threshold(context_max);
+
+    if context_max <= 0 {
+        return ContextGuardResult {
+            allowed: true,
+            reason: "Context window size is unknown; generation allowed because no safer limit is available.".to_string(),
+            context_used,
+            context_max,
+            payload_tokens,
+            percent,
+            auto_compact_recommended,
+        };
+    }
+
+    if payload_tokens >= context_max {
+        return ContextGuardResult {
+            allowed: false,
+            reason: "Request would fill or exceed the context window.".to_string(),
+            context_used,
+            context_max,
+            payload_tokens,
+            percent,
+            auto_compact_recommended,
+        };
+    }
+
+    ContextGuardResult {
+        allowed: true,
+        reason: "Context guard passed.".to_string(),
+        context_used,
+        context_max,
+        payload_tokens,
+        percent,
+        auto_compact_recommended,
+    }
+}
+
+fn estimate_payload_tokens(messages: &[Value]) -> u32 {
+    messages
+        .iter()
+        .map(estimate_message_tokens)
+        .fold(0_u32, u32::saturating_add)
+}
+
+fn estimate_message_tokens(message: &Value) -> u32 {
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let (content, image_tokens) = serialize_message_content(message.get("content"));
+    let mut serialized = format!("{role}:\n{content}");
+    if let Some(tool_calls) = message.get("tool_calls") {
+        serialized.push_str("\ntool_calls:\n");
+        serialized.push_str(&tool_calls.to_string());
+    }
+    if let Some(tool_call_id) = message.get("tool_call_id").and_then(Value::as_str) {
+        serialized.push_str("\ntool_call_id:\n");
+        serialized.push_str(tool_call_id);
+    }
+    estimate_text_tokens(&serialized).saturating_add(image_tokens)
+}
+
+fn serialize_message_content(content: Option<&Value>) -> (String, u32) {
+    match content {
+        Some(Value::String(text)) => (text.clone(), 0),
+        Some(Value::Array(parts)) => {
+            let mut text_parts = Vec::new();
+            let mut image_tokens = 0_u32;
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            text_parts.push(text.to_string());
+                        }
+                    }
+                    Some("image_url") | Some("input_image") | Some("image") => {
+                        image_tokens = image_tokens.saturating_add(IMAGE_TOKEN_ESTIMATE);
+                    }
+                    _ => text_parts.push(part.to_string()),
+                }
+            }
+            (text_parts.join("\n"), image_tokens)
+        }
+        Some(other) => (other.to_string(), 0),
+        None => (String::new(), 0),
+    }
+}
+
+fn estimate_text_tokens(content: &str) -> u32 {
+    let chars = content.chars().count();
+    if chars == 0 {
+        0
+    } else {
+        ((chars + 3) / 4) as u32
+    }
 }
 
 struct MockFrontierServer {
@@ -915,6 +1251,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ModelProfileProbeFailed(message)
         | CommandError::ChatFailed(message)
         | CommandError::ChatProbeFailed(message)
-        | CommandError::ChatCompletionProbeFailed(message) => message.clone(),
+        | CommandError::ChatCompletionProbeFailed(message)
+        | CommandError::TokenCounterProbeFailed(message) => message.clone(),
     }
 }

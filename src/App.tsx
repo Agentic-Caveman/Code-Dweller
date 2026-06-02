@@ -63,6 +63,8 @@ import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
+import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
+import { TokenCounter } from "./components/chat/TokenCounter";
 import {
   closePanel,
   detachPanel,
@@ -151,6 +153,7 @@ function App() {
       <ModelProfileVerificationBadge />
       <ChatVerificationBadge />
       <ChatCompletionVerificationBadge />
+      <TokenCounterVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -1657,6 +1660,7 @@ function ChatBubble({
           className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
         {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
+        <TokenCounter />
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
           <BubbleIcon icon={Plus} title="Attach" />
           <ComposerToggle icon={Brain} title="No-think" active={noThink} onClick={toggleNoThink} dataKey="no-think" />
@@ -1698,13 +1702,11 @@ function ContextDetailsPopover() {
     <div className="mb-[-2px] w-[280px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[30px]">
       <div className="mono flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px] text-[var(--text-secondary)]">
         <span>Context</span>
-        <span className="text-[var(--text-primary)]">9,933 / 172,032 · 6%</span>
+        <span className="text-[var(--text-primary)]">Live</span>
       </div>
-      <div className="mt-2 h-[3px] overflow-hidden rounded-sm bg-[rgba(255,255,255,0.06)]">
-        <div className="h-full w-[6%] rounded-sm bg-[var(--status-green)] shadow-[0_0_8px_rgba(61,186,110,0.45)]" />
+      <div className="mt-2">
+        <TokenCounter surface="popover" />
       </div>
-      <ContextDetailRow label="Estimated cost" value="$0.0024" />
-      <ContextDetailRow label="Tokens this session" value="4,220,843" />
       <div className="mt-4 flex items-center justify-between border-t border-[var(--glass-border)] pt-3">
         <span className="mono flex items-center gap-1.5 text-[9.5px] font-semibold text-[var(--text-secondary)]">
           <Cpu size={10} className="text-[var(--text-muted)]" />
@@ -1773,15 +1775,6 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           </button>
         </div>
       </div>
-    </div>
-  );
-}
-
-function ContextDetailRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="mono mt-3 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px]">
-      <span className="text-[var(--text-secondary)]">{label}</span>
-      <span className="text-[var(--text-primary)]">{value}</span>
     </div>
   );
 }

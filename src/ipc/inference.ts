@@ -6,6 +6,7 @@ export const INFERENCE_EVENTS = {
   token: "inference-token",
   done: "inference-done",
   error: "inference-error",
+  tokenCount: "tokenCount",
 } as const;
 
 export const INFERENCE_COMMANDS = {
@@ -13,12 +14,14 @@ export const INFERENCE_COMMANDS = {
   cancel: "inference_cancel",
   getStatus: "inference_get_status",
   setContextUsed: "inference_set_context_used",
+  guardGenerate: "guard_inference_generate",
   prepareProbeModel: "inference_prepare_probe_model",
   unloadProbeModel: "inference_unload_probe_model",
   runFrontierProbe: "inference_run_frontier_probe",
   prepareFrontierProbeRoute: "inference_prepare_frontier_probe_route",
   clearFrontierProbeRoute: "inference_clear_frontier_probe_route",
   recordProbeSummary: "inference_record_probe_summary",
+  recordTokenCounterProbe: "inference_record_token_counter_probe",
 } as const;
 
 export interface ChatMessage {
@@ -44,6 +47,15 @@ export interface InferenceStatus {
   route: "local" | "frontier" | string;
   contextUsed: number;
   contextMax: number;
+  cumulativeInferredTokens: number;
+  frontierCostUsd: number;
+}
+
+export interface TokenCountPayload {
+  current: number;
+  max: number;
+  context_size: number;
+  frontier_cost_usd: number;
 }
 
 export interface InferenceTokenPayload {
@@ -104,6 +116,36 @@ export interface InferenceProbeSummary {
   timestamp?: string | null;
 }
 
+export interface ContextGuardResult {
+  allowed: boolean;
+  reason: string;
+  contextUsed: number;
+  contextMax: number;
+  payloadTokens: number;
+  percent: number;
+  autoCompactRecommended: boolean;
+}
+
+export interface TokenCounterProbeSummary {
+  chunk: "T-08";
+  dataRoot?: string | null;
+  eventPayloadShapeCorrect: boolean;
+  primaryDisplayKnownPayload: boolean;
+  secondaryDisplayCumulativeSpend: boolean;
+  warning80Fired: boolean;
+  warning90Fired: boolean;
+  warningsIndependent: boolean;
+  guardBlocksOversizedPayload: boolean;
+  autoCompactFiredAt75: boolean;
+  tokenCountPercentAbsent: boolean;
+  reasoningExcludedFromAuthoritative: boolean;
+  imageAccountingFixed: boolean;
+  knownContextSize: number;
+  knownContextMax: number;
+  cumulativeSpend: number;
+  timestamp?: string | null;
+}
+
 export function createInferenceRequestId(prefix = "inference"): string {
   const random =
     globalThis.crypto?.randomUUID?.() ??
@@ -129,6 +171,18 @@ export async function inferenceGetStatus(): Promise<InferenceStatus> {
 
 export async function inferenceSetContextUsed(tokens: number): Promise<InferenceStatus> {
   return invoke<InferenceStatus>(INFERENCE_COMMANDS.setContextUsed, { tokens });
+}
+
+export async function guardInferenceGenerate(
+  messages: ChatMessage[],
+  contextUsed: number,
+  contextMax: number,
+): Promise<ContextGuardResult> {
+  return invoke<ContextGuardResult>(INFERENCE_COMMANDS.guardGenerate, {
+    messages,
+    contextUsed,
+    contextMax,
+  });
 }
 
 export async function inferencePrepareProbeModel(): Promise<SidecarStatus> {
@@ -159,6 +213,12 @@ export async function recordInferenceProbeSummary(
   return invoke<InferenceProbeSummary>(INFERENCE_COMMANDS.recordProbeSummary, { summary });
 }
 
+export async function recordTokenCounterProbeSummary(
+  summary: TokenCounterProbeSummary,
+): Promise<TokenCounterProbeSummary> {
+  return invoke<TokenCounterProbeSummary>(INFERENCE_COMMANDS.recordTokenCounterProbe, { summary });
+}
+
 export async function listenInferenceTokens(
   handler: (payload: InferenceTokenPayload) => void,
 ): Promise<UnlistenFn> {
@@ -175,4 +235,10 @@ export async function listenInferenceErrors(
   handler: (payload: InferenceErrorPayload) => void,
 ): Promise<UnlistenFn> {
   return listen<InferenceErrorPayload>(INFERENCE_EVENTS.error, (event) => handler(event.payload));
+}
+
+export async function listenTokenCount(
+  handler: (payload: TokenCountPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<TokenCountPayload>(INFERENCE_EVENTS.tokenCount, (event) => handler(event.payload));
 }
