@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ChatTimelineMessage } from "../stores/chatStore";
+import type { InteractionMode } from "../stores/chatStore";
 
 export const SESSION_COMMANDS = {
   create: "create_session",
@@ -20,6 +21,7 @@ export interface SessionData {
   contextSize: number;
   compactBoundaryMessageCount: number;
   title: string;
+  interactionMode: InteractionMode;
 }
 
 export interface SessionSaveInput {
@@ -29,6 +31,7 @@ export interface SessionSaveInput {
   contextSize: number;
   compactBoundaryMessageCount: number;
   title: string;
+  interactionMode: InteractionMode;
 }
 
 export interface SessionMetadata {
@@ -40,6 +43,7 @@ export interface SessionMetadata {
   title: string;
   tokenCount: number;
   contextSize: number;
+  interactionMode: InteractionMode;
 }
 
 export interface DeleteSessionResult {

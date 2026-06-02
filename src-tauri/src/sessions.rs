@@ -48,6 +48,8 @@ pub struct SessionData {
     compact_boundary_message_count: u32,
     #[serde(default = "default_session_title")]
     title: String,
+    #[serde(default = "default_interaction_mode")]
+    interaction_mode: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +66,8 @@ pub struct SessionSaveInput {
     compact_boundary_message_count: u32,
     #[serde(default = "default_session_title")]
     title: String,
+    #[serde(default = "default_interaction_mode")]
+    interaction_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +79,7 @@ pub struct SessionMetadata {
     message_count: usize,
     preview: String,
     title: String,
+    interaction_mode: String,
     token_count: u32,
     context_size: u32,
 }
@@ -127,6 +132,7 @@ pub fn create_session(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Sessi
         context_size: 0,
         compact_boundary_message_count: 0,
         title: default_session_title(),
+        interaction_mode: default_interaction_mode(),
     };
     write_session_atomic(&paths, &session)?;
     Ok(session)
@@ -154,6 +160,7 @@ pub fn save_session(
         context_size: session.context_size,
         compact_boundary_message_count: session.compact_boundary_message_count,
         title: non_empty_title(&session.title),
+        interaction_mode: normalize_interaction_mode(&session.interaction_mode),
     };
     write_session_atomic(&paths, &data)?;
     Ok(data)
@@ -186,7 +193,9 @@ fn list_session_metadata(paths: &CodeDwellerPaths) -> CommandResult<Vec<SessionM
         let file_type = entry.file_type().map_err(|error| {
             CommandError::SessionFailed(format!("read session file type: {error}"))
         })?;
-        if !file_type.is_file() || entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+        if !file_type.is_file()
+            || entry.path().extension().and_then(|ext| ext.to_str()) != Some("json")
+        {
             continue;
         }
         match read_session_file(&entry.path()) {
@@ -250,8 +259,9 @@ pub fn session_record_probe(
     let target = paths.cache.join("session-verification-state.json");
     fs::write(
         target,
-        serde_json::to_vec_pretty(&next)
-            .map_err(|error| CommandError::SessionProbeFailed(format!("serialize probe: {error}")))?,
+        serde_json::to_vec_pretty(&next).map_err(|error| {
+            CommandError::SessionProbeFailed(format!("serialize probe: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::SessionProbeFailed(format!("write probe: {error}")))?;
     Ok(next)
@@ -267,6 +277,17 @@ fn generate_session_id() -> String {
 
 fn default_session_title() -> String {
     "New session".to_string()
+}
+
+fn default_interaction_mode() -> String {
+    "caveman".to_string()
+}
+
+fn normalize_interaction_mode(mode: &str) -> String {
+    match mode {
+        "agentic" | "code" => mode.to_string(),
+        _ => default_interaction_mode(),
+    }
 }
 
 fn non_empty_title(title: &str) -> String {
@@ -300,11 +321,14 @@ fn session_path(paths: &CodeDwellerPaths, session_id: &str) -> CommandResult<Pat
 }
 
 fn read_session_file(path: &Path) -> CommandResult<SessionData> {
-    let raw = fs::read_to_string(path)
-        .map_err(|error| CommandError::SessionFailed(format!("read {}: {error}", path.display())))?;
-    let mut data: SessionData = serde_json::from_str(&raw)
-        .map_err(|error| CommandError::SessionFailed(format!("parse {}: {error}", path.display())))?;
+    let raw = fs::read_to_string(path).map_err(|error| {
+        CommandError::SessionFailed(format!("read {}: {error}", path.display()))
+    })?;
+    let mut data: SessionData = serde_json::from_str(&raw).map_err(|error| {
+        CommandError::SessionFailed(format!("parse {}: {error}", path.display()))
+    })?;
     data.title = non_empty_title(&data.title);
+    data.interaction_mode = normalize_interaction_mode(&data.interaction_mode);
     Ok(data)
 }
 
@@ -356,6 +380,7 @@ fn metadata_for(session: &SessionData) -> SessionMetadata {
         message_count: session.messages.len(),
         preview: preview_for(&session.messages),
         title: non_empty_title(&session.title),
+        interaction_mode: normalize_interaction_mode(&session.interaction_mode),
         token_count: session.token_count,
         context_size: session.context_size,
     }

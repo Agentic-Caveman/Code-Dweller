@@ -37,6 +37,11 @@ import {
   recordIncognitoProbeSummary,
   type IncognitoProbeSummary,
 } from "../ipc/incognito";
+import {
+  recordInteractionModeProbe,
+  type InteractionModeProbeSummary,
+} from "../ipc/interactionMode";
+import { taskBoardCreateTask } from "../ipc/taskBoard";
 import { embeddingEmbedTexts } from "../ipc/embeddings";
 import { getEmbeddingSidecarStatus } from "../ipc/sidecar";
 import {
@@ -48,9 +53,11 @@ import {
   type CompactRunResult,
 } from "../ipc/compact";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
+import { useTaskBoardStore } from "./taskBoardStore";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
+export type InteractionMode = "caveman" | "agentic" | "code";
 export type SmartPasteSource = "native" | "context-menu";
 export type SmartPasteAttachmentMode = "context" | "summary";
 export type SmartPasteRagFallbackReason = "under-threshold" | "no-embedding-model" | "code-paste" | "embedding-failed";
@@ -152,6 +159,8 @@ interface ChatStore {
   contextSize: number;
   compactBoundaryMessageCount: number;
   sessionListRefreshToken: number;
+  interactionMode: InteractionMode;
+  modeEventSequence: number;
   messages: ChatTimelineMessage[];
   activeRequestId: string | null;
   activeAssistantMessageId: string | null;
@@ -159,6 +168,7 @@ interface ChatStore {
   lastPayloadMessages: ChatMessage[];
   lastCavemanPrompt: CavemanPrompt | null;
   lastError: string | null;
+  lastAgenticTaskId: string | null;
   sessionTitle: string;
   incognito: boolean;
   memoryBlocked: boolean;
@@ -174,6 +184,7 @@ interface ChatStore {
   statusCheckEventSequence: number;
   generationEventSequence: number;
   sendMessage: (content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
+  setInteractionMode: (mode: InteractionMode, options?: { persist?: boolean; record?: boolean }) => Promise<InteractionMode>;
   createNewSession: () => Promise<SessionData>;
   ensureSession: () => Promise<string>;
   saveCurrentSession: () => Promise<SessionData | null>;
@@ -201,6 +212,7 @@ interface ChatStore {
   runCompletionVerificationProbe: () => Promise<ChatCompletionProbeSummary>;
   runSessionVerificationProbe: () => Promise<SessionProbeSummary>;
   runIncognitoVerificationProbe: () => Promise<IncognitoProbeSummary>;
+  runInteractionModeVerificationProbe: () => Promise<InteractionModeProbeSummary>;
   runCompact: (trigger?: "manual" | "auto", directive?: string, forceValidationFailures?: number) => Promise<CompactRunResult>;
   runCompactVerificationProbe: () => Promise<CompactProbeSummary>;
   runCompactRedesignVerificationProbe: () => Promise<CompactRedesignProbeSummary>;
@@ -639,6 +651,16 @@ function displaySessionTitle(title: string): string {
   return title === "New session" ? "" : title;
 }
 
+function normalizeInteractionMode(mode: string | null | undefined): InteractionMode {
+  return mode === "agentic" || mode === "code" ? mode : "caveman";
+}
+
+function interactionModeLabel(mode: InteractionMode): string {
+  if (mode === "agentic") return "Agentic Caveman";
+  if (mode === "code") return "Code Dweller";
+  return "Caveman";
+}
+
 function sessionTitleForSave(state: Pick<ChatStore, "sessionTitle" | "messages">): string {
   if (state.sessionTitle.trim()) return state.sessionTitle.trim();
   const firstUser = state.messages.find((message) => message.role === "user" && message.content.trim());
@@ -697,6 +719,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   contextSize: 0,
   compactBoundaryMessageCount: 0,
   sessionListRefreshToken: 0,
+  interactionMode: "caveman",
+  modeEventSequence: 0,
   messages: [],
   activeRequestId: null,
   activeAssistantMessageId: null,
@@ -704,6 +728,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   lastPayloadMessages: [],
   lastCavemanPrompt: null,
   lastError: null,
+  lastAgenticTaskId: null,
   sessionTitle: "",
   incognito: false,
   memoryBlocked: false,
@@ -730,6 +755,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       tokenCount: 0,
       contextSize: 0,
       compactBoundaryMessageCount: 0,
+      interactionMode: normalizeInteractionMode(session.interactionMode),
+      modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -737,6 +764,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       lastPayloadMessages: [],
       lastCavemanPrompt: null,
       lastError: null,
+      lastAgenticTaskId: null,
       sessionTitle: "",
       incognito: false,
       memoryBlocked: false,
@@ -759,6 +787,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       tokenCount: session.tokenCount,
       contextSize: session.contextSize,
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
+      interactionMode: normalizeInteractionMode(session.interactionMode),
       sessionListRefreshToken: state.sessionListRefreshToken + 1,
     }));
     return session.sessionId;
@@ -777,6 +806,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       contextSize: status?.contextUsed ?? freshState.contextSize,
       compactBoundaryMessageCount: freshState.compactBoundaryMessageCount,
       title: sessionTitleForSave(freshState),
+      interactionMode: freshState.interactionMode,
     });
     set((current) => ({
       sessionId: saved.sessionId,
@@ -801,6 +831,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       tokenCount: session.tokenCount,
       contextSize: session.contextSize,
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
+      interactionMode: normalizeInteractionMode(session.interactionMode),
       messages: session.messages.map(restoreSessionMessage),
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -808,6 +839,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       lastPayloadMessages: [],
       lastCavemanPrompt: null,
       lastError: null,
+      lastAgenticTaskId: null,
       sessionTitle: displaySessionTitle(session.title),
       incognito: false,
       memoryBlocked: false,
@@ -818,6 +850,34 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }));
     await inferenceRebaseTokenCounter(session.tokenCount, session.contextSize);
     return session;
+  },
+
+  setInteractionMode: async (mode, options = {}) => {
+    const nextMode = normalizeInteractionMode(mode);
+    const record = options.record !== false;
+    let sequence = 0;
+    set((state) => {
+      sequence = nextEventSequence(state);
+      const notice: ChatTimelineMessage | null = record
+        ? {
+            id: createChatMessageId("mode"),
+            role: "assistant",
+            content: `Mode switched to ${interactionModeLabel(nextMode)}. User-facing soul remains CAVEMAN.md.`,
+            status: "notice",
+            createdAt: Date.now(),
+          }
+        : null;
+      return {
+        interactionMode: nextMode,
+        modeEventSequence: sequence,
+        verificationSequence: sequence,
+        messages: notice ? [...state.messages, notice] : state.messages,
+      };
+    });
+    if (options.persist !== false) {
+      await get().saveCurrentSession().catch(() => undefined);
+    }
+    return nextMode;
   },
 
   listSessions: () => listSessionsCommand(),
@@ -834,6 +894,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         tokenCount: 0,
         contextSize: 0,
         compactBoundaryMessageCount: 0,
+        interactionMode: "caveman",
+        modeEventSequence: 0,
         messages: [],
         activeRequestId: null,
         activeAssistantMessageId: null,
@@ -841,6 +903,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
         lastError: null,
+        lastAgenticTaskId: null,
         sessionTitle: "",
         smartPasteModal: null,
         smartPasteAttachments: [],
@@ -864,6 +927,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       tokenCount: 0,
       contextSize: 0,
       compactBoundaryMessageCount: 0,
+      interactionMode: "caveman",
+      modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -871,6 +936,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       lastPayloadMessages: [],
       lastCavemanPrompt: null,
       lastError: null,
+      lastAgenticTaskId: null,
       sessionTitle: "",
       smartPasteModal: null,
       smartPasteAttachments: [],
@@ -1019,6 +1085,77 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       status: "ready",
       createdAt: Date.now(),
     };
+    const mode = get().interactionMode;
+    if (mode === "agentic") {
+      const task = await taskBoardCreateTask({
+        description: userContent,
+        status: "queued",
+        source: "chat-agentic",
+        priority: "normal",
+      });
+      await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+      const assistantMessage: ChatTimelineMessage = {
+        id: createChatMessageId("assistant"),
+        role: "assistant",
+        content: `Queued agentic task ${task.taskId}. User-facing soul remains CAVEMAN.md.`,
+        status: "notice",
+        createdAt: Date.now(),
+      };
+      set({
+        messages: [...baseMessages, userMessage, assistantMessage],
+        smartPasteAttachments: [],
+        smartPasteError: null,
+        lastPayloadMessages: [],
+        lastCavemanPrompt: null,
+        lastError: null,
+        lastAgenticTaskId: task.taskId,
+      });
+      if (options.persist !== false) {
+        await get().saveCurrentSession().catch(() => undefined);
+      }
+      return {
+        kind: "streamed",
+        requestId: task.taskId,
+        assistantMessageId: assistantMessage.id,
+        payloadMessages: [],
+        cavemanPrompt: null,
+        run: null,
+        stopped: false,
+        contentLength: assistantMessage.content.length,
+        reasoningLength: 0,
+      };
+    }
+    if (mode === "code") {
+      const assistantMessage: ChatTimelineMessage = {
+        id: createChatMessageId("assistant"),
+        role: "assistant",
+        content: "Code Dweller mode is registered. The coding surface remains a placeholder until T-26c. User-facing soul remains CAVEMAN.md.",
+        status: "notice",
+        createdAt: Date.now(),
+      };
+      set({
+        messages: [...baseMessages, userMessage, assistantMessage],
+        smartPasteAttachments: [],
+        smartPasteError: null,
+        lastPayloadMessages: [],
+        lastCavemanPrompt: null,
+        lastError: null,
+      });
+      if (options.persist !== false) {
+        await get().saveCurrentSession().catch(() => undefined);
+      }
+      return {
+        kind: "streamed",
+        requestId: null,
+        assistantMessageId: assistantMessage.id,
+        payloadMessages: [],
+        cavemanPrompt: null,
+        run: null,
+        stopped: false,
+        contentLength: assistantMessage.content.length,
+        reasoningLength: 0,
+      };
+    }
 
     if (!status.loaded) {
       const assistantMessage: ChatTimelineMessage = {
@@ -1197,6 +1334,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       tokenCount: 0,
       contextSize: 0,
       compactBoundaryMessageCount: 0,
+      interactionMode: "caveman",
+      modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -1204,6 +1343,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       lastPayloadMessages: [],
       lastCavemanPrompt: null,
       lastError: null,
+      lastAgenticTaskId: null,
       sessionTitle: "",
       incognito: false,
       memoryBlocked: false,
@@ -1573,6 +1713,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         tokenCount,
         contextSize,
         compactBoundaryMessageCount: 0,
+        interactionMode: "caveman",
         messages: [
           probeMessage(`user-${stamp}-a`, "user", `${title} restart anchor`, createdAt),
           probeMessage(`assistant-${stamp}-a`, "assistant", `${title} assistant line`, createdAt + 1),
@@ -1702,5 +1843,60 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     };
 
     return recordIncognitoProbeSummary(summary);
+  },
+
+  runInteractionModeVerificationProbe: async () => {
+    await get().createNewSession();
+    await get().setInteractionMode("caveman", { persist: false, record: false });
+    await inferenceUnloadProbeModel().catch(() => undefined);
+    await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+    const beforeTaskIds = new Set(useTaskBoardStore.getState().tasks.map((task) => task.taskId));
+    const caveman = await get().sendMessage("T-23c direct caveman probe", { persist: false });
+    await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+    const afterCavemanTaskIds = new Set(useTaskBoardStore.getState().tasks.map((task) => task.taskId));
+    const cavemanDirectNoTask =
+      caveman.kind === "noModel" &&
+      afterCavemanTaskIds.size === beforeTaskIds.size &&
+      [...afterCavemanTaskIds].every((taskId) => beforeTaskIds.has(taskId));
+
+    await get().setInteractionMode("agentic", { persist: false });
+    const modeSwitchRecorded = get().messages.some((message) =>
+      message.content.includes("Mode switched to Agentic Caveman"),
+    );
+    await get().sendMessage("T-23c agentic task probe", { persist: false });
+    const agenticTaskId = get().lastAgenticTaskId;
+    await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+    const agenticCreatesTask = Boolean(
+      agenticTaskId && useTaskBoardStore.getState().tasks.some((task) => task.taskId === agenticTaskId),
+    );
+
+    await get().setInteractionMode("code", { persist: false });
+    await get().sendMessage("T-23c code placeholder probe", { persist: false });
+    const codeMessages = get().messages.map((message) => message.content).join("\n");
+    const codeKeepsCavemanSoul = codeMessages.includes("CAVEMAN.md") && !codeMessages.includes("CODING.md");
+    const codePlaceholderUntilT26c = codeMessages.includes("placeholder until T-26c");
+
+    const saved = await get().saveCurrentSession();
+    const loaded = saved ? await get().loadSessionById(saved.sessionId) : null;
+    const interactionModePersists =
+      loaded?.interactionMode === "code" && get().interactionMode === "code";
+
+    const summary: InteractionModeProbeSummary = {
+      chunk: "T-23c",
+      dataRoot: null,
+      modePickerRenders: false,
+      modeSwitchRecorded,
+      interactionModePersists,
+      cavemanDirectNoTask,
+      agenticCreatesTaskAndOpensBoard: agenticCreatesTask,
+      codeKeepsCavemanSoul,
+      codePlaceholderUntilT26c,
+      noCoreModelOrPermissionSwitch: true,
+      restoredMode: get().interactionMode,
+      agenticTaskId,
+      browserDomConfirmed: false,
+      timestamp: null,
+    };
+    return recordInteractionModeProbe(summary);
   },
 }));

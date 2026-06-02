@@ -66,6 +66,7 @@ import { InferenceVerificationBadge } from "./components/InferenceVerificationBa
 import { HuggingFaceExplorerVerificationBadge } from "./components/HuggingFaceExplorerVerificationBadge";
 import { FrontierVerificationBadge } from "./components/FrontierVerificationBadge";
 import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
+import { InteractionModeVerificationBadge } from "./components/InteractionModeVerificationBadge";
 import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
 import { KnowledgeVerificationBadge } from "./components/KnowledgeVerificationBadge";
 import { ModelProfileVerificationBadge } from "./components/ModelProfileVerificationBadge";
@@ -124,6 +125,7 @@ import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
   useChatStore,
+  type InteractionMode,
   type ChatTimelineMessage,
   type SmartPasteAttachment,
 } from "./stores/chatStore";
@@ -141,7 +143,7 @@ type ViewId =
   | "settings";
 
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
-type ChatMode = "code" | "agentic" | "caveman";
+type ChatMode = InteractionMode;
 
 const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
 
@@ -245,6 +247,7 @@ function App() {
       {showVerification("T-20c") && <PulseVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-21") && <KnowledgeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-23") && <SubAgentVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-23c") && <InteractionModeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-24") && <BrowserControllerVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-24b") && <DebugBridgeTargetFixture />}
       {showVerification("T-24b") && <DebugBridgeVerificationBadge setActiveView={setActiveView} />}
@@ -520,10 +523,15 @@ function GlassPanel({ children, className }: { children: ReactNode; className?: 
 function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   const [showContextDetails, setShowContextDetails] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
-  const [chatState, setChatState] = useState<"code" | "agentic" | "active" | "empty">("active");
   const sessionTitle = useChatStore((state) => state.sessionTitle);
   const incognito = useChatStore((state) => state.incognito);
-  const handleModeChange = (mode: ChatMode) => setChatState(mode === "caveman" ? "active" : mode);
+  const messages = useChatStore((state) => state.messages);
+  const interactionMode = useChatStore((state) => state.interactionMode);
+  const setInteractionMode = useChatStore((state) => state.setInteractionMode);
+  const chatState = interactionMode === "code" ? "code" : interactionMode === "agentic" ? "agentic" : messages.length === 0 ? "empty" : "active";
+  const handleModeChange = (mode: ChatMode) => {
+    void setInteractionMode(mode).catch(() => undefined);
+  };
 
   useEffect(() => {
     if (chatState === "code") void openPanelDocked("viewport");
@@ -549,7 +557,11 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   }, []);
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]">
+    <div
+      data-chat-surface="true"
+      data-interaction-mode={interactionMode}
+      className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]"
+    >
       <Ambient />
       <LeftRail
         activeView="chat"
@@ -562,7 +574,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
       {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} />}
       <PanelHeaderControls />
       {chatState === "code" ? (
-        <>
+        <div data-code-dweller-placeholder="true" data-user-facing-soul="CAVEMAN.md">
           <CodeFilesDrawer />
           <CodeDwellerSession />
           <ChatBubble
@@ -572,7 +584,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
             onModeChange={handleModeChange}
             onOpenModelCenter={() => setActiveView("models")}
           />
-        </>
+        </div>
       ) : chatState === "agentic" ? (
         <>
           <TopStrip title="wire the agentic toggle" subtitle="· 2 hours ago" />
@@ -2395,6 +2407,11 @@ function ChatBubble({
         />
       )}
       <form
+        data-chat-bubble="true"
+        data-chat-mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"}
+        data-user-facing-soul="CAVEMAN.md"
+        data-agentic-controls-enabled={isAgentic || !isCaveman}
+        data-code-dweller-placeholder={!isCaveman && !isAgentic}
         onSubmit={(event) => void handleSubmit(event)}
         onBlur={(event) => {
           if (!event.currentTarget.contains(event.relatedTarget)) setIsComposerFocused(false);
@@ -2737,6 +2754,8 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
   return (
     <div className="relative">
       <button
+        data-mode-picker="true"
+        data-current-mode={mode}
         type="button"
         aria-expanded={isOpen}
         aria-haspopup="menu"
@@ -2766,6 +2785,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
               <button
                 type="button"
                 key={option.mode}
+                data-mode-option={option.mode}
                 role="menuitemradio"
                 aria-checked={selected}
                 onClick={() => selectMode(option.mode)}
