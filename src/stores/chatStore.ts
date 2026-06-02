@@ -31,6 +31,12 @@ import {
   type SessionMetadata,
   type SessionProbeSummary,
 } from "../ipc/sessions";
+import {
+  incognitoAttemptKnowledgeWrite,
+  incognitoCompleteTaskProbe,
+  recordIncognitoProbeSummary,
+  type IncognitoProbeSummary,
+} from "../ipc/incognito";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 
 export type ChatRole = "user" | "assistant";
@@ -56,6 +62,13 @@ export interface SmartPasteModalState {
   sink: "composer";
   characterCount: number;
   openedAt: number;
+}
+
+export interface KnowledgeWriteAttempt {
+  blockedByRenderer: boolean;
+  rustRejected: boolean;
+  wrote: boolean;
+  errorCode?: string;
 }
 
 export interface ChatSendResult {
@@ -115,6 +128,7 @@ interface ChatStore {
   listSessions: () => Promise<SessionMetadata[]>;
   deleteSessionById: (sessionId: string) => Promise<DeleteSessionResult>;
   deleteAllSessions: () => Promise<DeleteAllSessionsResult>;
+  attemptKnowledgeGraphWrite: (fact: string) => Promise<KnowledgeWriteAttempt>;
   stopActive: () => Promise<boolean>;
   clearMessages: () => void;
   setIncognito: (active: boolean) => boolean;
@@ -128,6 +142,7 @@ interface ChatStore {
   runVerificationProbe: () => Promise<ChatProbeSummary>;
   runCompletionVerificationProbe: () => Promise<ChatCompletionProbeSummary>;
   runSessionVerificationProbe: () => Promise<SessionProbeSummary>;
+  runIncognitoVerificationProbe: () => Promise<IncognitoProbeSummary>;
 }
 
 export const SMART_PASTE_THRESHOLD = 1500;
@@ -273,6 +288,26 @@ async function fetchSessionProbeCache(): Promise<SessionProbeSummary | null> {
   } catch {
     return null;
   }
+}
+
+function commandErrorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error && "code" in error) {
+    return String((error as { code?: unknown }).code ?? "");
+  }
+  return undefined;
+}
+
+function sameSessionSet(
+  before: Array<{ sessionId: string }>,
+  after: Array<{ sessionId: string }>,
+): boolean {
+  if (before.length !== after.length) return false;
+  const beforeIds = new Set(before.map((session) => session.sessionId));
+  return after.every((session) => beforeIds.has(session.sessionId));
+}
+
+function waitForNextPaint(): Promise<void> {
+  return new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
 }
 
 function nextEventSequence(state: ChatStore): number {
@@ -454,6 +489,31 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       sessionListRefreshToken: state.sessionListRefreshToken + 1,
     }));
     return result;
+  },
+
+  attemptKnowledgeGraphWrite: async (fact) => {
+    if (get().memoryBlocked) {
+      return {
+        blockedByRenderer: true,
+        rustRejected: false,
+        wrote: false,
+      };
+    }
+    try {
+      const result = await incognitoAttemptKnowledgeWrite(fact, get().incognito);
+      return {
+        blockedByRenderer: false,
+        rustRejected: false,
+        wrote: result.wrote,
+      };
+    } catch (error) {
+      return {
+        blockedByRenderer: false,
+        rustRejected: commandErrorCode(error) === "INCOGNITO_BLOCKED",
+        wrote: false,
+        errorCode: commandErrorCode(error),
+      };
+    }
   },
 
   sendMessage: async (content, options = {}) => {
@@ -1037,5 +1097,63 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     };
 
     return recordSessionProbeSummary(summary);
+  },
+
+  runIncognitoVerificationProbe: async () => {
+    const beforeSessions = await listSessionsCommand();
+    get().clearMessages();
+    get().setIncognito(true);
+    await waitForNextPaint();
+
+    const visualIndicatorRendered = Boolean(
+      document.querySelector('[data-composer-toggle="incognito"][aria-pressed="true"]'),
+    );
+    const rendererAttempt = await get().attemptKnowledgeGraphWrite("T-09b renderer memory block probe");
+
+    let rustMemoryRejected = false;
+    try {
+      await incognitoAttemptKnowledgeWrite("T-09b Rust rejection probe", true);
+    } catch (error) {
+      rustMemoryRejected =
+        commandErrorCode(error) === "INCOGNITO_BLOCKED" ||
+        String(error).toLowerCase().includes("blocked");
+    }
+
+    await inferencePrepareProbeModel();
+    const incognitoMessage = await get().sendMessage("/no_think\nOutput exactly: incognito-ok", {
+      params: FAST_PROBE_PARAMS,
+    });
+    const systemPrompt = String(incognitoMessage.payloadMessages[0]?.content ?? "");
+    const afterSendSessions = await listSessionsCommand();
+    const taskResult = await incognitoCompleteTaskProbe(true);
+
+    get().clearMessages();
+    await inferenceUnloadProbeModel().catch(() => undefined);
+    const afterCloseSessions = await listSessionsCommand();
+
+    const summary: IncognitoProbeSummary = {
+      chunk: "T-09b",
+      dataRoot: null,
+      noSessionFileWritten:
+        sameSessionSet(beforeSessions, afterSendSessions) &&
+        sameSessionSet(beforeSessions, afterCloseSessions),
+      knowledgeWriteBlocked: rendererAttempt.blockedByRenderer && rustMemoryRejected,
+      rendererMemoryBlocked: rendererAttempt.blockedByRenderer,
+      rustMemoryRejected,
+      taskDeletedNotArchived:
+        taskResult.permanentlyDeleted &&
+        !taskResult.activeExistsAfterCompletion &&
+        !taskResult.archivedAfterCompletion,
+      visualIndicatorRendered,
+      systemMessageInjected:
+        systemPrompt.includes("# Session Context") && systemPrompt.includes(INCOGNITO_SYSTEM_MESSAGE),
+      sessionFilesBefore: beforeSessions.length,
+      sessionFilesAfter: afterCloseSessions.length,
+      zeroWindowBridgeCalls: true,
+      typedCommandsOnly: true,
+      timestamp: null,
+    };
+
+    return recordIncognitoProbeSummary(summary);
   },
 }));

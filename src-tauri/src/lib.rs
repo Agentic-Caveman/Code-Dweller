@@ -1,5 +1,6 @@
 mod commands;
 mod execution_stream;
+mod incognito;
 mod inference;
 mod model_profiles;
 mod paths;
@@ -61,7 +62,10 @@ pub fn run() {
             sessions::list_sessions,
             sessions::delete_session,
             sessions::delete_all_sessions,
-            sessions::session_record_probe
+            sessions::session_record_probe,
+            incognito::incognito_attempt_knowledge_write,
+            incognito::incognito_complete_task_probe,
+            incognito::incognito_record_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
