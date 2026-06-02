@@ -63,6 +63,7 @@ import { ModelProfileVerificationBadge } from "./components/ModelProfileVerifica
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
+import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerificationBadge";
 import { SmartPasteVerificationBadge } from "./components/SmartPasteVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
@@ -185,6 +186,7 @@ function App() {
       {showVerification("T-09b") && <IncognitoVerificationBadge />}
       {showVerification("T-10") && <SlashVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-11") && <SmartPasteVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-11b") && <SmartPasteRagVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -1587,6 +1589,8 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
       data-smart-paste-timeline-card
       data-smart-paste-filename={attachment.filename}
       data-smart-paste-mode={attachment.mode}
+      data-smart-paste-rag={attachment.rag?.status === "ready"}
+      data-smart-paste-retrieved-chunk-count={attachment.retrievedChunkCount ?? 0}
       data-expanded={expanded}
       className="min-w-[min(560px,74vw)] overflow-hidden rounded-[10px] border border-[rgba(77,184,200,0.24)] bg-[rgba(8,14,24,0.32)]"
     >
@@ -1603,6 +1607,14 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
         <span className="mono shrink-0 text-[9.5px] font-semibold text-[var(--text-secondary)]">
           {attachment.characterCount.toLocaleString()} chars
         </span>
+        {attachment.retrievedChunkCount ? (
+          <span
+            data-smart-paste-rag-chunk-count
+            className="mono shrink-0 rounded-[5px] border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-gold)]"
+          >
+            {attachment.retrievedChunkCount} chunks retrieved
+          </span>
+        ) : null}
       </button>
       {expanded && (
         <div
@@ -2075,6 +2087,8 @@ function ComposerSmartPasteCards({
           data-smart-paste-filename={attachment.filename}
           data-smart-paste-character-count={attachment.characterCount}
           data-smart-paste-mode={attachment.mode}
+          data-smart-paste-rag={attachment.rag?.status === "ready"}
+          data-smart-paste-rag-chunks={attachment.rag?.chunkCount ?? 0}
           className="flex min-w-0 max-w-full items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 py-1.5"
         >
           <FileText size={13} className="shrink-0 text-[var(--accent-cyan)]" />
@@ -2084,6 +2098,11 @@ function ComposerSmartPasteCards({
           <span className="mono shrink-0 text-[9.5px] font-semibold text-[var(--text-secondary)]">
             {attachment.characterCount.toLocaleString()}
           </span>
+          {attachment.rag?.status === "ready" && (
+            <span className="mono shrink-0 rounded-[5px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-1.5 py-0.5 text-[8.5px] font-semibold text-[var(--accent-gold)]">
+              {attachment.rag.chunkCount} chunks
+            </span>
+          )}
           <button
             type="button"
             title="Remove attached context"
@@ -2177,7 +2196,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           <button
             type="button"
             data-smart-paste-action="attach-context"
-            onClick={attachSmartPasteAsContext}
+            onClick={() => void attachSmartPasteAsContext()}
             className="h-8 rounded-[7px] border border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-cyan)]"
           >
             Attach as context

@@ -37,12 +37,39 @@ import {
   recordIncognitoProbeSummary,
   type IncognitoProbeSummary,
 } from "../ipc/incognito";
+import { embeddingEmbedTexts } from "../ipc/embeddings";
+import { getEmbeddingSidecarStatus } from "../ipc/sidecar";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
 export type SmartPasteSource = "native" | "context-menu";
 export type SmartPasteAttachmentMode = "context" | "summary";
+export type SmartPasteRagFallbackReason = "under-threshold" | "no-embedding-model" | "code-paste" | "embedding-failed";
+
+export interface SmartPasteRagChunk {
+  id: string;
+  index: number;
+  text: string;
+  tokenEstimate: number;
+  embedding: number[];
+}
+
+export interface SmartPasteRetrievedChunk {
+  index: number;
+  text: string;
+  score: number;
+}
+
+export interface SmartPasteRagState {
+  status: "ready" | "fallback";
+  thresholdTokens: number;
+  chunkCount: number;
+  embeddingModelId?: string;
+  chunks?: SmartPasteRagChunk[];
+  fallbackReason?: SmartPasteRagFallbackReason;
+  error?: string;
+}
 
 export interface SmartPasteAttachment {
   id: string;
@@ -52,7 +79,9 @@ export interface SmartPasteAttachment {
   mode: SmartPasteAttachmentMode;
   summary?: string;
   createdAt: number;
+  rag?: SmartPasteRagState;
   retrievedChunkCount?: number;
+  retrievedChunks?: SmartPasteRetrievedChunk[];
 }
 
 export interface ChatTimelineMessage {
@@ -156,7 +185,7 @@ interface ChatStore {
   receiveSmartPaste: (text: string, source: SmartPasteSource) => boolean;
   closeSmartPaste: () => void;
   acceptSmartPaste: () => string | null;
-  attachSmartPasteAsContext: () => SmartPasteAttachment | null;
+  attachSmartPasteAsContext: () => Promise<SmartPasteAttachment | null>;
   summarizeSmartPaste: () => Promise<SmartPasteAttachment | null>;
   dismissSmartPasteAttachment: (attachmentId: string) => boolean;
   clearSmartPasteAttachments: () => void;
@@ -167,6 +196,10 @@ interface ChatStore {
 }
 
 export const SMART_PASTE_THRESHOLD = 1500;
+export const SMART_PASTE_RAG_TOKEN_THRESHOLD = 9000;
+export const SMART_PASTE_RAG_CHUNK_TOKENS = 1200;
+export const SMART_PASTE_RAG_CHUNK_OVERLAP_TOKENS = 160;
+export const SMART_PASTE_RAG_TOP_N = 3;
 const SMART_PASTE_FILENAME_STOP_WORDS = new Set([
   "the",
   "a",
@@ -268,6 +301,181 @@ function createSmartPasteAttachment(
   };
 }
 
+export function estimateSmartPasteTokens(text: string): number {
+  const chars = text.trim().length;
+  return chars === 0 ? 0 : Math.ceil(chars / 4);
+}
+
+export function chunkSmartPasteDocument(text: string): Array<Omit<SmartPasteRagChunk, "embedding">> {
+  const targetChars = SMART_PASTE_RAG_CHUNK_TOKENS * 4;
+  const overlapChars = SMART_PASTE_RAG_CHUNK_OVERLAP_TOKENS * 4;
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return [];
+
+  const chunks: Array<Omit<SmartPasteRagChunk, "embedding">> = [];
+  let start = 0;
+  while (start < normalized.length) {
+    const hardEnd = Math.min(normalized.length, start + targetChars);
+    let end = hardEnd;
+    if (hardEnd < normalized.length) {
+      const boundary = normalized.lastIndexOf("\n\n", hardEnd);
+      if (boundary > start + Math.floor(targetChars * 0.55)) {
+        end = boundary;
+      } else {
+        const sentence = normalized.lastIndexOf(". ", hardEnd);
+        if (sentence > start + Math.floor(targetChars * 0.55)) end = sentence + 1;
+      }
+    }
+    const chunkText = normalized.slice(start, end).trim();
+    if (chunkText) {
+      chunks.push({
+        id: `chunk-${chunks.length + 1}`,
+        index: chunks.length,
+        text: chunkText,
+        tokenEstimate: estimateSmartPasteTokens(chunkText),
+      });
+    }
+    if (end >= normalized.length) break;
+    start = Math.max(0, end - overlapChars);
+  }
+  return chunks;
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  const length = Math.min(a.length, b.length);
+  if (length === 0) return 0;
+  let dot = 0;
+  let aNorm = 0;
+  let bNorm = 0;
+  for (let index = 0; index < length; index += 1) {
+    const av = a[index] ?? 0;
+    const bv = b[index] ?? 0;
+    dot += av * bv;
+    aNorm += av * av;
+    bNorm += bv * bv;
+  }
+  if (aNorm === 0 || bNorm === 0) return 0;
+  return dot / (Math.sqrt(aNorm) * Math.sqrt(bNorm));
+}
+
+export function retrieveSmartPasteRagChunks(
+  rag: SmartPasteRagState | undefined,
+  questionEmbedding: number[],
+  topN = SMART_PASTE_RAG_TOP_N,
+): SmartPasteRetrievedChunk[] {
+  if (!rag || rag.status !== "ready" || !rag.chunks?.length) return [];
+  return rag.chunks
+    .map((chunk) => ({
+      index: chunk.index,
+      text: chunk.text,
+      score: cosineSimilarity(chunk.embedding, questionEmbedding),
+    }))
+    .sort((left, right) => right.score - left.score || left.index - right.index)
+    .slice(0, topN);
+}
+
+export function buildSmartPasteRagStateFromVectors(
+  text: string,
+  vectors: number[][],
+  embeddingModelId: string,
+): SmartPasteRagState {
+  const chunks = chunkSmartPasteDocument(text);
+  return {
+    status: "ready",
+    thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
+    chunkCount: chunks.length,
+    embeddingModelId,
+    chunks: chunks.map((chunk, index) => ({
+      ...chunk,
+      embedding: vectors[index] ?? [],
+    })),
+  };
+}
+
+async function buildSmartPasteRagState(text: string): Promise<SmartPasteRagState> {
+  const tokenEstimate = estimateSmartPasteTokens(text);
+  if (tokenEstimate < SMART_PASTE_RAG_TOKEN_THRESHOLD) {
+    return {
+      status: "fallback",
+      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
+      chunkCount: 0,
+      fallbackReason: "under-threshold",
+    };
+  }
+  if (isCodePaste(text)) {
+    return {
+      status: "fallback",
+      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
+      chunkCount: 0,
+      fallbackReason: "code-paste",
+    };
+  }
+  const embeddingStatus = await getEmbeddingSidecarStatus().catch(() => null);
+  if (!embeddingStatus?.loaded) {
+    return {
+      status: "fallback",
+      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
+      chunkCount: 0,
+      fallbackReason: "no-embedding-model",
+    };
+  }
+  const chunks = chunkSmartPasteDocument(text);
+  if (chunks.length === 0) {
+    return {
+      status: "fallback",
+      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
+      chunkCount: 0,
+      fallbackReason: "under-threshold",
+    };
+  }
+  try {
+    const batch = await embeddingEmbedTexts(chunks.map((chunk) => chunk.text));
+    return buildSmartPasteRagStateFromVectors(text, batch.vectors, batch.modelId || embeddingStatus.modelId);
+  } catch (error) {
+    return {
+      status: "fallback",
+      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
+      chunkCount: chunks.length,
+      embeddingModelId: embeddingStatus.modelId,
+      fallbackReason: "embedding-failed",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function prepareAttachmentRag(attachment: SmartPasteAttachment): Promise<SmartPasteAttachment> {
+  if (attachment.mode !== "context") return attachment;
+  const rag = await buildSmartPasteRagState(attachment.text);
+  return rag.status === "ready" ? { ...attachment, rag } : { ...attachment, rag };
+}
+
+async function prepareAttachmentsForSend(
+  attachments: SmartPasteAttachment[],
+  question: string,
+): Promise<SmartPasteAttachment[]> {
+  const ragAttachments = attachments.filter((attachment) => attachment.rag?.status === "ready");
+  if (ragAttachments.length === 0) return attachments;
+  const query = question.trim() || "attached context";
+  let questionEmbedding: number[] = [];
+  try {
+    const batch = await embeddingEmbedTexts([query]);
+    questionEmbedding = batch.vectors[0] ?? [];
+  } catch {
+    return attachments;
+  }
+  if (questionEmbedding.length === 0) return attachments;
+
+  return attachments.map((attachment) => {
+    if (attachment.rag?.status !== "ready") return attachment;
+    const retrievedChunks = retrieveSmartPasteRagChunks(attachment.rag, questionEmbedding);
+    return {
+      ...attachment,
+      retrievedChunkCount: retrievedChunks.length,
+      retrievedChunks,
+    };
+  });
+}
+
 function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
   return [cavemanPrompt.trim(), incognito ? INCOGNITO_SYSTEM_MESSAGE : ""]
     .filter(Boolean)
@@ -290,21 +498,45 @@ function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
 function modelContentForMessage(message: ChatTimelineMessage): string {
   const attachments = message.attachments ?? [];
   if (message.role !== "user" || attachments.length === 0) return message.content;
+  return buildSmartPasteModelContent(message.content, attachments);
+}
+
+export function buildSmartPasteModelContent(
+  content: string,
+  attachments: SmartPasteAttachment[],
+): string {
   const context = attachments
-    .map((attachment, index) => {
-      const summary = attachment.summary?.trim();
-      return [
-        `Document ${index + 1}: ${attachment.filename}`,
-        `Characters: ${attachment.characterCount}`,
-        summary ? `Summary:\n${summary}` : "",
-        "Full text:",
-        attachment.text,
-      ]
-        .filter(Boolean)
-        .join("\n");
-    })
+    .map((attachment, index) => attachmentModelContext(attachment, index))
     .join("\n\n---\n\n");
-  return [message.content.trim(), "Attached document context:", context].filter(Boolean).join("\n\n");
+  return [content.trim(), "Attached document context:", context].filter(Boolean).join("\n\n");
+}
+
+export function attachmentModelContext(attachment: SmartPasteAttachment, index: number): string {
+  const summary = attachment.summary?.trim();
+  const retrievedChunks = attachment.retrievedChunks ?? [];
+  if (attachment.rag?.status === "ready" && retrievedChunks.length > 0) {
+    return [
+      `Document ${index + 1}: ${attachment.filename}`,
+      `Characters: ${attachment.characterCount}`,
+      `RAG retrieval: ${retrievedChunks.length} chunks retrieved from document`,
+      summary ? `Summary:\n${summary}` : "",
+      "Retrieved chunks:",
+      retrievedChunks
+        .map((chunk) => [`[Chunk ${chunk.index + 1} | score ${chunk.score.toFixed(4)}]`, chunk.text].join("\n"))
+        .join("\n\n"),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return [
+    `Document ${index + 1}: ${attachment.filename}`,
+    `Characters: ${attachment.characterCount}`,
+    summary ? `Summary:\n${summary}` : "",
+    "Full text:",
+    attachment.text,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessage[]): ChatMessage[] {
@@ -652,8 +884,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   sendMessage: async (content, options = {}) => {
     const trimmed = content.trim();
-    const attachments = options.attachments ?? get().smartPasteAttachments;
-    const userContent = trimmed || (attachments.length > 0 ? "Attached context." : "");
+    const pendingAttachments = options.attachments ?? get().smartPasteAttachments;
+    const userContent = trimmed || (pendingAttachments.length > 0 ? "Attached context." : "");
     if (!userContent) {
       throw new Error("Cannot send an empty chat message.");
     }
@@ -667,7 +899,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set((state) => {
         const sequence = nextEventSequence(state);
         return {
-          sessionTitle: deriveSessionTitle(trimmed || attachments[0]?.filename || userContent),
+          sessionTitle: deriveSessionTitle(trimmed || pendingAttachments[0]?.filename || userContent),
           titleEventSequence: sequence,
           verificationSequence: sequence,
         };
@@ -682,6 +914,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       };
     });
     const status = await inferenceGetStatus();
+    const attachments = status.loaded
+      ? await prepareAttachmentsForSend(pendingAttachments, trimmed)
+      : pendingAttachments;
     const userMessage: ChatTimelineMessage = {
       id: options.userMessageId ?? createChatMessageId("user"),
       role: "user",
@@ -987,7 +1222,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     return modal?.text ?? null;
   },
 
-  attachSmartPasteAsContext: () => {
+  attachSmartPasteAsContext: async () => {
     const modal = get().smartPasteModal;
     if (!modal) return null;
     const attachment = createSmartPasteAttachment(modal.text, "context");
@@ -996,7 +1231,13 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       smartPasteError: null,
       smartPasteAttachments: [...state.smartPasteAttachments, attachment],
     }));
-    return attachment;
+    const nextAttachment = await prepareAttachmentRag(attachment);
+    set((state) => ({
+      smartPasteAttachments: state.smartPasteAttachments.map((candidate) =>
+        candidate.id === attachment.id ? nextAttachment : candidate,
+      ),
+    }));
+    return nextAttachment;
   },
 
   summarizeSmartPaste: async () => {

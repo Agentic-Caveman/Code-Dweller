@@ -4,6 +4,10 @@ export const SIDECAR_COMMANDS = {
   loadModel: "load_model",
   unloadModel: "unload_model",
   getStatus: "sidecar_get_status",
+  loadEmbeddingModel: "load_embedding_model",
+  unloadEmbeddingModel: "unload_embedding_model",
+  getEmbeddingStatus: "embedding_sidecar_get_status",
+  runSmartPasteRagSidecarProbe: "smart_paste_rag_sidecar_probe",
   runProbe: "sidecar_run_probe",
 } as const;
 
@@ -75,6 +79,17 @@ export interface SidecarProbeSummary {
   timestamp: string;
 }
 
+export interface SmartPasteRagSidecarProbe {
+  chunk: "T-11b";
+  modelId: string;
+  inferencePid?: number;
+  embeddingPid?: number;
+  inferencePort: number;
+  embeddingPort: number;
+  embeddingSidecarRunsAlongsideInference: boolean;
+  embeddingArgsIncludeEmbeddingFlag: boolean;
+}
+
 export async function loadModel(modelId: string, profile: ModelProfile): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadModel, { modelId, profile });
 }
@@ -85,6 +100,22 @@ export async function unloadModel(): Promise<UnloadResult> {
 
 export async function getSidecarStatus(): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.getStatus);
+}
+
+export async function loadEmbeddingModel(modelId: string, profile: ModelProfile): Promise<SidecarStatus> {
+  return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadEmbeddingModel, { modelId, profile });
+}
+
+export async function unloadEmbeddingModel(): Promise<UnloadResult> {
+  return invoke<UnloadResult>(SIDECAR_COMMANDS.unloadEmbeddingModel);
+}
+
+export async function getEmbeddingSidecarStatus(): Promise<SidecarStatus> {
+  return invoke<SidecarStatus>(SIDECAR_COMMANDS.getEmbeddingStatus);
+}
+
+export async function runSmartPasteRagSidecarProbe(): Promise<SmartPasteRagSidecarProbe> {
+  return invoke<SmartPasteRagSidecarProbe>(SIDECAR_COMMANDS.runSmartPasteRagSidecarProbe);
 }
 
 export async function runSidecarProbe(): Promise<SidecarProbeSummary> {

@@ -1,4 +1,5 @@
 mod commands;
+mod embeddings;
 mod execution_stream;
 mod incognito;
 mod inference;
@@ -19,6 +20,7 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar::LlamaSidecarState::default())
+        .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
@@ -34,6 +36,7 @@ pub fn run() {
             commands::chat_record_probe,
             commands::chat_record_completion_probe,
             commands::smart_paste_record_probe,
+            commands::smart_paste_rag_record_probe,
             snapshot::snapshot_create,
             snapshot::snapshot_restore,
             snapshot::snapshot_list,
@@ -41,7 +44,12 @@ pub fn run() {
             sidecar::load_model,
             sidecar::unload_model,
             sidecar::sidecar_get_status,
+            sidecar::load_embedding_model,
+            sidecar::unload_embedding_model,
+            sidecar::embedding_sidecar_get_status,
+            sidecar::smart_paste_rag_sidecar_probe,
             sidecar::sidecar_run_probe,
+            embeddings::embedding_embed_texts,
             inference::inference_generate,
             inference::inference_cancel,
             inference::inference_get_status,

@@ -5,6 +5,7 @@ export const CHAT_COMMANDS = {
   recordProbe: "chat_record_probe",
   recordCompletionProbe: "chat_record_completion_probe",
   recordSmartPasteProbe: "smart_paste_record_probe",
+  recordSmartPasteRagProbe: "smart_paste_rag_record_probe",
 } as const;
 
 export interface CavemanPrompt {
@@ -76,6 +77,26 @@ export interface SmartPasteProbeSummary {
   timestamp?: string | null;
 }
 
+export interface SmartPasteRagProbeSummary {
+  chunk: "T-11b";
+  dataRoot?: string | null;
+  ragPathActivates: boolean;
+  embeddingSidecarRunsAlongsideInference: boolean;
+  embeddingArgsIncludeEmbeddingFlag: boolean;
+  retrievalTopNCorrect: boolean;
+  cardShowsChunkCount: boolean;
+  codePasteBypassesRag: boolean;
+  noEmbeddingModelFallbackFullInjection: boolean;
+  underThresholdFullInjection: boolean;
+  retrievedChunkCount: number;
+  topRetrievedLabels: string[];
+  fallbackPayloadContainsFullText: boolean;
+  ragPayloadOmitsFullText: boolean;
+  zeroWindowBridgeCalls: boolean;
+  typedCommandsOnly: boolean;
+  timestamp?: string | null;
+}
+
 export function readCavemanPrompt(): Promise<CavemanPrompt> {
   return invoke<CavemanPrompt>(CHAT_COMMANDS.readCaveman);
 }
@@ -92,4 +113,10 @@ export function recordSmartPasteProbeSummary(
   summary: SmartPasteProbeSummary,
 ): Promise<SmartPasteProbeSummary> {
   return invoke<SmartPasteProbeSummary>(CHAT_COMMANDS.recordSmartPasteProbe, { summary });
+}
+
+export function recordSmartPasteRagProbeSummary(
+  summary: SmartPasteRagProbeSummary,
+): Promise<SmartPasteRagProbeSummary> {
+  return invoke<SmartPasteRagProbeSummary>(CHAT_COMMANDS.recordSmartPasteRagProbe, { summary });
 }
