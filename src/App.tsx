@@ -98,6 +98,7 @@ import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBa
 import { TaskExecutorVerificationBadge } from "./components/TaskExecutorVerificationBadge";
 import { ToolingVerificationBadge } from "./components/ToolingVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
+import { ViewportCompletionVerificationBadge } from "./components/ViewportCompletionVerificationBadge";
 import { ViewportVerificationBadge } from "./components/ViewportVerificationBadge";
 import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
 import { ActiveModelIndicator } from "./components/ActiveModelIndicator";
@@ -249,6 +250,7 @@ function App() {
       {showVerification("T-24b") && <DebugBridgeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-25") && <ConsoleVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-26a") && <ViewportVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-26b") && <ViewportCompletionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />

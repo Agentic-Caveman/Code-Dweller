@@ -50,7 +50,7 @@ pub fn viewport_run_probe(
 }
 
 pub fn start_verification_probe_if_requested(app: &AppHandle) {
-    if !verification_filter_includes("T-26a") {
+    if !verification_filter_includes("T-26a") && !verification_filter_includes("T-26b") {
         return;
     }
     let app = app.clone();
@@ -255,8 +255,8 @@ fn active_observations(task_id: &str) -> Vec<Value> {
             "newLines": ["+ <ViewportTabs selectedTask={task} />"],
             "timestamp": now()
         }),
-        json!({ "type": "commandRan", "origin": "agent", "command": "cmd /C cd", "status": "running", "stdout": "", "timestamp": now() }),
-        json!({ "type": "commandRan", "origin": "agent", "command": "cmd /C cd", "status": "succeeded", "exitCode": 0, "stdout": "E:\\\\code_dweller", "timestamp": now() }),
+        json!({ "type": "commandRan", "origin": "agent", "command": "bash -lc \"pwd && printf viewport-live\"", "status": "running", "stdout": "starting bash task", "timestamp": now() }),
+        json!({ "type": "commandRan", "origin": "agent", "command": "bash -lc \"pwd && printf viewport-live\"", "status": "succeeded", "exitCode": 0, "stdout": "E:/code_dweller\nviewport-live", "timestamp": now() }),
         json!({
             "type": "browserAction",
             "tool": "browser_screenshot",
@@ -266,6 +266,18 @@ fn active_observations(task_id: &str) -> Vec<Value> {
                 "url": "http://localhost:1420/",
                 "pngBase64": SAMPLE_PNG_BASE64,
                 "reason": "live-viewport-probe"
+            },
+            "timestamp": now()
+        }),
+        json!({
+            "type": "browserAction",
+            "tool": "browser_screenshot",
+            "agentId": "BROWSER",
+            "detail": {
+                "title": "Code Dweller live stream",
+                "url": "http://localhost:1420/",
+                "pngBase64": SAMPLE_PNG_BASE64,
+                "reason": "live-viewport-probe-followup"
             },
             "timestamp": now()
         }),
@@ -302,7 +314,7 @@ fn completed_observations(task_id: &str) -> Vec<Value> {
             "newLines": ["+ <ViewportTab label=\\\"STATUS\\\" />", "+ <ViewportTab label=\\\"CODE\\\" />"],
             "timestamp": now()
         }),
-        json!({ "type": "commandRan", "origin": "agent", "command": "bun tsc --noEmit", "status": "succeeded", "exitCode": 0, "stdout": "clean", "timestamp": now() }),
+        json!({ "type": "commandRan", "origin": "agent", "command": "bash -lc \"bun tsc --noEmit\"", "status": "succeeded", "exitCode": 0, "stdout": "clean", "timestamp": now() }),
         json!({
             "type": "browserAction",
             "tool": "browser_screenshot",

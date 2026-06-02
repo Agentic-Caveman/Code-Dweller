@@ -288,8 +288,8 @@ export function AgentViewportPanel({
               historical={historical}
             />
           )}
-          {activeTab === "code" && <CodeTab observations={codeObservations} />}
-          {activeTab === "terminal" && <TerminalTab observations={terminalObservations} />}
+          {activeTab === "code" && <CodeTab observations={codeObservations} live={live} historical={historical} />}
+          {activeTab === "terminal" && <TerminalTab observations={terminalObservations} live={live} historical={historical} />}
           {activeTab === "browser" && (
             <BrowserTab observations={browserObservations} live={live} historical={historical} />
           )}
@@ -427,12 +427,22 @@ function StatusTab({
   );
 }
 
-function CodeTab({ observations }: { observations: ObservationRecord[] }) {
+function CodeTab({
+  observations,
+  live,
+  historical,
+}: {
+  observations: ObservationRecord[];
+  live: boolean;
+  historical: boolean;
+}) {
   const hasStream = observations.some((observation) => obsString(observation, "mode") === "stream");
   const hasDiff = observations.some((observation) => obsString(observation, "mode") === "diff");
   return (
     <div
       data-viewport-code-tab="true"
+      data-code-live={live && observations.length > 0}
+      data-code-historical={historical && observations.length > 0}
       data-code-stream={hasStream}
       data-code-diff={hasDiff}
       data-read-only="true"
@@ -470,12 +480,25 @@ function CodeTab({ observations }: { observations: ObservationRecord[] }) {
   );
 }
 
-function TerminalTab({ observations }: { observations: ObservationRecord[] }) {
+function TerminalTab({
+  observations,
+  live,
+  historical,
+}: {
+  observations: ObservationRecord[];
+  live: boolean;
+  historical: boolean;
+}) {
+  const hasRunningOutput = observations.some((observation) => obsString(observation, "status") === "running");
+  const hasCompletedOutput = observations.some((observation) => obsString(observation, "status") === "succeeded");
   return (
     <div
       data-viewport-terminal-tab="true"
       data-terminal-readonly="true"
       data-agent-only="true"
+      data-terminal-live={live && hasRunningOutput}
+      data-terminal-historical={historical && hasCompletedOutput}
+      data-command-log-count={observations.length}
       aria-readonly="true"
       className="h-full overflow-auto bg-[rgba(3,7,13,0.7)] p-3"
     >
@@ -518,6 +541,7 @@ function BrowserTab({
       data-viewport-browser-tab="true"
       data-browser-passive="true"
       data-browser-live={live}
+      data-browser-live-screenshot-stream={live && observations.length > 1}
       data-browser-historical={historical && observations.length > 0}
       className="grid h-full grid-rows-[minmax(180px,1fr)_auto] overflow-hidden"
     >
