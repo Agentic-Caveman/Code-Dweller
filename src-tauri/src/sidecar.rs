@@ -1233,6 +1233,17 @@ pub(crate) async fn load_model_for_profile_probe(
     load_model_inner(app, paths, sidecar, model_id, profile, SidecarKind::Inference).await
 }
 
+pub(crate) async fn load_model_for_embedding_probe(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+    model_id: String,
+    profile: ModelProfile,
+) -> CommandResult<SidecarStatus> {
+    let _guard = acquire_lifecycle_lock(sidecar).await;
+    load_model_inner(app, paths, sidecar, model_id, profile, SidecarKind::Embedding).await
+}
+
 pub(crate) async fn unload_model_for_inference(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1240,6 +1251,15 @@ pub(crate) async fn unload_model_for_inference(
 ) -> CommandResult<UnloadResult> {
     let _guard = acquire_lifecycle_lock(sidecar).await;
     unload_model_inner(app, paths, sidecar, SidecarKind::Inference).await
+}
+
+pub(crate) async fn unload_model_for_embedding(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+) -> CommandResult<UnloadResult> {
+    let _guard = acquire_lifecycle_lock(sidecar).await;
+    unload_model_inner(app, paths, sidecar, SidecarKind::Embedding).await
 }
 
 fn emit_inference_error(
@@ -1405,6 +1425,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SnapshotProbeFailed(message)
         | CommandError::ModelLoadFailed(message)
         | CommandError::SidecarProbeFailed(message)
+        | CommandError::ModelControlFailed(message)
+        | CommandError::ModelControlProbeFailed(message)
         | CommandError::InferenceFailed(message)
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)

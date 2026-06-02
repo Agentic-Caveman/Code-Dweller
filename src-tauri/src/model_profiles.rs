@@ -185,7 +185,7 @@ pub async fn model_profile_run_probe(
     Ok(summary)
 }
 
-fn load_model_profile_sync(
+pub(crate) fn load_model_profile_sync(
     paths: &CodeDwellerPaths,
     model_id: &str,
 ) -> CommandResult<ModelProfile> {
@@ -203,7 +203,7 @@ fn load_model_profile_sync(
     Ok(normalize_profile(profile))
 }
 
-fn save_model_profile_sync(
+pub(crate) fn save_model_profile_sync(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     model_id: String,

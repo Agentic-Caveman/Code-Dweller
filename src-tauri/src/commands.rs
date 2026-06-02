@@ -27,6 +27,8 @@ pub enum CommandError {
     SnapshotProbeFailed(String),
     ModelLoadFailed(String),
     SidecarProbeFailed(String),
+    ModelControlFailed(String),
+    ModelControlProbeFailed(String),
     InferenceFailed(String),
     InferenceProbeFailed(String),
     ModelProfileFailed(String),

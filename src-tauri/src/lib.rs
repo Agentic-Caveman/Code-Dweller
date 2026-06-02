@@ -4,6 +4,7 @@ mod embeddings;
 mod execution_stream;
 mod incognito;
 mod inference;
+mod model_control;
 mod model_profiles;
 mod paths;
 mod sessions;
@@ -66,6 +67,10 @@ pub fn run() {
             inference::inference_clear_frontier_probe_route,
             inference::inference_record_probe_summary,
             inference::inference_record_token_counter_probe,
+            model_control::model_control_get_state,
+            model_control::model_control_search_huggingface,
+            model_control::model_control_download_huggingface,
+            model_control::model_control_run_probe,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
             model_profiles::model_profile_run_probe,
