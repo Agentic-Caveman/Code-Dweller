@@ -73,8 +73,8 @@ import { ModelControlVerificationBadge } from "./components/ModelControlVerifica
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
+import { AgentViewportPanel } from "./components/AgentViewportPanel";
 import { BrowserControllerVerificationBadge } from "./components/BrowserControllerVerificationBadge";
-import { BrowserViewportPanel } from "./components/BrowserViewportPanel";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { DebugBridgeTargetFixture } from "./components/DebugBridgeTargetFixture";
 import { DebugBridgeVerificationBadge } from "./components/DebugBridgeVerificationBadge";
@@ -98,6 +98,7 @@ import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBa
 import { TaskExecutorVerificationBadge } from "./components/TaskExecutorVerificationBadge";
 import { ToolingVerificationBadge } from "./components/ToolingVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
+import { ViewportVerificationBadge } from "./components/ViewportVerificationBadge";
 import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
 import { ActiveModelIndicator } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
@@ -247,6 +248,7 @@ function App() {
       {showVerification("T-24b") && <DebugBridgeTargetFixture />}
       {showVerification("T-24b") && <DebugBridgeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-25") && <ConsoleVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-26a") && <ViewportVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -661,7 +663,7 @@ function PanelDockLayer() {
 }
 
 function DockedPanel({ panelId, rightOffset }: { panelId: PanelId; rightOffset: number }) {
-  if (panelId === "viewport") return <CodeViewportPanel mode="docked" rightOffset={rightOffset} />;
+  if (panelId === "viewport") return <AgentViewportPanel mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
   if (panelId === "taskBoard") return <TaskBoardDrawer mode="docked" rightOffset={rightOffset} />;
   if (panelId === "console") return <BuiltInConsolePanel mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
   return <TaskDetailsPanel mode="docked" rightOffset={rightOffset} />;
@@ -674,7 +676,7 @@ function DetachedPanelShell({ panelId }: { panelId: PanelId }) {
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
     >
       <Ambient />
-      {panelId === "viewport" && <CodeViewportPanel mode="detached" />}
+      {panelId === "viewport" && <AgentViewportPanel mode="detached" PanelChrome={PanelChrome} />}
       {panelId === "taskBoard" && <TaskBoardDrawer mode="detached" />}
       {panelId === "taskDetails" && <TaskDetailsPanel mode="detached" />}
       {panelId === "console" && <BuiltInConsolePanel mode="detached" PanelChrome={PanelChrome} />}
@@ -929,61 +931,6 @@ function InlineCodeDiff() {
       </div>
       <DiffLines compact />
     </div>
-  );
-}
-
-function CodeViewportPanel({
-  mode,
-  rightOffset,
-}: {
-  mode: "docked" | "detached";
-  rightOffset?: number;
-}) {
-  return (
-    <PanelChrome panelId="viewport" mode={mode} rightOffset={rightOffset}>
-      <div className="flex items-center gap-4 border-b border-[var(--glass-border)] px-4 py-2">
-        <ViewportTab label="Live Diff" badge="+24 -21" />
-        <ViewportTab label="Code" icon={Code2} />
-        <ViewportTab label="Terminal" icon={Terminal} badge="2" />
-        <ViewportTab active label="Browser" icon={Eye} />
-        <ViewportTab label="Reason" icon={Sparkles} />
-        <button className="mono ml-auto rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--accent-gold)]">
-          Accept all
-        </button>
-      </div>
-      <div className="flex-1 overflow-hidden">
-        <BrowserViewportPanel />
-      </div>
-    </PanelChrome>
-  );
-}
-
-function ViewportTab({
-  label,
-  active = false,
-  badge,
-  icon: Icon,
-}: {
-  label: string;
-  active?: boolean;
-  badge?: string;
-  icon?: LucideIcon;
-}) {
-  return (
-    <button
-      className={cn(
-        "mono flex h-8 items-center gap-1.5 border-b-2 text-[10px] font-semibold",
-        active ? "border-[var(--accent-cyan)] text-[var(--accent-cyan)]" : "border-transparent text-[var(--text-secondary)]",
-      )}
-    >
-      {Icon && <Icon size={11} />}
-      <span>{label}</span>
-      {badge && (
-        <span className="rounded-[4px] bg-[rgba(77,184,200,0.1)] px-1.5 py-0.5 text-[9px] text-[var(--text-secondary)]">
-          {badge}
-        </span>
-      )}
-    </button>
   );
 }
 

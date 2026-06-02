@@ -26,6 +26,7 @@ mod subscription;
 mod task_board;
 mod task_executor;
 mod tools;
+mod viewport;
 
 use tauri::Manager;
 
@@ -192,7 +193,8 @@ pub fn run() {
             console::console_stop,
             console::console_run_probe,
             sub_agents::sub_agent_snapshot,
-            sub_agents::sub_agent_run_probe
+            sub_agents::sub_agent_run_probe,
+            viewport::viewport_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
@@ -207,6 +209,7 @@ pub fn run() {
             pulse::start_scheduler(app.handle());
             browser_controller::start_verification_probe_if_requested(app.handle());
             console::start_verification_probe_if_requested(app.handle());
+            viewport::start_verification_probe_if_requested(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!())
