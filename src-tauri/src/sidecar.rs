@@ -4,6 +4,7 @@ use crate::{
         current_daily_log_path, emit_execution_event, ExecutionEvent, ExecutionEventType,
     },
     paths::CodeDwellerPaths,
+    runtime_lanes,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -24,12 +25,10 @@ use tauri_plugin_shell::{
 };
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
-const LLAMA_SIDECAR: &str = "llama-server";
 const MISSING_SIDECAR_FOR_VERIFICATION: &str = "__missing_llama_server";
 const DEFAULT_CONTEXT_SIZE: u32 = 4096;
 const REPAIR_LOAD_CONTEXT_SIZE: u32 = 512;
 const INFERENCE_PROBE_CONTEXT_SIZE: u32 = 4096;
-const DEFAULT_PARALLEL: u32 = 2;
 const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
@@ -39,11 +38,6 @@ const MIN_PORT: u16 = 49152;
 const MAX_PORT: u16 = 65535;
 const HEALTH_TIMEOUT_MS: u64 = 120_000;
 const HEALTH_INTERVAL_MS: u64 = 500;
-const NVIDIA_SMI_PATHS: &[&str] = &[
-    "C:\\Windows\\System32\\nvidia-smi.exe",
-    "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
-];
-
 pub struct LlamaSidecarState {
     inner: Mutex<SidecarInner>,
     lifecycle_lock: AsyncMutex<()>,
@@ -105,6 +99,9 @@ struct SidecarInner {
     last_args: Vec<String>,
     last_model_path: String,
     last_exit_message: String,
+    last_runtime_lane: String,
+    last_runtime_binary: String,
+    last_recommended_parallel: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -157,6 +154,9 @@ pub struct SidecarStatus {
     pub health_ready: bool,
     pub args: Vec<String>,
     pub model_path: String,
+    pub runtime_lane: String,
+    pub runtime_binary: String,
+    pub recommended_parallel: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,12 +218,10 @@ struct ResolvedLaunch {
     args: Vec<String>,
     cuda_visible_devices: Option<String>,
     nvidia_smi_status: String,
-}
-
-#[derive(Debug, Clone)]
-struct HardwareConfig {
-    cuda_visible_devices: String,
-    nvidia_smi_status: String,
+    sidecar_name: String,
+    runtime_lane: String,
+    runtime_binary: String,
+    recommended_parallel: u32,
 }
 
 #[tauri::command]
@@ -437,7 +435,7 @@ async fn load_model_inner(
         let _ = unload_model_inner(app, paths, sidecar, kind).await?;
     }
 
-    let resolved = match resolve_launch(paths, &model_id, &profile) {
+    let resolved = match resolve_launch(app, paths, &model_id, &profile) {
         Ok(value) => value,
         Err(error) => {
             emit_inference_error(
@@ -460,7 +458,7 @@ async fn load_model_inner(
 
     let mut command = app
         .shell()
-        .sidecar(LLAMA_SIDECAR)
+        .sidecar(&resolved.sidecar_name)
         .map_err(|error| CommandError::ModelLoadFailed(format!("create sidecar command: {error}")))?
         .args(args.clone());
     if let Some(cuda_visible_devices) = &resolved.cuda_visible_devices {
@@ -503,6 +501,9 @@ async fn load_model_inner(
         inner.last_args = args.clone();
         inner.last_model_path = resolved.display_model_path.to_string_lossy().to_string();
         inner.last_exit_message.clear();
+        inner.last_runtime_lane = resolved.runtime_lane.clone();
+        inner.last_runtime_binary = resolved.runtime_binary.clone();
+        inner.last_recommended_parallel = resolved.recommended_parallel;
     }
 
     spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, kind);
@@ -551,6 +552,9 @@ async fn load_model_inner(
                 "healthReady": true,
                 "effectiveContextMax": resolved.ctx_size,
                 "nvidiaSmiStatus": resolved.nvidia_smi_status,
+                "runtimeLane": resolved.runtime_lane,
+                "runtimeBinary": resolved.runtime_binary,
+                "recommendedParallel": resolved.recommended_parallel,
             }),
         },
     )?;
@@ -578,6 +582,9 @@ async fn unload_model_inner(
         inner.context_max = 0;
         inner.last_args.clear();
         inner.last_model_path.clear();
+        inner.last_runtime_lane.clear();
+        inner.last_runtime_binary.clear();
+        inner.last_recommended_parallel = 0;
         (child, model_id, pid)
     };
 
@@ -682,7 +689,9 @@ async fn run_probe_inner(
         && second_pid.is_some_and(|pid| log_body.contains(&pid.to_string()));
     let model_load_failed_emitted =
         model_load_failed_from_spawn && log_body.contains(&spawn_failure_marker);
-    let nvidia_smi_status = detect_hardware().nvidia_smi_status;
+    let nvidia_smi_status = runtime_lanes::detection_hardware_summary(app, paths)?
+        .detection
+        .nvidia_smi_status;
 
     let summary = SidecarProbeSummary {
         chunk: "T-05",
@@ -725,6 +734,7 @@ async fn run_probe_inner(
 }
 
 fn resolve_launch(
+    app: &AppHandle,
     paths: &CodeDwellerPaths,
     model_id: &str,
     profile: &ModelProfile,
@@ -744,17 +754,22 @@ fn resolve_launch(
         .as_deref()
         .map(|mmproj| resolve_model_file(paths, mmproj))
         .transpose()?;
-    let hardware = detect_hardware();
     let ctx_size = if profile.repair_load.unwrap_or(false) {
         REPAIR_LOAD_CONTEXT_SIZE
     } else {
         profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)
     };
-    let parallel_slots = profile
-        .parallel
-        .or(profile.parallel_slots)
-        .unwrap_or(DEFAULT_PARALLEL)
-        .max(1);
+    let model_estimate_mb = model_path
+        .metadata()
+        .map(|metadata| (metadata.len() / 1_048_576).saturating_add(512))
+        .unwrap_or(4096);
+    let runtime = runtime_lanes::resolve_launch_runtime(
+        app,
+        paths,
+        model_estimate_mb,
+        profile.parallel.or(profile.parallel_slots),
+    )?;
+    let parallel_slots = runtime.parallel.max(1);
     let mut args = vec![
         "--model".to_string(),
         launch_model_path.to_string_lossy().to_string(),
@@ -849,9 +864,12 @@ fn resolve_launch(
         display_model_path: model_path,
         ctx_size,
         args,
-        cuda_visible_devices: (!hardware.cuda_visible_devices.is_empty())
-            .then_some(hardware.cuda_visible_devices),
-        nvidia_smi_status: hardware.nvidia_smi_status,
+        cuda_visible_devices: runtime.cuda_visible_devices,
+        nvidia_smi_status: runtime.nvidia_smi_status,
+        sidecar_name: runtime.sidecar_name,
+        runtime_lane: runtime.lane.as_str().to_string(),
+        runtime_binary: runtime.binary_file,
+        recommended_parallel: parallel_slots,
     })
 }
 
@@ -892,58 +910,6 @@ fn resolve_model_file(paths: &CodeDwellerPaths, model_id: &str) -> CommandResult
         )));
     }
     Ok(canonical)
-}
-
-fn detect_hardware() -> HardwareConfig {
-    let Some(path) = NVIDIA_SMI_PATHS
-        .iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file())
-    else {
-        return HardwareConfig {
-            cuda_visible_devices: String::new(),
-            nvidia_smi_status: format!(
-                "nvidia-smi not found at known paths: {}",
-                NVIDIA_SMI_PATHS.join(", ")
-            ),
-        };
-    };
-
-    let output = StdCommand::new(&path)
-        .args([
-            "--query-gpu=index,name,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output();
-
-    let Ok(output) = output else {
-        return HardwareConfig {
-            cuda_visible_devices: String::new(),
-            nvidia_smi_status: format!("nvidia-smi failed at known path: {}", path.display()),
-        };
-    };
-    if !output.status.success() {
-        return HardwareConfig {
-            cuda_visible_devices: String::new(),
-            nvidia_smi_status: format!(
-                "nvidia-smi exited nonzero at known path: {}",
-                path.display()
-            ),
-        };
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let indexes = stdout
-        .lines()
-        .filter_map(|line| line.split(',').next())
-        .map(str::trim)
-        .filter(|value| value.parse::<u32>().is_ok())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    HardwareConfig {
-        cuda_visible_devices: indexes.join(","),
-        nvidia_smi_status: format!("nvidia-smi resolved from known path: {}", path.display()),
-    }
 }
 
 fn spawn_sidecar_watcher(
@@ -1204,6 +1170,9 @@ fn sidecar_status(sidecar: &LlamaSidecarState) -> SidecarStatus {
         health_ready: inner.health_ready,
         args: inner.last_args.clone(),
         model_path: inner.last_model_path.clone(),
+        runtime_lane: inner.last_runtime_lane.clone(),
+        runtime_binary: inner.last_runtime_binary.clone(),
+        recommended_parallel: inner.last_recommended_parallel,
     }
 }
 

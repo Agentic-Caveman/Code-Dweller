@@ -43,6 +43,9 @@ export interface SidecarStatus {
   healthReady: boolean;
   args: string[];
   modelPath: string;
+  runtimeLane: string;
+  runtimeBinary: string;
+  recommendedParallel: number;
 }
 
 export interface UnloadResult {

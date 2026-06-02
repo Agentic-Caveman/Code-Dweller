@@ -65,6 +65,7 @@ export function ModelControlCenter({ rail }: ModelControlCenterProps) {
             Model Control Center
           </div>
           <TabSwitcher activeTab={activeTab} onChange={setActiveTab} />
+          <RuntimeLanePill />
           <div className="ml-auto flex items-center gap-2">
             {error && <span className="max-w-[360px] truncate text-[11px] font-semibold text-[var(--status-red)]">{error}</span>}
             <ActiveModelIndicator />
@@ -103,7 +104,33 @@ function ModelControlDomProof() {
       data-vram-max={maxVramMb}
       data-tensor-split-ready={Boolean(selected)}
       data-tensor-split-parts={Array.isArray(profile.tensorSplit) ? profile.tensorSplit.length : 0}
+      data-runtime-lane={state?.runtime.resolved.lane ?? ""}
+      data-runtime-binary={state?.runtime.resolved.binaryFile ?? ""}
+      data-runtime-ffmpeg={state?.runtime.ffmpegAvailable ?? false}
+      data-runtime-parallel={state?.runtime.recommendedParallel ?? 0}
     />
+  );
+}
+
+function RuntimeLanePill() {
+  const runtime = useModelControlStore((store) => store.state?.runtime ?? null);
+  if (!runtime) return null;
+  const ffmpegMissing = !runtime.ffmpegAvailable;
+  return (
+    <div
+      data-runtime-lane-pill="true"
+      data-runtime-lane={runtime.resolved.lane}
+      data-runtime-binary={runtime.resolved.binaryFile}
+      data-ffmpeg-available={runtime.ffmpegAvailable}
+      title={runtime.resolved.reason}
+      className="mono flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] px-3 text-[10px] font-semibold text-[var(--text-secondary)]"
+    >
+      <span className="text-[var(--accent-cyan)]">{runtime.resolved.laneLabel}</span>
+      <span className={ffmpegMissing ? "text-[var(--status-amber)]" : "text-[var(--status-green)]"}>
+        ffmpeg {ffmpegMissing ? "missing" : "ok"}
+      </span>
+      <span>parallel {runtime.recommendedParallel}</span>
+    </div>
   );
 }
 

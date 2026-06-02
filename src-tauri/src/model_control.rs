@@ -2,6 +2,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     model_profiles,
     paths::CodeDwellerPaths,
+    runtime_lanes::{self, RuntimeLaneState},
     sidecar::{self, EmbeddingSidecarState, LlamaSidecarState, ModelProfile, SidecarStatus},
 };
 use chrono::{DateTime, Local};
@@ -10,16 +11,10 @@ use serde_json::Value;
 use std::{
     fs,
     io::Write,
-    path::{Component, Path, PathBuf},
-    process::Command as StdCommand,
+    path::{Component, Path},
     time::{Duration, SystemTime},
 };
 use tauri::{AppHandle, State};
-
-const NVIDIA_SMI_PATHS: &[&str] = &[
-    "C:\\Windows\\System32\\nvidia-smi.exe",
-    "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
-];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +50,11 @@ pub struct ModelHardwareSummary {
     pub gpus: Vec<ModelGpuInfo>,
     pub total_vram_mb: u64,
     pub nvidia_smi_status: String,
+    pub cuda_version: Option<String>,
+    pub ffmpeg_available: bool,
+    pub ffmpeg_path: Option<String>,
+    pub runtime_lane: String,
+    pub recommended_parallel: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +138,7 @@ pub struct ModelControlState {
     pub embedding_models: Vec<ModelLibraryEntry>,
     pub mmproj_models: Vec<ModelLibraryEntry>,
     pub hardware: ModelHardwareSummary,
+    pub runtime: RuntimeLaneState,
     pub inference_status: SidecarStatus,
     pub embedding_status: SidecarStatus,
     pub explorer_results: Vec<HuggingFaceExplorerResult>,
@@ -166,20 +167,23 @@ pub struct ModelControlProbeSummary {
 
 #[tauri::command]
 pub fn model_control_get_state(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     sidecar: State<'_, LlamaSidecarState>,
     embedding: State<'_, EmbeddingSidecarState>,
 ) -> CommandResult<ModelControlState> {
-    model_control_state(paths.inner(), sidecar.inner(), embedding.inner().inner())
+    model_control_state(&app, paths.inner(), sidecar.inner(), embedding.inner().inner())
 }
 
 #[tauri::command]
 pub async fn model_control_search_huggingface(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     query: String,
     fit_vram_only: bool,
 ) -> CommandResult<Vec<HuggingFaceExplorerResult>> {
-    let hardware = detect_hardware();
+    let runtime = runtime_lanes::detection_hardware_summary(&app, paths.inner())?;
+    let hardware = hardware_from_runtime(&runtime);
     let results = search_huggingface_or_curated(&query, fit_vram_only, &hardware).await?;
     write_json(
         &paths.cache.join("model-control-explorer-state.json"),
@@ -204,10 +208,12 @@ pub async fn model_control_download_huggingface(
 
 #[tauri::command]
 pub async fn model_control_run_huggingface_probe(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
 ) -> CommandResult<HuggingFaceExplorerProbeSummary> {
     let paths = paths.inner();
-    let hardware = detect_hardware();
+    let runtime = runtime_lanes::detection_hardware_summary(&app, paths)?;
+    let hardware = hardware_from_runtime(&runtime);
     let live_search_result = search_huggingface_api("nomic embed", false, &hardware).await;
     let live_search_error = live_search_result
         .as_ref()
@@ -238,6 +244,11 @@ pub async fn model_control_run_huggingface_probe(
         }],
         total_vram_mb: 8_192,
         nvidia_smi_status: "t17-probe".to_string(),
+        cuda_version: Some("12.2".to_string()),
+        ffmpeg_available: true,
+        ffmpeg_path: Some("fixture-ffmpeg".to_string()),
+        runtime_lane: "cuda-modern".to_string(),
+        recommended_parallel: 2,
     };
     let unfiltered = explorer_results("", false, &fake_hardware);
     let filtered = explorer_results("", true, &fake_hardware);
@@ -293,7 +304,7 @@ pub async fn model_control_run_probe(
     embedding: State<'_, EmbeddingSidecarState>,
 ) -> CommandResult<ModelControlProbeSummary> {
     let paths = paths.inner();
-    let initial = model_control_state(paths, sidecar.inner(), embedding.inner().inner())?;
+    let initial = model_control_state(&app, paths, sidecar.inner(), embedding.inner().inner())?;
     let library_count = count_gguf(paths)?;
     let library_lists_all_gguf =
         !initial.models.is_empty() && initial.models.len() == library_count;
@@ -397,6 +408,7 @@ pub async fn model_control_run_probe(
 }
 
 fn model_control_state(
+    app: &AppHandle,
     paths: &CodeDwellerPaths,
     sidecar: &LlamaSidecarState,
     embedding: &LlamaSidecarState,
@@ -417,7 +429,8 @@ fn model_control_state(
         .filter(|model| model.is_mmproj)
         .cloned()
         .collect::<Vec<_>>();
-    let hardware = detect_hardware();
+    let runtime = runtime_lanes::detection_hardware_summary(app, paths)?;
+    let hardware = hardware_from_runtime(&runtime);
     Ok(ModelControlState {
         data_root: paths.data_root.to_string_lossy().to_string(),
         explorer_results: explorer_results("", false, &hardware),
@@ -426,6 +439,7 @@ fn model_control_state(
         embedding_models,
         mmproj_models,
         hardware,
+        runtime,
         inference_status,
         embedding_status,
         timestamp: now(),
@@ -561,70 +575,29 @@ fn infer_context_length(id: &str) -> u32 {
     }
 }
 
-fn detect_hardware() -> ModelHardwareSummary {
-    let Some(path) = NVIDIA_SMI_PATHS
+fn hardware_from_runtime(runtime: &RuntimeLaneState) -> ModelHardwareSummary {
+    let gpus = runtime
+        .detection
+        .gpus
         .iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file())
-    else {
-        return ModelHardwareSummary {
-            gpus: Vec::new(),
-            total_vram_mb: 0,
-            nvidia_smi_status: format!(
-                "nvidia-smi not found at known paths: {}",
-                NVIDIA_SMI_PATHS.join(", ")
-            ),
-        };
-    };
-    let output = StdCommand::new(&path)
-        .args([
-            "--query-gpu=index,name,memory.total,memory.used",
-            "--format=csv,noheader,nounits",
-        ])
-        .output();
-    let Ok(output) = output else {
-        return ModelHardwareSummary {
-            gpus: Vec::new(),
-            total_vram_mb: 0,
-            nvidia_smi_status: format!("nvidia-smi failed at known path: {}", path.display()),
-        };
-    };
-    if !output.status.success() {
-        return ModelHardwareSummary {
-            gpus: Vec::new(),
-            total_vram_mb: 0,
-            nvidia_smi_status: format!(
-                "nvidia-smi exited nonzero at known path: {}",
-                path.display()
-            ),
-        };
-    }
-    let gpus = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(parse_gpu_line)
+        .map(|gpu| ModelGpuInfo {
+            index: gpu.index,
+            name: gpu.name.clone(),
+            vram_total_mb: gpu.vram_total_mb,
+            vram_used_mb: gpu.vram_used_mb,
+            vram_free_mb: gpu.vram_free_mb,
+        })
         .collect::<Vec<_>>();
     ModelHardwareSummary {
         total_vram_mb: gpus.iter().map(|gpu| gpu.vram_total_mb).sum(),
         gpus,
-        nvidia_smi_status: format!("nvidia-smi resolved from known path: {}", path.display()),
+        nvidia_smi_status: runtime.detection.nvidia_smi_status.clone(),
+        cuda_version: runtime.detection.cuda_version.clone(),
+        ffmpeg_available: runtime.detection.ffmpeg_available,
+        ffmpeg_path: runtime.detection.ffmpeg_path.clone(),
+        runtime_lane: runtime.resolved.lane.as_str().to_string(),
+        recommended_parallel: runtime.recommended_parallel,
     }
-}
-
-fn parse_gpu_line(line: &str) -> Option<ModelGpuInfo> {
-    let parts = line.split(',').map(str::trim).collect::<Vec<_>>();
-    if parts.len() < 4 {
-        return None;
-    }
-    let index = parts[0].parse::<u32>().ok()?;
-    let total = parts[2].parse::<u64>().ok()?;
-    let used = parts[3].parse::<u64>().ok()?;
-    Some(ModelGpuInfo {
-        index,
-        name: parts[1].to_string(),
-        vram_total_mb: total,
-        vram_used_mb: used,
-        vram_free_mb: total.saturating_sub(used),
-    })
 }
 
 fn explorer_results(

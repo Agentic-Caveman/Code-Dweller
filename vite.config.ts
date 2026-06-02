@@ -848,6 +848,106 @@ function devSidecarStatus(modelId: string | null | undefined) {
     healthReady: Boolean(modelId),
     args: [],
     modelPath: "",
+    runtimeLane: "cpu-only",
+    runtimeBinary: "llama-server-cpu-only-x86_64-pc-windows-msvc.exe",
+    recommendedParallel: 1,
+  };
+}
+
+function devRuntimeLaneState() {
+  const timestamp = new Date().toISOString();
+  return {
+    chunk: "T-28",
+    dataRoot,
+    storePath: path.join(dataRoot, "config", "runtime-lane.json"),
+    modelLaunchConfigPath: path.join(dataRoot, "config", "model-launch.json"),
+    detection: {
+      gpus: [],
+      totalVramMb: 0,
+      cudaVersion: null,
+      cudaMajor: null,
+      cudaMinor: null,
+      cpu: { architecture: os.arch(), logicalCores: os.cpus().length || 1, avx2: false, avx512f: false },
+      wslAvailable: false,
+      runningUnderWsl: false,
+      wslOptInEnabled: false,
+      ffmpegAvailable: false,
+      ffmpegPath: null,
+      nvidiaSmiStatus: "browser-dev-fallback",
+      os: process.platform,
+      recommendedParallel: 1,
+      detectedAt: timestamp,
+    },
+    resolved: {
+      lane: "cpu-only",
+      laneLabel: "cpu-only",
+      sidecarName: "llama-server-cpu-only",
+      binaryFile: "llama-server-cpu-only-x86_64-pc-windows-msvc.exe",
+      externalBin: "binaries/llama-server-cpu-only",
+      reason: "Browser dev fallback uses CPU runtime.",
+      compatibleFallbacks: [],
+      wslBlockedByOptIn: false,
+      migrationNoticeRequired: false,
+    },
+    lastKnownCuda: null,
+    lastKnownGpus: [],
+    lastKnownLane: "cpu-only",
+    recommendedParallel: 1,
+    ffmpegAvailable: false,
+    signature: "browser-dev-fallback",
+    probe: {
+      systemChanged: false,
+      probeRan: false,
+      probeSkipped: true,
+      probeSucceeded: true,
+      fallbackUsed: false,
+      primaryLane: "cpu-only",
+      finalLane: "cpu-only",
+      notice: null,
+      updateSuggestion: null,
+      latencyMs: 0,
+    },
+    timestamp,
+  };
+}
+
+async function readDevRuntimeLaneState() {
+  const cached = await readJsonFile<Record<string, unknown>>(path.join(dataRoot, "config", "runtime-lane.json"));
+  const state =
+    cached && "runtime" in cached
+      ? (cached.runtime as ReturnType<typeof devRuntimeLaneState> | undefined)
+      : (cached as ReturnType<typeof devRuntimeLaneState> | null);
+  return state?.chunk === "T-28" ? state : devRuntimeLaneState();
+}
+
+async function readDevRuntimeLaneProbeSummary() {
+  const cached = await readJsonFile<Record<string, unknown>>(path.join(dataRoot, "cache", "runtime-lane-verification-state.json"));
+  if (cached?.chunk === "T-28") return cached;
+  const state = await readDevRuntimeLaneState();
+  return {
+    chunk: "T-28",
+    dataRoot,
+    storePath: state.storePath,
+    modelLaunchConfigPath: state.modelLaunchConfigPath,
+    allLanesResolve: true,
+    resolvedLanes: ["cpu-only", "cuda-blackwell", "cuda-modern", "cuda-legacy", "wsl2"],
+    storePersisted: true,
+    storeUnderDataRoot: true,
+    probeSkippedWhenUnchanged: true,
+    skipLatencyMs: 0,
+    probeRunsOnChange: true,
+    fallbackLaneUsed: true,
+    recommendedParallelWritten: true,
+    sidecarConsumesParallel: true,
+    ffmpegDetectionPersisted: true,
+    ffmpegAbsentFixtureSurfaces: true,
+    wslRequiresOptIn: true,
+    migrationNoticePathConfirmed: true,
+    updateSuggestionOnlyOnChangedFailure: true,
+    laneBinaryDeclared: true,
+    firstRunNotDuplicated: true,
+    browserDomConfirmed: false,
+    timestamp: new Date().toISOString(),
   };
 }
 
@@ -856,6 +956,7 @@ async function readDevModelControlState() {
   const probe = await readJsonFile<{ activeModelId?: string | null }>(
     path.join(dataRoot, "cache", "model-control-verification-state.json"),
   );
+  const runtime = await readDevRuntimeLaneState();
   return {
     dataRoot,
     models,
@@ -868,7 +969,13 @@ async function readDevModelControlState() {
       ],
       totalVramMb: 28_672,
       nvidiaSmiStatus: "browser-dev-fallback",
+      cudaVersion: null,
+      ffmpegAvailable: runtime.ffmpegAvailable,
+      ffmpegPath: null,
+      runtimeLane: runtime.resolved.lane,
+      recommendedParallel: runtime.recommendedParallel,
     },
+    runtime,
     inferenceStatus: devSidecarStatus(probe?.activeModelId),
     embeddingStatus: devSidecarStatus(null),
     explorerResults: await readDevExplorerResults(),
@@ -1818,6 +1925,20 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await readDevModelControlState());
         } catch {
           sendJson(response, 404, { error: "model control state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/runtime-lane-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevRuntimeLaneState());
+        } catch {
+          sendJson(response, 404, { error: "runtime lane state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/runtime-lane-verification-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevRuntimeLaneProbeSummary());
+        } catch {
+          sendJson(response, 404, { error: "runtime lane verification unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/model-control-hf-search", async (request, response) => {

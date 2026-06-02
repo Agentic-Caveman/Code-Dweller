@@ -90,6 +90,7 @@ import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PermissionVerificationBadge } from "./components/PermissionVerificationBadge";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { PulseVerificationBadge } from "./components/PulseVerificationBadge";
+import { RuntimeLaneVerificationBadge } from "./components/RuntimeLaneVerificationBadge";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
@@ -269,6 +270,7 @@ function App() {
       {showVerification("T-26c") && <CodeModeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-27") && <HintVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-27b") && <HelpModeVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-28") && <RuntimeLaneVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
