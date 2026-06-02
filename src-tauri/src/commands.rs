@@ -36,6 +36,8 @@ pub enum CommandError {
     ChatProbeFailed(String),
     ChatCompletionProbeFailed(String),
     SmartPasteProbeFailed(String),
+    TaskBoardFailed(String),
+    TaskBoardProbeFailed(String),
     TokenCounterProbeFailed(String),
     SessionFailed(String),
     SessionProbeFailed(String),

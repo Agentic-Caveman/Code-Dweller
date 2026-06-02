@@ -67,6 +67,7 @@ import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerifi
 import { SmartPasteVerificationBadge } from "./components/SmartPasteVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
+import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
 import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
 import { TokenCounter } from "./components/chat/TokenCounter";
@@ -84,6 +85,7 @@ import {
   type SlashCommandDefinition,
 } from "./lib/slashCommands";
 import { usePanelStore } from "./stores/panelStore";
+import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
@@ -92,6 +94,7 @@ import {
   type SmartPasteAttachment,
 } from "./stores/chatStore";
 import type { SessionMetadata } from "./ipc/sessions";
+import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import "./App.css";
 
 type ViewId =
@@ -187,6 +190,7 @@ function App() {
       {showVerification("T-10") && <SlashVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-11") && <SmartPasteVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-11b") && <SmartPasteRagVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-12") && <TaskBoardVerificationBadge />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -1250,6 +1254,38 @@ function AgenticToolReadBlock() {
   );
 }
 
+const taskStatusMeta: Record<TaskStatus, { label: string; tone: Tone }> = {
+  queued: { label: "QUEUED", tone: "blue" },
+  active: { label: "ACTIVE", tone: "green" },
+  delegated: { label: "DELEGATED", tone: "cyan" },
+  needs_planning_review: { label: "PLANNING REVIEW", tone: "gold" },
+  pending_agent_review: { label: "AGENT REVIEW", tone: "gold" },
+  failed_pending_review: { label: "FAILURE REVIEW", tone: "red" },
+  pending_user_review: { label: "USER REVIEW", tone: "amber" },
+  completed: { label: "COMPLETED", tone: "green" },
+  failed: { label: "FAILED", tone: "red" },
+  cancelled: { label: "CANCELLED", tone: "muted" },
+};
+
+function isTerminalTaskStatus(status: TaskStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function taskStatusOrder(status: TaskStatus): number {
+  return [
+    "active",
+    "delegated",
+    "queued",
+    "needs_planning_review",
+    "pending_agent_review",
+    "failed_pending_review",
+    "pending_user_review",
+    "completed",
+    "failed",
+    "cancelled",
+  ].indexOf(status);
+}
+
 function TaskBoardDrawer({
   mode,
   rightOffset,
@@ -1257,56 +1293,84 @@ function TaskBoardDrawer({
   mode: "docked" | "detached";
   rightOffset?: number;
 }) {
-  const tasks = [
-    { id: "T-01", title: "Gate planning skill on send-path", meta: "3 steps · 1m elapsed", status: "doing", tone: "blue" },
-    { id: "T-02", title: "Wire injector behind feature flag", meta: "2 steps", status: "queued", tone: "blue" },
-    { id: "T-03", title: "Verify cave path matches disk truth", meta: "4 steps · blocks on T-01", status: "queued", tone: "blue" },
-    { id: "T-04", title: "Pulse: nightly memory compaction", meta: "every 24h · next 4:00", status: "pulse", tone: "blue" },
-    { id: "T-00", title: "Verify Tauri path bootstrap", meta: "5 steps · 4m 12s", status: "done", tone: "green" },
-  ] as const;
+  const tasks = useTaskBoardStore((state) => state.tasks);
+  const bindings = useTaskBoardStore((state) => state.bindings);
+  const loading = useTaskBoardStore((state) => state.loading);
+  const lastError = useTaskBoardStore((state) => state.lastError);
+  const createTask = useTaskBoardStore((state) => state.createTask);
+  const sortedTasks = [...tasks].sort((left, right) => {
+    const order = taskStatusOrder(left.status) - taskStatusOrder(right.status);
+    return order === 0 ? left.created.localeCompare(right.created) : order;
+  });
+
+  useEffect(() => {
+    ensureTaskBoardSubscription();
+  }, []);
+
+  const handleCreate = async () => {
+    await createTask({
+      description: "New task board item",
+      status: "queued",
+      source: "user-direct",
+      priority: "normal",
+    });
+  };
 
   return (
     <PanelChrome panelId="taskBoard" mode={mode} rightOffset={rightOffset}>
       <div className="flex h-10 items-center gap-2 border-b border-[var(--glass-border)] px-4">
-        <button title="Add task" className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+        <span className="mono text-[10px] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">
+          Tasks
+        </span>
+        <span
+          data-task-board-binding-count={Object.values(bindings.byAgent).filter(Boolean).length}
+          className="mono ml-auto text-[9px] text-[var(--text-muted)]"
+        >
+          {Object.values(bindings.byAgent).filter(Boolean).length} bound
+        </span>
+        <button title="Add task" onClick={() => void handleCreate()} className="text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
           <Plus size={13} />
         </button>
       </div>
-      <div className="flex flex-1 flex-col gap-1.5 overflow-auto p-2.5">
-        {tasks.map((task) => (
-          <TaskBoardCard key={task.id} {...task} />
-        ))}
+      <div data-task-board-list className="flex flex-1 flex-col gap-1.5 overflow-auto p-2.5">
+        {loading && tasks.length === 0 ? (
+          <div className="mono rounded-[8px] border border-[var(--glass-border)] px-3 py-3 text-[10px] text-[var(--text-secondary)]">
+            loading tasks
+          </div>
+        ) : sortedTasks.length === 0 ? (
+          <div className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] px-3 py-3 text-[12px] font-semibold text-[var(--text-secondary)]">
+            No tasks queued.
+          </div>
+        ) : (
+          sortedTasks.map((task) => <TaskBoardCard key={task.taskId} task={task} />)
+        )}
+        {lastError && <div className="text-[10px] font-semibold text-[var(--status-red)]">{lastError}</div>}
       </div>
       <div className="border-t border-[var(--glass-border)] px-4 py-3">
         <div className="mono mb-2 flex items-center justify-between text-[9.5px] font-semibold tracking-[1.6px] text-[var(--text-secondary)]">
-          <span className="uppercase">Phase 1 of 3</span>
-          <span>1m 04s</span>
+          <span className="uppercase">Reactive via Tauri events</span>
+          <span>{tasks.length} tasks</span>
         </div>
         <div className="h-1 overflow-hidden rounded-sm bg-[rgba(255,255,255,0.06)]">
-          <div className="h-full w-[32%] rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(58,123,213,0.45)]" />
+          <div className="h-full rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(58,123,213,0.45)]" style={{ width: `${Math.min(100, tasks.length * 10)}%` }} />
         </div>
       </div>
     </PanelChrome>
   );
 }
 
-function TaskBoardCard({
-  id,
-  title,
-  meta,
-  status,
-  tone,
-}: {
-  id: string;
-  title: string;
-  meta: string;
-  status: string;
-  tone: Tone;
-}) {
-  const active = status === "doing";
+function TaskBoardCard({ task }: { task: TaskBoardTask }) {
+  const [open, setOpen] = useState(false);
+  const removeTask = useTaskBoardStore((state) => state.removeTask);
+  const meta = taskStatusMeta[task.status];
+  const active = task.status === "active" || task.status === "delegated";
 
   return (
+    <>
     <div
+      data-task-card
+      data-task-id={task.taskId}
+      data-task-status={task.status}
       className={cn(
         "rounded-[10px] border px-3 py-3",
         active
@@ -1315,14 +1379,79 @@ function TaskBoardCard({
       )}
     >
       <div className="mb-2 flex items-center gap-2">
-        <StatusDot tone={tone} size={5} />
-        <span className="mono text-[10px] font-semibold tracking-[1px] text-[var(--text-secondary)]">{id}</span>
-        <span className={cn("mono ml-auto text-[8.5px] font-semibold uppercase tracking-[1px]", active ? "text-[var(--accent-blue)]" : "text-[var(--text-secondary)]")}>
-          {status}
+        <StatusDot tone={meta.tone} pulse={active} size={5} />
+        <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold tracking-[1px] text-[var(--text-secondary)]">{task.taskId}</span>
+        <span className={cn("mono text-[8.5px] font-semibold uppercase tracking-[1px]", active ? "text-[var(--accent-blue)]" : "text-[var(--text-secondary)]")}>
+          {meta.label}
         </span>
       </div>
-      <div className="text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{title}</div>
-      <div className="mono mt-2 text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">{meta}</div>
+      <div className="line-clamp-2 text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{task.description}</div>
+      <div className="mt-2 flex items-center gap-2">
+        <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">
+          {task.assignedAgent ? `${task.assignedAgent} · ` : ""}
+          {new Date(task.created).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+        </span>
+        <button
+          type="button"
+          title="Task activity"
+          data-task-activity-button
+          onClick={() => setOpen(true)}
+          className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
+        >
+          <History size={12} />
+        </button>
+        {isTerminalTaskStatus(task.status) && (
+          <button
+            type="button"
+            title="Archive task"
+            data-task-archive-button
+            onClick={() => void removeTask(task.taskId)}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.28)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
+          >
+            <Check size={12} />
+          </button>
+        )}
+      </div>
+    </div>
+    {open && <TaskActivityModal task={task} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: () => void }) {
+  const meta = taskStatusMeta[task.status];
+  return (
+    <div data-task-activity-modal className="absolute inset-0 z-[90] flex items-center justify-center bg-[rgba(3,8,14,0.58)] px-4">
+      <div className="w-[min(520px,92vw)] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.96)] p-4 shadow-[0_22px_60px_rgba(0,0,0,0.48)]">
+        <div className="mb-3 flex items-center gap-2">
+          <StatusDot tone={meta.tone} size={6} />
+          <span className="mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--text-secondary)]">{meta.label}</span>
+          <button title="Close" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+            <X size={16} />
+          </button>
+        </div>
+        <h3 className="m-0 text-[15px] font-extrabold text-[var(--text-primary)]">{task.description}</h3>
+        <div className="mono mt-3 grid grid-cols-[120px_1fr] gap-y-2 text-[10px] text-[var(--text-secondary)]">
+          <span>task</span><span className="truncate text-[var(--text-primary)]">{task.taskId}</span>
+          <span>source</span><span>{task.source}</span>
+          <span>created</span><span>{new Date(task.created).toLocaleString()}</span>
+          <span>agent</span><span>{task.assignedAgent ?? "unbound"}</span>
+        </div>
+        <div className="mt-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3">
+          <div className="mono mb-2 text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">State history</div>
+          {task.stateHistory.length === 0 ? (
+            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">No transitions recorded.</div>
+          ) : (
+            <div className="flex max-h-[160px] flex-col gap-1.5 overflow-auto">
+              {task.stateHistory.map((entry) => (
+                <div key={`${entry.at}-${entry.to}`} className="mono text-[10px] text-[var(--text-secondary)]">
+                  {entry.from} → <span className="text-[var(--text-primary)]">{entry.to}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
