@@ -1428,6 +1428,7 @@ async fn execute_subscription_tool_calls(
                     } else {
                         None
                     },
+                    explicit_permission_granted: None,
                 }),
             },
         )

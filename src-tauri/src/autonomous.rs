@@ -29,6 +29,8 @@ const PRE_APPROVABLE: &[&str] = &[
     "action:write-file",
     "action:browser-read",
     "action:browser-act",
+    "action:debug-read",
+    "action:debug-act",
 ];
 
 const HARD_BOUNDARY: &[&str] = &[
@@ -39,6 +41,7 @@ const HARD_BOUNDARY: &[&str] = &[
     "action:external-irreversible",
     "action:runtime-bypass",
     "action:browser-submit",
+    "action:debug-eval",
 ];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -885,6 +888,14 @@ fn canonical_action_class(action_type: &str) -> String {
         "tool:browser_click" | "tool:browser_fill" | "browserAct" => {
             "action:browser-act".to_string()
         }
+        "tool:debug_attach"
+        | "tool:debug_dom"
+        | "tool:debug_console"
+        | "tool:debug_network"
+        | "tool:debug_screenshot"
+        | "tool:debug_detach" => "action:debug-read".to_string(),
+        "tool:debug_drive" => "action:debug-act".to_string(),
+        "tool:debug_eval" => "action:debug-eval".to_string(),
         _ => "action:reversible-local".to_string(),
     }
 }
@@ -899,7 +910,9 @@ fn reversibility(action_class: &str) -> &'static str {
         | "action:read-file"
         | "action:write-file"
         | "action:browser-read"
-        | "action:browser-act" => "snapshot",
+        | "action:browser-act"
+        | "action:debug-read"
+        | "action:debug-act" => "snapshot",
         "action:destructive-local" => "snapshot-required",
         _ if is_hard_boundary(action_class) => "none",
         _ => "none",

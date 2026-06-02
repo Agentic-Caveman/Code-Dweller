@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 export const BROWSER_COMMANDS = {
   state: "browser_state_snapshot",
   runProbe: "browser_run_probe",
+  runDebugBridgeProbe: "debug_bridge_run_probe",
 } as const;
 
 export interface BrowserSnapshotElement {
@@ -83,6 +84,37 @@ export interface BrowserProbeSummary {
   timestamp: string;
 }
 
+export interface DebugBridgeProbeSummary {
+  chunk: "T-24b" | string;
+  dataRoot: string;
+  targetEndpoint: string;
+  attachReturnsTitleUrl: boolean;
+  arbitraryEndpointRefused: boolean;
+  domFullReturned: boolean;
+  domSelectorReturned: boolean;
+  consoleMessagesReturned: boolean;
+  networkRequestsReturned: boolean;
+  screenshotValidBase64Png: boolean;
+  evalRequiresExplicitPermission: boolean;
+  evalExecutesWithExplicitPermission: boolean;
+  standingPermissionDoesNotCoverEval: boolean;
+  driveActionsPermissionGated: boolean;
+  driveReusesT24RefLayer: boolean;
+  detachReconnects: boolean;
+  cdpClientSharedWithT24: boolean;
+  allCommandsThroughT16bExecutor: boolean;
+  permissionGated: boolean;
+  typedExecutionEvents: boolean;
+  observationsAppended: boolean;
+  untrustedInspectionBoundary: boolean;
+  promptInjectionNoAction: boolean;
+  neverEnablesTargetCdp: boolean;
+  viewportPassive: boolean;
+  browserDomConfirmed: boolean;
+  viewportState: BrowserViewportState;
+  timestamp: string;
+}
+
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
@@ -103,9 +135,24 @@ export async function browserRunProbe(): Promise<BrowserProbeSummary> {
   return fetchJson<BrowserProbeSummary>("/__codedweller/browser-controller-verification-state");
 }
 
+export async function debugBridgeRunProbe(): Promise<DebugBridgeProbeSummary> {
+  if (hasTauriRuntime()) {
+    return invoke<DebugBridgeProbeSummary>(BROWSER_COMMANDS.runDebugBridgeProbe);
+  }
+  return fetchJson<DebugBridgeProbeSummary>("/__codedweller/debug-bridge-verification-state");
+}
+
 export async function fetchBrowserProbeState(): Promise<BrowserProbeSummary | null> {
   try {
     return await fetchJson<BrowserProbeSummary>("/__codedweller/browser-controller-verification-state");
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchDebugBridgeProbeState(): Promise<DebugBridgeProbeSummary | null> {
+  try {
+    return await fetchJson<DebugBridgeProbeSummary>("/__codedweller/debug-bridge-verification-state");
   } catch {
     return null;
   }

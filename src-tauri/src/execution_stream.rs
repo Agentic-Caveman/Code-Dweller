@@ -87,6 +87,22 @@ pub enum ExecutionEventType {
     DeliverableAccepted,
     #[serde(rename = "deliverableRejected")]
     DeliverableRejected,
+    #[serde(rename = "debugActionPerformed")]
+    DebugActionPerformed,
+    #[serde(rename = "debugAttached")]
+    DebugAttached,
+    #[serde(rename = "debugConsoleCaptured")]
+    DebugConsoleCaptured,
+    #[serde(rename = "debugDetached")]
+    DebugDetached,
+    #[serde(rename = "debugDomCaptured")]
+    DebugDomCaptured,
+    #[serde(rename = "debugEvalExecuted")]
+    DebugEvalExecuted,
+    #[serde(rename = "debugNetworkCaptured")]
+    DebugNetworkCaptured,
+    #[serde(rename = "debugScreenshotCaptured")]
+    DebugScreenshotCaptured,
     #[serde(rename = "errorOccurred")]
     ErrorOccurred,
     #[serde(rename = "fileModified")]

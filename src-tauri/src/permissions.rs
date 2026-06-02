@@ -33,6 +33,8 @@ const PRE_APPROVABLE: &[&str] = &[
     "action:write-file",
     "action:browser-read",
     "action:browser-act",
+    "action:debug-read",
+    "action:debug-act",
 ];
 
 const HARD_BOUNDARY: &[&str] = &[
@@ -43,6 +45,7 @@ const HARD_BOUNDARY: &[&str] = &[
     "action:external-irreversible",
     "action:runtime-bypass",
     "action:browser-submit",
+    "action:debug-eval",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
