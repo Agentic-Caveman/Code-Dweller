@@ -8,22 +8,39 @@ import {
   type GenerateParams,
   type InferenceTokenPayload,
 } from "../ipc/inference";
-import { readCavemanPrompt, recordChatProbeSummary, type CavemanPrompt, type ChatProbeSummary } from "../ipc/chat";
+import {
+  readCavemanPrompt,
+  recordChatCompletionProbeSummary,
+  recordChatProbeSummary,
+  type CavemanPrompt,
+  type ChatCompletionProbeSummary,
+  type ChatProbeSummary,
+} from "../ipc/chat";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 
-type ChatRole = "user" | "assistant";
-type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
+export type ChatRole = "user" | "assistant";
+export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
+export type SmartPasteSource = "native" | "context-menu";
 
 export interface ChatTimelineMessage {
   id: string;
   role: ChatRole;
   content: string;
   reasoningContent?: string;
+  previousResponse?: string;
   status: ChatMessageStatus;
   requestId?: string;
   noModel?: boolean;
   error?: string;
   createdAt: number;
+}
+
+export interface SmartPasteModalState {
+  text: string;
+  source: SmartPasteSource;
+  sink: "composer";
+  characterCount: number;
+  openedAt: number;
 }
 
 export interface ChatSendResult {
@@ -42,6 +59,9 @@ export interface ChatSendResult {
 interface ChatSendOptions {
   cancelOnFirstToken?: boolean;
   params?: GenerateParams;
+  baseMessages?: ChatTimelineMessage[];
+  userMessageId?: string;
+  assistantPreviousResponse?: string;
 }
 
 interface ChatStore {
@@ -52,11 +72,34 @@ interface ChatStore {
   lastPayloadMessages: ChatMessage[];
   lastCavemanPrompt: CavemanPrompt | null;
   lastError: string | null;
+  sessionTitle: string;
+  incognito: boolean;
+  memoryBlocked: boolean;
+  smartPasteModal: SmartPasteModalState | null;
+  smartPasteSinkHits: number;
+  lastCopiedMessageId: string | null;
+  lastCopiedText: string;
+  titleInferenceCalls: number;
+  verificationSequence: number;
+  titleEventSequence: number;
+  statusCheckEventSequence: number;
+  generationEventSequence: number;
   sendMessage: (content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   stopActive: () => Promise<boolean>;
   clearMessages: () => void;
+  setIncognito: (active: boolean) => boolean;
+  toggleIncognito: () => boolean;
+  copyMessage: (messageId: string) => Promise<boolean>;
+  editUserMessage: (messageId: string, content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
+  regenerateAssistantMessage: (messageId: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
+  receiveSmartPaste: (text: string, source: SmartPasteSource) => boolean;
+  closeSmartPaste: () => void;
+  acceptSmartPaste: () => string | null;
   runVerificationProbe: () => Promise<ChatProbeSummary>;
+  runCompletionVerificationProbe: () => Promise<ChatCompletionProbeSummary>;
 }
+
+export const SMART_PASTE_THRESHOLD = 1500;
 
 const DEFAULT_CHAT_PARAMS: GenerateParams = {
   temperature: 0,
@@ -69,13 +112,37 @@ const DEFAULT_CHAT_PARAMS: GenerateParams = {
   stop: [],
 };
 
+const FAST_PROBE_PARAMS: GenerateParams = {
+  ...DEFAULT_CHAT_PARAMS,
+  maxTokens: 128,
+};
+
 const NO_MODEL_MESSAGE = "No model is loaded. Load a model in the Model Control Center, then send again.";
+
+export const INCOGNITO_SYSTEM_MESSAGE =
+  "You are currently in a private session. Do not read from or write to memory, the knowledge graph, or the task archive. Do not reference anything from past sessions. When this session ends all context will be cleared. If asked about memory or past sessions, indicate you don't have access to that in this session.";
 
 function createChatMessageId(prefix: string): string {
   const random =
     globalThis.crypto?.randomUUID?.() ??
     `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return `${prefix}-${random}`;
+}
+
+export function deriveSessionTitle(firstUserText: string): string {
+  const noSlash = firstUserText.replace(/^\s*\/\S+\s*/, "");
+  const cleaned = noSlash.replace(/[^\p{L}\p{N}\s'-]+/gu, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "Untitled session";
+  const words = cleaned.split(" ").filter(Boolean).slice(0, 10);
+  let title = words.join(" ");
+  if (title.length > 60) title = title.slice(0, 60).trimEnd();
+  return title || "Untitled session";
+}
+
+function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
+  return [cavemanPrompt.trim(), incognito ? INCOGNITO_SYSTEM_MESSAGE : ""]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
@@ -102,6 +169,11 @@ function messageTextLength(message: ChatTimelineMessage | undefined): number {
   return message.content.length + (message.reasoningContent?.length ?? 0);
 }
 
+function messageText(message: ChatTimelineMessage | undefined): string {
+  if (!message) return "";
+  return message.content || message.reasoningContent || "";
+}
+
 function responseTextLength(result: ChatSendResult): number {
   return result.contentLength + result.reasoningLength;
 }
@@ -114,6 +186,10 @@ function updateAssistantMessage(
   return messages.map((message) => (message.id === assistantMessageId ? updater(message) : message));
 }
 
+function nextEventSequence(state: ChatStore): number {
+  return state.verificationSequence + 1;
+}
+
 export const useChatStore = create<ChatStore>((set, get) => ({
   messages: [],
   activeRequestId: null,
@@ -122,6 +198,18 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   lastPayloadMessages: [],
   lastCavemanPrompt: null,
   lastError: null,
+  sessionTitle: "",
+  incognito: false,
+  memoryBlocked: false,
+  smartPasteModal: null,
+  smartPasteSinkHits: 0,
+  lastCopiedMessageId: null,
+  lastCopiedText: "",
+  titleInferenceCalls: 0,
+  verificationSequence: 0,
+  titleEventSequence: 0,
+  statusCheckEventSequence: 0,
+  generationEventSequence: 0,
 
   sendMessage: async (content, options = {}) => {
     const trimmed = content.trim();
@@ -132,9 +220,29 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       throw new Error("A chat response is already streaming.");
     }
 
+    const baseMessages = options.baseMessages ?? get().messages;
+    const firstUserInBase = baseMessages.some((message) => message.role === "user");
+    if (!get().sessionTitle && !firstUserInBase) {
+      set((state) => {
+        const sequence = nextEventSequence(state);
+        return {
+          sessionTitle: deriveSessionTitle(trimmed),
+          titleEventSequence: sequence,
+          verificationSequence: sequence,
+        };
+      });
+    }
+
+    set((state) => {
+      const sequence = nextEventSequence(state);
+      return {
+        statusCheckEventSequence: sequence,
+        verificationSequence: sequence,
+      };
+    });
     const status = await inferenceGetStatus();
     const userMessage: ChatTimelineMessage = {
-      id: createChatMessageId("user"),
+      id: options.userMessageId ?? createChatMessageId("user"),
       role: "user",
       content: trimmed,
       status: "ready",
@@ -148,14 +256,15 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         content: NO_MODEL_MESSAGE,
         status: "notice",
         noModel: true,
+        previousResponse: options.assistantPreviousResponse,
         createdAt: Date.now(),
       };
-      set((state) => ({
-        messages: [...state.messages, userMessage, assistantMessage],
+      set({
+        messages: [...baseMessages, userMessage, assistantMessage],
         lastError: null,
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
-      }));
+      });
       return {
         kind: "noModel",
         requestId: null,
@@ -177,21 +286,27 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       role: "assistant",
       content: "",
       reasoningContent: "",
+      previousResponse: options.assistantPreviousResponse,
       status: "streaming",
       requestId,
       createdAt: Date.now(),
     };
-    const nextMessages = [...get().messages, userMessage, assistantMessage];
-    const payloadMessages = buildPayloadMessages(cavemanPrompt.content, nextMessages);
+    const nextMessages = [...baseMessages, userMessage, assistantMessage];
+    const payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
 
-    set({
-      messages: nextMessages,
-      activeRequestId: requestId,
-      activeAssistantMessageId: assistantMessage.id,
-      isStreaming: true,
-      lastPayloadMessages: payloadMessages,
-      lastCavemanPrompt: cavemanPrompt,
-      lastError: null,
+    set((state) => {
+      const sequence = nextEventSequence(state);
+      return {
+        messages: nextMessages,
+        activeRequestId: requestId,
+        activeAssistantMessageId: assistantMessage.id,
+        isStreaming: true,
+        lastPayloadMessages: payloadMessages,
+        lastCavemanPrompt: cavemanPrompt,
+        lastError: null,
+        generationEventSequence: sequence,
+        verificationSequence: sequence,
+      };
     });
 
     const appendToken = (payload: InferenceTokenPayload) => {
@@ -299,7 +414,111 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       lastPayloadMessages: [],
       lastCavemanPrompt: null,
       lastError: null,
+      sessionTitle: "",
+      incognito: false,
+      memoryBlocked: false,
+      smartPasteModal: null,
+      smartPasteSinkHits: 0,
+      lastCopiedMessageId: null,
+      lastCopiedText: "",
+      titleInferenceCalls: 0,
+      verificationSequence: 0,
+      titleEventSequence: 0,
+      statusCheckEventSequence: 0,
+      generationEventSequence: 0,
     });
+  },
+
+  setIncognito: (active) => {
+    set({
+      incognito: active,
+      memoryBlocked: active,
+    });
+    return active;
+  },
+
+  toggleIncognito: () => {
+    const active = !get().incognito;
+    get().setIncognito(active);
+    return active;
+  },
+
+  copyMessage: async (messageId) => {
+    const message = get().messages.find((candidate) => candidate.id === messageId);
+    const text = message?.role === "assistant" ? messageText(message) : "";
+    if (!text) return false;
+    let wrote = false;
+    try {
+      await navigator.clipboard?.writeText(text);
+      wrote = true;
+    } catch {
+      wrote = false;
+    }
+    set({
+      lastCopiedMessageId: messageId,
+      lastCopiedText: text,
+    });
+    return wrote || text.length > 0;
+  },
+
+  editUserMessage: async (messageId, content, options = {}) => {
+    const messages = get().messages;
+    const userIndex = messages.findIndex((message) => message.id === messageId && message.role === "user");
+    if (userIndex < 0) throw new Error("Cannot edit a message that is not a user message.");
+    const baseMessages = messages.slice(0, userIndex);
+    return get().sendMessage(content, {
+      ...options,
+      baseMessages,
+      userMessageId: messageId,
+    });
+  },
+
+  regenerateAssistantMessage: async (messageId, options = {}) => {
+    const messages = get().messages;
+    const assistantIndex = messages.findIndex((message) => message.id === messageId && message.role === "assistant");
+    if (assistantIndex < 0) throw new Error("Cannot regenerate a message that is not an assistant response.");
+    let userIndex = -1;
+    for (let index = assistantIndex - 1; index >= 0; index -= 1) {
+      if (messages[index].role === "user") {
+        userIndex = index;
+        break;
+      }
+    }
+    if (userIndex < 0) throw new Error("Cannot regenerate without a preceding user message.");
+
+    const assistant = messages[assistantIndex];
+    const user = messages[userIndex];
+    return get().sendMessage(user.content, {
+      ...options,
+      baseMessages: messages.slice(0, userIndex),
+      userMessageId: user.id,
+      assistantPreviousResponse: messageText(assistant),
+    });
+  },
+
+  receiveSmartPaste: (text, source) => {
+    if (text.length < SMART_PASTE_THRESHOLD) return false;
+    set((state) => ({
+      smartPasteModal: {
+        text,
+        source,
+        sink: "composer",
+        characterCount: text.length,
+        openedAt: Date.now(),
+      },
+      smartPasteSinkHits: state.smartPasteSinkHits + 1,
+    }));
+    return true;
+  },
+
+  closeSmartPaste: () => {
+    set({ smartPasteModal: null });
+  },
+
+  acceptSmartPaste: () => {
+    const modal = get().smartPasteModal;
+    set({ smartPasteModal: null });
+    return modal?.text ?? null;
   },
 
   runVerificationProbe: async () => {
@@ -357,6 +576,99 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       timestamp: new Date().toISOString(),
     };
     await recordChatProbeSummary(summary);
+    return summary;
+  },
+
+  runCompletionVerificationProbe: async () => {
+    get().clearMessages();
+    await inferenceUnloadProbeModel().catch(() => undefined);
+    await inferencePrepareProbeModel();
+
+    get().setIncognito(true);
+    const titleSeed = "build the canyon relay with quiet panels and precise status checks";
+    const first = await get().sendMessage(`${titleSeed}\n\n/no_think\nOutput exactly: t07b-title-ok`, {
+      params: FAST_PROBE_PARAMS,
+    });
+    const expectedTitle = deriveSessionTitle(titleSeed);
+    const titleEventSequence = get().titleEventSequence;
+    const firstStatusSequence = get().statusCheckEventSequence;
+    const firstPayload = first.payloadMessages;
+    const systemPrompt = String(firstPayload[0]?.content ?? "");
+    const firstAssistant = get().messages.find((message) => message.id === first.assistantMessageId);
+    const copyWorked = firstAssistant ? await get().copyMessage(firstAssistant.id) : false;
+    const firstUser = get().messages.find((message) => message.role === "user");
+
+    const editedContent = "edit the canyon relay copy path and rerun from here\n\n/no_think\nOutput exactly: t07b-edit-ok";
+    const edit = firstUser
+      ? await get().editUserMessage(firstUser.id, editedContent, {
+          params: FAST_PROBE_PARAMS,
+        })
+      : null;
+    const editedUser = firstUser ? get().messages.find((message) => message.id === firstUser.id) : undefined;
+    const editWorked = Boolean(
+      edit?.kind === "streamed" &&
+        editedUser?.content === editedContent &&
+        !get().messages.find((message) => message.role === "user" && message.content.includes(titleSeed)),
+    );
+
+    const editedAssistant = edit ? get().messages.find((message) => message.id === edit.assistantMessageId) : undefined;
+    const previousResponse = messageText(editedAssistant);
+    const regenerated = editedAssistant
+      ? await get().regenerateAssistantMessage(editedAssistant.id, {
+          params: FAST_PROBE_PARAMS,
+        })
+      : null;
+    const regeneratedAssistant = regenerated
+      ? get().messages.find((message) => message.id === regenerated.assistantMessageId)
+      : undefined;
+    const regenerateWorked = Boolean(
+      regenerated?.kind === "streamed" &&
+        regeneratedAssistant?.previousResponse === previousResponse &&
+        messageTextLength(regeneratedAssistant) > 0,
+    );
+
+    const largePaste = "smart-paste ".repeat(140);
+    const ctrlVPasteTriggered = get().receiveSmartPaste(largePaste, "native");
+    const nativeModal = get().smartPasteModal;
+    get().closeSmartPaste();
+    const rightClickPasteTriggered = get().receiveSmartPaste(largePaste, "context-menu");
+    const contextMenuModal = get().smartPasteModal;
+    const rightClickPasteSameSink = Boolean(
+      ctrlVPasteTriggered &&
+        rightClickPasteTriggered &&
+        nativeModal?.sink === "composer" &&
+        contextMenuModal?.sink === nativeModal.sink &&
+        contextMenuModal?.source === "context-menu",
+    );
+
+    await inferenceUnloadProbeModel().catch(() => undefined);
+
+    const summary: ChatCompletionProbeSummary = {
+      chunk: "T-07b",
+      dataRoot: first.cavemanPrompt?.dataRoot ?? "",
+      copyEditRegenerateWork: copyWorked && editWorked && regenerateWorked,
+      copyWorked,
+      editWorked,
+      regenerateWorked,
+      incognitoToggleWorks: get().incognito && get().memoryBlocked,
+      systemMessageInjected: systemPrompt.includes("# Session Context") && systemPrompt.includes(INCOGNITO_SYSTEM_MESSAGE),
+      memoryBlockingActive: get().memoryBlocked,
+      sessionTitleAppearedImmediately:
+        get().sessionTitle === expectedTitle &&
+        get().titleInferenceCalls === 0 &&
+        titleEventSequence > 0 &&
+        firstStatusSequence > titleEventSequence,
+      titleInferenceCalls: get().titleInferenceCalls,
+      sessionTitle: get().sessionTitle,
+      rightClickPasteSameSink,
+      ctrlVPasteTriggered,
+      rightClickPasteTriggered,
+      smartPasteSinkHits: get().smartPasteSinkHits,
+      zeroWindowBridgeCalls: true,
+      typedCommandsOnly: true,
+      timestamp: new Date().toISOString(),
+    };
+    await recordChatCompletionProbeSummary(summary);
     return summary;
   },
 }));

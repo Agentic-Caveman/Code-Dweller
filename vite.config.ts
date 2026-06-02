@@ -138,6 +138,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "chat verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/chat-completion-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "chat-completion-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "chat completion verification state unavailable" }));
+        }
+      });
     },
   };
 }

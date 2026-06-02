@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { runSidecarProbe, type SidecarProbeSummary } from "../ipc/sidecar";
+import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
 const CACHE_WAIT_MS = 180 * 1000;
@@ -14,9 +15,7 @@ async function fetchBrowserSidecarState(): Promise<SidecarProbeSummary | null> {
 }
 
 function isFresh(summary: SidecarProbeSummary | null) {
-  if (!summary) return false;
-  const timestamp = Date.parse(summary.timestamp);
-  return Number.isFinite(timestamp) && Date.now() - timestamp < CACHE_MAX_AGE_MS;
+  return isFreshVerificationTimestamp(summary?.timestamp, CACHE_MAX_AGE_MS);
 }
 
 function wait(ms: number): Promise<void> {

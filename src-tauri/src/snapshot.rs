@@ -734,6 +734,7 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::ModelProfileFailed(message)
         | CommandError::ModelProfileProbeFailed(message)
         | CommandError::ChatFailed(message)
-        | CommandError::ChatProbeFailed(message) => message.clone(),
+        | CommandError::ChatProbeFailed(message)
+        | CommandError::ChatCompletionProbeFailed(message) => message.clone(),
     }
 }

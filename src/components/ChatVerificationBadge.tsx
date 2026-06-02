@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useChatStore } from "../stores/chatStore";
 import type { ChatProbeSummary } from "../ipc/chat";
+import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
 const CACHE_WAIT_MS = 240 * 1000;
@@ -17,9 +18,7 @@ async function fetchBrowserChatState(): Promise<ChatProbeSummary | null> {
 }
 
 function isFresh(summary: ChatProbeSummary | null) {
-  if (!summary?.timestamp) return false;
-  const timestamp = Date.parse(summary.timestamp);
-  return Number.isFinite(timestamp) && Date.now() - timestamp < CACHE_MAX_AGE_MS;
+  return isFreshVerificationTimestamp(summary?.timestamp, CACHE_MAX_AGE_MS);
 }
 
 function summaryPasses(summary: ChatProbeSummary | null) {
