@@ -1,8 +1,14 @@
-use crate::paths::CodeDwellerPaths;
+use crate::{
+    execution_stream::{
+        emit_execution_event, emit_renderer_event, test_error_event, write_renderer_probe_summary,
+        ExecutionEvent, RendererProbeSummary,
+    },
+    paths::CodeDwellerPaths,
+};
 use chrono::Local;
 use serde::Serialize;
 use std::{fs, io};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 pub type CommandResult<T> = Result<T, CommandError>;
 
@@ -11,6 +17,10 @@ pub type CommandResult<T> = Result<T, CommandError>;
 pub enum CommandError {
     VerificationWriteFailed(String),
     PingFailed(String),
+    RendererEventRejected(String),
+    EventEmitFailed(String),
+    ExecutionLogWriteFailed(String),
+    SerializationFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -52,6 +62,34 @@ pub fn ping_fail_for_verification(paths: State<'_, CodeDwellerPaths>) -> Command
     Err(CommandError::PingFailed(
         "Intentional typed ping failure for IPC verification.".to_string(),
     ))
+}
+
+#[tauri::command]
+pub fn execution_emit_renderer_event(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    event: ExecutionEvent,
+) -> CommandResult<ExecutionEvent> {
+    emit_renderer_event(&app, &paths, &event)?;
+    Ok(event)
+}
+
+#[tauri::command]
+pub fn execution_emit_test_error(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<ExecutionEvent> {
+    let event = test_error_event();
+    emit_execution_event(&app, &paths, &event)?;
+    Ok(event)
+}
+
+#[tauri::command]
+pub fn execution_record_renderer_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: RendererProbeSummary,
+) -> CommandResult<()> {
+    write_renderer_probe_summary(&paths, summary)
 }
 
 fn write_verification_state(

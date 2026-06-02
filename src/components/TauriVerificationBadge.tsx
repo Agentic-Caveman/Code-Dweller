@@ -17,6 +17,8 @@ type BadgeState =
   | { status: "ok"; label: string; detail: string; state?: VerificationState }
   | { status: "error"; label: string; detail: string };
 
+let verificationPromise: Promise<BadgeState> | null = null;
+
 async function readBrowserVerificationState(): Promise<VerificationState | null> {
   const response = await fetch("/__codedweller/verification-state", {
     cache: "no-store",
@@ -31,6 +33,46 @@ function formatCommandError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function runVerificationProbe(): Promise<BadgeState> {
+  try {
+    const result = await ping();
+    try {
+      await pingFailForVerification();
+    } catch (error) {
+      const detail = formatCommandError(error);
+      return {
+        status: "ok",
+        label: `IPC ${result}`,
+        detail: detail.includes("PING_FAILED") ? "typed error verified" : detail,
+      };
+    }
+
+    return {
+      status: "error",
+      label: "IPC error",
+      detail: "typed failure command unexpectedly resolved",
+    };
+  } catch {
+    const state = await readBrowserVerificationState();
+    if (state?.result === "pong") {
+      return {
+        status: "ok",
+        label: `IPC ${state.result}`,
+        detail: state.typedErrorCode
+          ? `${state.invokedVia} · ${state.typedErrorCode} · ${state.dataRoot}`
+          : `${state.invokedVia} · ${state.dataRoot}`,
+        state,
+      };
+    }
+
+    return {
+      status: "error",
+      label: "IPC unavailable",
+      detail: "no recent Tauri verification state",
+    };
+  }
+}
+
 export function TauriVerificationBadge() {
   const [badge, setBadge] = useState<BadgeState>({
     status: "checking",
@@ -40,53 +82,10 @@ export function TauriVerificationBadge() {
 
   useEffect(() => {
     let cancelled = false;
-
-    async function verify() {
-      try {
-        const result = await ping();
-        try {
-          await pingFailForVerification();
-        } catch (error) {
-          const detail = formatCommandError(error);
-          if (!cancelled) {
-            setBadge({
-              status: "ok",
-              label: `IPC ${result}`,
-              detail: detail.includes("PING_FAILED") ? "typed error verified" : detail,
-            });
-          }
-          return;
-        }
-
-        if (!cancelled) {
-          setBadge({
-            status: "error",
-            label: "IPC error",
-            detail: "typed failure command unexpectedly resolved",
-          });
-        }
-      } catch {
-        const state = await readBrowserVerificationState();
-        if (!cancelled && state?.result === "pong") {
-          setBadge({
-            status: "ok",
-            label: `IPC ${state.result}`,
-            detail: state.typedErrorCode
-              ? `${state.invokedVia} · ${state.typedErrorCode} · ${state.dataRoot}`
-              : `${state.invokedVia} · ${state.dataRoot}`,
-            state,
-          });
-        } else if (!cancelled) {
-          setBadge({
-            status: "error",
-            label: "IPC unavailable",
-            detail: "no recent Tauri verification state",
-          });
-        }
-      }
-    }
-
-    void verify();
+    verificationPromise ??= runVerificationProbe();
+    void verificationPromise.then((nextBadge) => {
+      if (!cancelled) setBadge(nextBadge);
+    });
     return () => {
       cancelled = true;
     };
