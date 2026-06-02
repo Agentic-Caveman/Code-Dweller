@@ -77,6 +77,7 @@ import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadg
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import { TaskBoardPatchVerificationBadge } from "./components/TaskBoardPatchVerificationBadge";
 import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
+import { ToolingVerificationBadge } from "./components/ToolingVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
 import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
 import { ActiveModelIndicator } from "./components/ActiveModelIndicator";
@@ -211,6 +212,7 @@ function App() {
       {showVerification("T-14") && <ModelControlVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-15") && <PermissionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-16") && <AutonomousVerificationBadge />}
+      {showVerification("T-16b") && <ToolingVerificationBadge />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />

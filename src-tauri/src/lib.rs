@@ -14,6 +14,7 @@ mod sidecar;
 mod slash;
 mod snapshot;
 mod task_board;
+mod tools;
 
 use tauri::Manager;
 
@@ -28,6 +29,7 @@ pub fn run() {
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
         .manage(task_board::TaskBoardState::default())
+        .manage(tools::ToolRuntimeState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
@@ -87,6 +89,10 @@ pub fn run() {
             autonomous::autonomous_get_security_state,
             autonomous::autonomous_acknowledge_tamper,
             autonomous::autonomous_run_probe,
+            tools::tools_registry_list,
+            tools::tools_collect_calls,
+            tools::tools_execute_call,
+            tools::tools_run_probe,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
             model_profiles::model_profile_run_probe,
