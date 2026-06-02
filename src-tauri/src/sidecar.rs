@@ -49,11 +49,44 @@ pub struct LlamaSidecarState {
     lifecycle_lock: AsyncMutex<()>,
 }
 
+pub struct EmbeddingSidecarState {
+    sidecar: LlamaSidecarState,
+}
+
 impl Default for LlamaSidecarState {
     fn default() -> Self {
         Self {
             inner: Mutex::new(SidecarInner::default()),
             lifecycle_lock: AsyncMutex::new(()),
+        }
+    }
+}
+
+impl Default for EmbeddingSidecarState {
+    fn default() -> Self {
+        Self {
+            sidecar: LlamaSidecarState::default(),
+        }
+    }
+}
+
+impl EmbeddingSidecarState {
+    pub(crate) fn inner(&self) -> &LlamaSidecarState {
+        &self.sidecar
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidecarKind {
+    Inference,
+    Embedding,
+}
+
+impl SidecarKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inference => "inference",
+            Self::Embedding => "embedding",
         }
     }
 }
@@ -164,6 +197,19 @@ pub struct SidecarProbeSummary {
     pub timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartPasteRagSidecarProbe {
+    pub chunk: &'static str,
+    pub model_id: String,
+    pub inference_pid: Option<u32>,
+    pub embedding_pid: Option<u32>,
+    pub inference_port: u16,
+    pub embedding_port: u16,
+    pub embedding_sidecar_runs_alongside_inference: bool,
+    pub embedding_args_include_embedding_flag: bool,
+}
+
 #[derive(Debug)]
 struct ResolvedLaunch {
     model_id: String,
@@ -189,7 +235,15 @@ pub async fn load_model(
     profile: ModelProfile,
 ) -> CommandResult<SidecarStatus> {
     let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
-    load_model_inner(&app, paths.inner(), sidecar.inner(), model_id, profile).await
+    load_model_inner(
+        &app,
+        paths.inner(),
+        sidecar.inner(),
+        model_id,
+        profile,
+        SidecarKind::Inference,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -199,12 +253,144 @@ pub async fn unload_model(
     sidecar: State<'_, LlamaSidecarState>,
 ) -> CommandResult<UnloadResult> {
     let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
-    unload_model_inner(&app, paths.inner(), sidecar.inner()).await
+    unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await
 }
 
 #[tauri::command]
 pub fn sidecar_get_status(sidecar: State<'_, LlamaSidecarState>) -> SidecarStatus {
     sidecar_status(sidecar.inner())
+}
+
+#[tauri::command]
+pub async fn load_embedding_model(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    embedding: State<'_, EmbeddingSidecarState>,
+    model_id: String,
+    mut profile: ModelProfile,
+) -> CommandResult<SidecarStatus> {
+    let _guard = acquire_lifecycle_lock(embedding.inner().inner()).await;
+    profile.embedding_mode = Some(true);
+    profile.embedding_model_id = Some(model_id.clone());
+    profile.parallel = Some(profile.parallel.or(profile.parallel_slots).unwrap_or(1).max(1));
+    profile.parallel_slots = None;
+    load_model_inner(
+        &app,
+        paths.inner(),
+        embedding.inner().inner(),
+        model_id,
+        profile,
+        SidecarKind::Embedding,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn unload_embedding_model(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    embedding: State<'_, EmbeddingSidecarState>,
+) -> CommandResult<UnloadResult> {
+    let _guard = acquire_lifecycle_lock(embedding.inner().inner()).await;
+    unload_model_inner(
+        &app,
+        paths.inner(),
+        embedding.inner().inner(),
+        SidecarKind::Embedding,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn embedding_sidecar_get_status(
+    embedding: State<'_, EmbeddingSidecarState>,
+) -> SidecarStatus {
+    sidecar_status(embedding.inner().inner())
+}
+
+#[tauri::command]
+pub async fn smart_paste_rag_sidecar_probe(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    embedding: State<'_, EmbeddingSidecarState>,
+) -> CommandResult<SmartPasteRagSidecarProbe> {
+    let _inference_guard = acquire_lifecycle_lock(sidecar.inner()).await;
+    let _embedding_guard = acquire_lifecycle_lock(embedding.inner().inner()).await;
+    let _ = unload_model_inner(&app, paths.inner(), embedding.inner().inner(), SidecarKind::Embedding).await;
+    let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
+
+    let model_id = find_probe_model_id(paths.inner())?;
+    let inference = load_model_inner(
+        &app,
+        paths.inner(),
+        sidecar.inner(),
+        model_id.clone(),
+        ModelProfile {
+            ctx_size: Some(INFERENCE_PROBE_CONTEXT_SIZE),
+            n_gpu_layers: Some(0),
+            parallel: Some(1),
+            flash_attention: Some(false),
+            batch_size: Some(128),
+            ubatch_size: Some(64),
+            ..ModelProfile::default()
+        },
+        SidecarKind::Inference,
+    )
+    .await?;
+
+    let embedding_result = load_model_inner(
+        &app,
+        paths.inner(),
+        embedding.inner().inner(),
+        model_id.clone(),
+        ModelProfile {
+            embedding_model_id: Some(model_id.clone()),
+            embedding_mode: Some(true),
+            ctx_size: Some(2048),
+            n_gpu_layers: Some(0),
+            parallel: Some(1),
+            flash_attention: Some(false),
+            batch_size: Some(128),
+            ubatch_size: Some(64),
+            ..ModelProfile::default()
+        },
+        SidecarKind::Embedding,
+    )
+    .await;
+
+    let embedding_status = match embedding_result {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
+            return Err(error);
+        }
+    };
+
+    let inference_during = sidecar_status(sidecar.inner());
+    let embedding_during = sidecar_status(embedding.inner().inner());
+    let proof = SmartPasteRagSidecarProbe {
+        chunk: "T-11b",
+        model_id,
+        inference_pid: inference_during.pid.or(inference.pid),
+        embedding_pid: embedding_during.pid.or(embedding_status.pid),
+        inference_port: inference_during.port,
+        embedding_port: embedding_during.port,
+        embedding_sidecar_runs_alongside_inference: inference_during.loaded
+            && embedding_during.loaded
+            && inference_during.pid.is_some()
+            && embedding_during.pid.is_some()
+            && inference_during.pid != embedding_during.pid
+            && inference_during.port != embedding_during.port,
+        embedding_args_include_embedding_flag: embedding_during
+            .args
+            .iter()
+            .any(|arg| arg == "--embedding"),
+    };
+
+    let _ = unload_model_inner(&app, paths.inner(), embedding.inner().inner(), SidecarKind::Embedding).await;
+    let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
+    Ok(proof)
 }
 
 #[tauri::command]
@@ -227,9 +413,10 @@ async fn load_model_inner(
     sidecar: &LlamaSidecarState,
     model_id: String,
     profile: ModelProfile,
+    kind: SidecarKind,
 ) -> CommandResult<SidecarStatus> {
     if sidecar.inner.lock().unwrap().child.is_some() {
-        let _ = unload_model_inner(app, paths, sidecar).await?;
+        let _ = unload_model_inner(app, paths, sidecar, kind).await?;
     }
 
     let resolved = match resolve_launch(paths, &model_id, &profile) {
@@ -300,7 +487,7 @@ async fn load_model_inner(
         inner.last_exit_message.clear();
     }
 
-    spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx);
+    spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, kind);
 
     if let Err(error) = wait_for_ready(sidecar, pid, port, HEALTH_TIMEOUT_MS).await {
         let message = format!(
@@ -339,6 +526,7 @@ async fn load_model_inner(
             event_type: ExecutionEventType::ModelLoaded,
             payload: json!({
                 "modelId": resolved.model_id,
+                "sidecarRole": kind.as_str(),
                 "contextSize": resolved.ctx_size,
                 "port": port,
                 "pid": pid,
@@ -356,6 +544,7 @@ async fn unload_model_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     sidecar: &LlamaSidecarState,
+    kind: SidecarKind,
 ) -> CommandResult<UnloadResult> {
     let (child, model_id, pid) = {
         let mut inner = sidecar.inner.lock().unwrap();
@@ -389,7 +578,7 @@ async fn unload_model_inner(
             paths,
             &ExecutionEvent {
                 event_type: ExecutionEventType::ModelUnloaded,
-                payload: json!({ "modelId": model_id }),
+                payload: json!({ "modelId": model_id, "sidecarRole": kind.as_str() }),
             },
         )?;
     }
@@ -407,7 +596,7 @@ async fn run_probe_inner(
     paths: &CodeDwellerPaths,
     sidecar: &LlamaSidecarState,
 ) -> CommandResult<SidecarProbeSummary> {
-    let _ = unload_model_inner(app, paths, sidecar).await;
+    let _ = unload_model_inner(app, paths, sidecar, SidecarKind::Inference).await;
     let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
     let probe_model_id = find_probe_model_id(paths)?;
     let profile = ModelProfile {
@@ -426,6 +615,7 @@ async fn run_probe_inner(
         sidecar,
         "../../outside-model.gguf".to_string(),
         profile.clone(),
+        SidecarKind::Inference,
     )
     .await;
     let path_traversal_rejected = path_traversal_result.is_err();
@@ -436,15 +626,31 @@ async fn run_probe_inner(
         emit_missing_sidecar_spawn_failure(app, paths, &spawn_failure_marker)?;
 
     let first =
-        load_model_inner(app, paths, sidecar, probe_model_id.clone(), profile.clone()).await?;
+        load_model_inner(
+            app,
+            paths,
+            sidecar,
+            probe_model_id.clone(),
+            profile.clone(),
+            SidecarKind::Inference,
+        )
+        .await?;
     let first_port = first.port;
     let first_pid = first.pid;
     let first_args = first.args.clone();
     let first_context = first.context_max;
     let health_ready_before_model_loaded = first.health_ready;
-    let unload = unload_model_inner(app, paths, sidecar).await?;
+    let unload = unload_model_inner(app, paths, sidecar, SidecarKind::Inference).await?;
 
-    let second = load_model_inner(app, paths, sidecar, probe_model_id.clone(), profile).await?;
+    let second = load_model_inner(
+        app,
+        paths,
+        sidecar,
+        probe_model_id.clone(),
+        profile,
+        SidecarKind::Inference,
+    )
+    .await?;
     let second_port = second.port;
     let second_pid = second.pid;
     force_crash_for_verification(sidecar)?;
@@ -728,6 +934,7 @@ fn spawn_sidecar_watcher(
     paths: CodeDwellerPaths,
     pid: u32,
     mut rx: tauri::async_runtime::Receiver<CommandEvent>,
+    kind: SidecarKind,
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -745,11 +952,11 @@ fn spawn_sidecar_watcher(
                     }
                 }
                 CommandEvent::Error(error) => {
-                    handle_sidecar_exit(&app, &paths, pid, Some(error), None);
+                    handle_sidecar_exit(&app, &paths, pid, Some(error), None, kind);
                     break;
                 }
                 CommandEvent::Terminated(payload) => {
-                    handle_sidecar_exit(&app, &paths, pid, None, Some(payload));
+                    handle_sidecar_exit(&app, &paths, pid, None, Some(payload), kind);
                     break;
                 }
                 _ => {}
@@ -798,27 +1005,22 @@ fn handle_sidecar_exit(
     pid: u32,
     error: Option<String>,
     terminated: Option<TerminatedPayload>,
+    kind: SidecarKind,
 ) {
     let exit_message = sidecar_exit_message(pid, error.as_deref(), terminated.as_ref());
-    let state = app.state::<LlamaSidecarState>();
-    let (was_loaded, expected, model_id) = {
-        let mut inner = state.inner.lock().unwrap();
-        if inner.pid != Some(pid) {
-            return;
-        }
-        let was_loaded = inner.loaded;
-        let expected = inner.unload_requested;
-        let model_id = inner.model_id.clone();
-        inner.child = None;
-        inner.loaded = false;
-        inner.health_ready = false;
-        inner.unload_requested = false;
-        inner.model_id.clear();
-        inner.port = 0;
-        inner.pid = None;
-        inner.context_max = 0;
-        inner.last_exit_message = exit_message.clone();
-        (was_loaded, expected, model_id)
+    let Some((was_loaded, expected, model_id)) = (match kind {
+        SidecarKind::Inference => mark_sidecar_exited(
+            &app.state::<LlamaSidecarState>(),
+            pid,
+            exit_message.clone(),
+        ),
+        SidecarKind::Embedding => mark_sidecar_exited(
+            app.state::<EmbeddingSidecarState>().inner().inner(),
+            pid,
+            exit_message.clone(),
+        ),
+    }) else {
+        return;
     };
 
     if was_loaded && !expected {
@@ -835,11 +1037,35 @@ fn handle_sidecar_exit(
                 paths,
                 &ExecutionEvent {
                     event_type: ExecutionEventType::ModelUnloaded,
-                    payload: json!({ "modelId": model_id }),
+                    payload: json!({ "modelId": model_id, "sidecarRole": kind.as_str() }),
                 },
             );
         }
     }
+}
+
+fn mark_sidecar_exited(
+    sidecar: &LlamaSidecarState,
+    pid: u32,
+    exit_message: String,
+) -> Option<(bool, bool, String)> {
+    let mut inner = sidecar.inner.lock().unwrap();
+    if inner.pid != Some(pid) {
+        return None;
+    }
+    let was_loaded = inner.loaded;
+    let expected = inner.unload_requested;
+    let model_id = inner.model_id.clone();
+    inner.child = None;
+    inner.loaded = false;
+    inner.health_ready = false;
+    inner.unload_requested = false;
+    inner.model_id.clear();
+    inner.port = 0;
+    inner.pid = None;
+    inner.context_max = 0;
+    inner.last_exit_message = exit_message;
+    Some((was_loaded, expected, model_id))
 }
 
 fn sidecar_exit_message(
@@ -991,6 +1217,7 @@ pub(crate) async fn load_probe_model_for_inference(
             ubatch_size: Some(64),
             ..ModelProfile::default()
         },
+        SidecarKind::Inference,
     )
     .await
 }
@@ -1003,7 +1230,7 @@ pub(crate) async fn load_model_for_profile_probe(
     profile: ModelProfile,
 ) -> CommandResult<SidecarStatus> {
     let _guard = acquire_lifecycle_lock(sidecar).await;
-    load_model_inner(app, paths, sidecar, model_id, profile).await
+    load_model_inner(app, paths, sidecar, model_id, profile, SidecarKind::Inference).await
 }
 
 pub(crate) async fn unload_model_for_inference(
@@ -1012,7 +1239,7 @@ pub(crate) async fn unload_model_for_inference(
     sidecar: &LlamaSidecarState,
 ) -> CommandResult<UnloadResult> {
     let _guard = acquire_lifecycle_lock(sidecar).await;
-    unload_model_inner(app, paths, sidecar).await
+    unload_model_inner(app, paths, sidecar, SidecarKind::Inference).await
 }
 
 fn emit_inference_error(
@@ -1085,7 +1312,7 @@ fn wait_for_log(paths: &CodeDwellerPaths, pattern: &str, timeout: Duration) -> C
     )))
 }
 
-fn find_probe_model_id(paths: &CodeDwellerPaths) -> CommandResult<String> {
+pub(crate) fn find_probe_model_id(paths: &CodeDwellerPaths) -> CommandResult<String> {
     let mut candidates = Vec::new();
     collect_gguf_candidates(&paths.models, &mut candidates)?;
     candidates.sort_by_key(|(_, size)| *size);
@@ -1182,6 +1409,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)
         | CommandError::ModelProfileProbeFailed(message)
+        | CommandError::EmbeddingFailed(message)
         | CommandError::ChatFailed(message)
         | CommandError::ChatProbeFailed(message)
         | CommandError::ChatCompletionProbeFailed(message)

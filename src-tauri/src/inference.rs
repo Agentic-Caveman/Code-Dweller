@@ -1273,6 +1273,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)
         | CommandError::ModelProfileProbeFailed(message)
+        | CommandError::EmbeddingFailed(message)
         | CommandError::ChatFailed(message)
         | CommandError::ChatProbeFailed(message)
         | CommandError::ChatCompletionProbeFailed(message)

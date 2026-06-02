@@ -180,10 +180,10 @@ async function runNativeSmartPasteProbe(setActiveView: (view: "chat") => void): 
   useChatStore.getState().clearSmartPasteAttachments();
   await waitForCondition(() => elementCount("[data-smart-paste-input-card]") === 0);
   useChatStore.getState().receiveSmartPaste(textA, "native");
-  useChatStore.getState().attachSmartPasteAsContext();
+  await useChatStore.getState().attachSmartPasteAsContext();
   await waitForCondition(() => elementCount("[data-smart-paste-input-card]") === 1);
   useChatStore.getState().receiveSmartPaste(textB, "native");
-  useChatStore.getState().attachSmartPasteAsContext();
+  await useChatStore.getState().attachSmartPasteAsContext();
   await waitForCondition(() => elementCount("[data-smart-paste-input-card]") === 2);
   const multipleCardsAttach = elementCount("[data-smart-paste-input-card]") === 2;
 

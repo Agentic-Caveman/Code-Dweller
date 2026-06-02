@@ -31,6 +31,7 @@ pub enum CommandError {
     InferenceProbeFailed(String),
     ModelProfileFailed(String),
     ModelProfileProbeFailed(String),
+    EmbeddingFailed(String),
     ChatFailed(String),
     ChatProbeFailed(String),
     ChatCompletionProbeFailed(String),
@@ -194,6 +195,28 @@ pub struct SmartPasteProbeSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_loaded_model: Option<bool>,
     filename_generated_correctly: bool,
+    zero_window_bridge_calls: bool,
+    typed_commands_only: bool,
+    timestamp: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartPasteRagProbeSummary {
+    chunk: String,
+    data_root: Option<String>,
+    rag_path_activates: bool,
+    embedding_sidecar_runs_alongside_inference: bool,
+    embedding_args_include_embedding_flag: bool,
+    retrieval_top_n_correct: bool,
+    card_shows_chunk_count: bool,
+    code_paste_bypasses_rag: bool,
+    no_embedding_model_fallback_full_injection: bool,
+    under_threshold_full_injection: bool,
+    retrieved_chunk_count: usize,
+    top_retrieved_labels: Vec<String>,
+    fallback_payload_contains_full_text: bool,
+    rag_payload_omits_full_text: bool,
     zero_window_bridge_calls: bool,
     typed_commands_only: bool,
     timestamp: Option<String>,
@@ -365,6 +388,26 @@ pub fn smart_paste_record_probe(
         ..summary
     };
     let target = paths.cache.join("smart-paste-verification-state.json");
+    fs::write(
+        target,
+        serde_json::to_vec_pretty(&next)
+            .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?,
+    )
+    .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?;
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn smart_paste_rag_record_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: SmartPasteRagProbeSummary,
+) -> CommandResult<SmartPasteRagProbeSummary> {
+    let next = SmartPasteRagProbeSummary {
+        data_root: Some(paths.data_root.to_string_lossy().to_string()),
+        timestamp: Some(Local::now().to_rfc3339()),
+        ..summary
+    };
+    let target = paths.cache.join("smart-paste-rag-verification-state.json");
     fs::write(
         target,
         serde_json::to_vec_pretty(&next)
