@@ -718,6 +718,8 @@ fn probe_task(
         agent_summary: None,
         reviewer_notes: None,
         rejection_history: Vec::new(),
+        phase_registry: None,
+        agentic: None,
         state_history: Vec::new(),
     }
 }

@@ -1,4 +1,5 @@
 use crate::{
+    agentic_types::{AgenticTaskMetadata, PhaseRegistry},
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
@@ -101,6 +102,10 @@ pub struct TaskBoardTask {
     pub reviewer_notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejection_history: Vec<TaskRejection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_registry: Option<PhaseRegistry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentic: Option<AgenticTaskMetadata>,
     #[serde(default)]
     pub state_history: Vec<TaskStateTransition>,
 }
@@ -302,6 +307,21 @@ pub(crate) fn normalize_agent(agent_id: &str) -> String {
     }
 }
 
+pub(crate) fn transition_task_status(
+    task: &mut TaskBoardTask,
+    status: TaskStatus,
+    by: Option<String>,
+) {
+    let from = task.status.clone();
+    task.status = status.clone();
+    task.state_history.push(TaskStateTransition {
+        at: now(),
+        from,
+        to: status,
+        by,
+    });
+}
+
 fn binding_snapshot(registry: &BindingRegistry) -> BindingSnapshot {
     let mut by_agent = HashMap::new();
     by_agent.insert(
@@ -362,6 +382,8 @@ pub fn task_board_create_task(
         agent_summary: None,
         reviewer_notes: None,
         rejection_history: Vec::new(),
+        phase_registry: None,
+        agentic: None,
         state_history: Vec::new(),
     };
     tasks.push(task.clone());
@@ -753,6 +775,8 @@ pub fn task_board_run_probe(
             agent_summary: None,
             reviewer_notes: None,
             rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: None,
             state_history: Vec::new(),
         });
     }
@@ -779,6 +803,8 @@ pub fn task_board_run_probe(
             agent_summary: None,
             reviewer_notes: None,
             rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: None,
             state_history: Vec::new(),
         });
     }
@@ -803,6 +829,8 @@ pub fn task_board_run_probe(
         agent_summary: None,
         reviewer_notes: None,
         rejection_history: Vec::new(),
+        phase_registry: None,
+        agentic: None,
         state_history: Vec::new(),
     });
     write_tasks(&paths, &tasks)?;
@@ -892,6 +920,8 @@ fn patch_probe_task(
         agent_summary: None,
         reviewer_notes: None,
         rejection_history: Vec::new(),
+        phase_registry: None,
+        agentic: None,
         state_history: Vec::new(),
     }
 }

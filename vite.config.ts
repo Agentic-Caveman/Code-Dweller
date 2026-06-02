@@ -217,6 +217,12 @@ type DevKnowledgeRegistry = {
   nodeShape: Record<string, string>;
 };
 
+type DevSubAgentProbeSummary = {
+  lanes?: unknown[];
+  planSummary?: string;
+  parentTaskId?: string;
+};
+
 const devSubscriptionSession: DevSubscriptionSession = {
   connected: false,
   pending: null,
@@ -442,6 +448,31 @@ async function readDevKnowledgeState() {
       .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt))),
     registry: registry ?? { nodeTypes: [], edgeTypes: [], nodeShape: {} },
     index,
+  };
+}
+
+async function readDevSubAgentState() {
+  const tasksDoc = await readJsonFile<unknown[]>(path.join(dataRoot, "tasks", "tasks.json"));
+  const tasks = Array.isArray(tasksDoc)
+    ? tasksDoc.filter((task) => {
+        const record = task && typeof task === "object" ? (task as Record<string, unknown>) : {};
+        return String(record.taskId ?? "").startsWith("t23-");
+      })
+    : [];
+  const summary = await readJsonFile<DevSubAgentProbeSummary>(
+    path.join(dataRoot, "cache", "sub-agent-verification-state.json"),
+  );
+  const parent = tasks.find((task) => {
+    const record = task && typeof task === "object" ? (task as Record<string, unknown>) : {};
+    return Boolean(record.phaseRegistry);
+  }) as Record<string, unknown> | undefined;
+  return {
+    tasks,
+    lanes: Array.isArray(summary?.lanes) ? summary.lanes : [],
+    phaseRegistry: parent?.phaseRegistry ?? null,
+    parentTaskId: String(parent?.taskId ?? summary?.parentTaskId ?? ""),
+    planSummary: summary?.planSummary ?? null,
+    timestamp: new Date().toISOString(),
   };
 }
 
@@ -1335,6 +1366,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "knowledge verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/sub-agent-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "sub-agent-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "sub-agent verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/preferences", async (request, response) => {
         try {
           if (request.method === "POST") {
@@ -1365,6 +1410,13 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await readDevKnowledgeState());
         } catch {
           sendJson(response, 404, { error: "knowledge state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/sub-agent-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevSubAgentState());
+        } catch {
+          sendJson(response, 404, { error: "sub-agent state unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/subscription-status", async (_request, response) => {

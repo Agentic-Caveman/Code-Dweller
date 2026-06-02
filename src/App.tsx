@@ -82,6 +82,8 @@ import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge"
 import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerificationBadge";
 import { SmartPasteVerificationBadge } from "./components/SmartPasteVerificationBadge";
 import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
+import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
+import { SubAgentVerificationBadge } from "./components/SubAgentVerificationBadge";
 import { SubscriptionVerificationBadge } from "./components/SubscriptionVerificationBadge";
 import { SubscriptionResponsesVerificationBadge } from "./components/SubscriptionResponsesVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
@@ -233,6 +235,7 @@ function App() {
       {showVerification("T-20b") && <TaskExecutorVerificationBadge />}
       {showVerification("T-20c") && <PulseVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-21") && <KnowledgeVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-23") && <SubAgentVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -2876,6 +2879,7 @@ function Dashboard({ setActiveView }: { setActiveView: (view: ViewId) => void })
         </div>
         <div className="ml-[-4px] flex min-w-0 flex-col gap-5 overflow-hidden border-l border-[var(--glass-border)] pl-6">
           <SystemPanel />
+          <SubAgentLanePanel />
           <LivePulsePanel />
           <RecentSessions />
         </div>

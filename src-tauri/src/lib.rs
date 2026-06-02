@@ -1,4 +1,5 @@
 mod autonomous;
+mod agentic_types;
 mod boot;
 mod commands;
 mod compact;
@@ -19,6 +20,7 @@ mod sidecar;
 mod slash;
 mod snapshot;
 mod subscription;
+mod sub_agents;
 mod task_board;
 mod task_executor;
 mod tools;
@@ -172,7 +174,9 @@ pub fn run() {
             pulse::pulse_delete,
             pulse::pulse_run_now,
             pulse::pulse_run_due,
-            pulse::pulse_run_probe
+            pulse::pulse_run_probe,
+            sub_agents::sub_agent_snapshot,
+            sub_agents::sub_agent_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
