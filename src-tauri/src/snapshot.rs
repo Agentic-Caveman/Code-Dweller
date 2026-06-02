@@ -776,6 +776,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::KnowledgeProbeFailed(message)
         | CommandError::PulseFailed(message)
         | CommandError::PulseProbeFailed(message)
+        | CommandError::SubAgentFailed(message)
+        | CommandError::SubAgentProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }
