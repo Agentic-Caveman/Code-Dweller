@@ -55,6 +55,14 @@ pub enum ExecutionEventType {
     CodeWritten,
     #[serde(rename = "commandRan")]
     CommandRan,
+    #[serde(rename = "consoleCommandCompleted")]
+    ConsoleCommandCompleted,
+    #[serde(rename = "consoleCommandSubmitted")]
+    ConsoleCommandSubmitted,
+    #[serde(rename = "consoleSessionStarted")]
+    ConsoleSessionStarted,
+    #[serde(rename = "consoleSessionStopped")]
+    ConsoleSessionStopped,
     #[serde(rename = "compactAttemptDiagnosed")]
     CompactAttemptDiagnosed,
     #[serde(rename = "compactBoundedTailPolicyDecision")]

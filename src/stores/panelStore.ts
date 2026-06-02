@@ -20,6 +20,12 @@ const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
     alwaysOnTop: false,
     persisted: false,
   },
+  console: {
+    mode: "closed",
+    bounds: PANEL_CONFIG.console.defaultBounds,
+    alwaysOnTop: false,
+    persisted: false,
+  },
 });
 
 interface PanelStore {

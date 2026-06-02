@@ -172,6 +172,7 @@ export async function runPanelVerificationProbe(): Promise<PanelProbeSummary> {
     viewport: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
     taskBoard: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
     taskDetails: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
+    console: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
   };
 
   for (const panelId of PANEL_IDS) {

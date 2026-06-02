@@ -4,6 +4,7 @@ mod boot;
 mod browser_controller;
 mod commands;
 mod compact;
+mod console;
 mod embeddings;
 mod execution_stream;
 mod frontier;
@@ -43,6 +44,7 @@ pub fn run() {
         .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())
+        .manage(console::ConsoleState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
@@ -180,6 +182,15 @@ pub fn run() {
             browser_controller::browser_state_snapshot,
             browser_controller::browser_run_probe,
             browser_controller::debug_bridge_run_probe,
+            console::console_get_preferences,
+            console::console_set_preferences,
+            console::console_state_snapshot,
+            console::console_start,
+            console::console_write,
+            console::console_submit_command,
+            console::console_resize,
+            console::console_stop,
+            console::console_run_probe,
             sub_agents::sub_agent_snapshot,
             sub_agents::sub_agent_run_probe
         ])
@@ -195,6 +206,7 @@ pub fn run() {
             app.manage(paths);
             pulse::start_scheduler(app.handle());
             browser_controller::start_verification_probe_if_requested(app.handle());
+            console::start_verification_probe_if_requested(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!())

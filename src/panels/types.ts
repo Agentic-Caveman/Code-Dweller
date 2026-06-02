@@ -1,6 +1,6 @@
-import { Code2, Eye, Grid2X2, type LucideIcon } from "lucide-react";
+import { Code2, Eye, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
 
-export const PANEL_IDS = ["viewport", "taskBoard", "taskDetails"] as const;
+export const PANEL_IDS = ["viewport", "taskBoard", "taskDetails", "console"] as const;
 
 export type PanelId = (typeof PANEL_IDS)[number];
 export type PanelMode = "closed" | "docked" | "detached";
@@ -72,6 +72,19 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     icon: Code2,
     tone: "gold",
     defaultBounds: { x: 1120, y: 180, width: 560, height: 520 },
+  },
+  console: {
+    id: "console",
+    label: "panel-console",
+    route: "console",
+    title: "Console - Code Dweller",
+    chromeTitle: "Console",
+    width: 560,
+    minWidth: 420,
+    minHeight: 300,
+    icon: Terminal,
+    tone: "cyan",
+    defaultBounds: { x: 920, y: 180, width: 760, height: 440 },
   },
 };
 

@@ -653,7 +653,7 @@ async fn run_tool(
         "list_directory" => list_directory(args),
         "search_files" => search_files(args),
         "read_json" => read_json(args),
-        "run_command" => run_command(app, args).await,
+        "run_command" => run_command(app, paths, args).await,
         "knowledge_search" => {
             crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
         }
@@ -1021,7 +1021,11 @@ fn validate_call(call: &NormalizedToolCall) -> Result<(), ToolFormatError> {
     Ok(())
 }
 
-async fn run_command(app: &AppHandle, args: &BTreeMap<String, Value>) -> Result<Value, String> {
+async fn run_command(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
     let command_line = string_arg(args, "command")?;
     let mut parts = command_line.split_whitespace().collect::<Vec<_>>();
     let Some(program) = parts.first().copied() else {
@@ -1044,10 +1048,17 @@ async fn run_command(app: &AppHandle, args: &BTreeMap<String, Value>) -> Result<
         .drain(1..)
         .map(ToString::to_string)
         .collect::<Vec<_>>();
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| PathBuf::from(value.trim()))
+        .unwrap_or_else(|| paths.source_root.clone());
     let output = app
         .shell()
         .command(program)
         .args(args_vec)
+        .current_dir(&cwd)
         .output()
         .await
         .map_err(|error| format!("shell plugin command failed: {error}"))?;
@@ -1055,6 +1066,7 @@ async fn run_command(app: &AppHandle, args: &BTreeMap<String, Value>) -> Result<
         "status": output.status.code(),
         "stdout": String::from_utf8_lossy(&output.stdout).to_string(),
         "stderr": String::from_utf8_lossy(&output.stderr).to_string(),
+        "cwd": cwd,
     }))
 }
 
