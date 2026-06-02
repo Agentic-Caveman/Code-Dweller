@@ -23,6 +23,8 @@ pub enum CommandError {
     SerializationFailed(String),
     PanelStateWriteFailed(String),
     ErrorProbeFailed(String),
+    SnapshotFailed(String),
+    SnapshotProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -255,7 +257,12 @@ fn count_non_error_lines(path: &std::path::Path) -> CommandResult<usize> {
         .filter(|line| {
             serde_json::from_str::<serde_json::Value>(line)
                 .ok()
-                .and_then(|value| value.get("type").and_then(|event_type| event_type.as_str()).map(str::to_owned))
+                .and_then(|value| {
+                    value
+                        .get("type")
+                        .and_then(|event_type| event_type.as_str())
+                        .map(str::to_owned)
+                })
                 .is_some_and(|event_type| event_type != "errorOccurred")
         })
         .count())
