@@ -1,7 +1,7 @@
 use crate::{
     execution_stream::{
-        emit_execution_event, emit_renderer_event, test_error_event, write_renderer_probe_summary,
-        ExecutionEvent, RendererProbeSummary,
+        current_daily_log_path, emit_execution_event, emit_renderer_event, test_error_event,
+        test_error_event_with, write_renderer_probe_summary, ExecutionEvent, RendererProbeSummary,
     },
     paths::CodeDwellerPaths,
 };
@@ -22,6 +22,7 @@ pub enum CommandError {
     ExecutionLogWriteFailed(String),
     SerializationFailed(String),
     PanelStateWriteFailed(String),
+    ErrorProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -69,6 +70,36 @@ pub struct PanelProbeSummary {
     timestamp: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorBurstResult {
+    chunk: &'static str,
+    data_root: String,
+    codes: Vec<String>,
+    execution_log_matches: usize,
+    errors_log_matches: usize,
+    errors_log_non_error_events: usize,
+    events: Vec<ExecutionEvent>,
+    timestamp: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorToastProbeSummary {
+    chunk: String,
+    data_root: String,
+    codes: Vec<String>,
+    execution_log_matches: usize,
+    errors_log_matches: usize,
+    errors_log_non_error_events: usize,
+    stack_rendered: bool,
+    manual_dismissed: bool,
+    auto_dismissed: bool,
+    independent_dismiss: bool,
+    event_system: String,
+    timestamp: String,
+}
+
 /// Tauri invoke template for V3 commands:
 /// 1. Renderer calls a typed wrapper around `invoke()` from @tauri-apps/api/core.
 /// 2. Rust command accepts typed inputs and returns `CommandResult<T>`.
@@ -109,6 +140,40 @@ pub fn execution_emit_test_error(
 }
 
 #[tauri::command]
+pub fn execution_emit_rapid_test_errors(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<ErrorBurstResult> {
+    let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let mut codes = Vec::new();
+    let mut events = Vec::new();
+
+    for index in 1..=3 {
+        let code = format!("T03_RAPID_ERROR_{stamp}_{index}");
+        let event = test_error_event_with(
+            code.clone(),
+            format!("T-03 rapid-fire test error {index}"),
+            "error-notification",
+            format!("test stack line {index}\nsecond line {index}"),
+        );
+        emit_execution_event(&app, &paths, &event)?;
+        codes.push(code);
+        events.push(event);
+    }
+
+    Ok(ErrorBurstResult {
+        chunk: "T-03",
+        data_root: paths.data_root.to_string_lossy().to_string(),
+        execution_log_matches: count_code_matches(&current_daily_log_path(&paths), &codes)?,
+        errors_log_matches: count_code_matches(&paths.logs.join("errors.log"), &codes)?,
+        errors_log_non_error_events: count_non_error_lines(&paths.logs.join("errors.log"))?,
+        codes,
+        events,
+        timestamp: Local::now().to_rfc3339(),
+    })
+}
+
+#[tauri::command]
 pub fn execution_record_renderer_probe(
     paths: State<'_, CodeDwellerPaths>,
     summary: RendererProbeSummary,
@@ -138,6 +203,16 @@ pub fn panel_record_probe(
         .map_err(|error| CommandError::PanelStateWriteFailed(error.to_string()))
 }
 
+#[tauri::command]
+pub fn error_record_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: ErrorToastProbeSummary,
+) -> CommandResult<()> {
+    let target = paths.cache.join("error-verification-state.json");
+    fs::write(target, serde_json::to_vec_pretty(&summary)?)
+        .map_err(|error| CommandError::ErrorProbeFailed(error.to_string()))
+}
+
 fn write_verification_state(
     paths: &CodeDwellerPaths,
     result: &'static str,
@@ -161,4 +236,27 @@ impl From<serde_json::Error> for CommandError {
     fn from(error: serde_json::Error) -> Self {
         Self::VerificationWriteFailed(error.to_string())
     }
+}
+
+fn count_code_matches(path: &std::path::Path, codes: &[String]) -> CommandResult<usize> {
+    let body = fs::read_to_string(path)
+        .map_err(|error| CommandError::ErrorProbeFailed(format!("{}: {error}", path.display())))?;
+    Ok(codes
+        .iter()
+        .map(|code| body.matches(&format!("\"code\":\"{code}\"")).count())
+        .sum())
+}
+
+fn count_non_error_lines(path: &std::path::Path) -> CommandResult<usize> {
+    let body = fs::read_to_string(path)
+        .map_err(|error| CommandError::ErrorProbeFailed(format!("{}: {error}", path.display())))?;
+    Ok(body
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|value| value.get("type").and_then(|event_type| event_type.as_str()).map(str::to_owned))
+                .is_some_and(|event_type| event_type != "errorOccurred")
+        })
+        .count())
 }

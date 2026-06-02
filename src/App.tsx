@@ -33,6 +33,8 @@ import {
 } from "lucide-react";
 import { twMerge } from "tailwind-merge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
+import { ErrorNotification } from "./components/ErrorNotification";
+import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import {
@@ -112,7 +114,9 @@ function App() {
 
   return (
     <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
+      <ErrorNotification />
       <ExecutionStreamProbeBadge />
+      <ErrorVerificationBadge />
       <PanelVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
@@ -361,12 +365,18 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let active = true;
     void listenForPanelDockRequests((panelId) => {
       void openPanelDocked(panelId);
     }).then((nextUnlisten) => {
+      if (!active) {
+        nextUnlisten();
+        return;
+      }
       unlisten = nextUnlisten;
     });
     return () => {
+      active = false;
       unlisten?.();
     };
   }, []);
