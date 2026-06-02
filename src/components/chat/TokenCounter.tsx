@@ -138,6 +138,7 @@ export function TokenCounter({ surface = "composer" }: TokenCounterProps) {
       data-warning-90={warning90}
       data-warning-events={warningEvents.join(",")}
       data-auto-compact={autoCompactFired}
+      data-compact-behavior-target="true"
       className={rootClass}
     >
       <div className="flex min-w-0 items-center gap-2">

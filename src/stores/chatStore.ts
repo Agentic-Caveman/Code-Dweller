@@ -53,6 +53,7 @@ import {
   type CompactRunResult,
 } from "../ipc/compact";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
+import { useHintStore } from "./hintStore";
 import { useTaskBoardStore } from "./taskBoardStore";
 
 export type ChatRole = "user" | "assistant";
@@ -900,6 +901,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   deleteSessionById: async (sessionId) => {
     const result = await deleteSessionCommand(sessionId);
+    void useHintStore.getState().triggerHint("session_deleted", "surface:session-delete");
     if (get().sessionId === sessionId) {
       useInferenceStreamStore.getState().reset();
       await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
@@ -935,6 +937,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   deleteAllSessions: async () => {
     const result = await deleteAllSessionsCommand();
+    void useHintStore.getState().triggerHint("session_deleted", "surface:session-delete-all");
     useInferenceStreamStore.getState().reset();
     await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
     set((state) => ({
