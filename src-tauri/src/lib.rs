@@ -1,5 +1,5 @@
-mod commands;
 mod autonomous;
+mod commands;
 mod compact;
 mod embeddings;
 mod execution_stream;
@@ -7,8 +7,8 @@ mod incognito;
 mod inference;
 mod model_control;
 mod model_profiles;
-mod permissions;
 mod paths;
+mod permissions;
 mod sessions;
 mod sidecar;
 mod slash;
@@ -74,6 +74,7 @@ pub fn run() {
             model_control::model_control_get_state,
             model_control::model_control_search_huggingface,
             model_control::model_control_download_huggingface,
+            model_control::model_control_run_huggingface_probe,
             model_control::model_control_run_probe,
             permissions::permission_get_state,
             permissions::permission_request,

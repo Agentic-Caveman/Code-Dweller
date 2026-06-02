@@ -60,6 +60,7 @@ import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadg
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
 import { InferenceVerificationBadge } from "./components/InferenceVerificationBadge";
+import { HuggingFaceExplorerVerificationBadge } from "./components/HuggingFaceExplorerVerificationBadge";
 import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
 import { ModelProfileVerificationBadge } from "./components/ModelProfileVerificationBadge";
 import { ModelControlVerificationBadge } from "./components/ModelControlVerificationBadge";
@@ -213,6 +214,7 @@ function App() {
       {showVerification("T-15") && <PermissionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-16") && <AutonomousVerificationBadge />}
       {showVerification("T-16b") && <ToolingVerificationBadge />}
+      {showVerification("T-17") && <HuggingFaceExplorerVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
