@@ -5,6 +5,7 @@ import {
   Circle,
   Clock,
   Code2,
+  Diff,
   Eye,
   FileText,
   Radio,
@@ -18,11 +19,14 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBoardStore";
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
+import { useChatStore } from "../stores/chatStore";
+import { useCodeModeStore } from "../stores/codeModeStore";
+import type { PendingDiff } from "../ipc/codeMode";
 
-type ViewportTabId = "status" | "code" | "terminal" | "browser" | "reasoning";
+type ViewportTabId = "live_diff" | "status" | "code" | "terminal" | "browser" | "reasoning";
 type ObservationRecord = Record<string, unknown>;
 
-const TABS = [
+const BASE_TABS = [
   { id: "status", label: "STATUS", icon: Activity },
   { id: "code", label: "CODE", icon: Code2 },
   { id: "terminal", label: "TERMINAL", icon: Terminal },
@@ -30,7 +34,13 @@ const TABS = [
   { id: "reasoning", label: "REASONING", icon: Sparkles },
 ] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
 
+const CODE_TABS = [
+  { id: "live_diff", label: "LIVE DIFF", icon: Diff },
+  ...BASE_TABS,
+] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
+
 const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {
+  live_diff: false,
   status: false,
   code: false,
   terminal: false,
@@ -99,7 +109,8 @@ function eventTab(event: ExecutionEvent): ViewportTabId {
   if (type.includes("browser") || type.includes("debug")) return "browser";
   if (type.includes("command") || type.includes("terminal") || type.includes("tool")) return "terminal";
   if (type.includes("reason")) return "reasoning";
-  if (type.includes("code") || type.includes("diff") || type.includes("file")) return "code";
+  if (type.includes("diff")) return "live_diff";
+  if (type.includes("code") || type.includes("file")) return "code";
   return "status";
 }
 
@@ -152,6 +163,14 @@ export function AgentViewportPanel({
   const observationsByTask = useTaskBoardStore((state) => state.observationsByTask);
   const loadSnapshot = useTaskBoardStore((state) => state.loadSnapshot);
   const loadObservations = useTaskBoardStore((state) => state.loadObservations);
+  const isCodeMode = useChatStore((state) => state.interactionMode) === "code";
+  const codePendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
+  const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
+  const codeActiveFileContent = useCodeModeStore((state) => state.activeFileContent);
+  const acceptAllCodeDiffs = useCodeModeStore((state) => state.acceptAllDiffs);
+  const acceptCodeDiff = useCodeModeStore((state) => state.acceptDiff);
+  const rejectCodeDiff = useCodeModeStore((state) => state.rejectDiff);
+  const tabs = isCodeMode ? CODE_TABS : BASE_TABS;
 
   const selectedTask = useMemo(
     () => tasks.find((task) => taskKey(task) === selectedTaskId) ?? null,
@@ -185,6 +204,15 @@ export function AgentViewportPanel({
   useEffect(() => {
     liveRef.current = { activeTab, selectedTaskId: selectedTaskKey, live };
   }, [activeTab, live, selectedTaskKey]);
+
+  useEffect(() => {
+    if (isCodeMode && activeTab === "status" && codePendingDiffs.length > 0) {
+      setActiveTabState("live_diff");
+    }
+    if (!isCodeMode && activeTab === "live_diff") {
+      setActiveTabState("status");
+    }
+  }, [activeTab, codePendingDiffs.length, isCodeMode]);
 
   useEffect(() => {
     let disposed = false;
@@ -246,13 +274,16 @@ export function AgentViewportPanel({
         data-all-tabs-listen="true"
         data-live-source="execution-event"
         data-historical-source="task-observations"
+        data-code-dweller-tabs={isCodeMode}
+        data-code-active-file={codeActiveFilePath ?? ""}
+        data-code-pending-count={codePendingDiffs.length}
         data-selected-task={selectedTaskKey}
         data-live-updating={live}
         data-observation-count={observations.length}
         className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[rgba(8,14,24,0.22)]"
       >
         <div className="flex h-11 shrink-0 items-center gap-1 border-b border-[var(--glass-border)] px-3">
-          {TABS.map(({ id, label, icon: Icon }) => (
+          {tabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
@@ -279,6 +310,14 @@ export function AgentViewportPanel({
           ))}
         </div>
         <div className="min-h-0 flex-1 overflow-hidden">
+          {activeTab === "live_diff" && (
+            <LiveDiffTab
+              pendingDiffs={codePendingDiffs}
+              onAcceptAll={() => void acceptAllCodeDiffs()}
+              onAccept={(path) => void acceptCodeDiff(path)}
+              onReject={(path) => void rejectCodeDiff(path)}
+            />
+          )}
           {activeTab === "status" && (
             <StatusTab
               task={selectedTask}
@@ -288,7 +327,12 @@ export function AgentViewportPanel({
               historical={historical}
             />
           )}
-          {activeTab === "code" && <CodeTab observations={codeObservations} live={live} historical={historical} />}
+          {activeTab === "code" &&
+            (isCodeMode ? (
+              <WorkspaceCodeTab path={codeActiveFilePath} content={codeActiveFileContent} />
+            ) : (
+              <CodeTab observations={codeObservations} live={live} historical={historical} />
+            ))}
           {activeTab === "terminal" && <TerminalTab observations={terminalObservations} live={live} historical={historical} />}
           {activeTab === "browser" && (
             <BrowserTab observations={browserObservations} live={live} historical={historical} />
@@ -349,6 +393,123 @@ export function AgentViewportPanel({
         </div>
       </section>
     </PanelChrome>
+  );
+}
+
+function LiveDiffTab({
+  pendingDiffs,
+  onAcceptAll,
+  onAccept,
+  onReject,
+}: {
+  pendingDiffs: PendingDiff[];
+  onAcceptAll: () => void;
+  onAccept: (path: string) => void;
+  onReject: (path: string) => void;
+}) {
+  return (
+    <div
+      data-viewport-live-diff-tab="true"
+      data-pending-count={pendingDiffs.length}
+      className="flex h-full flex-col overflow-hidden bg-[rgba(3,7,13,0.72)]"
+    >
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3">
+        <span className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--accent-gold)]">
+          Pending diffs
+        </span>
+        <span className="mono text-[10px] text-[var(--text-muted)]">{pendingDiffs.length}</span>
+        <button
+          type="button"
+          data-code-mode-accept-all="true"
+          disabled={pendingDiffs.length === 0}
+          onClick={onAcceptAll}
+          className="mono ml-auto rounded-[6px] border border-[rgba(61,186,110,0.3)] bg-[rgba(61,186,110,0.08)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.8px] text-[var(--status-green)] disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          Accept all
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto p-3">
+        {pendingDiffs.length === 0 ? (
+          <EmptyLine>No pending code diffs</EmptyLine>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {pendingDiffs.map((diff) => (
+              <div
+                key={diff.path}
+                data-live-diff-pending-file={diff.path}
+                className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)]"
+              >
+                <div className="mono flex h-9 items-center gap-2 border-b border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
+                  <Diff size={12} className="text-[var(--accent-gold)]" />
+                  <span className="min-w-0 flex-1 truncate">{diff.path}</span>
+                  <span className="text-[var(--status-green)]">+{diff.added}</span>
+                  <span className="text-[var(--status-red)]">-{diff.removed}</span>
+                  <button
+                    type="button"
+                    data-code-mode-accept-diff={diff.path}
+                    onClick={() => onAccept(diff.path)}
+                    className="rounded-[6px] border border-[rgba(61,186,110,0.3)] px-2 py-0.5 text-[var(--status-green)]"
+                  >
+                    Accept
+                  </button>
+                  <button
+                    type="button"
+                    data-code-mode-reject-diff={diff.path}
+                    onClick={() => onReject(diff.path)}
+                    className="rounded-[6px] border border-[rgba(217,85,85,0.28)] px-2 py-0.5 text-[var(--status-red)]"
+                  >
+                    Reject
+                  </button>
+                </div>
+                <DiffPreview diff={diff} />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function WorkspaceCodeTab({ path, content }: { path: string | null; content: string }) {
+  return (
+    <div
+      data-viewport-code-tab="true"
+      data-code-mode-file={path ?? ""}
+      data-read-only="true"
+      aria-readonly="true"
+      className="flex h-full flex-col overflow-hidden bg-[rgba(3,7,13,0.7)]"
+    >
+      <div className="mono flex h-9 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
+        <FileText size={12} className="text-[var(--accent-cyan)]" />
+        <span className="min-w-0 flex-1 truncate">{path ?? "No file selected"}</span>
+        <span className="uppercase text-[var(--text-muted)]">read only</span>
+      </div>
+      <pre className="mono m-0 min-h-0 flex-1 overflow-auto whitespace-pre-wrap p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+        {content || "No source loaded"}
+      </pre>
+    </div>
+  );
+}
+
+function DiffPreview({ diff }: { diff: PendingDiff }) {
+  const oldLines = diff.oldContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
+  const newLines = diff.newContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
+  return (
+    <div className="mono max-h-[180px] overflow-auto py-2 text-[10.5px] leading-[1.6]">
+      {oldLines.map((line, index) => (
+        <div key={`old-${index}`} className="grid grid-cols-[38px_1fr] gap-2 bg-[rgba(217,85,85,0.12)] px-3 text-[rgba(244,177,177,0.86)]">
+          <span className="select-none text-right text-[var(--text-muted)]">{index + 1}</span>
+          <span className="min-w-0 truncate">- {line}</span>
+        </div>
+      ))}
+      {newLines.map((line, index) => (
+        <div key={`new-${index}`} className="grid grid-cols-[38px_1fr] gap-2 bg-[rgba(61,186,110,0.12)] px-3 text-[rgba(184,235,204,0.86)]">
+          <span className="select-none text-right text-[var(--text-muted)]">{index + 1}</span>
+          <span className="min-w-0 truncate">+ {line}</span>
+        </div>
+      ))}
+    </div>
   );
 }
 

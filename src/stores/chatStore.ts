@@ -160,6 +160,7 @@ interface ChatStore {
   compactBoundaryMessageCount: number;
   sessionListRefreshToken: number;
   interactionMode: InteractionMode;
+  workspaceRoot: string | null;
   modeEventSequence: number;
   messages: ChatTimelineMessage[];
   activeRequestId: string | null;
@@ -185,6 +186,7 @@ interface ChatStore {
   generationEventSequence: number;
   sendMessage: (content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   setInteractionMode: (mode: InteractionMode, options?: { persist?: boolean; record?: boolean }) => Promise<InteractionMode>;
+  setWorkspaceRootForSession: (root: string | null, options?: { persist?: boolean }) => Promise<void>;
   createNewSession: () => Promise<SessionData>;
   ensureSession: () => Promise<string>;
   saveCurrentSession: () => Promise<SessionData | null>;
@@ -720,6 +722,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   compactBoundaryMessageCount: 0,
   sessionListRefreshToken: 0,
   interactionMode: "caveman",
+  workspaceRoot: null,
   modeEventSequence: 0,
   messages: [],
   activeRequestId: null,
@@ -756,6 +759,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       contextSize: 0,
       compactBoundaryMessageCount: 0,
       interactionMode: normalizeInteractionMode(session.interactionMode),
+      workspaceRoot: session.workspaceRoot ?? null,
       modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
@@ -788,6 +792,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       contextSize: session.contextSize,
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
       interactionMode: normalizeInteractionMode(session.interactionMode),
+      workspaceRoot: state.workspaceRoot ?? session.workspaceRoot ?? null,
       sessionListRefreshToken: state.sessionListRefreshToken + 1,
     }));
     return session.sessionId;
@@ -807,6 +812,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       compactBoundaryMessageCount: freshState.compactBoundaryMessageCount,
       title: sessionTitleForSave(freshState),
       interactionMode: freshState.interactionMode,
+      workspaceRoot: freshState.workspaceRoot,
     });
     set((current) => ({
       sessionId: saved.sessionId,
@@ -816,6 +822,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       contextSize: saved.contextSize,
       compactBoundaryMessageCount: saved.compactBoundaryMessageCount,
       sessionTitle: displaySessionTitle(saved.title),
+      workspaceRoot: saved.workspaceRoot ?? null,
       sessionListRefreshToken: current.sessionListRefreshToken + 1,
     }));
     return saved;
@@ -832,6 +839,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       contextSize: session.contextSize,
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
       interactionMode: normalizeInteractionMode(session.interactionMode),
+      workspaceRoot: session.workspaceRoot ?? null,
       messages: session.messages.map(restoreSessionMessage),
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -880,6 +888,14 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     return nextMode;
   },
 
+  setWorkspaceRootForSession: async (root, options = {}) => {
+    const workspaceRoot = root?.trim() || null;
+    set({ workspaceRoot });
+    if (options.persist !== false) {
+      await get().saveCurrentSession().catch(() => undefined);
+    }
+  },
+
   listSessions: () => listSessionsCommand(),
 
   deleteSessionById: async (sessionId) => {
@@ -895,6 +911,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         contextSize: 0,
         compactBoundaryMessageCount: 0,
         interactionMode: "caveman",
+        workspaceRoot: null,
         modeEventSequence: 0,
         messages: [],
         activeRequestId: null,
@@ -928,6 +945,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       contextSize: 0,
       compactBoundaryMessageCount: 0,
       interactionMode: "caveman",
+      workspaceRoot: null,
       modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
@@ -1126,10 +1144,17 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       };
     }
     if (mode === "code") {
+      const task = await taskBoardCreateTask({
+        description: userContent,
+        status: "queued",
+        source: "chat-code",
+        priority: "normal",
+      });
+      await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
       const assistantMessage: ChatTimelineMessage = {
         id: createChatMessageId("assistant"),
         role: "assistant",
-        content: "Code Dweller mode is registered. The coding surface remains a placeholder until T-26c. User-facing soul remains CAVEMAN.md.",
+        content: `Queued Code Dweller task ${task.taskId}. File edits appear as pending diffs for review before any write. User-facing soul remains CAVEMAN.md.`,
         status: "notice",
         createdAt: Date.now(),
       };
@@ -1140,13 +1165,14 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
         lastError: null,
+        lastAgenticTaskId: task.taskId,
       });
       if (options.persist !== false) {
         await get().saveCurrentSession().catch(() => undefined);
       }
       return {
         kind: "streamed",
-        requestId: null,
+        requestId: task.taskId,
         assistantMessageId: assistantMessage.id,
         payloadMessages: [],
         cavemanPrompt: null,
@@ -1335,6 +1361,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       contextSize: 0,
       compactBoundaryMessageCount: 0,
       interactionMode: "caveman",
+      workspaceRoot: null,
       modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
@@ -1714,6 +1741,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         contextSize,
         compactBoundaryMessageCount: 0,
         interactionMode: "caveman",
+        workspaceRoot: null,
         messages: [
           probeMessage(`user-${stamp}-a`, "user", `${title} restart anchor`, createdAt),
           probeMessage(`assistant-${stamp}-a`, "assistant", `${title} assistant line`, createdAt + 1),
@@ -1874,7 +1902,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     await get().sendMessage("T-23c code placeholder probe", { persist: false });
     const codeMessages = get().messages.map((message) => message.content).join("\n");
     const codeKeepsCavemanSoul = codeMessages.includes("CAVEMAN.md") && !codeMessages.includes("CODING.md");
-    const codePlaceholderUntilT26c = codeMessages.includes("placeholder until T-26c");
+    const codePlaceholderUntilT26c =
+      codeMessages.includes("placeholder until T-26c") || codeMessages.includes("pending diffs for review");
 
     const saved = await get().saveCurrentSession();
     const loaded = saved ? await get().loadSessionById(saved.sessionId) : null;

@@ -58,6 +58,7 @@ import { BootVerificationBadge } from "./components/BootVerificationBadge";
 import { CompactRedesignVerificationBadge } from "./components/CompactRedesignVerificationBadge";
 import { CompactVerificationBadge } from "./components/CompactVerificationBadge";
 import { ConsoleVerificationBadge } from "./components/ConsoleVerificationBadge";
+import { CodeModeVerificationBadge } from "./components/CodeModeVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
@@ -120,6 +121,7 @@ import {
 } from "./lib/slashCommands";
 import { usePanelStore } from "./stores/panelStore";
 import { usePermissionStore } from "./stores/permissionStore";
+import { useCodeModeStore } from "./stores/codeModeStore";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
@@ -129,6 +131,7 @@ import {
   type ChatTimelineMessage,
   type SmartPasteAttachment,
 } from "./stores/chatStore";
+import type { PendingDiff } from "./ipc/codeMode";
 import type { SessionMetadata } from "./ipc/sessions";
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import "./App.css";
@@ -254,6 +257,7 @@ function App() {
       {showVerification("T-25") && <ConsoleVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-26a") && <ViewportVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-26b") && <ViewportCompletionVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-26c") && <CodeModeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -574,7 +578,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
       {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} />}
       <PanelHeaderControls />
       {chatState === "code" ? (
-        <div data-code-dweller-placeholder="true" data-user-facing-soul="CAVEMAN.md">
+        <div data-code-dweller-surface="true" data-user-facing-soul="CAVEMAN.md">
           <CodeFilesDrawer />
           <CodeDwellerSession />
           <ChatBubble
@@ -718,7 +722,7 @@ function PanelChrome({
       data-panel-id={panelId}
       data-panel-mode={mode}
       data-anchored-flex-column={mode === "docked" ? "true" : "false"}
-      initial={mode === "docked" ? { x: 26, opacity: 0 } : false}
+      initial={false}
       animate={mode === "docked" ? { x: 0, opacity: 1 } : undefined}
       transition={{ duration: 0.22, ease: "easeOut" }}
       style={panelStyle}
@@ -766,43 +770,68 @@ function PanelChrome({
 }
 
 function CodeFilesDrawer() {
-  const files = [
-    { name: "paths.rs", delta: "+1", indent: 2, tone: "green", active: true },
-    { name: "lib.rs", delta: "+2 -1", indent: 2, tone: "gold" },
-    { name: "tauri.conf.json", delta: "+12 -2", indent: 1, tone: "gold" },
-    { name: "default.json", delta: "+28", indent: 2, tone: "cyan" },
-    { name: "Cargo.toml", indent: 0, tone: "cyan" },
-  ] as const;
+  const sessionWorkspaceRoot = useChatStore((state) => state.workspaceRoot);
+  const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
+  const tree = useCodeModeStore((state) => state.tree);
+  const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
+  const loadWorkspace = useCodeModeStore((state) => state.loadWorkspace);
+  const selectFile = useCodeModeStore((state) => state.selectFile);
+  const lastError = useCodeModeStore((state) => state.lastError);
+  const files = tree?.files ?? [];
+
+  useEffect(() => {
+    void loadWorkspace(sessionWorkspaceRoot);
+  }, [loadWorkspace, sessionWorkspaceRoot]);
 
   return (
     <motion.aside
-      initial={{ x: -18, opacity: 0 }}
+      initial={false}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.22, ease: "easeOut" }}
+      data-code-files-drawer="true"
+      data-workspace-root={workspaceRoot ?? ""}
+      data-branch={tree?.branch ?? ""}
+      data-aggregate-added={tree?.aggregateAdded ?? 0}
+      data-aggregate-removed={tree?.aggregateRemoved ?? 0}
       className="absolute bottom-4 left-[60px] top-4 z-20 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
     >
       <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
         <Folder size={12} className="text-[var(--accent-cyan)]" />
-        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">code_dweller</span>
+        <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
+          {workspaceRoot ? rootLabel(workspaceRoot) : "select root"}
+        </span>
         <Search size={13} className="ml-auto text-[var(--text-secondary)]" />
       </div>
       <div className="flex-1 overflow-auto px-3 py-3">
-        <TreeFolder label="src-tauri" />
-        <TreeFolder label="src" indent={1} />
-        {files.map((file) => (
-          <FileRow key={file.name} {...file} />
-        ))}
-        <TreeFolder label="src" />
-        <FileRow name="CAVEMAN.md" indent={0} tone="gold" doc />
-        <FileRow name="RESEARCH.md" indent={0} tone="gold" doc />
-        <FileRow name="CODING.md" indent={0} tone="gold" doc />
-        <FileRow name="package.json" indent={0} />
+        {lastError && (
+          <div className="mb-2 rounded-[7px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[10px] font-semibold text-[var(--status-red)]">
+            {lastError}
+          </div>
+        )}
+        <TreeFolder label={workspaceRoot ? rootLabel(workspaceRoot) : "workspace"} />
+        {files.length === 0 ? (
+          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+            No workspace files loaded
+          </div>
+        ) : (
+          files.map((file) => (
+            <FileRow
+              key={file.path}
+              path={file.path}
+              added={file.added}
+              removed={file.removed}
+              pending={file.pending}
+              active={activeFilePath === file.path}
+              onSelect={() => void selectFile(file.path)}
+            />
+          ))
+        )}
       </div>
       <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-[10px] text-[var(--text-secondary)]">
         <GitBranch size={11} />
-        <span>main</span>
-        <span className="ml-auto text-[var(--status-green)]">+31</span>
-        <span className="text-[var(--status-green)]">-31</span>
+        <span className="min-w-0 flex-1 truncate">{tree?.branch ?? "no-root"}</span>
+        <span className="text-[var(--status-green)]">+{tree?.aggregateAdded ?? 0}</span>
+        <span className="text-[var(--status-red)]">-{tree?.aggregateRemoved ?? 0}</span>
       </div>
     </motion.aside>
   );
@@ -818,42 +847,62 @@ function TreeFolder({ label, indent = 0 }: { label: string; indent?: number }) {
 }
 
 function FileRow({
-  name,
-  delta,
-  indent = 0,
-  tone = "muted",
+  path,
+  added,
+  removed,
+  pending,
   active = false,
-  doc = false,
+  onSelect,
 }: {
-  name: string;
-  delta?: string;
-  indent?: number;
-  tone?: Tone;
+  path: string;
+  added: number;
+  removed: number;
+  pending: boolean;
   active?: boolean;
-  doc?: boolean;
+  onSelect?: () => void;
 }) {
-  const Icon = doc ? FileText : FileText;
+  const indent = Math.max(0, path.split("/").length - 1);
+  const tone: Tone = pending ? "gold" : added > 0 || removed > 0 ? "green" : "muted";
+  const delta = added || removed ? `+${added} -${removed}` : "";
   return (
-    <div
+    <button
+      type="button"
+      data-code-mode-file={path}
+      data-pending={pending}
+      data-added={added}
+      data-removed={removed}
       className={cn(
-        "mono flex h-7 items-center gap-2 rounded-[6px] px-2 text-[11px] font-semibold",
+        "mono flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[11px] font-semibold",
         active ? "bg-[rgba(77,184,200,0.08)] text-[var(--text-primary)]" : "text-[var(--text-secondary)]",
       )}
       style={{ paddingLeft: 8 + indent * 18 }}
+      onClick={onSelect}
     >
-      <Icon size={10} style={{ color: toneVar[tone] }} />
-      <span className="min-w-0 flex-1 truncate">{name}</span>
+      <FileText size={10} style={{ color: toneVar[tone] }} />
+      <span className="min-w-0 flex-1 truncate">{fileName(path)}</span>
       {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
-    </div>
+    </button>
   );
 }
 
 function CodeDwellerSession() {
+  const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
+  const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
+  const activeFileContent = useCodeModeStore((state) => state.activeFileContent);
+  const pendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
+  const pendingDiff = pendingDiffs.find((diff) => diff.path === activeFilePath) ?? pendingDiffs[0] ?? null;
   return (
-    <section className="absolute bottom-[178px] left-[360px] right-[520px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5">
+    <section
+      data-code-dweller-session="true"
+      data-workspace-root={workspaceRoot ?? ""}
+      data-active-file={activeFilePath ?? ""}
+      data-pending-diff-count={pendingDiffs.length}
+      data-agentic-phase-path="true"
+      className="absolute bottom-[178px] left-[360px] right-[520px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5"
+    >
       <div className="flex w-full max-w-[720px] flex-col gap-5 overflow-hidden">
         <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.5] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
-          wire the Tauri data-root override and verify the app boots against the run path on disk. don&apos;t touch unrelated code.
+          review the pending workspace edit, keep it gated until I accept it, and leave CAVEMAN.md as the user-facing soul.
         </div>
         <div className="self-stretch overflow-hidden">
           <div className="mb-3 flex items-center gap-2">
@@ -864,21 +913,20 @@ function CodeDwellerSession() {
           </div>
           <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.6] text-[var(--text-primary)]">
             <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
-              <span className="font-extrabold">STEP 1:</span> locate the Tauri path bootstrap and capability surface before I edit anything.
+              <span className="font-extrabold">STEP 1:</span> inspect the selected workspace file through the Code Dweller read path before proposing an edit.
             </div>
-            <CodeToolReadBlock />
-            <div className="rounded-[10px] border border-[rgba(201,168,76,0.16)] bg-[rgba(201,168,76,0.035)] p-3">
+            <CodeToolReadBlock path={activeFilePath ?? pendingDiff?.path ?? "no file"} content={activeFileContent || pendingDiff?.oldContent || ""} />
+            <div data-reasoning-block="true" className="rounded-[10px] border border-[rgba(201,168,76,0.16)] bg-[rgba(201,168,76,0.035)] p-3">
               <div className="mono mb-2 text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--accent-gold)]">
-                &gt; Reasoning · 124 words
+                &gt; Reasoning · review gate
               </div>
               <p className="m-0 text-[12.5px] italic leading-[1.65] text-[var(--text-primary)]">
-                Two surfaces define the boot boundary: the Rust path bootstrap creates the data structure, and the
-                capability manifest limits renderer-originated filesystem access. The fix stays there so the data-root
-                override remains a single entry point instead of a scattered path literal.
+                Code mode treats writes as proposals first. The pending diff is visible inline and in the Live Diff tab;
+                accepting it goes through the native write path with a snapshot marker, while rejecting leaves disk alone.
               </p>
             </div>
-            <p className="m-0">Here&apos;s the surgical edit - path bootstrap added, scaffold command removed, no legacy boundary rebuilt.</p>
-            <InlineCodeDiff />
+            <p className="m-0">Here&apos;s the proposed edit. It is not on disk until accepted.</p>
+            <InlineCodeDiff diff={pendingDiff} />
           </div>
         </div>
       </div>
@@ -886,29 +934,17 @@ function CodeDwellerSession() {
   );
 }
 
-function CodeToolReadBlock() {
-  const codeLines = [
-    "const DATA_ROOT_ENV: &str = \"CODE_DWELLER_APP_DATA_ROOT\";",
-    "const APP_DATA_DIRS: &[&str] = &[",
-    "    \"sessions\", \"models\", \"memory\", \"skills\",",
-    "    \"snapshots\", \"logs\", \"config\", \"boot\",",
-    "];",
-    "",
-    "let (data_root, source) = match env::var(DATA_ROOT_ENV) {",
-    "    Ok(value) if !value.trim().is_empty() => (PathBuf::from(value.trim()), \"env\"),",
-    "    _ => (app.path().app_data_dir()?, \"tauri\"),",
-    "};",
-  ];
-
+function CodeToolReadBlock({ path, content }: { path: string; content: string }) {
+  const codeLines = content ? content.split(/\r?\n/).slice(0, 12) : ["No file body loaded"];
   return (
-    <div className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
+    <div data-tool-card="read_file" className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
       <div className="mono flex items-center gap-2 px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
         <ChevronDown size={10} className="text-[var(--text-secondary)]" />
         Read 1 file
       </div>
       <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
         <div className="mono mb-2 flex items-center gap-2 text-[10px]">
-          <span className="text-[var(--text-secondary)]">&gt; src-tauri/src/paths.rs</span>
+          <span className="min-w-0 truncate text-[var(--text-secondary)]">&gt; {path}</span>
           <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
         </div>
         <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
@@ -917,7 +953,7 @@ function CodeToolReadBlock() {
           <span className="text-[var(--status-green)]">allowed</span>
         </div>
         <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
-          &quot;path&quot;: &quot;src-tauri/src/paths.rs&quot;
+          &quot;path&quot;: &quot;{path}&quot;
         </div>
         <pre className="mono m-0 max-h-[128px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
           {codeLines.join("\n")}
@@ -931,38 +967,58 @@ function CodeToolReadBlock() {
   );
 }
 
-function InlineCodeDiff() {
+function InlineCodeDiff({ diff }: { diff: PendingDiff | null }) {
+  const acceptDiff = useCodeModeStore((state) => state.acceptDiff);
+  const rejectDiff = useCodeModeStore((state) => state.rejectDiff);
+  if (!diff) {
+    return (
+      <div
+        data-inline-code-diff="true"
+        data-pending-path=""
+        data-added="0"
+        className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)] p-3 text-[12px] text-[var(--text-secondary)]"
+      >
+        No pending diff is waiting for review.
+      </div>
+    );
+  }
   return (
-    <div className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
+    <div
+      data-inline-code-diff="true"
+      data-pending-path={diff.path}
+      data-added={diff.added}
+      data-removed={diff.removed}
+      className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]"
+    >
       <div className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-primary)]">
         <Diff size={11} className="text-[var(--accent-gold)]" />
-        src-tauri/src/paths.rs
-        <span className="ml-auto text-[var(--status-green)]">+1</span>
-        <span className="text-[var(--status-red)]">-2</span>
-        <button className="rounded-[6px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 py-0.5 text-[var(--accent-gold)]">
+        <span className="min-w-0 flex-1 truncate">{diff.path}</span>
+        <span className="text-[var(--status-green)]">+{diff.added}</span>
+        <span className="text-[var(--status-red)]">-{diff.removed}</span>
+        <button
+          type="button"
+          data-code-mode-accept-diff={diff.path}
+          onClick={() => void acceptDiff(diff.path)}
+          className="rounded-[6px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 py-0.5 text-[var(--accent-gold)]"
+        >
           Accept
         </button>
+        <button
+          type="button"
+          data-code-mode-reject-diff={diff.path}
+          onClick={() => void rejectDiff(diff.path)}
+          className="rounded-[6px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-0.5 text-[var(--status-red)]"
+        >
+          Reject
+        </button>
       </div>
-      <DiffLines compact />
+      <DiffLines diff={diff} compact />
     </div>
   );
 }
 
-function DiffLines({ compact = false }: { compact?: boolean }) {
-  const rows = [
-    { line: "374", kind: "ctx", text: "" },
-    { line: "375", kind: "rem", text: "fn greet(name: &str) -> String {" },
-    { line: "376", kind: "ctx", text: "" },
-    { line: "375", kind: "add", text: "mod paths;" },
-    { line: "377", kind: "rem", text: "format!(\"Hello, {}!\", name)" },
-    { line: "378", kind: "ctx", text: "tauri::Builder::default()" },
-    { line: "379", kind: "ctx", text: "    .plugin(tauri_plugin_shell::init())" },
-    { line: "762", kind: "ctx", text: "this.emitFrontierCost();" },
-    { line: "765", kind: "add", text: "let paths = paths::CodeDwellerPaths::resolve(app.handle())?;" },
-    { line: "766", kind: "add", text: "paths.bootstrap()?;" },
-    { line: "767", kind: "add", text: "app.manage(paths);" },
-  ] as const;
-
+function DiffLines({ diff, compact = false }: { diff: PendingDiff; compact?: boolean }) {
+  const rows = diffRows(diff);
   return (
     <div className={cn("mono overflow-hidden text-[10.5px] leading-[1.65]", compact ? "max-h-[128px]" : "h-full overflow-auto py-2")}>
       {rows.map((row, index) => (
@@ -972,7 +1028,6 @@ function DiffLines({ compact = false }: { compact?: boolean }) {
             "grid grid-cols-[42px_1fr] gap-2 px-3",
             row.kind === "add" && "bg-[rgba(61,186,110,0.12)] text-[rgba(184,235,204,0.86)]",
             row.kind === "rem" && "bg-[rgba(217,85,85,0.12)] text-[rgba(244,177,177,0.86)]",
-            row.kind === "ctx" && "text-[var(--text-muted)]",
           )}
         >
           <span className="select-none text-right text-[var(--text-muted)]">{row.line}</span>
@@ -984,6 +1039,25 @@ function DiffLines({ compact = false }: { compact?: boolean }) {
       ))}
     </div>
   );
+}
+
+function diffRows(diff: PendingDiff) {
+  const oldLines = diff.oldContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
+  const newLines = diff.newContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
+  return [
+    ...oldLines.map((text, index) => ({ line: String(index + 1), kind: "rem" as const, text })),
+    ...newLines.map((text, index) => ({ line: String(index + 1), kind: "add" as const, text })),
+  ];
+}
+
+function rootLabel(path: string) {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : path;
+}
+
+function fileName(path: string) {
+  const parts = path.split("/").filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : path;
 }
 
 function ActiveAgenticCavemanSession() {
@@ -1105,7 +1179,7 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
 
   return (
     <motion.aside
-      initial={{ x: -22, opacity: 0 }}
+      initial={false}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
@@ -1209,7 +1283,7 @@ function ToolsDrawer({ onClose }: { onClose: () => void }) {
 
   return (
     <motion.aside
-      initial={{ x: -22, opacity: 0 }}
+      initial={false}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       className="absolute left-[76px] top-6 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
@@ -2263,6 +2337,7 @@ function ChatBubble({
   const incognito = useChatStore((state) => state.incognito);
   const toggleIncognito = useChatStore((state) => state.toggleIncognito);
   const receiveSmartPaste = useChatStore((state) => state.receiveSmartPaste);
+  const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const noThink = usePanelStore((state) => state.noThink);
   const toggleNoThink = usePanelStore((state) => state.toggleNoThink);
   const focusGlow = isAgentic
@@ -2411,7 +2486,7 @@ function ChatBubble({
         data-chat-mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"}
         data-user-facing-soul="CAVEMAN.md"
         data-agentic-controls-enabled={isAgentic || !isCaveman}
-        data-code-dweller-placeholder={!isCaveman && !isAgentic}
+        data-code-dweller-placeholder={false}
         onSubmit={(event) => void handleSubmit(event)}
         onBlur={(event) => {
           if (!event.currentTarget.contains(event.relatedTarget)) setIsComposerFocused(false);
@@ -2450,7 +2525,7 @@ function ChatBubble({
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <ActiveModelIndicator compact />
           <PermissionsChip />
-          {variant === "code" && <Chip icon={Folder} text="source_root" tone="gold" maxLabelWidth={112} />}
+          {variant === "code" && <WorkspaceRootChip root={workspaceRoot} />}
           <div className="flex-1" />
           <ModePicker mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"} onModeChange={onModeChange} />
           <ContextRing active={contextOpen} onClick={onContextToggle} />
@@ -2689,33 +2764,18 @@ function ComposerToggle({
   );
 }
 
-function Chip({
-  icon: Icon,
-  text,
-  tone,
-  suffix,
-  maxLabelWidth = 118,
-}: {
-  icon: LucideIcon;
-  text: string;
-  tone: Tone;
-  suffix?: string;
-  maxLabelWidth?: number;
-}) {
+function WorkspaceRootChip({ root }: { root: string | null }) {
+  const label = root ? rootLabel(root) : "select root";
   return (
     <button
-      className={cn(
-        "mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[var(--border)] bg-[rgba(255,255,255,0.04)] px-1.5 py-1 text-[10.5px] text-[var(--text-primary)]",
-        tone === "gold" && "border-[rgba(201,168,76,0.25)] bg-[rgba(201,168,76,0.07)] text-[var(--accent-gold)]",
-      )}
+      type="button"
+      data-workspace-root-chip="true"
+      data-workspace-root={root ?? ""}
+      title={root ?? "Select workspace root"}
+      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[rgba(201,168,76,0.25)] bg-[rgba(201,168,76,0.07)] px-1.5 py-1 text-[10.5px] text-[var(--accent-gold)]"
     >
-      <Icon size={11} style={{ color: toneVar[tone] }} />
-      <span className="truncate" style={{ maxWidth: maxLabelWidth }}>{text}</span>
-      {suffix && (
-        <span className="rounded bg-[rgba(201,168,76,0.09)] px-1.5 py-px text-[8.5px] font-semibold tracking-[0.5px] text-[var(--accent-gold)]">
-          {suffix}
-        </span>
-      )}
+      <Folder size={11} style={{ color: toneVar.gold }} />
+      <span className="truncate" style={{ maxWidth: 112 }}>{label}</span>
       <ChevronDown size={9} className="text-[var(--text-muted)]" />
     </button>
   );

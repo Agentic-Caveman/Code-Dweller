@@ -2,6 +2,7 @@ mod agentic_types;
 mod autonomous;
 mod boot;
 mod browser_controller;
+mod code_mode;
 mod commands;
 mod compact;
 mod console;
@@ -46,6 +47,7 @@ pub fn run() {
         .manage(tools::ToolRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())
         .manage(console::ConsoleState::default())
+        .manage(code_mode::CodeModeState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
@@ -193,6 +195,16 @@ pub fn run() {
             console::console_resize,
             console::console_stop,
             console::console_run_probe,
+            code_mode::set_workspace_root,
+            code_mode::get_workspace_root,
+            code_mode::workspace_tree,
+            code_mode::pending_diffs,
+            code_mode::read_workspace_file,
+            code_mode::register_pending_diff,
+            code_mode::accept_diff,
+            code_mode::accept_all_diffs,
+            code_mode::reject_diff,
+            code_mode::code_mode_run_probe,
             sub_agents::sub_agent_snapshot,
             sub_agents::sub_agent_run_probe,
             viewport::viewport_run_probe

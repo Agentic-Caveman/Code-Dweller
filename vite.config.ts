@@ -24,6 +24,7 @@ type DevSessionData = {
   contextSize?: number;
   title?: string;
   interactionMode?: "caveman" | "agentic" | "code";
+  workspaceRoot?: string | null;
 };
 
 type DevModelLibraryEntry = {
@@ -1525,6 +1526,20 @@ function codeDwellerVerificationPlugin() {
           response.statusCode = 404;
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.end(JSON.stringify({ error: "viewport verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/code-mode-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "code-mode-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "code mode verification state unavailable" }));
         }
       });
       server.middlewares.use("/__codedweller/debug-bridge-target-network", async (request, response) => {

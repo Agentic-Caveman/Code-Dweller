@@ -50,6 +50,8 @@ pub struct SessionData {
     title: String,
     #[serde(default = "default_interaction_mode")]
     interaction_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +70,8 @@ pub struct SessionSaveInput {
     title: String,
     #[serde(default = "default_interaction_mode")]
     interaction_mode: String,
+    #[serde(default)]
+    workspace_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +84,8 @@ pub struct SessionMetadata {
     preview: String,
     title: String,
     interaction_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_root: Option<String>,
     token_count: u32,
     context_size: u32,
 }
@@ -133,6 +139,7 @@ pub fn create_session(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Sessi
         compact_boundary_message_count: 0,
         title: default_session_title(),
         interaction_mode: default_interaction_mode(),
+        workspace_root: None,
     };
     write_session_atomic(&paths, &session)?;
     Ok(session)
@@ -161,6 +168,7 @@ pub fn save_session(
         compact_boundary_message_count: session.compact_boundary_message_count,
         title: non_empty_title(&session.title),
         interaction_mode: normalize_interaction_mode(&session.interaction_mode),
+        workspace_root: normalize_workspace_root(session.workspace_root),
     };
     write_session_atomic(&paths, &data)?;
     Ok(data)
@@ -290,6 +298,11 @@ fn normalize_interaction_mode(mode: &str) -> String {
     }
 }
 
+fn normalize_workspace_root(root: Option<String>) -> Option<String> {
+    root.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 fn non_empty_title(title: &str) -> String {
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -329,6 +342,7 @@ fn read_session_file(path: &Path) -> CommandResult<SessionData> {
     })?;
     data.title = non_empty_title(&data.title);
     data.interaction_mode = normalize_interaction_mode(&data.interaction_mode);
+    data.workspace_root = normalize_workspace_root(data.workspace_root);
     Ok(data)
 }
 
@@ -381,6 +395,7 @@ fn metadata_for(session: &SessionData) -> SessionMetadata {
         preview: preview_for(&session.messages),
         title: non_empty_title(&session.title),
         interaction_mode: normalize_interaction_mode(&session.interaction_mode),
+        workspace_root: normalize_workspace_root(session.workspace_root.clone()),
         token_count: session.token_count,
         context_size: session.context_size,
     }
