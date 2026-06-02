@@ -912,6 +912,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::InferenceFailed(message)
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)
-        | CommandError::ModelProfileProbeFailed(message) => message.clone(),
+        | CommandError::ModelProfileProbeFailed(message)
+        | CommandError::ChatFailed(message)
+        | CommandError::ChatProbeFailed(message) => message.clone(),
     }
 }

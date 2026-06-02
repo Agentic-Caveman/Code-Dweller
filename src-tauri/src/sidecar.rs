@@ -28,6 +28,7 @@ const LLAMA_SIDECAR: &str = "llama-server";
 const MISSING_SIDECAR_FOR_VERIFICATION: &str = "__missing_llama_server";
 const DEFAULT_CONTEXT_SIZE: u32 = 4096;
 const REPAIR_LOAD_CONTEXT_SIZE: u32 = 512;
+const INFERENCE_PROBE_CONTEXT_SIZE: u32 = 4096;
 const DEFAULT_PARALLEL: u32 = 2;
 const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
@@ -982,7 +983,7 @@ pub(crate) async fn load_probe_model_for_inference(
         sidecar,
         model_id,
         ModelProfile {
-            ctx_size: Some(REPAIR_LOAD_CONTEXT_SIZE),
+            ctx_size: Some(INFERENCE_PROBE_CONTEXT_SIZE),
             n_gpu_layers: Some(0),
             parallel: Some(1),
             flash_attention: Some(false),
@@ -1180,6 +1181,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::InferenceFailed(message)
         | CommandError::InferenceProbeFailed(message)
         | CommandError::ModelProfileFailed(message)
-        | CommandError::ModelProfileProbeFailed(message) => message.clone(),
+        | CommandError::ModelProfileProbeFailed(message)
+        | CommandError::ChatFailed(message)
+        | CommandError::ChatProbeFailed(message) => message.clone(),
     }
 }

@@ -1,6 +1,10 @@
 import { motion } from "framer-motion";
 import clsx, { type ClassValue } from "clsx";
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 import {
   ArrowUp,
   BookOpen,
@@ -32,6 +36,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { twMerge } from "tailwind-merge";
+import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
@@ -50,6 +55,7 @@ import {
 } from "./panels/panelController";
 import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types";
 import { usePanelStore } from "./stores/panelStore";
+import { useChatStore, type ChatTimelineMessage } from "./stores/chatStore";
 import "./App.css";
 
 type ViewId =
@@ -126,6 +132,7 @@ function App() {
       <SidecarVerificationBadge />
       <InferenceVerificationBadge />
       <ModelProfileVerificationBadge />
+      <ChatVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -363,7 +370,7 @@ function GlassPanel({ children, className }: { children: ReactNode; className?: 
 function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   const [showContextDetails, setShowContextDetails] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
-  const [chatState, setChatState] = useState<"code" | "agentic" | "active" | "empty">("code");
+  const [chatState, setChatState] = useState<"code" | "agentic" | "active" | "empty">("active");
   const handleModeChange = (mode: ChatMode) => setChatState(mode === "caveman" ? "active" : mode);
 
   useEffect(() => {
@@ -1182,29 +1189,137 @@ function TaskDetailsPanel({
 }
 
 function ActiveCavemanSession() {
+  const messages = useChatStore((state) => state.messages);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+  }, [messages]);
+
   return (
-    <section className="absolute bottom-[178px] left-[60px] right-0 top-14 z-10 flex justify-center overflow-hidden px-8 pt-6">
-      <div className="flex w-full max-w-[720px] flex-col gap-12">
-        <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.45] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
-          give me the one-paragraph version of why the cave is the only writable path. i need to brief someone.
-        </div>
-        <div className="self-stretch">
-          <div className="mb-3 flex items-center gap-2">
-            <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
-              <StatusDot tone="cyan" size={5} />
-            </div>
-            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Lisa</span>
+    <section
+      data-chat-timeline
+      className="absolute bottom-[178px] left-[60px] right-0 top-14 z-10 flex justify-center overflow-hidden px-8 pt-6"
+    >
+      <div className="flex w-full max-w-[760px] flex-col gap-5 overflow-y-auto pb-8 pr-2">
+        {messages.length === 0 ? (
+          <div className="mt-auto rounded-[14px] border border-[rgba(77,184,200,0.22)] bg-[rgba(20,34,54,0.34)] px-4 py-3 text-[13px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
+            CAVEMAN is listening.
           </div>
-          <p className="m-0 max-w-[720px] text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
-            The cave (the_cave/) is the agent&apos;s sandboxed workspace - anything written outside falls through the
-            permission layer and prompts you. That&apos;s the security boundary: by default the agent has full freedom
-            inside the cave and zero freedom outside, so you never wake up to a deleted file in /etc/. Standing
-            permissions can punch holes through that boundary on a per-path basis - granted explicitly, revoked from
-            Settings.
-          </p>
-        </div>
+        ) : (
+          messages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)
+        )}
+        <div ref={bottomRef} />
       </div>
     </section>
+  );
+}
+
+function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
+  const isUser = message.role === "user";
+  const statusText =
+    message.status === "streaming"
+      ? "streaming"
+      : message.status === "stopped"
+        ? "stopped"
+        : message.noModel
+          ? "model required"
+          : message.status === "error"
+            ? "error"
+            : "";
+
+  return (
+    <article
+      data-chat-message-role={message.role}
+      data-chat-message-status={message.status}
+      data-chat-message-no-model={message.noModel ?? false}
+      className={cn("flex flex-col", isUser ? "items-end" : "items-start")}
+    >
+      {!isUser && (
+        <div className="mb-2 flex items-center gap-2">
+          <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
+            <StatusDot tone={message.noModel ? "amber" : "cyan"} size={5} />
+          </div>
+          <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">CAVEMAN</span>
+          {statusText && <span className="mono text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
+        </div>
+      )}
+      <div
+        className={cn(
+          "max-w-[min(720px,92%)] rounded-[14px] px-4 py-3 text-[13.5px] font-semibold leading-[1.6] shadow-[0_10px_28px_rgba(0,0,0,0.14)]",
+          isUser
+            ? "bg-[rgba(20,34,54,0.62)] text-[var(--text-primary)]"
+            : message.noModel
+              ? "border border-[rgba(217,144,58,0.35)] bg-[rgba(217,144,58,0.08)] text-[var(--text-primary)]"
+              : "bg-transparent px-0 text-[var(--text-primary)] shadow-none",
+        )}
+      >
+        {message.reasoningContent && !message.content && (
+          <div className="mb-2 rounded-[10px] border border-[rgba(77,184,200,0.18)] bg-[rgba(77,184,200,0.06)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+            {message.reasoningContent}
+          </div>
+        )}
+        {isUser || message.noModel ? <span className="whitespace-pre-wrap">{message.content}</span> : <ChatMarkdown content={message.content || message.reasoningContent || ""} />}
+        {message.status === "streaming" && <span className="ml-1 animate-[blink_1s_infinite] border-r-2 border-[var(--accent-cyan)] pr-px"> </span>}
+      </div>
+    </article>
+  );
+}
+
+const chatMarkdownComponents: Components = {
+  code({ className, children, ...props }) {
+    const language = /language-(\w+)/.exec(className ?? "")?.[1];
+    const code = String(children).replace(/\n$/, "");
+    if (language) {
+      return (
+        <SyntaxHighlighter
+          language={language}
+          PreTag="div"
+          style={oneDark}
+          customStyle={{
+            margin: "12px 0",
+            borderRadius: 10,
+            border: "1px solid var(--glass-border)",
+            background: "rgba(8,14,24,0.72)",
+            fontSize: "12px",
+            lineHeight: 1.55,
+          }}
+        >
+          {code}
+        </SyntaxHighlighter>
+      );
+    }
+    return (
+      <code className="mono rounded-[5px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.54)] px-1.5 py-0.5 text-[12px] text-[var(--accent-gold)]" {...props}>
+        {children}
+      </code>
+    );
+  },
+  p({ children }) {
+    return <p className="m-0 mb-3 last:mb-0">{children}</p>;
+  },
+  ul({ children }) {
+    return <ul className="my-3 list-disc pl-5">{children}</ul>;
+  },
+  ol({ children }) {
+    return <ol className="my-3 list-decimal pl-5">{children}</ol>;
+  },
+  a({ children, href }) {
+    return (
+      <a href={href} className="text-[var(--accent-cyan)] underline decoration-[rgba(77,184,200,0.35)] underline-offset-4">
+        {children}
+      </a>
+    );
+  },
+};
+
+function ChatMarkdown({ content }: { content: string }) {
+  return (
+    <div className="min-w-0 text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMarkdownComponents}>
+        {content || " "}
+      </ReactMarkdown>
+    </div>
   );
 }
 
@@ -1271,15 +1386,46 @@ function ChatBubble({
   const isAgentic = variant === "agentic";
   const isCaveman = variant === "agentic" || variant === "active" || variant === "empty";
   const [isComposerFocused, setIsComposerFocused] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [sendError, setSendError] = useState<string | null>(null);
+  const isStreaming = useChatStore((state) => state.isStreaming);
+  const sendMessage = useChatStore((state) => state.sendMessage);
+  const stopActive = useChatStore((state) => state.stopActive);
   const noThink = usePanelStore((state) => state.noThink);
   const incognito = usePanelStore((state) => state.incognito);
   const toggleNoThink = usePanelStore((state) => state.toggleNoThink);
   const toggleIncognito = usePanelStore((state) => state.toggleIncognito);
   const focusGlow = isAgentic
     ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
-    : isCaveman
+      : isCaveman
       ? "border-[rgba(77,184,200,0.52)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.16),0_0_28px_rgba(77,184,200,0.16)]"
       : "border-[rgba(201,168,76,0.5)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(201,168,76,0.15),0_0_28px_rgba(201,168,76,0.14)]";
+  const canSend = draft.trim().length > 0;
+
+  const handleSubmit = async (event?: FormEvent) => {
+    event?.preventDefault();
+    setSendError(null);
+    if (isStreaming) {
+      await stopActive();
+      return;
+    }
+    const nextMessage = draft.trim();
+    if (!nextMessage) return;
+    setDraft("");
+    try {
+      await sendMessage(nextMessage);
+    } catch (error) {
+      setDraft(nextMessage);
+      setSendError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void handleSubmit();
+    }
+  };
 
   return (
     <div
@@ -1293,9 +1439,11 @@ function ChatBubble({
       )}
     >
       {contextOpen && <ContextDetailsPopover />}
-      <div
-        tabIndex={0}
-        onBlur={() => setIsComposerFocused(false)}
+      <form
+        onSubmit={(event) => void handleSubmit(event)}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setIsComposerFocused(false);
+        }}
         onFocus={() => setIsComposerFocused(true)}
         onMouseDown={() => setIsComposerFocused(true)}
         className={cn(
@@ -1303,18 +1451,16 @@ function ChatBubble({
           isComposerFocused ? focusGlow : "border-[var(--glass-border-hi)] shadow-[0_12px_48px_rgba(0,0,0,0.5)]",
         )}
       >
-        <div className="mb-3 min-h-[22px] text-[14.5px] leading-normal text-[var(--text-primary)]">
-          <span className={isEmpty ? "text-[var(--text-secondary)]" : undefined}>
-            {isEmpty
-              ? "what are we breaking today"
-              : isAgentic
-                ? "proceed with phase 1, but show me the diff first"
-                : variant === "code"
-                  ? "show me the rejection path too - what happens when a write hits outside the cave"
-                  : "and how do standing permissions get revoked again"}
-          </span>
-          <span className="animate-[blink_1s_infinite] border-r-2 border-[var(--accent-gold)] pr-px"> </span>
-        </div>
+        <textarea
+          data-chat-composer
+          value={draft}
+          rows={2}
+          onChange={(event) => setDraft(event.currentTarget.value)}
+          onKeyDown={handleKeyDown}
+          placeholder={isEmpty ? "what are we breaking today" : "message CAVEMAN"}
+          className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+        />
+        {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
           <BubbleIcon icon={Plus} title="Attach" />
           <ComposerToggle icon={Brain} title="No-think" active={noThink} onClick={toggleNoThink} dataKey="no-think" />
@@ -1328,8 +1474,14 @@ function ChatBubble({
           <ContextRing active={contextOpen} onClick={onContextToggle} />
           <BubbleIcon icon={Mic} title="Voice" />
           <button
+            type="submit"
+            data-chat-send-button={!isStreaming}
+            data-chat-stop-button={isStreaming}
+            disabled={!isStreaming && !canSend}
+            title={isStreaming ? "Stop" : "Send"}
             className={cn(
               "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)]",
+              !isStreaming && !canSend && "cursor-not-allowed opacity-45",
               isAgentic
                 ? "bg-[var(--accent-blue)] shadow-[0_0_18px_rgba(58,123,213,0.45)] text-[var(--text-primary)]"
                 : isCaveman
@@ -1337,10 +1489,10 @@ function ChatBubble({
                 : "bg-[var(--accent-gold)] shadow-[0_0_16px_rgba(201,168,76,0.33)]",
             )}
           >
-            <ArrowUp size={14} strokeWidth={2.2} />
+            {isStreaming ? <X size={14} strokeWidth={2.2} /> : <ArrowUp size={14} strokeWidth={2.2} />}
           </button>
         </div>
-      </div>
+      </form>
     </div>
   );
 }
