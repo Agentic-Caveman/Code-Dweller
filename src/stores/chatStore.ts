@@ -42,6 +42,18 @@ import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStr
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
 export type SmartPasteSource = "native" | "context-menu";
+export type SmartPasteAttachmentMode = "context" | "summary";
+
+export interface SmartPasteAttachment {
+  id: string;
+  filename: string;
+  text: string;
+  characterCount: number;
+  mode: SmartPasteAttachmentMode;
+  summary?: string;
+  createdAt: number;
+  retrievedChunkCount?: number;
+}
 
 export interface ChatTimelineMessage {
   id: string;
@@ -53,6 +65,7 @@ export interface ChatTimelineMessage {
   requestId?: string;
   noModel?: boolean;
   error?: string;
+  attachments?: SmartPasteAttachment[];
   createdAt: number;
 }
 
@@ -90,6 +103,7 @@ interface ChatSendOptions {
   baseMessages?: ChatTimelineMessage[];
   userMessageId?: string;
   assistantPreviousResponse?: string;
+  attachments?: SmartPasteAttachment[];
   persist?: boolean;
 }
 
@@ -112,6 +126,8 @@ interface ChatStore {
   incognito: boolean;
   memoryBlocked: boolean;
   smartPasteModal: SmartPasteModalState | null;
+  smartPasteAttachments: SmartPasteAttachment[];
+  smartPasteError: string | null;
   smartPasteSinkHits: number;
   lastCopiedMessageId: string | null;
   lastCopiedText: string;
@@ -140,6 +156,10 @@ interface ChatStore {
   receiveSmartPaste: (text: string, source: SmartPasteSource) => boolean;
   closeSmartPaste: () => void;
   acceptSmartPaste: () => string | null;
+  attachSmartPasteAsContext: () => SmartPasteAttachment | null;
+  summarizeSmartPaste: () => Promise<SmartPasteAttachment | null>;
+  dismissSmartPasteAttachment: (attachmentId: string) => boolean;
+  clearSmartPasteAttachments: () => void;
   runVerificationProbe: () => Promise<ChatProbeSummary>;
   runCompletionVerificationProbe: () => Promise<ChatCompletionProbeSummary>;
   runSessionVerificationProbe: () => Promise<SessionProbeSummary>;
@@ -147,6 +167,26 @@ interface ChatStore {
 }
 
 export const SMART_PASTE_THRESHOLD = 1500;
+const SMART_PASTE_FILENAME_STOP_WORDS = new Set([
+  "the",
+  "a",
+  "an",
+  "and",
+  "or",
+  "but",
+  "of",
+  "to",
+  "in",
+  "on",
+  "for",
+  "with",
+  "from",
+  "by",
+  "as",
+]);
+
+export const SMART_PASTE_NO_MODEL_SUMMARY_ERROR =
+  "Load a model in the Model Control Center before summarizing a smart paste.";
 
 const DEFAULT_CHAT_PARAMS: GenerateParams = {
   temperature: 0,
@@ -186,6 +226,48 @@ export function deriveSessionTitle(firstUserText: string): string {
   return title || "Untitled session";
 }
 
+export function isCodePaste(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("```") || trimmed.includes("\n```")) return true;
+  const sample = trimmed.slice(0, 1600);
+  const markers = [
+    /\b(import|export|const|let|var|function|class|interface|type|enum|async|await)\b/,
+    /=>|::|<\/?[A-Za-z][^>]*>/,
+    /[{}();][\s\S]*[{}();]/,
+    /^\s*(if|for|while|switch|return|pub|fn|use|mod)\b/m,
+  ];
+  return sample.includes("\n") && markers.filter((marker) => marker.test(sample)).length >= 2;
+}
+
+export function generateSmartPasteFilename(text: string): string {
+  const words = text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s'-]+/gu, " ")
+    .split(/\s+/)
+    .map((word) => word.replace(/^[-']+|[-']+$/g, ""))
+    .filter((word) => word.length > 1 && !SMART_PASTE_FILENAME_STOP_WORDS.has(word))
+    .slice(0, 6);
+  const stem = (words.length > 0 ? words : ["attached", "context"]).join("-");
+  return `${stem}.txt`;
+}
+
+function createSmartPasteAttachment(
+  text: string,
+  mode: SmartPasteAttachmentMode,
+  summary?: string,
+): SmartPasteAttachment {
+  return {
+    id: createChatMessageId("smart-paste"),
+    filename: generateSmartPasteFilename(text),
+    text,
+    characterCount: text.length,
+    mode,
+    summary,
+    createdAt: Date.now(),
+  };
+}
+
 function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
   return [cavemanPrompt.trim(), incognito ? INCOGNITO_SYSTEM_MESSAGE : ""]
     .filter(Boolean)
@@ -201,8 +283,28 @@ function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
     })
     .map((message) => ({
       role: message.role,
-      content: message.content,
+      content: modelContentForMessage(message),
     }));
+}
+
+function modelContentForMessage(message: ChatTimelineMessage): string {
+  const attachments = message.attachments ?? [];
+  if (message.role !== "user" || attachments.length === 0) return message.content;
+  const context = attachments
+    .map((attachment, index) => {
+      const summary = attachment.summary?.trim();
+      return [
+        `Document ${index + 1}: ${attachment.filename}`,
+        `Characters: ${attachment.characterCount}`,
+        summary ? `Summary:\n${summary}` : "",
+        "Full text:",
+        attachment.text,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    })
+    .join("\n\n---\n\n");
+  return [message.content.trim(), "Attached document context:", context].filter(Boolean).join("\n\n");
 }
 
 function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessage[]): ChatMessage[] {
@@ -244,6 +346,7 @@ function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimeline
       previousResponse: message.previousResponse,
       status: message.status === "streaming" ? "ready" : message.status,
       error: message.status === "error" ? message.error : undefined,
+      attachments: message.attachments,
       createdAt: message.createdAt,
     }));
 }
@@ -257,6 +360,7 @@ function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessag
     previousResponse: message.previousResponse,
     status: message.status === "streaming" ? "ready" : message.status || "ready",
     error: message.error,
+    attachments: Array.isArray(message.attachments) ? message.attachments : undefined,
     createdAt: typeof message.createdAt === "number" ? message.createdAt : Date.now(),
   };
 }
@@ -334,6 +438,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   incognito: false,
   memoryBlocked: false,
   smartPasteModal: null,
+  smartPasteAttachments: [],
+  smartPasteError: null,
   smartPasteSinkHits: 0,
   lastCopiedMessageId: null,
   lastCopiedText: "",
@@ -364,6 +470,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       sessionTitle: "",
       incognito: false,
       memoryBlocked: false,
+      smartPasteModal: null,
+      smartPasteAttachments: [],
+      smartPasteError: null,
       sessionListRefreshToken: state.sessionListRefreshToken + 1,
     }));
     return session;
@@ -432,6 +541,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       sessionTitle: displaySessionTitle(session.title),
       incognito: false,
       memoryBlocked: false,
+      smartPasteModal: null,
+      smartPasteAttachments: [],
+      smartPasteError: null,
       sessionListRefreshToken: state.sessionListRefreshToken + 1,
     }));
     await inferenceRebaseTokenCounter(session.tokenCount, session.contextSize);
@@ -460,6 +572,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         lastCavemanPrompt: null,
         lastError: null,
         sessionTitle: "",
+        smartPasteModal: null,
+        smartPasteAttachments: [],
+        smartPasteError: null,
         sessionListRefreshToken: state.sessionListRefreshToken + 1,
       }));
     } else {
@@ -487,6 +602,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       lastCavemanPrompt: null,
       lastError: null,
       sessionTitle: "",
+      smartPasteModal: null,
+      smartPasteAttachments: [],
+      smartPasteError: null,
       sessionListRefreshToken: state.sessionListRefreshToken + 1,
     }));
     return result;
@@ -534,7 +652,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   sendMessage: async (content, options = {}) => {
     const trimmed = content.trim();
-    if (!trimmed) {
+    const attachments = options.attachments ?? get().smartPasteAttachments;
+    const userContent = trimmed || (attachments.length > 0 ? "Attached context." : "");
+    if (!userContent) {
       throw new Error("Cannot send an empty chat message.");
     }
     if (get().isStreaming) {
@@ -547,7 +667,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set((state) => {
         const sequence = nextEventSequence(state);
         return {
-          sessionTitle: deriveSessionTitle(trimmed),
+          sessionTitle: deriveSessionTitle(trimmed || attachments[0]?.filename || userContent),
           titleEventSequence: sequence,
           verificationSequence: sequence,
         };
@@ -565,7 +685,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const userMessage: ChatTimelineMessage = {
       id: options.userMessageId ?? createChatMessageId("user"),
       role: "user",
-      content: trimmed,
+      content: userContent,
+      attachments: attachments.length > 0 ? attachments : undefined,
       status: "ready",
       createdAt: Date.now(),
     };
@@ -582,6 +703,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       };
       set({
         messages: [...baseMessages, userMessage, assistantMessage],
+        smartPasteAttachments: [],
+        smartPasteError: null,
         lastError: null,
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
@@ -625,6 +748,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         activeRequestId: requestId,
         activeAssistantMessageId: assistantMessage.id,
         isStreaming: true,
+        smartPasteAttachments: [],
+        smartPasteError: null,
         lastPayloadMessages: payloadMessages,
         lastCavemanPrompt: cavemanPrompt,
         lastError: null,
@@ -754,6 +879,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       incognito: false,
       memoryBlocked: false,
       smartPasteModal: null,
+      smartPasteAttachments: [],
+      smartPasteError: null,
       smartPasteSinkHits: 0,
       lastCopiedMessageId: null,
       lastCopiedText: "",
@@ -806,6 +933,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       ...options,
       baseMessages,
       userMessageId: messageId,
+      attachments: messages[userIndex].attachments ?? [],
     });
   },
 
@@ -829,11 +957,12 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       baseMessages: messages.slice(0, userIndex),
       userMessageId: user.id,
       assistantPreviousResponse: messageText(assistant),
+      attachments: user.attachments ?? [],
     });
   },
 
   receiveSmartPaste: (text, source) => {
-    if (text.length < SMART_PASTE_THRESHOLD) return false;
+    if (text.length < SMART_PASTE_THRESHOLD || isCodePaste(text)) return false;
     set((state) => ({
       smartPasteModal: {
         text,
@@ -842,19 +971,86 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         characterCount: text.length,
         openedAt: Date.now(),
       },
+      smartPasteError: null,
       smartPasteSinkHits: state.smartPasteSinkHits + 1,
     }));
     return true;
   },
 
   closeSmartPaste: () => {
-    set({ smartPasteModal: null });
+    set({ smartPasteModal: null, smartPasteError: null });
   },
 
   acceptSmartPaste: () => {
     const modal = get().smartPasteModal;
-    set({ smartPasteModal: null });
+    set({ smartPasteModal: null, smartPasteError: null });
     return modal?.text ?? null;
+  },
+
+  attachSmartPasteAsContext: () => {
+    const modal = get().smartPasteModal;
+    if (!modal) return null;
+    const attachment = createSmartPasteAttachment(modal.text, "context");
+    set((state) => ({
+      smartPasteModal: null,
+      smartPasteError: null,
+      smartPasteAttachments: [...state.smartPasteAttachments, attachment],
+    }));
+    return attachment;
+  },
+
+  summarizeSmartPaste: async () => {
+    const modal = get().smartPasteModal;
+    if (!modal) return null;
+    if (get().isStreaming || useInferenceStreamStore.getState().status === "streaming") {
+      set({ smartPasteError: "Wait for the active generation to finish before summarizing a smart paste." });
+      return null;
+    }
+    const status = await inferenceGetStatus().catch(() => null);
+    if (!status?.loaded) {
+      set({ smartPasteError: SMART_PASTE_NO_MODEL_SUMMARY_ERROR });
+      return null;
+    }
+    const requestId = createInferenceRequestId("smart-paste-summary");
+    const run = await useInferenceStreamStore.getState().startStream(
+      [
+        {
+          role: "system",
+          content:
+            "Summarize the pasted document into a concise context card for a coding assistant. Keep key facts, names, constraints, and action items.",
+        },
+        {
+          role: "user",
+          content: modal.text,
+        },
+      ],
+      { ...DEFAULT_CHAT_PARAMS, maxTokens: 220, temperature: 0 },
+      requestId,
+    );
+    const summary = (run.content || run.reasoningContent).trim();
+    if (!summary) {
+      set({ smartPasteError: "Smart Paste summary returned no text." });
+      return null;
+    }
+    const attachment = createSmartPasteAttachment(modal.text, "summary", summary);
+    set((state) => ({
+      smartPasteModal: null,
+      smartPasteError: null,
+      smartPasteAttachments: [...state.smartPasteAttachments, attachment],
+    }));
+    return attachment;
+  },
+
+  dismissSmartPasteAttachment: (attachmentId) => {
+    const before = get().smartPasteAttachments.length;
+    set((state) => ({
+      smartPasteAttachments: state.smartPasteAttachments.filter((attachment) => attachment.id !== attachmentId),
+    }));
+    return get().smartPasteAttachments.length < before;
+  },
+
+  clearSmartPasteAttachments: () => {
+    set({ smartPasteAttachments: [], smartPasteError: null });
   },
 
   runVerificationProbe: async () => {

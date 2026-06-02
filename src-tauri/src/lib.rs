@@ -33,6 +33,7 @@ pub fn run() {
             commands::chat_read_caveman,
             commands::chat_record_probe,
             commands::chat_record_completion_probe,
+            commands::smart_paste_record_probe,
             snapshot::snapshot_create,
             snapshot::snapshot_restore,
             snapshot::snapshot_list,

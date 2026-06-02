@@ -23,6 +23,8 @@ pub struct PersistedMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_response: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachments: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<bool>,
