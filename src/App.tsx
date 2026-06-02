@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type ButtonHTMLAttributes,
   type CSSProperties,
   type ClipboardEvent,
   type FormEvent,
@@ -23,6 +24,7 @@ import {
   Check,
   ClipboardPaste,
   ChevronDown,
+  CircleHelp,
   Clock,
   Code2,
   Copy,
@@ -66,6 +68,8 @@ import { FirstRunFlow } from "./components/FirstRunFlow";
 import { InferenceVerificationBadge } from "./components/InferenceVerificationBadge";
 import { HuggingFaceExplorerVerificationBadge } from "./components/HuggingFaceExplorerVerificationBadge";
 import { FrontierVerificationBadge } from "./components/FrontierVerificationBadge";
+import { HintEngine } from "./components/HintEngine";
+import { HintVerificationBadge } from "./components/HintVerificationBadge";
 import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
 import { InteractionModeVerificationBadge } from "./components/InteractionModeVerificationBadge";
 import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
@@ -122,6 +126,7 @@ import {
 import { usePanelStore } from "./stores/panelStore";
 import { usePermissionStore } from "./stores/permissionStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
+import { useHintStore } from "./stores/hintStore";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
@@ -217,6 +222,7 @@ function App() {
       <ErrorNotification />
       <SecurityTamperBanner />
       <PermissionPrompt />
+      <HintEngine />
       <FirstRunFlow setActiveView={setActiveView} />
       {showVerification("T-02") && <ExecutionStreamProbeBadge />}
       {showVerification("T-03") && <ErrorVerificationBadge />}
@@ -258,6 +264,7 @@ function App() {
       {showVerification("T-26a") && <ViewportVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-26b") && <ViewportCompletionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-26c") && <CodeModeVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-27") && <HintVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -340,6 +347,8 @@ function LeftRail({
   onDrawerToggle?: (drawer: "chat" | "tools") => void;
 }) {
   const items = chatChrome ? chatRailItems : navItems;
+  const helpMode = useHintStore((state) => state.helpMode);
+  const toggleHelpMode = useHintStore((state) => state.toggleHelpMode);
 
   return (
     <aside
@@ -396,6 +405,26 @@ function LeftRail({
         })}
       </nav>
       <div className="flex-1" />
+      <button
+        title="Help Mode"
+        type="button"
+        data-help-mode-toggle
+        data-active={helpMode}
+        aria-pressed={helpMode}
+        onClick={toggleHelpMode}
+        className={cn(
+          "relative mb-1 flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
+          helpMode && "bg-[rgba(201,168,76,0.13)] text-[var(--accent-gold)] shadow-[inset_0_0_0_1px_rgba(201,168,76,0.26)]",
+        )}
+      >
+        <CircleHelp size={16} strokeWidth={1.7} />
+        {helpMode && (
+          <span
+            data-help-mode-indicator
+            className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent-gold)] shadow-[0_0_8px_rgba(201,168,76,0.75)]"
+          />
+        )}
+      </button>
       <button
         title="Settings"
         onClick={() => setActiveView("settings")}
@@ -1504,6 +1533,7 @@ function TaskBoardDrawer({
   const loading = useTaskBoardStore((state) => state.loading);
   const lastError = useTaskBoardStore((state) => state.lastError);
   const createTask = useTaskBoardStore((state) => state.createTask);
+  const [newTaskText, setNewTaskText] = useState("");
   const sortedTasks = [...tasks].sort((left, right) => {
     const order = taskStatusOrder(left.status) - taskStatusOrder(right.status);
     return order === 0 ? left.created.localeCompare(right.created) : order;
@@ -1546,15 +1576,20 @@ function TaskBoardDrawer({
 
   useEffect(() => {
     ensureTaskBoardSubscription();
+    window.setTimeout(() => {
+      void useHintStore.getState().triggerHint("task_board_opened", "surface:task-board");
+    }, 120);
   }, []);
 
   const handleCreate = async () => {
+    const description = newTaskText.trim() || "New task board item";
     await createTask({
-      description: "New task board item",
+      description,
       status: "queued",
       source: "user-direct",
       priority: "normal",
     });
+    setNewTaskText("");
   };
 
   return (
@@ -1573,6 +1608,29 @@ function TaskBoardDrawer({
           <Plus size={13} />
         </button>
       </div>
+      <form
+        data-task-add-form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void handleCreate();
+        }}
+        className="flex items-center gap-2 border-b border-[var(--glass-border)] px-3 py-2"
+      >
+        <input
+          data-task-add-input
+          value={newTaskText}
+          onChange={(event) => setNewTaskText(event.currentTarget.value)}
+          placeholder="Add task"
+          className="min-w-0 flex-1 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        />
+        <button
+          type="submit"
+          title="Add task"
+          className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(201,168,76,0.28)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
+        >
+          <Plus size={13} />
+        </button>
+      </form>
       <div data-task-board-list className="flex flex-1 flex-col gap-2 overflow-auto p-2.5">
         {loading && tasks.length === 0 ? (
           <div className="mono rounded-[8px] border border-[var(--glass-border)] px-3 py-3 text-[10px] text-[var(--text-secondary)]">
@@ -2455,6 +2513,11 @@ function ChatBubble({
       .catch(() => undefined);
   };
 
+  const handleIncognitoToggle = () => {
+    const active = toggleIncognito();
+    if (active) void useHintStore.getState().triggerHint("incognito_enabled", "surface:incognito");
+  };
+
   return (
     <div
       className={cn(
@@ -2521,7 +2584,7 @@ function ChatBubble({
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
           <BubbleIcon icon={Plus} title="Attach" />
           <ComposerToggle icon={Brain} title="No-think" active={noThink} onClick={toggleNoThink} dataKey="no-think" />
-          <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={toggleIncognito} dataKey="incognito" />
+          <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={handleIncognitoToggle} dataKey="incognito" />
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <ActiveModelIndicator compact />
           <PermissionsChip />
@@ -2886,6 +2949,7 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
       type="button"
       title="Context, cost, session tokens"
       aria-expanded={active}
+      data-compact-behavior-target="true"
       onClick={onClick}
       className={cn(
         "relative flex h-[30px] w-[30px] items-center justify-center rounded-full transition",
@@ -3977,6 +4041,9 @@ function SettingsBody() {
         <SettingsRow label="Auto-compact at 75% context">
           <Toggle on={false} />
         </SettingsRow>
+        <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
+          <HintsSettingsToggle />
+        </SettingsRow>
       </SettingsCard>
       <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
@@ -3985,7 +4052,7 @@ function SettingsBody() {
       </SettingsCard>
       <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
         <SettingsRow label="Autonomous Mode" desc="Removes per-action confirmations. Lisa acts on her own judgement inside the cave.">
-          <DangerButton>Configure...</DangerButton>
+          <DangerButton data-autonomous-mode-target>Configure...</DangerButton>
         </SettingsRow>
         <SettingsRow label="Clear all sessions" desc="Wipes session history. The knowledge graph is unaffected.">
           <DangerButton filled>Wipe</DangerButton>
@@ -4075,11 +4142,39 @@ function Swatch({ color, active = false, label }: { color: string; active?: bool
   );
 }
 
-function Toggle({ on }: { on: boolean }) {
+function Toggle({
+  on,
+  onClick,
+  dataKey,
+}: {
+  on: boolean;
+  onClick?: () => void;
+  dataKey?: string;
+}) {
   return (
-    <div className="relative h-5 w-9 rounded-[10px]" style={{ background: on ? toneVar.cyan : "rgba(255,255,255,0.1)", boxShadow: on ? "0 0 10px rgba(77,184,200,0.25)" : "none" }}>
+    <button
+      type="button"
+      aria-pressed={on}
+      data-settings-toggle={dataKey}
+      data-active={on}
+      onClick={onClick}
+      className="relative h-5 w-9 rounded-[10px] border-0 p-0"
+      style={{ background: on ? toneVar.cyan : "rgba(255,255,255,0.1)", boxShadow: on ? "0 0 10px rgba(77,184,200,0.25)" : "none" }}
+    >
       <div className="absolute top-0.5 h-4 w-4 rounded-lg bg-white transition-[left]" style={{ left: on ? 18 : 2 }} />
-    </div>
+    </button>
+  );
+}
+
+function HintsSettingsToggle() {
+  const enabled = useHintStore((state) => state.globalEnabled);
+  const setGlobalEnabled = useHintStore((state) => state.setGlobalEnabled);
+  return (
+    <Toggle
+      on={enabled}
+      dataKey="hints-global"
+      onClick={() => void setGlobalEnabled(!enabled).catch(() => undefined)}
+    />
   );
 }
 
@@ -4132,9 +4227,22 @@ function PermsList() {
   );
 }
 
-function DangerButton({ children, filled = false }: { children: ReactNode; filled?: boolean }) {
+function DangerButton({
+  children,
+  filled = false,
+  ...buttonProps
+}: { children: ReactNode; filled?: boolean } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
-    <button className="rounded-lg border px-3.5 py-1.5 text-[11.5px] font-semibold" style={{ background: filled ? "rgba(217,85,85,0.08)" : "transparent", borderColor: "rgba(217,85,85,0.33)", color: toneVar.red }}>
+    <button
+      {...buttonProps}
+      className={cn("rounded-lg border px-3.5 py-1.5 text-[11.5px] font-semibold", buttonProps.className)}
+      style={{
+        background: filled ? "rgba(217,85,85,0.08)" : "transparent",
+        borderColor: "rgba(217,85,85,0.33)",
+        color: toneVar.red,
+        ...buttonProps.style,
+      }}
+    >
       {children}
     </button>
   );

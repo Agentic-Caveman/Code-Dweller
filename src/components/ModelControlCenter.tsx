@@ -110,7 +110,7 @@ function ModelControlDomProof() {
 function TabSwitcher({ activeTab, onChange }: { activeTab: ModelControlTab; onChange: (tab: ModelControlTab) => void }) {
   const tabs: ModelControlTab[] = ["Local", "Explorer", "Frontier", "Integrations"];
   return (
-    <div className="grid h-8 w-[280px] grid-cols-4 rounded-[9px] border border-[var(--border)] bg-[rgba(8,14,24,0.34)] p-1">
+    <div data-model-switcher className="grid h-8 w-[280px] grid-cols-4 rounded-[9px] border border-[var(--border)] bg-[rgba(8,14,24,0.34)] p-1">
       {tabs.map((tab) => (
         <button
           key={tab}
@@ -263,6 +263,7 @@ function LocalModelPanel() {
                   </div>
                   <input
                     data-offload-slider
+                    data-layer-offload-slider
                     type="range"
                     min={0}
                     max={layerCount}

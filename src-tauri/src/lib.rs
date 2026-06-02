@@ -9,6 +9,7 @@ mod console;
 mod embeddings;
 mod execution_stream;
 mod frontier;
+mod hints;
 mod incognito;
 mod inference;
 mod knowledge;
@@ -105,6 +106,14 @@ pub fn run() {
             frontier::frontier_disconnect_provider,
             frontier::frontier_set_provider_enabled,
             frontier::frontier_run_probe,
+            hints::hints_get_state,
+            hints::hints_mark_fired,
+            hints::hints_dismiss,
+            hints::hints_disable_all,
+            hints::hints_set_global_enabled,
+            hints::hints_reset_all,
+            hints::hints_emit_probe_event,
+            hints::hints_run_probe,
             subscription::subscription_get_status,
             subscription::subscription_list_models,
             subscription::subscription_start_device_flow,

@@ -10,6 +10,7 @@ import {
   type FrontierProviderList,
   type FrontierProviderProbeSummary,
 } from "../ipc/frontier";
+import { useHintStore } from "./hintStore";
 
 interface FrontierStore {
   state: FrontierProviderList | null;
@@ -53,6 +54,7 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
         statusMessage: `${next.label} connected`,
         error: null,
       }));
+      void useHintStore.getState().triggerHint("frontier_connected", "surface:frontier-connect");
       void get().refresh().catch(() => undefined);
       return next;
     } catch (error) {

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { useHintStore } from "../stores/hintStore";
 
 export const AUTONOMOUS_COMMANDS = {
   getState: "autonomous_get_state",
@@ -106,7 +107,11 @@ export async function autonomousGetState(): Promise<AutonomousStateSnapshot> {
 }
 
 export async function autonomousSetState(update: AutonomousStateUpdate): Promise<AutonomousStateSnapshot> {
-  return invoke<AutonomousStateSnapshot>(AUTONOMOUS_COMMANDS.setState, { update });
+  const next = await invoke<AutonomousStateSnapshot>(AUTONOMOUS_COMMANDS.setState, { update });
+  if (next.enabled || next.fafo) {
+    void useHintStore.getState().triggerHint("autonomous_enabled", "surface:autonomous-state");
+  }
+  return next;
 }
 
 export async function autonomousEvaluateAction(action: AutonomousEvaluationInput): Promise<AutonomousEvaluationResult> {

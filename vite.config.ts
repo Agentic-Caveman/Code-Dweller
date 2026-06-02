@@ -237,6 +237,47 @@ type DevConsolePreferences = {
   dockMode: "docked" | "detached";
 };
 
+type DevHintId =
+  | "task_board_opened"
+  | "model_loaded"
+  | "task_completed"
+  | "context_compact"
+  | "frontier_connected"
+  | "autonomous_enabled"
+  | "incognito_enabled"
+  | "session_deleted";
+
+type DevHintRecord = {
+  enabled: boolean;
+  fired: boolean;
+  firedAt?: string | null;
+  dismissedAt?: string | null;
+};
+
+type DevHintsFile = {
+  version: number;
+  globalEnabled: boolean;
+  hints: Record<DevHintId, DevHintRecord>;
+  updatedAt: string;
+};
+
+type DevHintActionRequest = {
+  action?: string;
+  hintId?: DevHintId;
+  enabled?: boolean;
+};
+
+const DEV_HINT_IDS: DevHintId[] = [
+  "task_board_opened",
+  "model_loaded",
+  "task_completed",
+  "context_compact",
+  "frontier_connected",
+  "autonomous_enabled",
+  "incognito_enabled",
+  "session_deleted",
+];
+
 const devSubscriptionSession: DevSubscriptionSession = {
   connected: false,
   pending: null,
@@ -325,6 +366,99 @@ async function readRequestJson<T>(request: IncomingMessage): Promise<T | null> {
   } catch {
     return null;
   }
+}
+
+function devHintRecord(): DevHintRecord {
+  return {
+    enabled: true,
+    fired: false,
+    firedAt: null,
+    dismissedAt: null,
+  };
+}
+
+function devHintsPath() {
+  return path.join(dataRoot, "config", "hints.json");
+}
+
+function defaultDevHintsFile(): DevHintsFile {
+  return {
+    version: 1,
+    globalEnabled: true,
+    hints: Object.fromEntries(DEV_HINT_IDS.map((hintId) => [hintId, devHintRecord()])) as Record<DevHintId, DevHintRecord>,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function normalizeDevHintsFile(existing: Partial<DevHintsFile> | null | undefined): DevHintsFile {
+  const defaults = defaultDevHintsFile();
+  const hints = { ...defaults.hints };
+  for (const hintId of DEV_HINT_IDS) {
+    hints[hintId] = {
+      ...devHintRecord(),
+      ...(existing?.hints?.[hintId] ?? {}),
+    };
+  }
+  return {
+    version: typeof existing?.version === "number" ? existing.version : 1,
+    globalEnabled: typeof existing?.globalEnabled === "boolean" ? existing.globalEnabled : true,
+    hints,
+    updatedAt: typeof existing?.updatedAt === "string" ? existing.updatedAt : defaults.updatedAt,
+  };
+}
+
+function devHintSnapshot(file: DevHintsFile, atomicWrite: boolean) {
+  return {
+    globalEnabled: file.globalEnabled,
+    hints: file.hints,
+    path: devHintsPath(),
+    dataRoot,
+    atomicWrite,
+    updatedAt: file.updatedAt,
+  };
+}
+
+async function writeDevHintsDocument(file: DevHintsFile) {
+  const target = devHintsPath();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  file.updatedAt = new Date().toISOString();
+  const temp = path.join(path.dirname(target), `hints.json.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  await fs.writeFile(temp, JSON.stringify(file, null, 2), "utf-8");
+  await fs.rename(temp, target);
+  return devHintSnapshot(file, true);
+}
+
+async function readDevHintsState() {
+  const target = devHintsPath();
+  const existing = await readJsonFile<Partial<DevHintsFile>>(target);
+  const file = normalizeDevHintsFile(existing);
+  if (!existing) return writeDevHintsDocument(file);
+  return devHintSnapshot(file, true);
+}
+
+async function updateDevHintsState(request: IncomingMessage) {
+  const patch = await readRequestJson<DevHintActionRequest>(request);
+  const current = normalizeDevHintsFile(await readJsonFile<Partial<DevHintsFile>>(devHintsPath()));
+  const action = patch?.action ?? "";
+  if (action === "markFired" && patch?.hintId && DEV_HINT_IDS.includes(patch.hintId)) {
+    current.hints[patch.hintId].fired = true;
+    current.hints[patch.hintId].firedAt = current.hints[patch.hintId].firedAt || new Date().toISOString();
+  } else if (action === "dismiss" && patch?.hintId && DEV_HINT_IDS.includes(patch.hintId)) {
+    current.hints[patch.hintId].fired = true;
+    current.hints[patch.hintId].firedAt = current.hints[patch.hintId].firedAt || new Date().toISOString();
+    current.hints[patch.hintId].dismissedAt = new Date().toISOString();
+  } else if (action === "disableAll") {
+    current.globalEnabled = false;
+    for (const hintId of DEV_HINT_IDS) current.hints[hintId].enabled = false;
+  } else if (action === "setGlobalEnabled") {
+    current.globalEnabled = Boolean(patch?.enabled);
+    for (const hintId of DEV_HINT_IDS) current.hints[hintId].enabled = current.globalEnabled;
+  } else if (action === "resetAll") {
+    return writeDevHintsDocument(defaultDevHintsFile());
+  } else {
+    throw new Error(`Unknown hint action: ${action}`);
+  }
+  return writeDevHintsDocument(current);
 }
 
 function devPreferencesPath() {
@@ -1372,6 +1506,31 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await runDevFrontierEnabled(request));
         } catch {
           sendJson(response, 404, { error: "frontier provider flag unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/hint-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "hint-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "hint verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/hints-state", async (request, response) => {
+        try {
+          if (request.method === "POST") {
+            sendJson(response, 200, await updateDevHintsState(request));
+            return;
+          }
+          sendJson(response, 200, await readDevHintsState());
+        } catch {
+          sendJson(response, 404, { error: "hints state unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/subscription-verification-state", async (_request, response) => {
