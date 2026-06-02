@@ -35,6 +35,8 @@ pub enum CommandError {
     ChatProbeFailed(String),
     ChatCompletionProbeFailed(String),
     TokenCounterProbeFailed(String),
+    SessionFailed(String),
+    SessionProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {

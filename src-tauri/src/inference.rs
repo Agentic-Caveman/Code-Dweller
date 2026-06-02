@@ -323,6 +323,30 @@ pub fn inference_set_context_used(
 }
 
 #[tauri::command]
+pub fn inference_rebase_token_counter(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+    current: u32,
+    context_size: u32,
+) -> CommandResult<InferenceStatus> {
+    let context_max = {
+        let mut inner = inference.inner.lock().unwrap();
+        let context_max = current_context_max(sidecar.inner(), &inner);
+        inner.cumulative_inferred_tokens = current;
+        set_authoritative_context_used(&mut inner, context_size, context_max);
+        emit_token_count_for_inner(&app, &paths, &inner, context_max)?;
+        context_max
+    };
+    Ok(inference_status_with_context_max(
+        sidecar.inner(),
+        inference.inner(),
+        Some(context_max),
+    ))
+}
+
+#[tauri::command]
 pub fn guard_inference_generate(
     messages: Vec<Value>,
     context_used: u32,
@@ -1252,6 +1276,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ChatFailed(message)
         | CommandError::ChatProbeFailed(message)
         | CommandError::ChatCompletionProbeFailed(message)
-        | CommandError::TokenCounterProbeFailed(message) => message.clone(),
+        | CommandError::TokenCounterProbeFailed(message)
+        | CommandError::SessionFailed(message)
+        | CommandError::SessionProbeFailed(message) => message.clone(),
     }
 }

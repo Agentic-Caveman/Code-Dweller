@@ -14,6 +14,7 @@ export const INFERENCE_COMMANDS = {
   cancel: "inference_cancel",
   getStatus: "inference_get_status",
   setContextUsed: "inference_set_context_used",
+  rebaseTokenCounter: "inference_rebase_token_counter",
   guardGenerate: "guard_inference_generate",
   prepareProbeModel: "inference_prepare_probe_model",
   unloadProbeModel: "inference_unload_probe_model",
@@ -153,6 +154,10 @@ export function createInferenceRequestId(prefix = "inference"): string {
   return `${prefix}-${random}`;
 }
 
+function hasTauriRuntime() {
+  return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+}
+
 export async function inferenceGenerate(
   messages: ChatMessage[],
   params: GenerateParams,
@@ -171,6 +176,26 @@ export async function inferenceGetStatus(): Promise<InferenceStatus> {
 
 export async function inferenceSetContextUsed(tokens: number): Promise<InferenceStatus> {
   return invoke<InferenceStatus>(INFERENCE_COMMANDS.setContextUsed, { tokens });
+}
+
+export async function inferenceRebaseTokenCounter(
+  current: number,
+  contextSize: number,
+): Promise<InferenceStatus> {
+  try {
+    return await invoke<InferenceStatus>(INFERENCE_COMMANDS.rebaseTokenCounter, { current, contextSize });
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    return {
+      modelId: "browser-verification",
+      loaded: false,
+      route: "browser",
+      contextUsed: contextSize,
+      contextMax: 0,
+      cumulativeInferredTokens: current,
+      frontierCostUsd: 0,
+    };
+  }
 }
 
 export async function guardInferenceGenerate(
