@@ -388,11 +388,11 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
 
 function CodeFilesDrawer() {
   const files = [
-    { name: "appPaths.ts", delta: "+1", indent: 2, tone: "green" },
-    { name: "bootFiles.ts", delta: "+2 -2", indent: 2, tone: "gold" },
-    { name: "inferenceModule.ts", delta: "+24 -21", indent: 2, tone: "gold", active: true },
-    { name: "toolExecutor.ts", delta: "+4 -8", indent: 2, tone: "gold" },
-    { name: "main.ts", indent: 1 },
+    { name: "paths.rs", delta: "+1", indent: 2, tone: "green", active: true },
+    { name: "lib.rs", delta: "+2 -1", indent: 2, tone: "gold" },
+    { name: "tauri.conf.json", delta: "+12 -2", indent: 1, tone: "gold" },
+    { name: "default.json", delta: "+28", indent: 2, tone: "cyan" },
+    { name: "Cargo.toml", indent: 0, tone: "cyan" },
   ] as const;
 
   return (
@@ -404,12 +404,12 @@ function CodeFilesDrawer() {
     >
       <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
         <Folder size={12} className="text-[var(--accent-cyan)]" />
-        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">code_dweller_dev</span>
+        <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">code_dweller</span>
         <Search size={13} className="ml-auto text-[var(--text-secondary)]" />
       </div>
       <div className="flex-1 overflow-auto px-3 py-3">
-        <TreeFolder label="electron" />
-        <TreeFolder label="modules" indent={1} />
+        <TreeFolder label="src-tauri" />
+        <TreeFolder label="src" indent={1} />
         {files.map((file) => (
           <FileRow key={file.name} {...file} />
         ))}
@@ -474,7 +474,7 @@ function CodeDwellerSession() {
     <section className="absolute bottom-[178px] left-[360px] right-[520px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5">
       <div className="flex w-full max-w-[720px] flex-col gap-5 overflow-hidden">
         <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.5] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
-          trim the fafo bypass and verify the cave path matches what&apos;s actually on disk. don&apos;t touch unrelated code.
+          wire the Tauri data-root override and verify the app boots against the run path on disk. don&apos;t touch unrelated code.
         </div>
         <div className="self-stretch overflow-hidden">
           <div className="mb-3 flex items-center gap-2">
@@ -485,7 +485,7 @@ function CodeDwellerSession() {
           </div>
           <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.6] text-[var(--text-primary)]">
             <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
-              <span className="font-extrabold">STEP 1:</span> locate the FAFO bypass and its callsites before I edit anything.
+              <span className="font-extrabold">STEP 1:</span> locate the Tauri path bootstrap and capability surface before I edit anything.
             </div>
             <CodeToolReadBlock />
             <div className="rounded-[10px] border border-[rgba(201,168,76,0.16)] bg-[rgba(201,168,76,0.035)] p-3">
@@ -493,12 +493,12 @@ function CodeDwellerSession() {
                 &gt; Reasoning · 124 words
               </div>
               <p className="m-0 text-[12.5px] italic leading-[1.65] text-[var(--text-primary)]">
-                Two surfaces touch the bypass: the FAFO short-circuit returns TOOL_PERMISSION_GRANT unconditionally, and
-                the import line brings in the runtime guard that gets ignored when bypassed. Removing the short-circuit is
-                fine on its own, but I also need to drop the dead import so the linter stays quiet.
+                Two surfaces define the boot boundary: the Rust path bootstrap creates the data structure, and the
+                capability manifest limits renderer-originated filesystem access. The fix stays there so the data-root
+                override remains a single entry point instead of a scattered path literal.
               </p>
             </div>
-            <p className="m-0">Here&apos;s the surgical edit - bypass removed, dead import dropped, no other callsites touched.</p>
+            <p className="m-0">Here&apos;s the surgical edit - path bootstrap added, scaffold command removed, no legacy boundary rebuilt.</p>
             <InlineCodeDiff />
           </div>
         </div>
@@ -509,12 +509,16 @@ function CodeDwellerSession() {
 
 function CodeToolReadBlock() {
   const codeLines = [
-    "const TOOL_LOOP_EMERGENCY_MAX_PASSES = Number.POSITIVE_INFINITY;",
-    "const TOOL_LOOP_NO_PROGRESS_STREAK_LIMIT = 4;",
-    "const DEFAULT_CONTEXT_SIZE = 4096;",
+    "const DATA_ROOT_ENV: &str = \"CODE_DWELLER_APP_DATA_ROOT\";",
+    "const APP_DATA_DIRS: &[&str] = &[",
+    "    \"sessions\", \"models\", \"memory\", \"skills\",",
+    "    \"snapshots\", \"logs\", \"config\", \"boot\",",
+    "];",
     "",
-    "// FAFO bypass - temporary; remove when permission layer is final.",
-    "if (prefs.fafo) return TOOL_PERMISSION_GRANT;",
+    "let (data_root, source) = match env::var(DATA_ROOT_ENV) {",
+    "    Ok(value) if !value.trim().is_empty() => (PathBuf::from(value.trim()), \"env\"),",
+    "    _ => (app.path().app_data_dir()?, \"tauri\"),",
+    "};",
   ];
 
   return (
@@ -525,7 +529,7 @@ function CodeToolReadBlock() {
       </div>
       <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
         <div className="mono mb-2 flex items-center gap-2 text-[10px]">
-          <span className="text-[var(--text-secondary)]">&gt; electron/modules/inferenceModule.ts</span>
+          <span className="text-[var(--text-secondary)]">&gt; src-tauri/src/paths.rs</span>
           <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
         </div>
         <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
@@ -534,7 +538,7 @@ function CodeToolReadBlock() {
           <span className="text-[var(--status-green)]">allowed</span>
         </div>
         <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
-          &quot;path&quot;: &quot;electron/modules/inferenceModule.ts&quot;
+          &quot;path&quot;: &quot;src-tauri/src/paths.rs&quot;
         </div>
         <pre className="mono m-0 max-h-[128px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
           {codeLines.join("\n")}
@@ -553,7 +557,7 @@ function InlineCodeDiff() {
     <div className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
       <div className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-primary)]">
         <Diff size={11} className="text-[var(--accent-gold)]" />
-        electron/modules/inferenceModule.ts
+        src-tauri/src/paths.rs
         <span className="ml-auto text-[var(--status-green)]">+1</span>
         <span className="text-[var(--status-red)]">-2</span>
         <button className="rounded-[6px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 py-0.5 text-[var(--accent-gold)]">
@@ -576,7 +580,7 @@ function CodeViewportPanel() {
       <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
         <Eye size={12} className="text-[var(--accent-cyan)]" />
         <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-          Viewport · electron/modules/inferenceModule.ts
+          Viewport · src-tauri/src/paths.rs
         </span>
         <ExternalLink size={12} className="ml-auto text-[var(--text-secondary)]" />
         <X size={13} className="text-[var(--text-secondary)]" />
@@ -630,16 +634,16 @@ function ViewportTab({
 function DiffLines({ compact = false }: { compact?: boolean }) {
   const rows = [
     { line: "374", kind: "ctx", text: "" },
-    { line: "375", kind: "rem", text: "export type ContextAccountingMode = 'committed-session' | 'tool-window';" },
+    { line: "375", kind: "rem", text: "fn greet(name: &str) -> String {" },
     { line: "376", kind: "ctx", text: "" },
-    { line: "375", kind: "add", text: "const TOOL_LOOP_EMERGENCY_MAX_PASSES = 64;" },
-    { line: "377", kind: "rem", text: "const TOOL_LOOP_EMERGENCY_MAX_PASSES = Number.POSITIVE_INFINITY;" },
-    { line: "378", kind: "ctx", text: "const TOOL_LOOP_NO_PROGRESS_STREAK_LIMIT = 4;" },
-    { line: "379", kind: "ctx", text: "const DEFAULT_CONTEXT_SIZE = 4096;" },
+    { line: "375", kind: "add", text: "mod paths;" },
+    { line: "377", kind: "rem", text: "format!(\"Hello, {}!\", name)" },
+    { line: "378", kind: "ctx", text: "tauri::Builder::default()" },
+    { line: "379", kind: "ctx", text: "    .plugin(tauri_plugin_shell::init())" },
     { line: "762", kind: "ctx", text: "this.emitFrontierCost();" },
-    { line: "765", kind: "add", text: "private getSubscriptionReasoningEffort(): ChatGPTSubscriptionReasoningEffort {" },
-    { line: "766", kind: "add", text: "  const effort = readPreferences(app.getVersion()).chatgptSubscriptionReasoningEffort;" },
-    { line: "767", kind: "add", text: "  return SUBSCRIPTION_REASONING_EFFORTS.includes(effort) ? effort : undefined;" },
+    { line: "765", kind: "add", text: "let paths = paths::CodeDwellerPaths::resolve(app.handle())?;" },
+    { line: "766", kind: "add", text: "paths.bootstrap()?;" },
+    { line: "767", kind: "add", text: "app.manage(paths);" },
   ] as const;
 
   return (
@@ -683,11 +687,11 @@ function ActiveAgenticCavemanSession() {
           <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
             <p className="m-0">
               Three discrete tasks on the board. Phase 1 is the gate on send-path. Before I patch anything I want to
-              walk the IPC registration graph so I know exactly what touches the inference module.
+              walk the command registration graph so I know exactly what touches the Tauri backend.
             </p>
             <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
-              Now <span className="font-extrabold">STEP 3:</span> searching for `ipcMain.handle` across all files. Let me
-              search each module file individually since there are many IPC handlers.
+              Now <span className="font-extrabold">STEP 3:</span> searching for registered Tauri commands across all files. Let me
+              search each backend module individually since command handlers define the app boundary.
             </div>
             <AgenticToolReadBlock />
             <div className="border-l-2 border-[rgba(201,168,76,0.42)] py-2 pl-3 text-[var(--text-secondary)]">
@@ -696,9 +700,9 @@ function ActiveAgenticCavemanSession() {
             </div>
             <div className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.42)] px-3 py-2">
               <span className="mono text-[11px] text-[var(--text-primary)]">&gt; Searched 1 location</span>
-              <span className="mono ml-2 text-[10px] text-[var(--text-secondary)]">- &quot;ipcMain.handle&quot;</span>
+              <span className="mono ml-2 text-[10px] text-[var(--text-secondary)]">- &quot;generate_handler&quot;</span>
             </div>
-            <p className="m-0">Truncated - let me collect the remaining `ipcMain.handle` registrations from each module file.</p>
+            <p className="m-0">Truncated - let me collect the remaining Tauri command registrations from each module file.</p>
           </div>
         </div>
       </div>
@@ -708,7 +712,7 @@ function ActiveAgenticCavemanSession() {
 
 function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
   const sessions = [
-    { title: "trim FAFO bypass", meta: "Code Dweller · 2h · 24 msgs", tone: "gold", active: true },
+    { title: "wire Tauri data root", meta: "Code Dweller · 2h · 24 msgs", tone: "gold", active: true },
     { title: "wire the agentic toggle", meta: "Agentic · 5h · 18 msgs", tone: "blue" },
     { title: "brief the cave boundary", meta: "Caveman · 1d · 6 msgs", tone: "cyan" },
     { title: "audit modelsIpc cache", meta: "Code Dweller · 2d · 12 msgs", tone: "gold" },
@@ -834,14 +838,14 @@ function ToolsDrawer({ onClose }: { onClose: () => void }) {
 
 function AgenticToolReadBlock() {
   const codeLines = [
-    "import { app, BrowserWindow, ipcMain, Menu, nativeTheme, shell } from 'electron'",
-    "import path from 'node:path'",
-    "import fs from 'node:fs'",
-    "import { registerExecutionStreamIpc } from './executionStreamIpc'",
-    "import { registerKnowledgeGraphIpc } from './knowledgeGraphIpc'",
-    "import { seedInitialUserModelNodes } from './modules/knowledgeGraphBoot'",
-    "import { executionStream } from './modules/executionStream'",
-    "import { initErrorLogger } from './modules/errorLogger'",
+    "mod paths;",
+    "",
+    "use tauri::Manager;",
+    "",
+    "pub fn run() {",
+    "    tauri::Builder::default()",
+    "        .plugin(tauri_plugin_fs::init())",
+    "        .plugin(tauri_plugin_shell::init())",
   ];
 
   return (
@@ -852,7 +856,7 @@ function AgenticToolReadBlock() {
       </div>
       <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
         <div className="mono mb-2 flex items-center gap-2 text-[10px]">
-          <span className="text-[var(--text-secondary)]">&gt; E:\code_dweller_dev\electron\main.ts</span>
+          <span className="text-[var(--text-secondary)]">&gt; E:\code_dweller\src-tauri\src\lib.rs</span>
           <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
         </div>
         <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
@@ -861,7 +865,7 @@ function AgenticToolReadBlock() {
           <span className="text-[var(--status-green)]">allowed</span>
         </div>
         <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
-          &quot;path&quot;: &quot;E:\\code_dweller_dev\\electron\\main.ts&quot;
+          &quot;path&quot;: &quot;E:\\code_dweller\\src-tauri\\src\\lib.rs&quot;
         </div>
         <pre className="mono m-0 max-h-[178px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
           {codeLines.join("\n")}
@@ -881,7 +885,7 @@ function TaskBoardDrawer() {
     { id: "T-02", title: "Wire injector behind feature flag", meta: "2 steps", status: "queued", tone: "blue" },
     { id: "T-03", title: "Verify cave path matches disk truth", meta: "4 steps · blocks on T-01", status: "queued", tone: "blue" },
     { id: "T-04", title: "Pulse: nightly memory compaction", meta: "every 24h · next 4:00", status: "pulse", tone: "blue" },
-    { id: "T-00", title: "Trim FAFO bypass from inference", meta: "5 steps · 4m 12s", status: "done", tone: "green" },
+    { id: "T-00", title: "Verify Tauri path bootstrap", meta: "5 steps · 4m 12s", status: "done", tone: "green" },
   ] as const;
 
   return (
@@ -985,7 +989,7 @@ function ActiveCavemanSession() {
 
 function NewSessionEmptyState() {
   const recentSessions = [
-    { title: "trim FAFO bypass", meta: "2h · code dweller", tone: "gold" },
+    { title: "wire Tauri data root", meta: "2h · code dweller", tone: "gold" },
     { title: "wire the agentic toggle", meta: "5h · agentic", tone: "blue" },
     { title: "brief the cave boundary", meta: "1d · caveman", tone: "cyan" },
   ] as const;
@@ -1481,8 +1485,8 @@ function RecentSessions() {
     <PanelBlock label="recent sessions" right="View all ->">
       {[
         ["Code", "wire the agentic toggle", "2h ago", "8.2k"],
-        ["Code", "trim FAFO bypass", "yesterday", "24k"],
-        ["Research", "research: tauri vs electron", "2d ago", "18k"],
+        ["Code", "wire Tauri data root", "yesterday", "24k"],
+        ["Research", "research: Tauri security boundaries", "2d ago", "18k"],
       ].map(([kind, title, when, tokens]) => (
         <div key={title} className="rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5">
           <div className="mb-1 flex items-center gap-2">
@@ -2273,7 +2277,7 @@ function FilterPill({ children, active, tone = "cyan" }: { children: ReactNode; 
 function PinnedSection() {
   const pinned: SessionItem[] = [
     { archetype: "Code", title: "wire the agentic toggle", tags: ["planning", "feature-flag"], msgs: 18, tokens: "8.2k", when: "2h ago", compact: false },
-    { archetype: "Research", title: "tauri vs electron architecture deep-dive", tags: ["research", "arch"], msgs: 46, tokens: "38k", when: "4d ago", compact: true },
+    { archetype: "Research", title: "Tauri architecture boundary deep-dive", tags: ["research", "arch"], msgs: 46, tokens: "38k", when: "4d ago", compact: true },
   ];
 
   return (
@@ -2293,7 +2297,7 @@ function PinnedSection() {
 
 function AllSessions() {
   const sessions: SessionItem[] = [
-    { archetype: "Code", title: "trim FAFO bypass from inference module", tags: ["security", "refactor"], msgs: 12, tokens: "24k", when: "yesterday", compact: true },
+    { archetype: "Code", title: "wire Tauri data-root override", tags: ["security", "refactor"], msgs: 12, tokens: "24k", when: "yesterday", compact: true },
     { archetype: "Code", title: "compact MCC integrations sub-tabs", tags: ["ui"], msgs: 28, tokens: "14k", when: "2 days ago", compact: false },
     { archetype: "General", title: "soul edit - give CAVEMAN.md more bite", tags: ["soul"], msgs: 7, tokens: "3.4k", when: "2 days ago", compact: false },
     { archetype: "Research", title: "survey: local TTS quality vs latency", tags: ["research", "tts"], msgs: 22, tokens: "18k", when: "3 days ago", compact: true },
