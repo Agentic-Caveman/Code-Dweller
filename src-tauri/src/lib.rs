@@ -1,5 +1,6 @@
 mod commands;
 mod execution_stream;
+mod inference;
 mod paths;
 mod sidecar;
 mod snapshot;
@@ -14,6 +15,7 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(sidecar::LlamaSidecarState::default())
+        .manage(inference::InferenceState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
@@ -31,7 +33,17 @@ pub fn run() {
             sidecar::load_model,
             sidecar::unload_model,
             sidecar::sidecar_get_status,
-            sidecar::sidecar_run_probe
+            sidecar::sidecar_run_probe,
+            inference::inference_generate,
+            inference::inference_cancel,
+            inference::inference_get_status,
+            inference::inference_set_context_used,
+            inference::inference_prepare_probe_model,
+            inference::inference_unload_probe_model,
+            inference::inference_run_frontier_probe,
+            inference::inference_prepare_frontier_probe_route,
+            inference::inference_clear_frontier_probe_route,
+            inference::inference_record_probe_summary
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;

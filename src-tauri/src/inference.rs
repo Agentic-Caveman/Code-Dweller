@@ -1,0 +1,915 @@
+use crate::{
+    commands::{CommandError, CommandResult},
+    execution_stream::{
+        current_daily_log_path, emit_execution_event, ExecutionEvent, ExecutionEventType,
+    },
+    paths::CodeDwellerPaths,
+    sidecar::{self, LlamaSidecarState},
+};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::Notify;
+
+pub const INFERENCE_TOKEN_EVENT: &str = "inference-token";
+pub const INFERENCE_DONE_EVENT: &str = "inference-done";
+pub const INFERENCE_ERROR_EVENT: &str = "inference-error";
+
+#[derive(Default)]
+pub struct InferenceState {
+    inner: Mutex<InferenceInner>,
+}
+
+#[derive(Default)]
+struct InferenceInner {
+    context_used: u32,
+    active_requests: HashMap<String, Arc<ActiveRequest>>,
+    frontier_route: Option<FrontierRoute>,
+    frontier_probe_hit: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug)]
+struct ActiveRequest {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl ActiveRequest {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FrontierRoute {
+    model_id: String,
+    endpoint: String,
+    context_max: u32,
+}
+
+#[derive(Debug, Clone)]
+enum GenerationRoute {
+    Local {
+        model_id: String,
+        endpoint: String,
+        context_max: u32,
+    },
+    Frontier {
+        model_id: String,
+        endpoint: String,
+        context_max: u32,
+    },
+}
+
+impl GenerationRoute {
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Local { model_id, .. } | Self::Frontier { model_id, .. } => model_id,
+        }
+    }
+
+    fn endpoint(&self) -> &str {
+        match self {
+            Self::Local { endpoint, .. } | Self::Frontier { endpoint, .. } => endpoint,
+        }
+    }
+
+    fn context_max(&self) -> u32 {
+        match self {
+            Self::Local { context_max, .. } | Self::Frontier { context_max, .. } => *context_max,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => "local",
+            Self::Frontier { .. } => "frontier",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateParams {
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub stop: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceStatus {
+    pub model_id: String,
+    pub loaded: bool,
+    pub route: String,
+    pub context_used: u32,
+    pub context_max: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceTokenPayload {
+    pub request_id: String,
+    pub token: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceDonePayload {
+    pub request_id: String,
+    pub finish_reason: Option<String>,
+    pub content_length: usize,
+    pub reasoning_length: usize,
+    pub tool_call_length: usize,
+    pub max_tokens: Option<u32>,
+    pub route: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceErrorPayload {
+    pub request_id: String,
+    pub error: String,
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontierProbeResult {
+    pub request_id: String,
+    pub frontier_route_used: bool,
+    pub provider_hit: bool,
+    pub token_count: usize,
+    pub content: String,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontierProbeRoute {
+    pub model_id: String,
+    pub endpoint: String,
+    pub context_max: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceProbeSummary {
+    pub chunk: String,
+    pub data_root: Option<String>,
+    pub model_id: Option<String>,
+    pub status_before_loaded_correct: bool,
+    pub status_after_loaded_correct: bool,
+    pub streamed_tokens_progressively: bool,
+    pub local_done_received: bool,
+    pub cancel_clean: bool,
+    pub partial_response_preserved: bool,
+    pub no_error_on_cancel: bool,
+    pub request_id_subscribed_before_command: bool,
+    pub frontier_route_used: bool,
+    pub model_loaded_event_in_log: bool,
+    pub context_set_correct: bool,
+    pub local_token_count: usize,
+    pub cancel_token_count: usize,
+    pub frontier_token_count: usize,
+    pub timestamp: Option<String>,
+}
+
+#[tauri::command]
+pub async fn inference_generate(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+    messages: Vec<Value>,
+    params: GenerateParams,
+    request_id: String,
+) -> CommandResult<InferenceDonePayload> {
+    let _guard = sidecar::acquire_lifecycle_lock(sidecar.inner()).await;
+    generate_inner(
+        &app,
+        paths.inner(),
+        sidecar.inner(),
+        inference.inner(),
+        messages,
+        params,
+        request_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn inference_cancel(inference: State<'_, InferenceState>, request_id: String) -> bool {
+    cancel_request(inference.inner(), &request_id)
+}
+
+#[tauri::command]
+pub fn inference_get_status(
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+) -> InferenceStatus {
+    inference_status(sidecar.inner(), inference.inner())
+}
+
+#[tauri::command]
+pub fn inference_set_context_used(
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+    tokens: u32,
+) -> InferenceStatus {
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        inner.context_used = tokens;
+    }
+    inference_status(sidecar.inner(), inference.inner())
+}
+
+#[tauri::command]
+pub async fn inference_prepare_probe_model(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+) -> CommandResult<sidecar::SidecarStatus> {
+    sidecar::load_probe_model_for_inference(&app, paths.inner(), sidecar.inner()).await
+}
+
+#[tauri::command]
+pub async fn inference_unload_probe_model(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+) -> CommandResult<sidecar::UnloadResult> {
+    sidecar::unload_model_for_inference(&app, paths.inner(), sidecar.inner()).await
+}
+
+#[tauri::command]
+pub async fn inference_run_frontier_probe(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+    request_id: String,
+) -> CommandResult<FrontierProbeResult> {
+    let mock = start_mock_frontier_server("frontier-ok")?;
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        inner.frontier_route = Some(FrontierRoute {
+            model_id: "frontier:probe-model".to_string(),
+            endpoint: mock.endpoint.clone(),
+            context_max: 128_000,
+        });
+        inner.frontier_probe_hit = Some(mock.hit.clone());
+    }
+
+    let _guard = sidecar::acquire_lifecycle_lock(sidecar.inner()).await;
+    let done = generate_inner(
+        &app,
+        paths.inner(),
+        sidecar.inner(),
+        inference.inner(),
+        vec![json!({
+            "role": "user",
+            "content": "Return frontier-ok."
+        })],
+        GenerateParams {
+            max_tokens: Some(8),
+            temperature: Some(0.0),
+            ..GenerateParams::default()
+        },
+        request_id.clone(),
+    )
+    .await;
+
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        inner.frontier_route = None;
+        inner.frontier_probe_hit = None;
+    }
+
+    let done = done?;
+    Ok(FrontierProbeResult {
+        request_id,
+        frontier_route_used: done.route == "frontier",
+        provider_hit: mock.hit.load(Ordering::SeqCst),
+        token_count: done.content_length,
+        content: "frontier-ok".to_string(),
+        finish_reason: done.finish_reason,
+    })
+}
+
+#[tauri::command]
+pub fn inference_prepare_frontier_probe_route(
+    inference: State<'_, InferenceState>,
+) -> CommandResult<FrontierProbeRoute> {
+    let mock = start_mock_frontier_server("frontier-ok")?;
+    let route = FrontierRoute {
+        model_id: "frontier:probe-model".to_string(),
+        endpoint: mock.endpoint,
+        context_max: 128_000,
+    };
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        inner.frontier_route = Some(route.clone());
+        inner.frontier_probe_hit = Some(mock.hit);
+    }
+    Ok(FrontierProbeRoute {
+        model_id: route.model_id,
+        endpoint: route.endpoint,
+        context_max: route.context_max,
+    })
+}
+
+#[tauri::command]
+pub fn inference_clear_frontier_probe_route(
+    inference: State<'_, InferenceState>,
+    request_id: String,
+    token_count: usize,
+    content: String,
+    finish_reason: Option<String>,
+) -> FrontierProbeResult {
+    let provider_hit = {
+        let mut inner = inference.inner.lock().unwrap();
+        inner.frontier_route = None;
+        inner
+            .frontier_probe_hit
+            .take()
+            .is_some_and(|hit| hit.load(Ordering::SeqCst))
+    };
+    FrontierProbeResult {
+        request_id,
+        frontier_route_used: true,
+        provider_hit,
+        token_count,
+        content,
+        finish_reason,
+    }
+}
+
+#[tauri::command]
+pub fn inference_record_probe_summary(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: InferenceProbeSummary,
+) -> CommandResult<InferenceProbeSummary> {
+    let mut recorded = summary;
+    recorded.data_root = Some(paths.data_root.to_string_lossy().to_string());
+    if let Some(model_id) = recorded.model_id.as_deref() {
+        let log_body = fs::read_to_string(current_daily_log_path(&paths)).unwrap_or_default();
+        recorded.model_loaded_event_in_log =
+            log_body.contains("\"type\":\"modelLoaded\"") && log_body.contains(model_id);
+    }
+    recorded.timestamp = Some(Local::now().to_rfc3339());
+    fs::write(
+        paths.cache.join("inference-verification-state.json"),
+        serde_json::to_vec_pretty(&recorded).map_err(|error| {
+            CommandError::InferenceProbeFailed(format!("serialize probe: {error}"))
+        })?,
+    )
+    .map_err(|error| CommandError::InferenceProbeFailed(format!("write probe: {error}")))?;
+    Ok(recorded)
+}
+
+async fn generate_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+    inference: &InferenceState,
+    messages: Vec<Value>,
+    params: GenerateParams,
+    request_id: String,
+) -> CommandResult<InferenceDonePayload> {
+    if request_id.trim().is_empty() {
+        return Err(CommandError::InferenceFailed(
+            "requestId is required before inference_generate".to_string(),
+        ));
+    }
+    let route = resolve_route(sidecar, inference)?;
+    let cancel = register_active_request(inference, &request_id)?;
+    let result = stream_chat_completion(
+        app,
+        paths,
+        inference,
+        route.clone(),
+        messages,
+        params,
+        request_id.clone(),
+        cancel.clone(),
+    )
+    .await;
+    remove_active_request(inference, &request_id);
+
+    match result {
+        Ok(done) => {
+            emit_done(app, &done)?;
+            Ok(done)
+        }
+        Err(_) if cancel.is_cancelled() => {
+            let done = InferenceDonePayload {
+                request_id,
+                finish_reason: Some("abort".to_string()),
+                content_length: 0,
+                reasoning_length: 0,
+                tool_call_length: 0,
+                max_tokens: None,
+                route: route.name().to_string(),
+            };
+            emit_done(app, &done)?;
+            Ok(done)
+        }
+        Err(error) => {
+            let message = error_message(&error);
+            emit_inference_error(
+                app,
+                paths,
+                &request_id,
+                "INFERENCE_GENERATE_FAILED",
+                message.clone(),
+                message.clone(),
+            )?;
+            Err(error)
+        }
+    }
+}
+
+async fn stream_chat_completion(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    route: GenerationRoute,
+    messages: Vec<Value>,
+    params: GenerateParams,
+    request_id: String,
+    cancel: Arc<ActiveRequest>,
+) -> CommandResult<InferenceDonePayload> {
+    let client = reqwest::Client::new();
+    let mut body = json!({
+        "model": route.model_id(),
+        "messages": messages,
+        "stream": true,
+        "temperature": params.temperature.unwrap_or(0.7),
+        "top_p": params.top_p.unwrap_or(1.0),
+    });
+    if matches!(route, GenerationRoute::Local { .. }) {
+        body["add_generation_prompt"] = json!(true);
+    }
+    if let Some(max_tokens) = params.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(top_k) = params.top_k {
+        body["top_k"] = json!(top_k);
+    }
+    if let Some(min_p) = params.min_p {
+        body["min_p"] = json!(min_p);
+    }
+    if let Some(repeat_penalty) = params.repeat_penalty {
+        body["repeat_penalty"] = json!(repeat_penalty);
+    }
+    if let Some(presence_penalty) = params.presence_penalty {
+        body["presence_penalty"] = json!(presence_penalty);
+    }
+    if let Some(stop) = params.stop {
+        body["stop"] = json!(stop);
+    }
+
+    let mut response = client
+        .post(route.endpoint())
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| {
+            CommandError::InferenceFailed(format!("send inference request: {error}"))
+        })?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(CommandError::InferenceFailed(format!(
+            "inference HTTP {status}: {text}"
+        )));
+    }
+
+    let mut buffer = String::new();
+    let mut generated_content = String::new();
+    let mut generated_reasoning = String::new();
+    let mut generated_tool_calls = String::new();
+    let mut finish_reason = None;
+    let mut completed = false;
+
+    loop {
+        if cancel.is_cancelled() {
+            finish_reason = Some("abort".to_string());
+            break;
+        }
+        let chunk = tokio::select! {
+            chunk = response.chunk() => chunk.map_err(|error| {
+                CommandError::InferenceFailed(format!("read inference stream: {error}"))
+            })?,
+            _ = cancel.wait_cancelled() => {
+                finish_reason = Some("abort".to_string());
+                break;
+            }
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+
+        let decoded = String::from_utf8_lossy(&chunk);
+        buffer.push_str(&decoded);
+        let mut lines = buffer.split('\n').map(str::to_string).collect::<Vec<_>>();
+        buffer = lines.pop().unwrap_or_default();
+        for line in lines {
+            if process_sse_line(
+                app,
+                paths,
+                inference,
+                &request_id,
+                &route,
+                &cancel,
+                line.trim(),
+                &mut generated_content,
+                &mut generated_reasoning,
+                &mut generated_tool_calls,
+                &mut finish_reason,
+            )? {
+                completed = true;
+                break;
+            }
+            if cancel.is_cancelled() {
+                finish_reason = Some("abort".to_string());
+                break;
+            }
+        }
+        if completed || cancel.is_cancelled() {
+            if cancel.is_cancelled() {
+                finish_reason = Some("abort".to_string());
+            }
+            break;
+        }
+    }
+
+    let context_used = estimate_messages_tokens(&generated_content, &generated_reasoning);
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        let next_context_used = inner.context_used.saturating_add(context_used);
+        inner.context_used = if route.context_max() == 0 {
+            next_context_used
+        } else {
+            next_context_used.min(route.context_max())
+        };
+    }
+
+    Ok(InferenceDonePayload {
+        request_id,
+        finish_reason,
+        content_length: generated_content.len(),
+        reasoning_length: generated_reasoning.len(),
+        tool_call_length: generated_tool_calls.len(),
+        max_tokens: params.max_tokens,
+        route: route.name().to_string(),
+    })
+}
+
+fn process_sse_line(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    _inference: &InferenceState,
+    request_id: &str,
+    route: &GenerationRoute,
+    cancel: &Arc<ActiveRequest>,
+    line: &str,
+    generated_content: &mut String,
+    generated_reasoning: &mut String,
+    generated_tool_calls: &mut String,
+    finish_reason: &mut Option<String>,
+) -> CommandResult<bool> {
+    if line.is_empty() || !line.starts_with("data: ") {
+        return Ok(false);
+    }
+    let data = line.trim_start_matches("data: ").trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    let parsed: Value = match serde_json::from_str(data) {
+        Ok(value) => value,
+        Err(_) => return Ok(false),
+    };
+    let Some(choice) = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+    else {
+        return Ok(false);
+    };
+    if let Some(next_finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        *finish_reason = Some(next_finish_reason.to_string());
+    }
+    let Some(delta) = choice.get("delta") else {
+        return Ok(false);
+    };
+    if let Some(tool_calls) = delta.get("tool_calls") {
+        let serialized = serde_json::to_string(tool_calls).map_err(|error| {
+            CommandError::InferenceFailed(format!("serialize tool call delta: {error}"))
+        })?;
+        generated_tool_calls.push_str(&serialized);
+        emit_token(
+            app,
+            &InferenceTokenPayload {
+                request_id: request_id.to_string(),
+                token: serialized,
+                kind: "toolCall".to_string(),
+            },
+        )?;
+    }
+    if let Some(reasoning) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(Value::as_str)
+    {
+        generated_reasoning.push_str(reasoning);
+        emit_token(
+            app,
+            &InferenceTokenPayload {
+                request_id: request_id.to_string(),
+                token: reasoning.to_string(),
+                kind: "reasoning".to_string(),
+            },
+        )?;
+        emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::ReasoningStep,
+                payload: json!({
+                    "requestId": request_id,
+                    "content": reasoning,
+                    "route": route.name(),
+                }),
+            },
+        )?;
+    }
+    if let Some(token) = delta.get("content").and_then(Value::as_str) {
+        if !token.is_empty() {
+            generated_content.push_str(token);
+            emit_token(
+                app,
+                &InferenceTokenPayload {
+                    request_id: request_id.to_string(),
+                    token: token.to_string(),
+                    kind: "content".to_string(),
+                },
+            )?;
+        }
+    }
+    Ok(cancel.is_cancelled())
+}
+
+fn register_active_request(
+    inference: &InferenceState,
+    request_id: &str,
+) -> CommandResult<Arc<ActiveRequest>> {
+    let mut inner = inference.inner.lock().unwrap();
+    if inner.active_requests.contains_key(request_id) {
+        return Err(CommandError::InferenceFailed(format!(
+            "request already active: {request_id}"
+        )));
+    }
+    let cancel = Arc::new(ActiveRequest::new());
+    inner
+        .active_requests
+        .insert(request_id.to_string(), cancel.clone());
+    Ok(cancel)
+}
+
+fn remove_active_request(inference: &InferenceState, request_id: &str) {
+    let mut inner = inference.inner.lock().unwrap();
+    inner.active_requests.remove(request_id);
+}
+
+fn cancel_request(inference: &InferenceState, request_id: &str) -> bool {
+    let inner = inference.inner.lock().unwrap();
+    let Some(cancel) = inner.active_requests.get(request_id) else {
+        return false;
+    };
+    cancel.cancel();
+    true
+}
+
+fn resolve_route(
+    sidecar: &LlamaSidecarState,
+    inference: &InferenceState,
+) -> CommandResult<GenerationRoute> {
+    if let Some(frontier) = inference.inner.lock().unwrap().frontier_route.clone() {
+        return Ok(GenerationRoute::Frontier {
+            model_id: frontier.model_id,
+            endpoint: frontier.endpoint,
+            context_max: frontier.context_max,
+        });
+    }
+    let status = sidecar::sidecar_status_snapshot(sidecar);
+    if !status.loaded || status.port == 0 {
+        return Err(CommandError::InferenceFailed(
+            "No model loaded. Call load_model() first.".to_string(),
+        ));
+    }
+    Ok(GenerationRoute::Local {
+        model_id: status.model_id,
+        endpoint: format!("http://127.0.0.1:{}/v1/chat/completions", status.port),
+        context_max: status.context_max,
+    })
+}
+
+fn inference_status(sidecar: &LlamaSidecarState, inference: &InferenceState) -> InferenceStatus {
+    let inner = inference.inner.lock().unwrap();
+    if let Some(frontier) = &inner.frontier_route {
+        return InferenceStatus {
+            model_id: frontier.model_id.clone(),
+            loaded: true,
+            route: "frontier".to_string(),
+            context_used: inner.context_used,
+            context_max: frontier.context_max,
+        };
+    }
+    let sidecar_status = sidecar::sidecar_status_snapshot(sidecar);
+    InferenceStatus {
+        model_id: sidecar_status.model_id,
+        loaded: sidecar_status.loaded,
+        route: "local".to_string(),
+        context_used: inner.context_used,
+        context_max: sidecar_status.context_max,
+    }
+}
+
+fn emit_token(app: &AppHandle, payload: &InferenceTokenPayload) -> CommandResult<()> {
+    app.emit(INFERENCE_TOKEN_EVENT, payload)
+        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))
+}
+
+fn emit_done(app: &AppHandle, payload: &InferenceDonePayload) -> CommandResult<()> {
+    app.emit(INFERENCE_DONE_EVENT, payload)
+        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))
+}
+
+fn emit_error(app: &AppHandle, payload: &InferenceErrorPayload) -> CommandResult<()> {
+    app.emit(INFERENCE_ERROR_EVENT, payload)
+        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))
+}
+
+fn emit_inference_error(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    code: &str,
+    message: String,
+    stack: String,
+) -> CommandResult<()> {
+    emit_error(
+        app,
+        &InferenceErrorPayload {
+            request_id: request_id.to_string(),
+            error: message.clone(),
+            code: Some(code.to_string()),
+        },
+    )?;
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ErrorOccurred,
+            payload: json!({
+                "module": "inference",
+                "code": code,
+                "message": message,
+                "stack": stack,
+            }),
+        },
+    )
+}
+
+fn estimate_messages_tokens(content: &str, reasoning: &str) -> u32 {
+    let chars = content.chars().count() + reasoning.chars().count();
+    ((chars.max(1) + 3) / 4) as u32
+}
+
+struct MockFrontierServer {
+    endpoint: String,
+    hit: Arc<AtomicBool>,
+}
+
+fn start_mock_frontier_server(token: &'static str) -> CommandResult<MockFrontierServer> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| {
+        CommandError::InferenceProbeFailed(format!("bind mock frontier: {error}"))
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| {
+            CommandError::InferenceProbeFailed(format!("mock frontier addr: {error}"))
+        })?
+        .port();
+    let hit = Arc::new(AtomicBool::new(false));
+    let thread_hit = hit.clone();
+    thread::spawn(move || {
+        if let Ok((mut stream, _addr)) = listener.accept() {
+            thread_hit.store(true, Ordering::SeqCst);
+            let _ = read_http_request(&mut stream);
+            let line = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{token}\"}},\"finish_reason\":null}}]}}\n\n"
+            );
+            let done = "data: [DONE]\n\n";
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(50));
+            let _ = stream.write_all(line.as_bytes());
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(50));
+            let _ = stream.write_all(done.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    Ok(MockFrontierServer {
+        endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        hit,
+    })
+}
+
+fn read_http_request(stream: &mut TcpStream) -> CommandResult<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buffer = [0_u8; 4096];
+    let _ = stream.read(&mut buffer);
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn wait_for_log(paths: &CodeDwellerPaths, pattern: &str, timeout: Duration) -> CommandResult<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if fs::read_to_string(current_daily_log_path(paths))
+            .unwrap_or_default()
+            .contains(pattern)
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(CommandError::InferenceProbeFailed(format!(
+        "execution log did not contain {pattern}"
+    )))
+}
+
+fn error_message(error: &CommandError) -> String {
+    match error {
+        CommandError::VerificationWriteFailed(message)
+        | CommandError::PingFailed(message)
+        | CommandError::RendererEventRejected(message)
+        | CommandError::EventEmitFailed(message)
+        | CommandError::ExecutionLogWriteFailed(message)
+        | CommandError::SerializationFailed(message)
+        | CommandError::PanelStateWriteFailed(message)
+        | CommandError::ErrorProbeFailed(message)
+        | CommandError::SnapshotFailed(message)
+        | CommandError::SnapshotProbeFailed(message)
+        | CommandError::ModelLoadFailed(message)
+        | CommandError::SidecarProbeFailed(message)
+        | CommandError::InferenceFailed(message)
+        | CommandError::InferenceProbeFailed(message) => message.clone(),
+    }
+}

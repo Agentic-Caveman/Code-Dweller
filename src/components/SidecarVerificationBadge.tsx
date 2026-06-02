@@ -46,11 +46,21 @@ async function runSidecarProbeWithCache(): Promise<SidecarProbeSummary> {
 }
 
 let sidecarProbePromise: Promise<SidecarProbeSummary> | null = null;
+let sidecarProbeStartedAt = 0;
 
-function runSharedSidecarProbe(): Promise<SidecarProbeSummary> {
-  sidecarProbePromise ??= runSidecarProbeWithCache().catch(async (error: unknown) => {
+async function runSharedSidecarProbe(): Promise<SidecarProbeSummary> {
+  const cached = await fetchBrowserSidecarState();
+  if (isFresh(cached)) return cached as SidecarProbeSummary;
+  if (sidecarProbePromise && Date.now() - sidecarProbeStartedAt < CACHE_WAIT_MS) return sidecarProbePromise;
+  sidecarProbeStartedAt = Date.now();
+  sidecarProbePromise = runSidecarProbeWithCache().catch(async (error: unknown) => {
     const cached = await waitForBrowserSidecarState();
     if (cached) return cached;
+    throw error;
+  });
+  sidecarProbePromise = sidecarProbePromise.catch((error: unknown) => {
+    sidecarProbePromise = null;
+    sidecarProbeStartedAt = 0;
     throw error;
   });
   return sidecarProbePromise;

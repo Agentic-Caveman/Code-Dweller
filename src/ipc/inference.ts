@@ -1,0 +1,178 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { SidecarStatus, UnloadResult } from "./sidecar";
+
+export const INFERENCE_EVENTS = {
+  token: "inference-token",
+  done: "inference-done",
+  error: "inference-error",
+} as const;
+
+export const INFERENCE_COMMANDS = {
+  generate: "inference_generate",
+  cancel: "inference_cancel",
+  getStatus: "inference_get_status",
+  setContextUsed: "inference_set_context_used",
+  prepareProbeModel: "inference_prepare_probe_model",
+  unloadProbeModel: "inference_unload_probe_model",
+  runFrontierProbe: "inference_run_frontier_probe",
+  prepareFrontierProbeRoute: "inference_prepare_frontier_probe_route",
+  clearFrontierProbeRoute: "inference_clear_frontier_probe_route",
+  recordProbeSummary: "inference_record_probe_summary",
+} as const;
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool" | string;
+  content: unknown;
+  [key: string]: unknown;
+}
+
+export interface GenerateParams {
+  maxTokens?: number;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  minP?: number;
+  repeatPenalty?: number;
+  presencePenalty?: number;
+  stop?: string[];
+}
+
+export interface InferenceStatus {
+  modelId: string;
+  loaded: boolean;
+  route: "local" | "frontier" | string;
+  contextUsed: number;
+  contextMax: number;
+}
+
+export interface InferenceTokenPayload {
+  requestId: string;
+  token: string;
+  kind?: "content" | "reasoning" | "toolCall" | string;
+}
+
+export interface InferenceDonePayload {
+  requestId: string;
+  finishReason?: string | null;
+  contentLength: number;
+  reasoningLength: number;
+  toolCallLength: number;
+  maxTokens?: number | null;
+  route: "local" | "frontier" | string;
+}
+
+export interface InferenceErrorPayload {
+  requestId: string;
+  error: string;
+  code?: string | null;
+}
+
+export interface FrontierProbeRoute {
+  modelId: string;
+  endpoint: string;
+  contextMax: number;
+}
+
+export interface FrontierProbeResult {
+  requestId: string;
+  frontierRouteUsed: boolean;
+  providerHit: boolean;
+  tokenCount: number;
+  content: string;
+  finishReason?: string | null;
+}
+
+export interface InferenceProbeSummary {
+  chunk: "T-05b";
+  dataRoot?: string | null;
+  modelId?: string | null;
+  statusBeforeLoadedCorrect: boolean;
+  statusAfterLoadedCorrect: boolean;
+  streamedTokensProgressively: boolean;
+  localDoneReceived: boolean;
+  cancelClean: boolean;
+  partialResponsePreserved: boolean;
+  noErrorOnCancel: boolean;
+  requestIdSubscribedBeforeCommand: boolean;
+  frontierRouteUsed: boolean;
+  modelLoadedEventInLog: boolean;
+  contextSetCorrect: boolean;
+  localTokenCount: number;
+  cancelTokenCount: number;
+  frontierTokenCount: number;
+  timestamp?: string | null;
+}
+
+export function createInferenceRequestId(prefix = "inference"): string {
+  const random =
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return `${prefix}-${random}`;
+}
+
+export async function inferenceGenerate(
+  messages: ChatMessage[],
+  params: GenerateParams,
+  requestId: string,
+): Promise<InferenceDonePayload> {
+  return invoke<InferenceDonePayload>(INFERENCE_COMMANDS.generate, { messages, params, requestId });
+}
+
+export async function inferenceCancel(requestId: string): Promise<boolean> {
+  return invoke<boolean>(INFERENCE_COMMANDS.cancel, { requestId });
+}
+
+export async function inferenceGetStatus(): Promise<InferenceStatus> {
+  return invoke<InferenceStatus>(INFERENCE_COMMANDS.getStatus);
+}
+
+export async function inferenceSetContextUsed(tokens: number): Promise<InferenceStatus> {
+  return invoke<InferenceStatus>(INFERENCE_COMMANDS.setContextUsed, { tokens });
+}
+
+export async function inferencePrepareProbeModel(): Promise<SidecarStatus> {
+  return invoke<SidecarStatus>(INFERENCE_COMMANDS.prepareProbeModel);
+}
+
+export async function inferenceUnloadProbeModel(): Promise<UnloadResult> {
+  return invoke<UnloadResult>(INFERENCE_COMMANDS.unloadProbeModel);
+}
+
+export async function inferenceRunFrontierProbe(requestId: string): Promise<FrontierProbeResult> {
+  return invoke<FrontierProbeResult>(INFERENCE_COMMANDS.runFrontierProbe, { requestId });
+}
+
+export async function inferencePrepareFrontierProbeRoute(): Promise<FrontierProbeRoute> {
+  return invoke<FrontierProbeRoute>(INFERENCE_COMMANDS.prepareFrontierProbeRoute);
+}
+
+export async function inferenceClearFrontierProbeRoute(
+  result: Pick<FrontierProbeResult, "requestId" | "tokenCount" | "content" | "finishReason">,
+): Promise<FrontierProbeResult> {
+  return invoke<FrontierProbeResult>(INFERENCE_COMMANDS.clearFrontierProbeRoute, result);
+}
+
+export async function recordInferenceProbeSummary(
+  summary: InferenceProbeSummary,
+): Promise<InferenceProbeSummary> {
+  return invoke<InferenceProbeSummary>(INFERENCE_COMMANDS.recordProbeSummary, { summary });
+}
+
+export async function listenInferenceTokens(
+  handler: (payload: InferenceTokenPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<InferenceTokenPayload>(INFERENCE_EVENTS.token, (event) => handler(event.payload));
+}
+
+export async function listenInferenceDone(
+  handler: (payload: InferenceDonePayload) => void,
+): Promise<UnlistenFn> {
+  return listen<InferenceDonePayload>(INFERENCE_EVENTS.done, (event) => handler(event.payload));
+}
+
+export async function listenInferenceErrors(
+  handler: (payload: InferenceErrorPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<InferenceErrorPayload>(INFERENCE_EVENTS.error, (event) => handler(event.payload));
+}
