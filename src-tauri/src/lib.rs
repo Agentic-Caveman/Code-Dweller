@@ -11,6 +11,7 @@ mod model_control;
 mod model_profiles;
 mod paths;
 mod permissions;
+mod pulse;
 mod secure_keyring;
 mod sessions;
 mod sidecar;
@@ -35,6 +36,7 @@ pub fn run() {
         .manage(inference::InferenceState::default())
         .manage(task_board::TaskBoardState::default())
         .manage(task_executor::TaskExecutorState::default())
+        .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
@@ -145,7 +147,18 @@ pub fn run() {
             task_board::task_board_run_probe,
             task_board::task_board_run_patch_probe,
             task_executor::task_executor_wake,
-            task_executor::task_executor_run_probe
+            task_executor::task_executor_run_probe,
+            pulse::pulse_snapshot,
+            pulse::pulse_list_behaviors,
+            pulse::pulse_list,
+            pulse::pulse_list_runs,
+            pulse::pulse_create,
+            pulse::pulse_update,
+            pulse::pulse_set_enabled,
+            pulse::pulse_delete,
+            pulse::pulse_run_now,
+            pulse::pulse_run_due,
+            pulse::pulse_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
@@ -157,6 +170,7 @@ pub fn run() {
             let autonomous_state = autonomous::AutonomousState::initialize(app.handle(), &paths);
             app.manage(autonomous_state);
             app.manage(paths);
+            pulse::start_scheduler(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!())

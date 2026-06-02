@@ -84,6 +84,8 @@ pub struct TaskBoardTask {
     pub priority: Option<String>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intake_status: Option<TaskIntakeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation_policy: Option<ActivationPolicy>,
@@ -351,6 +353,7 @@ pub fn task_board_create_task(
         assigned_agent: None,
         priority: request.priority,
         error: None,
+        task_type: None,
         intake_status: Some(TaskIntakeStatus::NotRequired),
         activation_policy: Some(ActivationPolicy::ResumeWhenFree),
         completion_criteria: None,
@@ -741,6 +744,7 @@ pub fn task_board_run_probe(
             priority: Some("normal".to_string()),
             error: (status == &TaskStatus::FailedPendingReview)
                 .then_some("probe failure".to_string()),
+            task_type: None,
             intake_status: Some(TaskIntakeStatus::NotRequired),
             activation_policy: Some(ActivationPolicy::ResumeWhenFree),
             completion_criteria: None,
@@ -766,6 +770,7 @@ pub fn task_board_run_probe(
             assigned_agent: Some("PROBE".to_string()),
             priority: Some("normal".to_string()),
             error: None,
+            task_type: None,
             intake_status: Some(TaskIntakeStatus::NotRequired),
             activation_policy: Some(ActivationPolicy::ResumeWhenFree),
             completion_criteria: None,
@@ -789,6 +794,7 @@ pub fn task_board_run_probe(
         assigned_agent: Some("PROBE".to_string()),
         priority: Some("normal".to_string()),
         error: None,
+        task_type: None,
         intake_status: Some(TaskIntakeStatus::NotRequired),
         activation_policy: Some(ActivationPolicy::ResumeWhenFree),
         completion_criteria: None,
@@ -877,6 +883,7 @@ fn patch_probe_task(
         assigned_agent: None,
         priority: Some("normal".to_string()),
         error: None,
+        task_type: None,
         intake_status: Some(TaskIntakeStatus::NotRequired),
         activation_policy: Some(ActivationPolicy::ResumeWhenFree),
         completion_criteria: None,

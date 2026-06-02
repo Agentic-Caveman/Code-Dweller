@@ -43,6 +43,11 @@ export interface TaskBoardTask {
   assignedAgent?: string | null;
   priority?: string | null;
   error?: string | null;
+  taskType?: string | null;
+  intakeStatus?: "not_required" | "needed" | "complete" | "failed" | null;
+  activationPolicy?: "manual" | "resume_when_free" | "autonomous" | null;
+  completionCriteria?: string | null;
+  contextInjections?: string[];
   hasUnreadActivity?: boolean | null;
   agentSummary?: string | null;
   reviewerNotes?: string | null;
