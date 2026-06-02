@@ -76,25 +76,39 @@ struct SidecarInner {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelProfile {
+    #[serde(alias = "n_gpu_layers")]
     pub n_gpu_layers: Option<i32>,
+    #[serde(alias = "tensor_split")]
     pub tensor_split: Option<Vec<f32>>,
+    #[serde(alias = "ctx_size")]
     pub ctx_size: Option<u32>,
     pub threads: Option<u32>,
     pub mmproj: Option<String>,
+    #[serde(alias = "embeddingModel", alias = "embedding_model")]
     pub embedding_model_id: Option<String>,
+    #[serde(alias = "embedding_mode")]
     pub embedding_mode: Option<bool>,
+    #[serde(alias = "flashAttn", alias = "flash_attn")]
     pub flash_attention: Option<bool>,
+    #[serde(alias = "kvCacheTypeK", alias = "kv_cache_type_k")]
     pub cache_type_k: Option<String>,
+    #[serde(alias = "kvCacheTypeV", alias = "kv_cache_type_v")]
     pub cache_type_v: Option<String>,
+    #[serde(alias = "batch_size")]
     pub batch_size: Option<u32>,
+    #[serde(alias = "ubatch_size")]
     pub ubatch_size: Option<u32>,
     pub seed: Option<i64>,
     pub mmap: Option<bool>,
     pub mlock: Option<bool>,
     pub parallel: Option<u32>,
+    #[serde(alias = "parallel_slots")]
     pub parallel_slots: Option<u32>,
+    #[serde(alias = "spec_type")]
     pub spec_type: Option<String>,
+    #[serde(alias = "spec_draft_n_max")]
     pub spec_draft_n_max: Option<u32>,
+    #[serde(alias = "repair_load")]
     pub repair_load: Option<bool>,
 }
 
@@ -980,6 +994,17 @@ pub(crate) async fn load_probe_model_for_inference(
     .await
 }
 
+pub(crate) async fn load_model_for_profile_probe(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+    model_id: String,
+    profile: ModelProfile,
+) -> CommandResult<SidecarStatus> {
+    let _guard = acquire_lifecycle_lock(sidecar).await;
+    load_model_inner(app, paths, sidecar, model_id, profile).await
+}
+
 pub(crate) async fn unload_model_for_inference(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1153,6 +1178,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ModelLoadFailed(message)
         | CommandError::SidecarProbeFailed(message)
         | CommandError::InferenceFailed(message)
-        | CommandError::InferenceProbeFailed(message) => message.clone(),
+        | CommandError::InferenceProbeFailed(message)
+        | CommandError::ModelProfileFailed(message)
+        | CommandError::ModelProfileProbeFailed(message) => message.clone(),
     }
 }
