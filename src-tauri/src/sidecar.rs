@@ -22,6 +22,7 @@ use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent, TerminatedPayload},
     ShellExt,
 };
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
 const LLAMA_SIDECAR: &str = "llama-server";
 const MISSING_SIDECAR_FOR_VERIFICATION: &str = "__missing_llama_server";
@@ -42,9 +43,18 @@ const NVIDIA_SMI_PATHS: &[&str] = &[
     "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
 ];
 
-#[derive(Default)]
 pub struct LlamaSidecarState {
     inner: Mutex<SidecarInner>,
+    lifecycle_lock: AsyncMutex<()>,
+}
+
+impl Default for LlamaSidecarState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(SidecarInner::default()),
+            lifecycle_lock: AsyncMutex::new(()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -163,6 +173,7 @@ pub async fn load_model(
     model_id: String,
     profile: ModelProfile,
 ) -> CommandResult<SidecarStatus> {
+    let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
     load_model_inner(&app, paths.inner(), sidecar.inner(), model_id, profile).await
 }
 
@@ -172,6 +183,7 @@ pub async fn unload_model(
     paths: State<'_, CodeDwellerPaths>,
     sidecar: State<'_, LlamaSidecarState>,
 ) -> CommandResult<UnloadResult> {
+    let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
     unload_model_inner(&app, paths.inner(), sidecar.inner()).await
 }
 
@@ -186,7 +198,12 @@ pub async fn sidecar_run_probe(
     paths: State<'_, CodeDwellerPaths>,
     sidecar: State<'_, LlamaSidecarState>,
 ) -> CommandResult<SidecarProbeSummary> {
+    let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
     run_probe_inner(&app, paths.inner(), sidecar.inner()).await
+}
+
+pub(crate) async fn acquire_lifecycle_lock(sidecar: &LlamaSidecarState) -> AsyncMutexGuard<'_, ()> {
+    sidecar.lifecycle_lock.lock().await
 }
 
 async fn load_model_inner(
@@ -934,6 +951,44 @@ fn sidecar_status(sidecar: &LlamaSidecarState) -> SidecarStatus {
     }
 }
 
+pub(crate) fn sidecar_status_snapshot(sidecar: &LlamaSidecarState) -> SidecarStatus {
+    sidecar_status(sidecar)
+}
+
+pub(crate) async fn load_probe_model_for_inference(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+) -> CommandResult<SidecarStatus> {
+    let _guard = acquire_lifecycle_lock(sidecar).await;
+    let model_id = find_probe_model_id(paths)?;
+    load_model_inner(
+        app,
+        paths,
+        sidecar,
+        model_id,
+        ModelProfile {
+            ctx_size: Some(REPAIR_LOAD_CONTEXT_SIZE),
+            n_gpu_layers: Some(0),
+            parallel: Some(1),
+            flash_attention: Some(false),
+            batch_size: Some(128),
+            ubatch_size: Some(64),
+            ..ModelProfile::default()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn unload_model_for_inference(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+) -> CommandResult<UnloadResult> {
+    let _guard = acquire_lifecycle_lock(sidecar).await;
+    unload_model_inner(app, paths, sidecar).await
+}
+
 fn emit_inference_error(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1096,6 +1151,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SnapshotFailed(message)
         | CommandError::SnapshotProbeFailed(message)
         | CommandError::ModelLoadFailed(message)
-        | CommandError::SidecarProbeFailed(message) => message.clone(),
+        | CommandError::SidecarProbeFailed(message)
+        | CommandError::InferenceFailed(message)
+        | CommandError::InferenceProbeFailed(message) => message.clone(),
     }
 }
