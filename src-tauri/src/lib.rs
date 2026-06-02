@@ -1,4 +1,5 @@
 mod commands;
+mod compact;
 mod embeddings;
 mod execution_stream;
 mod incognito;
@@ -80,6 +81,8 @@ pub fn run() {
             incognito::incognito_record_probe,
             slash::slash_compact,
             slash::slash_record_probe,
+            compact::compact_run,
+            compact::compact_run_probe,
             task_board::task_board_snapshot,
             task_board::task_board_get_observations,
             task_board::task_board_create_task,

@@ -1,4 +1,5 @@
 import { slashCompact } from "../ipc/slash";
+import type { CompactRunResult } from "../ipc/compact";
 
 export type SlashCommandName = "help" | "new" | "compact" | "model" | "interrupt";
 
@@ -14,6 +15,7 @@ export interface SlashCommandContext {
   openModelCenter: () => void;
   interrupt: () => Promise<boolean>;
   insertAssistantMessage: (content: string) => string;
+  runCompact: (trigger: "manual", directive: string) => Promise<CompactRunResult>;
 }
 
 export interface SlashDispatchResult {
@@ -95,9 +97,7 @@ export async function dispatchSlashCommand(
     case "compact": {
       const directive = parsed.args.join(" ").trim();
       const result = await slashCompact(directive);
-      context.insertAssistantMessage(
-        directive ? `Compaction triggered. Preserving: ${directive}` : "Compaction triggered.",
-      );
+      await context.runCompact("manual", directive);
       return {
         handled: true,
         keepInput: false,

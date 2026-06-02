@@ -54,6 +54,7 @@ import {
 import { twMerge } from "tailwind-merge";
 import { ChatCompletionVerificationBadge } from "./components/ChatCompletionVerificationBadge";
 import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
+import { CompactVerificationBadge } from "./components/CompactVerificationBadge";
 import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
@@ -193,6 +194,7 @@ function App() {
       {showVerification("T-11b") && <SmartPasteRagVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-12") && <TaskBoardVerificationBadge />}
       {showVerification("T-12b") && <TaskBoardPatchVerificationBadge />}
+      {showVerification("T-13") && <CompactVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -1794,6 +1796,22 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
     if (!editing) setDraft(message.content);
   }, [editing, message.content]);
 
+  if (message.status === "notice") {
+    return (
+      <article
+        data-chat-message-role={message.role}
+        data-chat-message-status={message.status}
+        data-chat-message-no-model={message.noModel ?? false}
+        data-chat-system-notice="true"
+        className="flex justify-center"
+      >
+        <div className="mono max-w-[640px] rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-3 py-2 text-center text-[10.5px] font-semibold uppercase tracking-[1px] text-[var(--accent-gold)]">
+          {message.content}
+        </div>
+      </article>
+    );
+  }
+
   const handleCopy = async () => {
     setActionError(null);
     const copied = await copyMessage(message.id);
@@ -2206,6 +2224,7 @@ function ChatBubble({
   const stopActive = useChatStore((state) => state.stopActive);
   const createNewSession = useChatStore((state) => state.createNewSession);
   const insertAssistantNotice = useChatStore((state) => state.insertAssistantNotice);
+  const runCompact = useChatStore((state) => state.runCompact);
   const smartPasteAttachments = useChatStore((state) => state.smartPasteAttachments);
   const dismissSmartPasteAttachment = useChatStore((state) => state.dismissSmartPasteAttachment);
   const incognito = useChatStore((state) => state.incognito);
@@ -2234,6 +2253,7 @@ function ChatBubble({
     openModelCenter: () => onOpenModelCenter?.(),
     interrupt: stopActive,
     insertAssistantMessage: insertAssistantNotice,
+    runCompact,
   };
 
   const dispatchDraftSlashCommand = async (input: string) => {

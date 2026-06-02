@@ -740,6 +740,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::SmartPasteProbeFailed(message)
         | CommandError::TaskBoardFailed(message)
         | CommandError::TaskBoardProbeFailed(message)
+        | CommandError::CompactFailed(message)
+        | CommandError::CompactProbeFailed(message)
         | CommandError::TokenCounterProbeFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SessionProbeFailed(message)

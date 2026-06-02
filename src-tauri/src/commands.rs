@@ -38,6 +38,8 @@ pub enum CommandError {
     SmartPasteProbeFailed(String),
     TaskBoardFailed(String),
     TaskBoardProbeFailed(String),
+    CompactFailed(String),
+    CompactProbeFailed(String),
     TokenCounterProbeFailed(String),
     SessionFailed(String),
     SessionProbeFailed(String),

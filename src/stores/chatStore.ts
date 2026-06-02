@@ -39,6 +39,7 @@ import {
 } from "../ipc/incognito";
 import { embeddingEmbedTexts } from "../ipc/embeddings";
 import { getEmbeddingSidecarStatus } from "../ipc/sidecar";
+import { compactRun, compactRunProbe, type CompactProbeSummary, type CompactRunResult } from "../ipc/compact";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 
 export type ChatRole = "user" | "assistant";
@@ -193,6 +194,8 @@ interface ChatStore {
   runCompletionVerificationProbe: () => Promise<ChatCompletionProbeSummary>;
   runSessionVerificationProbe: () => Promise<SessionProbeSummary>;
   runIncognitoVerificationProbe: () => Promise<IncognitoProbeSummary>;
+  runCompact: (trigger?: "manual" | "auto", directive?: string, forceValidationFailures?: number) => Promise<CompactRunResult>;
+  runCompactVerificationProbe: () => Promise<CompactProbeSummary>;
 }
 
 export const SMART_PASTE_THRESHOLD = 1500;
@@ -583,6 +586,15 @@ function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimeline
     }));
 }
 
+function serializeCompactMessages(messages: ChatTimelineMessage[]) {
+  return serializeSessionMessages(messages).map((message) => ({
+    id: message.id,
+    role: message.role,
+    content: messageText(message),
+    timestamp: new Date(message.createdAt).toISOString(),
+  }));
+}
+
 function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessage {
   return {
     id: message.id || createChatMessageId(message.role === "assistant" ? "assistant" : "user"),
@@ -881,6 +893,44 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }));
     return messageId;
   },
+
+  runCompact: async (trigger = "manual", directive = "", forceValidationFailures) => {
+    const sessionId = await get().ensureSession();
+    const status = await inferenceGetStatus().catch(() => null);
+    const state = get();
+    const result = await compactRun({
+      sessionId,
+      trigger,
+      directive: directive || null,
+      messages: serializeCompactMessages(state.messages),
+      contextBefore: status?.contextUsed ?? state.contextSize,
+      contextMax: status?.contextMax ?? Math.max(state.contextSize, 1),
+      cumulativeInferredTokens: status?.cumulativeInferredTokens ?? state.tokenCount,
+      forceValidationFailures: forceValidationFailures ?? null,
+    });
+    await inferenceRebaseTokenCounter(result.cumulativeInferredTokensAfter, result.estimatedContextAfter).catch(
+      () => undefined,
+    );
+    const noticeId = createChatMessageId("assistant");
+    const notice: ChatTimelineMessage = {
+      id: noticeId,
+      role: "assistant",
+      content: result.systemNotice,
+      status: "notice",
+      createdAt: Date.now(),
+    };
+    set((current) => ({
+      messages: [...current.messages, notice],
+      tokenCount: result.cumulativeInferredTokensAfter,
+      compactBoundaryMessageCount: result.compactBoundaryMessageCount,
+      contextSize: result.estimatedContextAfter,
+      lastError: null,
+    }));
+    await get().saveCurrentSession().catch(() => undefined);
+    return result;
+  },
+
+  runCompactVerificationProbe: () => compactRunProbe(),
 
   sendMessage: async (content, options = {}) => {
     const trimmed = content.trim();
