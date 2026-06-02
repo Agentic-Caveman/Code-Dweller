@@ -69,6 +69,8 @@ pub enum CommandError {
     PulseProbeFailed(String),
     SubAgentFailed(String),
     SubAgentProbeFailed(String),
+    BrowserFailed(String),
+    BrowserProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {

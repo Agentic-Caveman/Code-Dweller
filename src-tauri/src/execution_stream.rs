@@ -35,6 +35,18 @@ pub enum ExecutionEventType {
     BindingRejected,
     #[serde(rename = "browserNavigated")]
     BrowserNavigated,
+    #[serde(rename = "browserActionBlocked")]
+    BrowserActionBlocked,
+    #[serde(rename = "browserActionPerformed")]
+    BrowserActionPerformed,
+    #[serde(rename = "browserScraped")]
+    BrowserScraped,
+    #[serde(rename = "browserScreenshotCaptured")]
+    BrowserScreenshotCaptured,
+    #[serde(rename = "browserSearchCompleted")]
+    BrowserSearchCompleted,
+    #[serde(rename = "browserSnapshotCaptured")]
+    BrowserSnapshotCaptured,
     #[serde(rename = "chatPlaintextSecretApproved")]
     ChatPlaintextSecretApproved,
     #[serde(rename = "chatSecretVaulted")]

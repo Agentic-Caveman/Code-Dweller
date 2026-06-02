@@ -1412,6 +1412,7 @@ async fn execute_subscription_tool_calls(
             app,
             paths,
             autonomous,
+            None,
             ToolExecuteRequest {
                 call: call.clone(),
                 metadata: Some(ToolExecutionMetadata {
@@ -2325,6 +2326,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::PulseProbeFailed(message)
         | CommandError::SubAgentFailed(message)
         | CommandError::SubAgentProbeFailed(message)
+        | CommandError::BrowserFailed(message)
+        | CommandError::BrowserProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }

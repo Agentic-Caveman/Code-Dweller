@@ -72,6 +72,8 @@ import { ModelControlVerificationBadge } from "./components/ModelControlVerifica
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
+import { BrowserControllerVerificationBadge } from "./components/BrowserControllerVerificationBadge";
+import { BrowserViewportPanel } from "./components/BrowserViewportPanel";
 import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PermissionVerificationBadge } from "./components/PermissionVerificationBadge";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
@@ -236,6 +238,7 @@ function App() {
       {showVerification("T-20c") && <PulseVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-21") && <KnowledgeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-23") && <SubAgentVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-24") && <BrowserControllerVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -914,17 +917,17 @@ function CodeViewportPanel({
   return (
     <PanelChrome panelId="viewport" mode={mode} rightOffset={rightOffset}>
       <div className="flex items-center gap-4 border-b border-[var(--glass-border)] px-4 py-2">
-        <ViewportTab active label="Live Diff" badge="+24 -21" />
+        <ViewportTab label="Live Diff" badge="+24 -21" />
         <ViewportTab label="Code" icon={Code2} />
         <ViewportTab label="Terminal" icon={Terminal} badge="2" />
-        <ViewportTab label="Browser" icon={Eye} />
+        <ViewportTab active label="Browser" icon={Eye} />
         <ViewportTab label="Reason" icon={Sparkles} />
         <button className="mono ml-auto rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--accent-gold)]">
           Accept all
         </button>
       </div>
       <div className="flex-1 overflow-hidden">
-        <DiffLines />
+        <BrowserViewportPanel />
       </div>
     </PanelChrome>
   );

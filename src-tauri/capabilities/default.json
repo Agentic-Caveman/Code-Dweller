@@ -47,6 +47,12 @@
           "cmd": "binaries/llama-server",
           "args": true,
           "sidecar": true
+        },
+        {
+          "name": "chromium-headless-shell",
+          "cmd": "binaries/chrome-headless-shell-win64/chromium-headless-shell",
+          "args": true,
+          "sidecar": true
         }
       ]
     },
@@ -67,6 +73,12 @@
         {
           "name": "llama-server",
           "cmd": "binaries/llama-server",
+          "args": true,
+          "sidecar": true
+        },
+        {
+          "name": "chromium-headless-shell",
+          "cmd": "binaries/chrome-headless-shell-win64/chromium-headless-shell",
           "args": true,
           "sidecar": true
         }

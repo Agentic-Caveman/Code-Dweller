@@ -1,6 +1,7 @@
-mod autonomous;
 mod agentic_types;
+mod autonomous;
 mod boot;
+mod browser_controller;
 mod commands;
 mod compact;
 mod embeddings;
@@ -19,8 +20,8 @@ mod sessions;
 mod sidecar;
 mod slash;
 mod snapshot;
-mod subscription;
 mod sub_agents;
+mod subscription;
 mod task_board;
 mod task_executor;
 mod tools;
@@ -41,6 +42,7 @@ pub fn run() {
         .manage(task_executor::TaskExecutorState::default())
         .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
+        .manage(browser_controller::BrowserControllerState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
@@ -175,6 +177,8 @@ pub fn run() {
             pulse::pulse_run_now,
             pulse::pulse_run_due,
             pulse::pulse_run_probe,
+            browser_controller::browser_state_snapshot,
+            browser_controller::browser_run_probe,
             sub_agents::sub_agent_snapshot,
             sub_agents::sub_agent_run_probe
         ])
@@ -189,6 +193,7 @@ pub fn run() {
             app.manage(autonomous_state);
             app.manage(paths);
             pulse::start_scheduler(app.handle());
+            browser_controller::start_verification_probe_if_requested(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!())

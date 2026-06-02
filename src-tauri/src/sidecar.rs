@@ -1496,6 +1496,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::PulseProbeFailed(message)
         | CommandError::SubAgentFailed(message)
         | CommandError::SubAgentProbeFailed(message)
+        | CommandError::BrowserFailed(message)
+        | CommandError::BrowserProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
     }
 }
