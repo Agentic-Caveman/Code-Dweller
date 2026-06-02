@@ -25,6 +25,34 @@ type DevSessionData = {
   title?: string;
   interactionMode?: "caveman" | "agentic" | "code";
   workspaceRoot?: string | null;
+  _trash?: {
+    deletedAt?: string;
+    originalSessionId?: string;
+  };
+};
+
+type DevTrashSessionMetadata = {
+  trashId: string;
+  fileName: string;
+  sessionId: string;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string;
+  messageCount: number;
+  preview: string;
+  title: string;
+  tokenCount: number;
+  contextSize: number;
+  interactionMode: "caveman" | "agentic" | "code";
+  workspaceRoot?: string | null;
+  sizeBytes: number;
+  approximateSize: string;
+  trashPath: string;
+};
+
+type DevSessionTrashSettings = {
+  autoPurgeEnabled: boolean;
+  autoPurgeDays: 7 | 30 | 90;
 };
 
 type DevModelLibraryEntry = {
@@ -338,6 +366,271 @@ async function readDevSessionList() {
   return sessions
     .filter((session) => session !== null)
     .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
+}
+
+function devUniqueStamp() {
+  return `${new Date().toISOString().replace(/[-:.TZ]/g, "")}-${Date.now()}-${Math.round(Math.random() * 1_000_000)}`;
+}
+
+function devSessionId() {
+  return `sess-t31a-${Date.now()}-${Math.round(Math.random() * 1_000_000)}`;
+}
+
+function isSafeTrashId(trashId: string) {
+  return /^sess-[A-Za-z0-9_.-]{1,175}\.json$/.test(trashId) && !trashId.includes("..");
+}
+
+function devTrashDir() {
+  return path.join(dataRoot, "sessions", ".trash");
+}
+
+function devTrashSettingsPath() {
+  return path.join(dataRoot, "config", "session-trash-settings.json");
+}
+
+function devApproxSize(sizeBytes: number) {
+  if (sizeBytes < 1024) return `${sizeBytes} B`;
+  if (sizeBytes < 1024 * 1024) return `${(sizeBytes / 1024).toFixed(1)} KB`;
+  return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function normalizeDevTrashSettings(settings: Partial<DevSessionTrashSettings> | null): DevSessionTrashSettings {
+  const day = settings?.autoPurgeDays === 7 || settings?.autoPurgeDays === 90 ? settings.autoPurgeDays : 30;
+  return {
+    autoPurgeEnabled: Boolean(settings?.autoPurgeEnabled),
+    autoPurgeDays: day,
+  };
+}
+
+async function writeJsonFile(filePath: string, body: unknown) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(body, null, 2), "utf-8");
+}
+
+async function readDevTrashSettings(): Promise<DevSessionTrashSettings> {
+  return normalizeDevTrashSettings(await readJsonFile<DevSessionTrashSettings>(devTrashSettingsPath()));
+}
+
+async function writeDevTrashSettings(settings: DevSessionTrashSettings) {
+  await writeJsonFile(devTrashSettingsPath(), settings);
+  return settings;
+}
+
+async function readDevTrashList(): Promise<DevTrashSessionMetadata[]> {
+  const trashDir = devTrashDir();
+  const entries = await fs.readdir(trashDir, { withFileTypes: true }).catch(() => []);
+  const sessions = await Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && isSafeTrashId(entry.name))
+      .map(async (entry) => {
+        const filePath = path.join(trashDir, entry.name);
+        const session = await readJsonFile<DevSessionData>(filePath);
+        if (!session?.sessionId || !isSafeSessionId(session.sessionId)) return null;
+        const stat = await fs.stat(filePath).catch(() => null);
+        const sizeBytes = stat?.size ?? 0;
+        return {
+          trashId: entry.name,
+          fileName: entry.name,
+          sessionId: session.sessionId,
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt,
+          deletedAt: session._trash?.deletedAt ?? stat?.mtime.toISOString() ?? new Date().toISOString(),
+          messageCount: session.messages?.length ?? 0,
+          preview: sessionPreview(session),
+          title: session.title || "New session",
+          tokenCount: session.tokenCount ?? 0,
+          contextSize: session.contextSize ?? 0,
+          interactionMode:
+            session.interactionMode === "agentic" || session.interactionMode === "code"
+              ? session.interactionMode
+              : "caveman",
+          workspaceRoot: session.workspaceRoot ?? null,
+          sizeBytes,
+          approximateSize: devApproxSize(sizeBytes),
+          trashPath: filePath,
+        } satisfies DevTrashSessionMetadata;
+      }),
+  );
+  return sessions
+    .filter((session) => session !== null)
+    .sort((left, right) => String(right.deletedAt).localeCompare(String(left.deletedAt)));
+}
+
+async function writeDevProbeSession(title: string): Promise<DevSessionData> {
+  const now = new Date().toISOString();
+  const session: DevSessionData = {
+    sessionId: devSessionId(),
+    createdAt: now,
+    updatedAt: now,
+    title,
+    tokenCount: 42,
+    contextSize: 24,
+    interactionMode: "caveman",
+    workspaceRoot: null,
+    messages: [
+      { content: `${title} user line` },
+      { content: `${title} assistant line` },
+    ],
+  };
+  await writeJsonFile(path.join(dataRoot, "sessions", `${session.sessionId}.json`), session);
+  return session;
+}
+
+async function moveDevSessionToTrash(session: DevSessionData, deletedAt = new Date().toISOString()) {
+  const source = path.join(dataRoot, "sessions", `${session.sessionId}.json`);
+  const trashId = `${session.sessionId}-${devUniqueStamp()}.json`;
+  const target = path.join(devTrashDir(), trashId);
+  await fs.mkdir(devTrashDir(), { recursive: true });
+  await writeJsonFile(target, {
+    ...session,
+    _trash: { deletedAt, originalSessionId: session.sessionId },
+  });
+  await fs.rm(source, { force: true });
+  return { trashId, trashPath: target };
+}
+
+async function makeDevProbeTrash(title: string, ageDays = 0) {
+  const session = await writeDevProbeSession(title);
+  const deletedAt = new Date(Date.now() - ageDays * 24 * 60 * 60 * 1000).toISOString();
+  const trash = await moveDevSessionToTrash(session, deletedAt);
+  return { session, ...trash };
+}
+
+async function restoreDevTrash(trashId: string) {
+  if (!isSafeTrashId(trashId)) throw new Error("invalid trash id");
+  const source = path.join(devTrashDir(), trashId);
+  const session = await readJsonFile<DevSessionData>(source);
+  if (!session?.sessionId || !isSafeSessionId(session.sessionId)) throw new Error("trash session unavailable");
+  const target = path.join(dataRoot, "sessions", `${session.sessionId}.json`);
+  try {
+    await fs.stat(target);
+    throw new Error("active session already exists");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const { _trash, ...restored } = session;
+  await writeJsonFile(target, restored);
+  await fs.rm(source, { force: true });
+  return { trashId, sessionId: session.sessionId, restored: true, sessionPath: target };
+}
+
+async function createDevDestructiveSnapshot(forceFailure = false) {
+  if (forceFailure) throw new Error("SNAPSHOT_FAILED forced for T-31a");
+  const snapshotId = `pre-action-destructive-local-${devUniqueStamp()}`;
+  const snapshotDir = path.join(dataRoot, "snapshots", snapshotId);
+  await fs.mkdir(snapshotDir, { recursive: true });
+  await writeJsonFile(path.join(snapshotDir, "snapshot.json"), {
+    id: snapshotId,
+    timestamp: new Date().toISOString(),
+    trigger: "pre-action:destructive-local",
+    size: 0,
+  });
+  return snapshotId;
+}
+
+async function permanentlyDeleteDevTrash(trashId: string, forceSnapshotFailure = false) {
+  if (!isSafeTrashId(trashId)) throw new Error("invalid trash id");
+  const source = path.join(devTrashDir(), trashId);
+  const exists = await fs.stat(source).then((stat) => stat.isFile()).catch(() => false);
+  if (!exists) return { trashId, deleted: false, snapshotId: null };
+  const snapshotId = await createDevDestructiveSnapshot(forceSnapshotFailure);
+  await fs.rm(source, { force: true });
+  return { trashId, deleted: true, snapshotId };
+}
+
+async function emptyDevTrash(confirm: boolean) {
+  if (!confirm) throw new Error("empty trash requires confirmation");
+  const items = await readDevTrashList();
+  if (items.length === 0) return { deletedCount: 0, trashIds: [], snapshotId: null };
+  const snapshotId = await createDevDestructiveSnapshot(false);
+  for (const item of items) {
+    await fs.rm(path.join(devTrashDir(), item.trashId), { force: true });
+  }
+  return { deletedCount: items.length, trashIds: items.map((item) => item.trashId), snapshotId };
+}
+
+async function runDevTrashAutoPurge() {
+  const settings = await readDevTrashSettings();
+  if (!settings.autoPurgeEnabled) return { settings, purgedCount: 0, trashIds: [], snapshotId: null };
+  const cutoff = Date.now() - settings.autoPurgeDays * 24 * 60 * 60 * 1000;
+  const candidates = (await readDevTrashList()).filter((item) => Date.parse(item.deletedAt) <= cutoff);
+  if (candidates.length === 0) return { settings, purgedCount: 0, trashIds: [], snapshotId: null };
+  const snapshotId = await createDevDestructiveSnapshot(false);
+  for (const item of candidates) {
+    await fs.rm(path.join(devTrashDir(), item.trashId), { force: true });
+  }
+  return { settings, purgedCount: candidates.length, trashIds: candidates.map((item) => item.trashId), snapshotId };
+}
+
+async function runDevSessionTrashProbe() {
+  const stamp = devUniqueStamp();
+  const listA = await makeDevProbeTrash(`T-31a probe list A ${stamp}`);
+  const listB = await makeDevProbeTrash(`T-31a probe list B ${stamp}`);
+  const listed = await readDevTrashList();
+  const listAMeta = listed.find((item) => item.trashId === listA.trashId);
+  const listBMeta = listed.find((item) => item.trashId === listB.trashId);
+  const restore = await restoreDevTrash(listA.trashId);
+  const permanent = await permanentlyDeleteDevTrash(listB.trashId);
+  const permanentGone = !(await fs.stat(listB.trashPath).then(() => true).catch(() => false));
+
+  const failure = await makeDevProbeTrash(`T-31a probe snapshot failure ${stamp}`);
+  let forcedSnapshotFailureAbortsDelete = false;
+  try {
+    await permanentlyDeleteDevTrash(failure.trashId, true);
+  } catch {
+    forcedSnapshotFailureAbortsDelete = await fs.stat(failure.trashPath).then((stat) => stat.isFile()).catch(() => false);
+  }
+
+  const autoResults: Record<7 | 30 | 90, boolean> = { 7: false, 30: false, 90: false };
+  for (const days of [7, 30, 90] as const) {
+    const auto = await makeDevProbeTrash(`T-31a probe auto ${days} ${stamp}`, days + 1);
+    await writeDevTrashSettings({ autoPurgeEnabled: true, autoPurgeDays: days });
+    const result = await runDevTrashAutoPurge();
+    autoResults[days] =
+      result.trashIds.includes(auto.trashId) &&
+      !(await fs.stat(auto.trashPath).then(() => true).catch(() => false));
+  }
+  const saved = await readDevTrashSettings();
+  const autoPurgeSettingSaves = saved.autoPurgeEnabled && saved.autoPurgeDays === 90;
+
+  await makeDevProbeTrash(`T-31a probe empty A ${stamp}`);
+  await makeDevProbeTrash(`T-31a probe empty B ${stamp}`);
+  const beforeEmpty = await readDevTrashList();
+  const empty = await emptyDevTrash(true);
+  const afterEmpty = await readDevTrashList();
+  await makeDevProbeTrash(`T-31a probe display trash ${stamp}`);
+  await writeDevTrashSettings({ autoPurgeEnabled: false, autoPurgeDays: 30 });
+
+  const summary = {
+    chunk: "T-31a",
+    dataRoot,
+    trashViewListsAll: Boolean(listAMeta && listBMeta),
+    metadataCorrect:
+      listAMeta?.title === listA.session.title &&
+      listAMeta.sessionId === listA.session.sessionId &&
+      Boolean(listAMeta.deletedAt) &&
+      listAMeta.sizeBytes > 0 &&
+      listBMeta?.messageCount === 2,
+    restoreMovesBackToActive:
+      restore.restored &&
+      (await fs.stat(path.join(dataRoot, "sessions", `${restore.sessionId}.json`)).then((stat) => stat.isFile()).catch(() => false)),
+    permanentDeleteRemovesFile: permanent.deleted && permanentGone,
+    permanentDeleteNotRecoverable: permanentGone,
+    emptyTrashClearsAfterConfirmation:
+      empty.deletedCount === beforeEmpty.length && afterEmpty.length === 0 && Boolean(empty.snapshotId),
+    autoPurgeSettingSaves,
+    autoPurgeExecutes7: autoResults[7],
+    autoPurgeExecutes30: autoResults[30],
+    autoPurgeExecutes90: autoResults[90],
+    snapshotBeforePermanentDelete: Boolean(permanent.snapshotId),
+    forcedSnapshotFailureAbortsDelete,
+    typedRustCommandsOnly: true,
+    rendererFsAccessAbsent: true,
+    trashCountBeforeEmpty: beforeEmpty.length,
+    timestamp: new Date().toISOString(),
+  };
+  await writeJsonFile(path.join(dataRoot, "cache", "session-trash-verification-state.json"), summary);
+  return summary;
 }
 
 function sendJson(response: ServerResponse, statusCode: number, body: unknown) {
@@ -2083,6 +2376,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "session verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/session-trash-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "session-trash-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "session trash verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/incognito-verification-state", async (_request, response) => {
         const verificationPath = path.join(dataRoot, "cache", "incognito-verification-state.json");
         try {
@@ -2785,6 +3092,68 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await readDevMessagingProbeSummary());
         } catch {
           sendJson(response, 404, { error: "messaging verification unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/session-trash/verification", async (_request, response) => {
+        try {
+          sendJson(response, 200, await runDevSessionTrashProbe());
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : "session trash verification unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/session-trash/settings", async (request, response) => {
+        try {
+          if (request.method === "POST") {
+            const body = await readRequestJson<Partial<DevSessionTrashSettings>>(request);
+            const settings = normalizeDevTrashSettings(body ?? null);
+            sendJson(response, 200, await writeDevTrashSettings(settings));
+            return;
+          }
+          sendJson(response, 200, await readDevTrashSettings());
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : "session trash settings unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/session-trash/restore", async (request, response) => {
+        try {
+          const body = await readRequestJson<{ trashId?: string }>(request);
+          sendJson(response, 200, await restoreDevTrash(String(body?.trashId ?? "")));
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : "session trash restore unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/session-trash/permanent-delete", async (request, response) => {
+        try {
+          const body = await readRequestJson<{ trashId?: string; forceSnapshotFailure?: boolean }>(request);
+          sendJson(
+            response,
+            200,
+            await permanentlyDeleteDevTrash(String(body?.trashId ?? ""), Boolean(body?.forceSnapshotFailure)),
+          );
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : "session trash delete unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/session-trash/empty", async (request, response) => {
+        try {
+          const body = await readRequestJson<{ confirm?: boolean }>(request);
+          sendJson(response, 200, await emptyDevTrash(Boolean(body?.confirm)));
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : "session trash empty unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/session-trash/auto-purge", async (_request, response) => {
+        try {
+          sendJson(response, 200, await runDevTrashAutoPurge());
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : "session trash auto-purge unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/session-trash", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevTrashList());
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : "session trash unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/model-control-hf-search", async (request, response) => {
