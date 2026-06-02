@@ -78,6 +78,49 @@ button {
   cursor: pointer;
 }
 
+button,
+a[href],
+input,
+textarea,
+select,
+[role="button"],
+[role="menuitem"],
+[role="menuitemradio"],
+[tabindex]:not([tabindex="-1"]) {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+button:focus-visible,
+a[href]:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[role="button"]:focus-visible,
+[role="menuitem"]:focus-visible,
+[role="menuitemradio"]:focus-visible,
+[tabindex]:not([tabindex="-1"]):focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
+}
+
+button[disabled],
+button[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -157,5 +200,48 @@ button {
   }
   to {
     transform: scaleX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --bg-base: Canvas;
+    --bg-elevated: Canvas;
+    --bg-surface: Canvas;
+    --text-primary: CanvasText;
+    --text-secondary: CanvasText;
+    --text-muted: GrayText;
+    --border: CanvasText;
+    --glass-border: CanvasText;
+    --glass-border-hi: CanvasText;
+    --accent-cyan: Highlight;
+    --accent-blue: Highlight;
+    --accent-gold: ButtonText;
+    --status-green: CanvasText;
+    --status-red: Mark;
+    --status-amber: CanvasText;
+  }
+
+  button,
+  input,
+  textarea,
+  select,
+  [role="button"],
+  [role="dialog"] {
+    forced-color-adjust: auto;
+    border-color: ButtonText !important;
+    color: ButtonText !important;
+    background: Canvas !important;
   }
 }

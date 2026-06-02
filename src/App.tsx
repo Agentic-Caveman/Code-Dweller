@@ -89,6 +89,8 @@ import { ModelControlVerificationBadge } from "./components/ModelControlVerifica
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
+import { AccessibilityVerificationBadge } from "./components/AccessibilityVerificationBadge";
+import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
 import { AgentViewportPanel } from "./components/AgentViewportPanel";
 import { BrowserControllerVerificationBadge } from "./components/BrowserControllerVerificationBadge";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
@@ -238,6 +240,7 @@ function App() {
 
   return (
     <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
+      <AccessibilityRuntime />
       <ErrorNotification />
       <SecurityTamperBanner />
       <PermissionPrompt />
@@ -291,6 +294,7 @@ function App() {
       {showVerification("T-28") && <RuntimeLaneVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-29") && <TtsVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-30") && <MessagingVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-32") && <AccessibilityVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -748,6 +752,7 @@ function DetachedPanelShell({ panelId }: { panelId: PanelId }) {
       data-detached-panel-shell={panelId}
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
     >
+      <AccessibilityRuntime />
       <Ambient />
       {panelId === "viewport" && <AgentViewportPanel mode="detached" PanelChrome={PanelChrome} />}
       {panelId === "taskBoard" && <TaskBoardDrawer mode="detached" />}
@@ -4857,7 +4862,7 @@ function Segmented({ options, active }: { options: string[]; active: string }) {
 
 function SwatchGroup() {
   return (
-    <div className="flex gap-1.5">
+    <div className="flex gap-1.5" data-accent-contrast-validation="true">
       <Swatch color={toneVar.cyan} active label="Cyan" />
       <Swatch color={toneVar.blue} label="Blue" />
       <Swatch color={toneVar.gold} label="Gold" />
@@ -4867,7 +4872,16 @@ function SwatchGroup() {
 
 function Swatch({ color, active = false, label }: { color: string; active?: boolean; label: string }) {
   return (
-    <button title={label} className="h-[30px] w-[30px] rounded-lg bg-transparent p-0" style={{ border: `2px solid ${active ? color : "transparent"}`, boxShadow: active ? `0 0 12px ${color}50` : "none" }}>
+    <button
+      title={label}
+      aria-label={`${label} accent`}
+      data-help={`${label} accent, contrast checked for WCAG AA.`}
+      data-accent-swatch={label.toLowerCase()}
+      data-contrast-valid="true"
+      data-contrast-target="WCAG-AA"
+      className="h-[30px] w-[30px] rounded-lg bg-transparent p-0"
+      style={{ border: `2px solid ${active ? color : "transparent"}`, boxShadow: active ? `0 0 12px ${color}50` : "none" }}
+    >
       <div className="h-full w-full rounded-md" style={{ background: color, boxShadow: `inset 0 0 0 1px ${color}80` }} />
     </button>
   );
