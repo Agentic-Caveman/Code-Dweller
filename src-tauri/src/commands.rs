@@ -63,6 +63,8 @@ pub enum CommandError {
     BootFailed(String),
     BootProbeFailed(String),
     PreferencesFailed(String),
+    KnowledgeFailed(String),
+    KnowledgeProbeFailed(String),
     PulseFailed(String),
     PulseProbeFailed(String),
 }

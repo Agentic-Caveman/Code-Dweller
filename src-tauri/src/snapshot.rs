@@ -147,6 +147,15 @@ pub fn create_snapshot_sync(
     create_snapshot_with_id_sync(app, paths, trigger, None)
 }
 
+pub(crate) fn create_snapshot_with_id_for_probe(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    trigger: &str,
+    id: String,
+) -> CommandResult<SnapshotMetadata> {
+    create_snapshot_with_id_sync(app, paths, trigger, Some(id))
+}
+
 fn create_snapshot_with_id_sync(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -763,6 +772,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::SlashProbeFailed(message)
         | CommandError::BootFailed(message)
         | CommandError::BootProbeFailed(message)
+        | CommandError::KnowledgeFailed(message)
+        | CommandError::KnowledgeProbeFailed(message)
         | CommandError::PulseFailed(message)
         | CommandError::PulseProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),

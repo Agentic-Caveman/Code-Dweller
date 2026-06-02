@@ -187,6 +187,36 @@ type DevPulseState = {
   }>;
 };
 
+type DevKnowledgeNode = {
+  nodeId: string;
+  type: string;
+  title: string;
+  summary: string;
+  content: string;
+  confidence: number;
+  accessCount: number;
+  bookmarked: boolean;
+  createdAt: string;
+  updatedAt: string;
+  edges: Array<{ type: string; targetNodeId: string }>;
+};
+
+type DevKnowledgeIndexEntry = {
+  nodeId: string;
+  type: string;
+  title: string;
+  summary: string;
+  bookmarked: boolean;
+  updatedAt: string;
+  relatedTo: string[];
+};
+
+type DevKnowledgeRegistry = {
+  nodeTypes: Array<{ name: string; description: string }>;
+  edgeTypes: Array<{ name: string; description: string; direction: string }>;
+  nodeShape: Record<string, string>;
+};
+
 const devSubscriptionSession: DevSubscriptionSession = {
   connected: false,
   pending: null,
@@ -392,6 +422,26 @@ async function readDevPulseState(): Promise<DevPulseState> {
         available: true,
       },
     ],
+  };
+}
+
+async function readDevKnowledgeState() {
+  const registry = await readJsonFile<DevKnowledgeRegistry>(path.join(dataRoot, "knowledge", "registry.json"));
+  const indexDoc = await readJsonFile<{ entries?: DevKnowledgeIndexEntry[] }>(path.join(dataRoot, "knowledge", "index.json"));
+  const index = Array.isArray(indexDoc?.entries) ? indexDoc.entries : [];
+  const nodes = (await Promise.all(
+    index.map(async (entry) => {
+      return readJsonFile<DevKnowledgeNode>(path.join(dataRoot, "knowledge", "nodes", `${entry.nodeId}.json`));
+    }),
+  )).filter((node): node is DevKnowledgeNode => Boolean(node));
+  const userModelTypes = new Set(["fact", "pattern", "contact", "decision", "question", "hypothesis"]);
+  return {
+    nodes,
+    userModelNodes: nodes
+      .filter((node) => userModelTypes.has(node.type))
+      .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt))),
+    registry: registry ?? { nodeTypes: [], edgeTypes: [], nodeShape: {} },
+    index,
   };
 }
 
@@ -1271,6 +1321,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "pulse verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/knowledge-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "knowledge-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "knowledge verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/preferences", async (request, response) => {
         try {
           if (request.method === "POST") {
@@ -1294,6 +1358,13 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await readDevPulseState());
         } catch {
           sendJson(response, 404, { error: "pulse state unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/knowledge-state", async (_request, response) => {
+        try {
+          sendJson(response, 200, await readDevKnowledgeState());
+        } catch {
+          sendJson(response, 404, { error: "knowledge state unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/subscription-status", async (_request, response) => {
