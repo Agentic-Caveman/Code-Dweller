@@ -417,8 +417,7 @@ async function readDevPulseState(): Promise<DevPulseState> {
         description: "Periodic web research run.",
         defaultIntervalSeconds: 43200,
         requiresCapability: "browser_controller",
-        available: false,
-        unavailableReason: "Browser Controller is scheduled for T-24.",
+        available: true,
       },
       {
         id: "custom_task",
@@ -1378,6 +1377,30 @@ function codeDwellerVerificationPlugin() {
           response.statusCode = 404;
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.end(JSON.stringify({ error: "sub-agent verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/browser-controller-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "browser-controller-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "browser controller verification state unavailable" }));
+        }
+      });
+      server.middlewares.use("/__codedweller/browser-controller-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "browser-controller-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          const parsed = JSON.parse(body);
+          sendJson(response, 200, parsed.viewportState ?? {});
+        } catch {
+          sendJson(response, 404, { error: "browser controller state unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/preferences", async (request, response) => {

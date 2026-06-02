@@ -1,5 +1,6 @@
 use crate::{
     autonomous::{AutonomousEvaluationInput, AutonomousMode, AutonomousState},
+    browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
@@ -44,6 +45,17 @@ const TOOL_NAMES: &[&str] = &[
     "knowledge_query",
     "knowledge_write",
     "knowledge_get_registry",
+    "browser_navigate",
+    "browser_scrape",
+    "browser_search",
+    "browser_screenshot",
+    "browser_snapshot",
+    "browser_click",
+    "browser_fill",
+    "browser_select",
+    "browser_scroll",
+    "browser_press_key",
+    "browser_wait_for",
     "echo_test",
 ];
 
@@ -262,9 +274,17 @@ pub async fn tools_execute_call(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     autonomous: State<'_, AutonomousState>,
+    browser: State<'_, BrowserControllerState>,
     request: ToolExecuteRequest,
 ) -> CommandResult<ToolExecutionResult> {
-    execute_call(&app, paths.inner(), autonomous.inner(), request).await
+    execute_call(
+        &app,
+        paths.inner(),
+        autonomous.inner(),
+        Some(browser.inner()),
+        request,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -295,6 +315,7 @@ pub async fn tools_run_probe(
         &app,
         paths,
         autonomous.inner(),
+        None,
         ToolExecuteRequest {
             call: normalized_probe_call("read_file", json!({ "path": source_path })),
             metadata: Some(probe_metadata("t16b-task", AutonomousMode::Fafo)),
@@ -305,6 +326,7 @@ pub async fn tools_run_probe(
         &app,
         paths,
         autonomous.inner(),
+        None,
         ToolExecuteRequest {
             call: normalized_probe_call(
                 "write_file",
@@ -321,6 +343,7 @@ pub async fn tools_run_probe(
         &app,
         paths,
         autonomous.inner(),
+        None,
         ToolExecuteRequest {
             call: normalized_probe_call(
                 "write_file",
@@ -335,6 +358,7 @@ pub async fn tools_run_probe(
         &app,
         paths,
         autonomous.inner(),
+        None,
         ToolExecuteRequest {
             call: normalized_probe_call(
                 "run_command",
@@ -348,6 +372,7 @@ pub async fn tools_run_probe(
         &app,
         paths,
         autonomous.inner(),
+        None,
         ToolExecuteRequest {
             call: normalized_probe_call("run_command", json!({ "command": "whoami" })),
             metadata: Some(probe_metadata("t16b-task", AutonomousMode::Fafo)),
@@ -523,6 +548,7 @@ pub(crate) async fn execute_call(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     autonomous: &AutonomousState,
+    browser: Option<&BrowserControllerState>,
     request: ToolExecuteRequest,
 ) -> CommandResult<ToolExecutionResult> {
     let timestamp = Local::now().to_rfc3339();
@@ -560,7 +586,7 @@ pub(crate) async fn execute_call(
             if gate.prompt_required {
                 Err(format!("Tool call requires prompt: {}", gate.reason))
             } else {
-                run_tool(app, paths, &tool_name, &call.arguments, &metadata).await
+                run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await
             }
         }
         Err(error) => Err(error.message),
@@ -600,6 +626,7 @@ pub(crate) async fn execute_call(
 async fn run_tool(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
+    browser: Option<&BrowserControllerState>,
     tool_name: &str,
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
@@ -624,11 +651,19 @@ async fn run_tool(
             crate::knowledge::tool_write(app, paths, args, tool_session_id(args, metadata))
         }
         "knowledge_get_registry" => crate::knowledge::tool_get_registry(paths),
+        "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
+        | "browser_snapshot" | "browser_click" | "browser_fill" | "browser_select"
+        | "browser_scroll" | "browser_press_key" | "browser_wait_for" => {
+            let browser = browser.ok_or_else(|| {
+                "Browser Controller state unavailable for browser tool execution".to_string()
+            })?;
+            crate::browser_controller::execute_browser_tool(
+                app, paths, browser, tool_name, args, metadata,
+            )
+            .await
+        }
         "echo_test" => Ok(json!({ "echo": args })),
-        "watch_file"
-        | "watch_directory"
-        | "run_process_check"
-        | "http_request"
+        "watch_file" | "watch_directory" | "run_process_check" | "http_request"
         | "tavily_search" => Ok(
             json!({ "registered": true, "tool": tool_name, "available": "deferred-to-later-chunk" }),
         ),
@@ -1260,6 +1295,41 @@ fn tool_definition(name: &str) -> ToolDefinition {
             false,
         ),
         "knowledge_get_registry" => (Vec::new(), Vec::new(), "low", false),
+        "browser_navigate" => (vec!["url"], vec![("url", "string")], "low", true),
+        "browser_scrape" => (vec!["selector"], vec![("selector", "string")], "low", false),
+        "browser_search" => (vec!["query"], vec![("query", "string")], "low", true),
+        "browser_screenshot" | "browser_snapshot" => (Vec::new(), Vec::new(), "low", false),
+        "browser_click" => (
+            vec!["ref"],
+            vec![("ref", "string"), ("intent", "string")],
+            "high",
+            false,
+        ),
+        "browser_fill" => (
+            vec!["ref", "text"],
+            vec![("ref", "string"), ("text", "string")],
+            "high",
+            false,
+        ),
+        "browser_select" => (
+            vec!["ref", "value"],
+            vec![("ref", "string"), ("value", "string")],
+            "high",
+            false,
+        ),
+        "browser_scroll" => (
+            Vec::new(),
+            vec![("ref", "string"), ("delta", "number")],
+            "medium",
+            false,
+        ),
+        "browser_press_key" => (vec!["key"], vec![("key", "string")], "high", false),
+        "browser_wait_for" => (
+            vec!["condition"],
+            vec![("condition", "string")],
+            "medium",
+            false,
+        ),
         "echo_test" => (Vec::new(), Vec::new(), "low", false),
         _ => (Vec::new(), Vec::new(), "low", false),
     };
@@ -1435,6 +1505,16 @@ fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> Str
         | "search_files" | "read_json" => "action:read-file".to_string(),
         "write_file" | "write_file_chunked" => "action:write-file".to_string(),
         "knowledge_write" => "action:write-file".to_string(),
+        "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
+        | "browser_snapshot" => "action:browser-read".to_string(),
+        "browser_click" => match args.get("intent").and_then(Value::as_str) {
+            Some("submit" | "post" | "send" | "purchase" | "transfer") => {
+                "action:browser-submit".to_string()
+            }
+            _ => "action:browser-act".to_string(),
+        },
+        "browser_fill" | "browser_select" | "browser_scroll" | "browser_press_key"
+        | "browser_wait_for" => "action:browser-act".to_string(),
         "run_command" => {
             let command = args
                 .get("command")
@@ -1452,6 +1532,13 @@ fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> Str
         }
         _ => "action:reversible-local".to_string(),
     }
+}
+
+pub(crate) fn action_class_for_browser_probe(
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+) -> String {
+    action_class_for_tool(tool_name, args)
 }
 
 fn tool_target(tool_name: &str, args: &BTreeMap<String, Value>) -> Option<String> {

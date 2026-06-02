@@ -1406,8 +1406,8 @@ fn behavior_descriptors() -> Vec<PulseBehaviorDescriptor> {
             description: "Periodic web research run.".to_string(),
             default_interval_seconds: 60 * 60 * 12,
             requires_capability: Some("browser_controller".to_string()),
-            available: false,
-            unavailable_reason: Some("Browser Controller is scheduled for T-24.".to_string()),
+            available: true,
+            unavailable_reason: None,
         },
         PulseBehaviorDescriptor {
             id: PulseBehaviorId::CustomTask,
@@ -1439,7 +1439,7 @@ fn build_task_description(pulse: &Pulse, behavior: &PulseBehaviorDescriptor) -> 
     match behavior.id {
         PulseBehaviorId::TaskBoardCleanup => "Review the task board archive. Identify completed, failed, cancelled, active, or queued tasks that deserve attention. Report findings concisely.".to_string(),
         PulseBehaviorId::LocalProjectStatusSummary => "Produce a short status summary of the active project: recent task activity, outstanding follow-ups, and anything blocking progress. Keep it under 200 words.".to_string(),
-        PulseBehaviorId::BrowserResearchPulse => "Scheduled browser research task. This behavior remains gated until the Browser Controller lands.".to_string(),
+        PulseBehaviorId::BrowserResearchPulse => "Scheduled browser research task. Delegate current research to a browser-designated sub-agent and record sourced findings.".to_string(),
         PulseBehaviorId::CustomTask => "Pulse: custom task. No description was provided; ask for clarification in the task review.".to_string(),
     }
 }
