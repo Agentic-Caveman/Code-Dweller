@@ -660,6 +660,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "model control verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/permission-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "permission-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "permission verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/model-control-state", async (_request, response) => {
         try {
           sendJson(response, 200, await readDevModelControlState());

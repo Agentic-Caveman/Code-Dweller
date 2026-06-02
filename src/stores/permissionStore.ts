@@ -1,0 +1,101 @@
+import { create } from "zustand";
+import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
+import {
+  permissionGetState,
+  permissionRevokeStanding,
+  permissionRespond,
+  type PermissionDecision,
+  type PermissionRequestInput,
+  type PermissionSecurityState,
+  type PermissionStandingEntry,
+} from "../ipc/permissions";
+
+export interface PermissionRequestEvent extends ExecutionEvent, PermissionRequestInput {
+  type: "permissionRequested";
+  requestId: string;
+  suggestionPayload?: {
+    suggest: boolean;
+    actionType: string;
+  };
+}
+
+interface PermissionStore {
+  requests: PermissionRequestEvent[];
+  security: PermissionSecurityState | null;
+  standing: Record<string, PermissionStandingEntry>;
+  initialize: () => Promise<void>;
+  enqueueRequest: (request: PermissionRequestEvent) => void;
+  respond: (requestId: string, decision: PermissionDecision, context?: string) => Promise<void>;
+  revokeStanding: (actionType: string) => Promise<void>;
+  dismiss: (requestId: string) => void;
+}
+
+function isPermissionRequestEvent(event: ExecutionEvent): event is PermissionRequestEvent {
+  return (
+    event.type === "permissionRequested" &&
+    typeof event.requestId === "string" &&
+    typeof event.actionType === "string" &&
+    typeof event.description === "string"
+  );
+}
+
+function isPermissionResolutionEvent(event: ExecutionEvent): event is ExecutionEvent & { requestId: string } {
+  return (
+    (event.type === "permissionGranted" || event.type === "permissionDenied") &&
+    typeof event.requestId === "string"
+  );
+}
+
+function removeRequest(requests: PermissionRequestEvent[], requestId: string) {
+  return requests.filter((request) => request.requestId !== requestId);
+}
+
+let subscribed = false;
+
+export const usePermissionStore = create<PermissionStore>((set, get) => ({
+  requests: [],
+  security: null,
+  standing: {},
+
+  initialize: async () => {
+    const snapshot = await permissionGetState();
+    set({ security: snapshot.security, standing: snapshot.standing });
+    if (subscribed) return;
+    subscribed = true;
+    await listenExecutionEvents((event) => {
+      if (isPermissionRequestEvent(event)) {
+        get().enqueueRequest(event);
+        return;
+      }
+      if (isPermissionResolutionEvent(event)) {
+        set((state) => ({ requests: removeRequest(state.requests, event.requestId) }));
+      }
+    });
+  },
+
+  enqueueRequest: (request) => {
+    set((state) => {
+      if (state.requests.some((existing) => existing.requestId === request.requestId)) return state;
+      return { requests: [...state.requests, request] };
+    });
+  },
+
+  respond: async (requestId, decision, context) => {
+    await permissionRespond({ requestId, decision, context: context || null });
+    set((state) => ({ requests: removeRequest(state.requests, requestId) }));
+    const snapshot = await permissionGetState().catch(() => null);
+    if (snapshot) set({ security: snapshot.security, standing: snapshot.standing });
+  },
+
+  revokeStanding: async (actionType) => {
+    await permissionRevokeStanding(actionType);
+    const snapshot = await permissionGetState().catch(() => null);
+    if (snapshot) set({ security: snapshot.security, standing: snapshot.standing });
+  },
+
+  dismiss: (requestId) => set((state) => ({ requests: removeRequest(state.requests, requestId) })),
+}));
+
+export function ensurePermissionSubscription() {
+  void usePermissionStore.getState().initialize().catch(() => undefined);
+}

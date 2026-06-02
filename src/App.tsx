@@ -64,6 +64,9 @@ import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBa
 import { ModelProfileVerificationBadge } from "./components/ModelProfileVerificationBadge";
 import { ModelControlVerificationBadge } from "./components/ModelControlVerificationBadge";
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
+import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
+import { PermissionPrompt } from "./components/PermissionPrompt";
+import { PermissionVerificationBadge } from "./components/PermissionVerificationBadge";
 import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
 import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerificationBadge";
@@ -91,6 +94,7 @@ import {
   type SlashCommandDefinition,
 } from "./lib/slashCommands";
 import { usePanelStore } from "./stores/panelStore";
+import { usePermissionStore } from "./stores/permissionStore";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
@@ -181,6 +185,7 @@ function App() {
   return (
     <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
       <ErrorNotification />
+      <PermissionPrompt />
       {showVerification("T-02") && <ExecutionStreamProbeBadge />}
       {showVerification("T-03") && <ErrorVerificationBadge />}
       {showVerification("T-02b") && <PanelVerificationBadge />}
@@ -201,6 +206,7 @@ function App() {
       {showVerification("T-13") && <CompactVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-13c") && <CompactRedesignVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-14") && <ModelControlVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-15") && <PermissionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -3905,6 +3911,7 @@ function SettingsBody() {
       </SettingsCard>
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
         <PermsList />
+        <AutonomousPreApprovalPanel />
       </SettingsCard>
       <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
         <SettingsRow label="Autonomous Mode" desc="Removes per-action confirmations. Lisa acts on her own judgement inside the cave.">
@@ -4007,29 +4014,48 @@ function Toggle({ on }: { on: boolean }) {
 }
 
 function PermsList() {
-  const perms = [
-    { scope: "write", target: "the_cave/**", granted: "on first run", kind: "standing" },
-    { scope: "read", target: "~/Documents/code/**", granted: "session · expires 2h", kind: "session" },
-    { scope: "exec", target: "npm, git, python", granted: "4 days ago", kind: "standing" },
-  ] as const;
+  const standing = usePermissionStore((state) => state.standing);
+  const security = usePermissionStore((state) => state.security);
+  const initialize = usePermissionStore((state) => state.initialize);
+  const revokeStanding = usePermissionStore((state) => state.revokeStanding);
+  const perms = Object.entries(standing).sort(([left], [right]) => left.localeCompare(right));
+
+  useEffect(() => {
+    void initialize().catch(() => undefined);
+  }, [initialize]);
 
   return (
     <div className="flex flex-col gap-1.5">
-      {perms.map((perm) => (
-        <div key={`${perm.scope}-${perm.target}`} className="flex items-center gap-3 rounded-[9px] border border-[var(--border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5">
+      {security?.degraded && (
+        <div data-permission-degraded="true" className="rounded-[9px] border border-[rgba(217,144,58,0.3)] bg-[rgba(217,144,58,0.08)] px-3 py-2 text-[11px] font-semibold text-[var(--status-amber)]">
+          Standing permissions are unavailable while the permission broker is degraded.
+        </div>
+      )}
+      {perms.length === 0 && (
+        <div data-standing-permission-empty="true" className="rounded-[9px] border border-[var(--border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5 text-[11px] font-semibold text-[var(--text-muted)]">
+          No standing permissions granted.
+        </div>
+      )}
+      {perms.map(([actionType, perm]) => (
+        <div key={actionType} data-standing-permission-row={actionType} className="flex items-center gap-3 rounded-[9px] border border-[var(--border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5">
           <span
             className="mono rounded px-[7px] py-0.5 text-[9px] font-semibold uppercase tracking-[0.5px]"
             style={{
-              background: perm.kind === "standing" ? "rgba(201,168,76,0.13)" : "rgba(77,184,200,0.13)",
-              color: perm.kind === "standing" ? toneVar.gold : toneVar.cyan,
+              background: "rgba(201,168,76,0.13)",
+              color: toneVar.gold,
             }}
           >
-            {perm.kind}
+            standing
           </span>
-          <span className="mono w-[60px] text-[11px] font-semibold text-[var(--text-primary)]">{perm.scope}</span>
-          <span className="mono flex-1 text-[11px] text-[var(--text-secondary)]">{perm.target}</span>
-          <span className="mono text-[10px] text-[var(--text-muted)]">granted {perm.granted}</span>
-          <button className="rounded-md border border-[rgba(217,85,85,0.25)] bg-transparent px-2.5 py-1 text-[10.5px] font-semibold text-[var(--status-red)]">Revoke</button>
+          <span className="mono w-[76px] text-[11px] font-semibold text-[var(--text-primary)]">{perm.scope}</span>
+          <span className="mono min-w-0 flex-1 truncate text-[11px] text-[var(--text-secondary)]" title={actionType}>{actionType}</span>
+          <span className="mono text-[10px] text-[var(--text-muted)]">granted {new Date(perm.grantedAt).toLocaleString()}</span>
+          <button
+            className="rounded-md border border-[rgba(217,85,85,0.25)] bg-transparent px-2.5 py-1 text-[10.5px] font-semibold text-[var(--status-red)]"
+            onClick={() => void revokeStanding(actionType)}
+          >
+            Revoke
+          </button>
         </div>
       ))}
     </div>
