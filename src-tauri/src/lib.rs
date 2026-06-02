@@ -9,6 +9,7 @@ mod sessions;
 mod sidecar;
 mod slash;
 mod snapshot;
+mod task_board;
 
 use tauri::Manager;
 
@@ -22,6 +23,7 @@ pub fn run() {
         .manage(sidecar::LlamaSidecarState::default())
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
+        .manage(task_board::TaskBoardState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
@@ -77,7 +79,13 @@ pub fn run() {
             incognito::incognito_complete_task_probe,
             incognito::incognito_record_probe,
             slash::slash_compact,
-            slash::slash_record_probe
+            slash::slash_record_probe,
+            task_board::task_board_snapshot,
+            task_board::task_board_create_task,
+            task_board::task_board_set_status,
+            task_board::task_board_issue_binding,
+            task_board::task_board_remove_task,
+            task_board::task_board_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;

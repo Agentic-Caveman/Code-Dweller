@@ -738,6 +738,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::ChatProbeFailed(message)
         | CommandError::ChatCompletionProbeFailed(message)
         | CommandError::SmartPasteProbeFailed(message)
+        | CommandError::TaskBoardFailed(message)
+        | CommandError::TaskBoardProbeFailed(message)
         | CommandError::TokenCounterProbeFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SessionProbeFailed(message)
