@@ -1,0 +1,29 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export const COMMANDS = {
+  ping: "ping",
+  pingFailForVerification: "ping_fail_for_verification",
+} as const;
+
+export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
+export type Pong = "pong";
+
+export interface CommandError {
+  code: string;
+  message: string;
+}
+
+/**
+ * V3 invoke pattern:
+ * - Frontend code imports typed wrappers from this module instead of scattering invoke calls.
+ * - Rust owns privileged behavior through typed Tauri commands, not string IPC channels.
+ * - Command failures serialize as { code, message } and are handled by code.
+ */
+export async function ping(): Promise<Pong> {
+  return invoke<Pong>(COMMANDS.ping);
+}
+
+export async function pingFailForVerification(): Promise<never> {
+  return invoke<never>(COMMANDS.pingFailForVerification);
+}
+

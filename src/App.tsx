@@ -32,6 +32,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { twMerge } from "tailwind-merge";
+import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import "./App.css";
 
 type ViewId =
@@ -95,6 +96,7 @@ function App() {
 
   return (
     <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
+      <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
       ) : (

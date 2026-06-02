@@ -1,3 +1,4 @@
+mod commands;
 mod paths;
 
 use tauri::Manager;
@@ -8,6 +9,10 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            commands::ping,
+            commands::ping_fail_for_verification
+        ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
