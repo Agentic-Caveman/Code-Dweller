@@ -27,6 +27,8 @@ pub fn run() {
             commands::panel_get_runtime_paths,
             commands::panel_record_probe,
             commands::error_record_probe,
+            commands::chat_read_caveman,
+            commands::chat_record_probe,
             snapshot::snapshot_create,
             snapshot::snapshot_restore,
             snapshot::snapshot_list,

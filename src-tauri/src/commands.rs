@@ -31,6 +31,8 @@ pub enum CommandError {
     InferenceProbeFailed(String),
     ModelProfileFailed(String),
     ModelProfileProbeFailed(String),
+    ChatFailed(String),
+    ChatProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -105,6 +107,35 @@ pub struct ErrorToastProbeSummary {
     auto_dismissed: bool,
     independent_dismiss: bool,
     event_system: String,
+    timestamp: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CavemanPrompt {
+    content: String,
+    path: String,
+    data_root: String,
+    exists: bool,
+    timestamp: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatProbeSummary {
+    chunk: String,
+    data_root: String,
+    loaded_model_streamed: bool,
+    conversation_history_maintained: bool,
+    stop_cancels_partial: bool,
+    no_model_handled_gracefully: bool,
+    caveman_injected: bool,
+    zero_window_bridge_calls: bool,
+    typed_commands_only: bool,
+    first_response_length: usize,
+    second_payload_message_count: usize,
+    stopped_response_length: usize,
+    no_model_message: String,
     timestamp: String,
 }
 
@@ -219,6 +250,38 @@ pub fn error_record_probe(
     let target = paths.cache.join("error-verification-state.json");
     fs::write(target, serde_json::to_vec_pretty(&summary)?)
         .map_err(|error| CommandError::ErrorProbeFailed(error.to_string()))
+}
+
+#[tauri::command]
+pub fn chat_read_caveman(paths: State<'_, CodeDwellerPaths>) -> CommandResult<CavemanPrompt> {
+    let path = paths.boot.join("CAVEMAN.md");
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(CommandError::ChatFailed(format!(
+                "read {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    Ok(CavemanPrompt {
+        exists: !content.is_empty(),
+        content,
+        path: path.to_string_lossy().to_string(),
+        data_root: paths.data_root.to_string_lossy().to_string(),
+        timestamp: Local::now().to_rfc3339(),
+    })
+}
+
+#[tauri::command]
+pub fn chat_record_probe(
+    paths: State<'_, CodeDwellerPaths>,
+    summary: ChatProbeSummary,
+) -> CommandResult<()> {
+    let target = paths.cache.join("chat-verification-state.json");
+    fs::write(target, serde_json::to_vec_pretty(&summary)?)
+        .map_err(|error| CommandError::ChatProbeFailed(error.to_string()))
 }
 
 fn write_verification_state(
