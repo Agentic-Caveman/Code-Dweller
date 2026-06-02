@@ -9,13 +9,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::ping_fail_for_verification,
             commands::execution_emit_renderer_event,
             commands::execution_emit_test_error,
-            commands::execution_record_renderer_probe
+            commands::execution_record_renderer_probe,
+            commands::panel_get_runtime_paths,
+            commands::panel_record_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;

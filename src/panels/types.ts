@@ -1,0 +1,80 @@
+import { Code2, Eye, Grid2X2, type LucideIcon } from "lucide-react";
+
+export const PANEL_IDS = ["viewport", "taskBoard", "taskDetails"] as const;
+
+export type PanelId = (typeof PANEL_IDS)[number];
+export type PanelMode = "closed" | "docked" | "detached";
+
+export interface PanelBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PanelConfig {
+  id: PanelId;
+  label: string;
+  route: string;
+  title: string;
+  chromeTitle: string;
+  width: number;
+  minWidth: number;
+  minHeight: number;
+  icon: LucideIcon;
+  tone: "cyan" | "blue" | "gold";
+  defaultBounds: PanelBounds;
+}
+
+export interface PanelRuntimeState {
+  mode: PanelMode;
+  bounds: PanelBounds;
+  alwaysOnTop: boolean;
+  persisted: boolean;
+}
+
+export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
+  viewport: {
+    id: "viewport",
+    label: "panel-viewport",
+    route: "viewport",
+    title: "Viewport - Code Dweller",
+    chromeTitle: "Viewport",
+    width: 488,
+    minWidth: 320,
+    minHeight: 220,
+    icon: Eye,
+    tone: "cyan",
+    defaultBounds: { x: 980, y: 120, width: 760, height: 560 },
+  },
+  taskBoard: {
+    id: "taskBoard",
+    label: "panel-task-board",
+    route: "taskBoard",
+    title: "Task Board - Code Dweller",
+    chromeTitle: "Task Board",
+    width: 344,
+    minWidth: 360,
+    minHeight: 300,
+    icon: Grid2X2,
+    tone: "blue",
+    defaultBounds: { x: 1040, y: 140, width: 440, height: 620 },
+  },
+  taskDetails: {
+    id: "taskDetails",
+    label: "panel-task-details",
+    route: "taskDetails",
+    title: "Task Details - Code Dweller",
+    chromeTitle: "Task Details",
+    width: 420,
+    minWidth: 520,
+    minHeight: 420,
+    icon: Code2,
+    tone: "gold",
+    defaultBounds: { x: 1120, y: 180, width: 560, height: 520 },
+  },
+};
+
+export function isPanelId(value: string | null): value is PanelId {
+  return PANEL_IDS.includes(value as PanelId);
+}

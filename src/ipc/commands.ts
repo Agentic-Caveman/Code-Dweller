@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 export const COMMANDS = {
   ping: "ping",
   pingFailForVerification: "ping_fail_for_verification",
+  panelGetRuntimePaths: "panel_get_runtime_paths",
+  panelRecordProbe: "panel_record_probe",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
@@ -11,6 +13,25 @@ export type Pong = "pong";
 export interface CommandError {
   code: string;
   message: string;
+}
+
+export interface PanelRuntimePaths {
+  dataRoot: string;
+  panelStorePath: string;
+}
+
+export interface PanelProbeSummary {
+  chunk: "T-02b";
+  dataRoot: string;
+  panelStorePath: string;
+  dockFirstHeader: boolean;
+  noThinkInComposer: boolean;
+  incognitoInComposer: boolean;
+  anchoredTaskBoard: boolean;
+  detachedAlwaysOnTop: boolean;
+  positionPersisted: boolean;
+  panels: unknown;
+  timestamp: string;
 }
 
 /**
@@ -27,3 +48,10 @@ export async function pingFailForVerification(): Promise<never> {
   return invoke<never>(COMMANDS.pingFailForVerification);
 }
 
+export async function panelGetRuntimePaths(): Promise<PanelRuntimePaths> {
+  return invoke<PanelRuntimePaths>(COMMANDS.panelGetRuntimePaths);
+}
+
+export async function panelRecordProbe(summary: PanelProbeSummary): Promise<void> {
+  return invoke<void>(COMMANDS.panelRecordProbe, { summary });
+}
