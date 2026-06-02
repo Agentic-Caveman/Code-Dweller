@@ -19,12 +19,6 @@ pub enum ExecutionEventType {
     AgenticStatus,
     #[serde(rename = "autonomousActionLogged")]
     AutonomousActionLogged,
-    #[serde(rename = "autonomousCountdownCancelled")]
-    AutonomousCountdownCancelled,
-    #[serde(rename = "autonomousCountdownCompleted")]
-    AutonomousCountdownCompleted,
-    #[serde(rename = "autonomousCountdownTick")]
-    AutonomousCountdownTick,
     #[serde(rename = "autonomousStateChanged")]
     AutonomousStateChanged,
     #[serde(rename = "benchmarkCaseCompleted")]

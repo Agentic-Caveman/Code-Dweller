@@ -1,4 +1,5 @@
 mod commands;
+mod autonomous;
 mod compact;
 mod embeddings;
 mod execution_stream;
@@ -79,6 +80,13 @@ pub fn run() {
             permissions::permission_run_probe,
             permissions::autonomous_get_pre_approval,
             permissions::autonomous_set_pre_approval,
+            autonomous::autonomous_get_state,
+            autonomous::autonomous_set_state,
+            autonomous::autonomous_evaluate_action,
+            autonomous::autonomous_read_action_log,
+            autonomous::autonomous_get_security_state,
+            autonomous::autonomous_acknowledge_tamper,
+            autonomous::autonomous_run_probe,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
             model_profiles::model_profile_run_probe,
@@ -113,6 +121,8 @@ pub fn run() {
             paths.bootstrap()?;
             let permission_broker = permissions::PermissionBrokerState::initialize(&paths);
             app.manage(permission_broker);
+            let autonomous_state = autonomous::AutonomousState::initialize(app.handle(), &paths);
+            app.manage(autonomous_state);
             app.manage(paths);
             Ok(())
         })
