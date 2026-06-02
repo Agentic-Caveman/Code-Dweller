@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getBootContext, type BootContext } from "./boot";
 
 export const CHAT_COMMANDS = {
   readCaveman: "chat_read_caveman",
@@ -8,13 +9,7 @@ export const CHAT_COMMANDS = {
   recordSmartPasteRagProbe: "smart_paste_rag_record_probe",
 } as const;
 
-export interface CavemanPrompt {
-  content: string;
-  path: string;
-  dataRoot: string;
-  exists: boolean;
-  timestamp: string;
-}
+export type CavemanPrompt = BootContext;
 
 export interface ChatProbeSummary {
   chunk: "T-07";
@@ -98,7 +93,7 @@ export interface SmartPasteRagProbeSummary {
 }
 
 export function readCavemanPrompt(): Promise<CavemanPrompt> {
-  return invoke<CavemanPrompt>(CHAT_COMMANDS.readCaveman);
+  return getBootContext();
 }
 
 export function recordChatProbeSummary(summary: ChatProbeSummary): Promise<void> {

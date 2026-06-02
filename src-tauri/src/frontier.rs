@@ -490,13 +490,14 @@ mod tests {
     fn frontier_probe_writes_verification_cache() {
         let root = env::var("CODE_DWELLER_APP_DATA_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("E:\\.codedweller"));
+            .unwrap_or_else(|_| env::temp_dir().join("codedweller-frontier-probe"));
         for relative in ["config", "cache", "logs"] {
             fs::create_dir_all(root.join(relative)).expect("create probe data dir");
         }
         let paths = CodeDwellerPaths {
             data_root: root.clone(),
             source: "test:frontier".to_string(),
+            source_root: env::current_dir().expect("current dir"),
             sessions: root.join("sessions"),
             models: root.join("models"),
             memory: root.join("memory"),

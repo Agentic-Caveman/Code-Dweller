@@ -1,4 +1,5 @@
 mod autonomous;
+mod boot;
 mod commands;
 mod compact;
 mod embeddings;
@@ -43,6 +44,10 @@ pub fn run() {
             commands::panel_get_runtime_paths,
             commands::panel_record_probe,
             commands::error_record_probe,
+            boot::boot_get_context,
+            boot::boot_run_probe,
+            boot::preferences_get,
+            boot::preferences_set,
             commands::chat_read_caveman,
             commands::chat_record_probe,
             commands::chat_record_completion_probe,

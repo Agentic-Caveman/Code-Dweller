@@ -10,6 +10,7 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 const DATA_ROOT_ENV: &str = "CODE_DWELLER_APP_DATA_ROOT";
+const SOURCE_ROOT_ENV: &str = "CODE_DWELLER_SOURCE_ROOT";
 
 const APP_DATA_DIRS: &[&str] = &[
     "sessions",
@@ -17,7 +18,10 @@ const APP_DATA_DIRS: &[&str] = &[
     "models",
     "memory",
     "knowledge",
+    "knowledge/nodes",
     "skills",
+    "skills/generated",
+    "skills/sandbox",
     "snapshots",
     "logs",
     "config",
@@ -38,6 +42,7 @@ const APP_DATA_DIRS: &[&str] = &[
 pub struct CodeDwellerPaths {
     pub data_root: PathBuf,
     pub source: String,
+    pub source_root: PathBuf,
     pub sessions: PathBuf,
     pub models: PathBuf,
     pub memory: PathBuf,
@@ -73,6 +78,12 @@ impl CodeDwellerPaths {
             _ => (app.path().app_data_dir()?, "tauri:appDataDir".to_string()),
         };
 
+        let source_root = env::var(SOURCE_ROOT_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| PathBuf::from(value.trim()))
+            .unwrap_or(infer_source_root()?);
+
         Ok(Self {
             sessions: data_root.join("sessions"),
             models: data_root.join("models"),
@@ -91,6 +102,7 @@ impl CodeDwellerPaths {
             the_cave: data_root.join("the_cave"),
             data_root,
             source,
+            source_root,
         })
     }
 
@@ -122,4 +134,16 @@ impl CodeDwellerPaths {
         writeln!(file, "{}", serde_json::to_string(&event)?)?;
         Ok(())
     }
+}
+
+fn infer_source_root() -> Result<PathBuf, Box<dyn Error>> {
+    let current = env::current_dir()?;
+    if current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "src-tauri")
+    {
+        return Ok(current.parent().unwrap_or(&current).to_path_buf());
+    }
+    Ok(current)
 }
