@@ -1491,6 +1491,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "console verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/viewport-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "viewport-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "viewport verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/debug-bridge-target-network", async (request, response) => {
         sendJson(response, 200, {
           ok: true,

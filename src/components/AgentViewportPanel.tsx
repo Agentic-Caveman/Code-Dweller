@@ -1,0 +1,628 @@
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Circle,
+  Clock,
+  Code2,
+  Eye,
+  FileText,
+  Radio,
+  Sparkles,
+  Terminal,
+  UserRound,
+  type LucideIcon,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
+import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
+import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBoardStore";
+import { BrowserViewportPanel } from "./BrowserViewportPanel";
+
+type ViewportTabId = "status" | "code" | "terminal" | "browser" | "reasoning";
+type ObservationRecord = Record<string, unknown>;
+
+const TABS = [
+  { id: "status", label: "STATUS", icon: Activity },
+  { id: "code", label: "CODE", icon: Code2 },
+  { id: "terminal", label: "TERMINAL", icon: Terminal },
+  { id: "browser", label: "BROWSER", icon: Eye },
+  { id: "reasoning", label: "REASONING", icon: Sparkles },
+] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
+
+const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {
+  status: false,
+  code: false,
+  terminal: false,
+  browser: false,
+  reasoning: false,
+};
+
+const STATUS_META: Record<TaskStatus, { label: string; icon: LucideIcon; color: string }> = {
+  queued: { label: "Pending", icon: Clock, color: "var(--text-muted)" },
+  active: { label: "Active", icon: Radio, color: "var(--accent-cyan)" },
+  delegated: { label: "Delegated", icon: UserRound, color: "var(--accent-blue)" },
+  needs_planning_review: { label: "Pending Agent Review", icon: Clock, color: "var(--status-amber)" },
+  pending_agent_review: { label: "Pending Agent Review", icon: Clock, color: "var(--status-amber)" },
+  failed_pending_review: { label: "Pending User Review", icon: AlertTriangle, color: "var(--status-amber)" },
+  pending_user_review: { label: "Pending User Review", icon: Clock, color: "var(--accent-gold)" },
+  completed: { label: "Completed", icon: CheckCircle2, color: "var(--status-green)" },
+  failed: { label: "Failed/Cancelled", icon: AlertTriangle, color: "var(--status-red)" },
+  cancelled: { label: "Failed/Cancelled", icon: Circle, color: "var(--status-red)" },
+};
+
+const LIVE_STATUSES = new Set<TaskStatus>(["queued", "active", "delegated", "needs_planning_review"]);
+
+function taskKey(task: TaskBoardTask) {
+  return task.taskId || task.id;
+}
+
+function isRecord(value: unknown): value is ObservationRecord {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function asRecords(values: unknown[] | undefined): ObservationRecord[] {
+  return (values ?? []).filter(isRecord);
+}
+
+function obsType(observation: ObservationRecord): string {
+  return String(observation.type ?? observation.eventType ?? "");
+}
+
+function obsString(observation: ObservationRecord, key: string): string {
+  const value = observation[key];
+  return typeof value === "string" ? value : "";
+}
+
+function obsNumber(observation: ObservationRecord, key: string): number | null {
+  const value = observation[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nestedRecord(observation: ObservationRecord, key: string): ObservationRecord {
+  const value = observation[key];
+  return isRecord(value) ? value : {};
+}
+
+function nestedArray(observation: ObservationRecord, key: string): string[] {
+  const value = observation[key];
+  return Array.isArray(value) ? value.map((entry) => String(entry)) : [];
+}
+
+function observationBelongsToTask(event: ExecutionEvent, taskId: string) {
+  const eventTaskId = String(event.taskId ?? event.task_id ?? event.id ?? "");
+  return !eventTaskId || eventTaskId === taskId;
+}
+
+function eventTab(event: ExecutionEvent): ViewportTabId {
+  const type = String(event.type ?? "").toLowerCase();
+  if (type.includes("browser") || type.includes("debug")) return "browser";
+  if (type.includes("command") || type.includes("terminal") || type.includes("tool")) return "terminal";
+  if (type.includes("reason")) return "reasoning";
+  if (type.includes("code") || type.includes("diff") || type.includes("file")) return "code";
+  return "status";
+}
+
+function observationTab(observation: ObservationRecord): ViewportTabId {
+  const type = obsType(observation);
+  if (type === "browserAction") return "browser";
+  if (type === "commandRan" || type === "toolExecuted") return "terminal";
+  if (type === "reasoningStep") return "reasoning";
+  if (type === "codeActivity") return "code";
+  return "status";
+}
+
+function isLiveTask(task: TaskBoardTask | null): boolean {
+  return Boolean(task && LIVE_STATUSES.has(task.status));
+}
+
+function latestStatus(observations: ObservationRecord[]) {
+  return [...observations].reverse().find((observation) => obsType(observation) === "statusUpdate") ?? {};
+}
+
+function contentText(observation: ObservationRecord): string {
+  return String(observation.content ?? observation.summary ?? observation.plainStatus ?? observation.command ?? "");
+}
+
+function countByType(observations: ObservationRecord[], type: string) {
+  return observations.filter((observation) => obsType(observation) === type).length;
+}
+
+export function AgentViewportPanel({
+  mode,
+  rightOffset,
+  PanelChrome,
+}: {
+  mode: "docked" | "detached";
+  rightOffset?: number;
+  PanelChrome: (props: {
+    panelId: "viewport";
+    mode: "docked" | "detached";
+    rightOffset?: number;
+    children: ReactNode;
+  }) => ReactElement;
+}) {
+  const initialTaskId = useMemo(() => new URLSearchParams(window.location.search).get("taskId") ?? "", []);
+  const [selectedTaskId, setSelectedTaskId] = useState(initialTaskId);
+  const [activeTab, setActiveTabState] = useState<ViewportTabId>("status");
+  const [activityByTab, setActivityByTab] = useState<Record<ViewportTabId, boolean>>(EMPTY_ACTIVITY);
+  const activitySeedRef = useRef("");
+  const liveRef = useRef({ activeTab: "status" as ViewportTabId, selectedTaskId: "", live: false });
+  const tasks = useTaskBoardStore((state) => state.tasks);
+  const observationsByTask = useTaskBoardStore((state) => state.observationsByTask);
+  const loadSnapshot = useTaskBoardStore((state) => state.loadSnapshot);
+  const loadObservations = useTaskBoardStore((state) => state.loadObservations);
+
+  const selectedTask = useMemo(
+    () => tasks.find((task) => taskKey(task) === selectedTaskId) ?? null,
+    [selectedTaskId, tasks],
+  );
+  const selectedTaskKey = selectedTask ? taskKey(selectedTask) : selectedTaskId;
+  const observations = useMemo(
+    () => asRecords(observationsByTask[selectedTaskKey]),
+    [observationsByTask, selectedTaskKey],
+  );
+  const live = isLiveTask(selectedTask);
+  const historical = Boolean(selectedTask && !live);
+
+  useEffect(() => {
+    ensureTaskBoardSubscription();
+    void loadSnapshot().catch(() => undefined);
+  }, [loadSnapshot]);
+
+  useEffect(() => {
+    if (tasks.length === 0) return;
+    if (selectedTask) return;
+    const preferred = tasks.find((task) => task.status === "active") ?? tasks[0];
+    setSelectedTaskId(taskKey(preferred));
+  }, [selectedTask, tasks]);
+
+  useEffect(() => {
+    if (!selectedTaskKey) return;
+    void loadObservations(selectedTaskKey).catch(() => undefined);
+  }, [loadObservations, selectedTaskKey]);
+
+  useEffect(() => {
+    liveRef.current = { activeTab, selectedTaskId: selectedTaskKey, live };
+  }, [activeTab, live, selectedTaskKey]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listenExecutionEvents((event) => {
+      const tab = eventTab(event);
+      const current = liveRef.current;
+      if (tab !== current.activeTab) {
+        setActivityByTab((state) => ({ ...state, [tab]: true }));
+      }
+      if (current.live && current.selectedTaskId && observationBelongsToTask(event, current.selectedTaskId)) {
+        void useTaskBoardStore.getState().loadObservations(current.selectedTaskId);
+      }
+    })
+      .then((nextUnlisten) => {
+        if (disposed) nextUnlisten();
+        else unlisten = nextUnlisten;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const key = `${selectedTaskKey}:${observations.length}`;
+    if (!selectedTaskKey || key === activitySeedRef.current) return;
+    activitySeedRef.current = key;
+    const seeded = observations.reduce<Record<ViewportTabId, boolean>>(
+      (state, observation) => {
+        const tab = observationTab(observation);
+        return { ...state, [tab]: tab !== activeTab };
+      },
+      { ...EMPTY_ACTIVITY },
+    );
+    setActivityByTab(seeded);
+  }, [activeTab, observations, selectedTaskKey]);
+
+  function setActiveTab(tab: ViewportTabId) {
+    setActiveTabState(tab);
+    setActivityByTab((state) => ({ ...state, [tab]: false }));
+  }
+
+  const statusObservation = latestStatus(observations);
+  const codeObservations = observations.filter((observation) => obsType(observation) === "codeActivity");
+  const terminalObservations = observations.filter((observation) => obsType(observation) === "commandRan" && obsString(observation, "origin") === "agent");
+  const browserObservations = observations.filter((observation) => obsType(observation) === "browserAction");
+  const reasoningObservations = observations.filter((observation) => obsType(observation) === "reasoningStep");
+  const selectorLabels = new Set(tasks.map((task) => STATUS_META[task.status]?.label).filter(Boolean));
+
+  return (
+    <PanelChrome panelId="viewport" mode={mode} rightOffset={rightOffset}>
+      <section
+        data-agent-viewport-panel="true"
+        data-task-centric="true"
+        data-agent-tabs="false"
+        data-tauri-listen="execution-event"
+        data-all-tabs-listen="true"
+        data-live-source="execution-event"
+        data-historical-source="task-observations"
+        data-selected-task={selectedTaskKey}
+        data-live-updating={live}
+        data-observation-count={observations.length}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[rgba(8,14,24,0.22)]"
+      >
+        <div className="flex h-11 shrink-0 items-center gap-1 border-b border-[var(--glass-border)] px-3">
+          {TABS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              data-viewport-tab={id}
+              data-tab-active={activeTab === id}
+              data-tab-has-activity={activityByTab[id]}
+              onClick={() => setActiveTab(id)}
+              title={label}
+              className={`mono relative flex h-8 min-w-0 items-center gap-1.5 border-b-2 px-2 text-[9.5px] font-semibold uppercase tracking-[0.7px] transition ${
+                activeTab === id
+                  ? "border-[var(--accent-cyan)] text-[var(--accent-cyan)]"
+                  : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Icon size={11} />
+              <span className="truncate">{label}</span>
+              {activityByTab[id] && (
+                <span
+                  data-tab-activity-indicator={id}
+                  className="absolute right-0.5 top-1 h-1.5 w-1.5 rounded-full bg-[var(--status-amber)] shadow-[0_0_8px_var(--status-amber)]"
+                />
+              )}
+            </button>
+          ))}
+        </div>
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {activeTab === "status" && (
+            <StatusTab
+              task={selectedTask}
+              observations={observations}
+              statusObservation={statusObservation}
+              live={live}
+              historical={historical}
+            />
+          )}
+          {activeTab === "code" && <CodeTab observations={codeObservations} />}
+          {activeTab === "terminal" && <TerminalTab observations={terminalObservations} />}
+          {activeTab === "browser" && (
+            <BrowserTab observations={browserObservations} live={live} historical={historical} />
+          )}
+          {activeTab === "reasoning" && (
+            <ReasoningTab observations={reasoningObservations} live={live} historical={historical} />
+          )}
+        </div>
+        <div
+          data-viewport-task-selector="true"
+          data-selector-secondary-labels={selectorLabels.size > 0}
+          className="shrink-0 border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2"
+        >
+          <div className="mono mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
+            <span>Task selector</span>
+            <span data-task-selector-count={tasks.length}>{tasks.length} tasks</span>
+          </div>
+          <div className="flex max-h-[116px] flex-col gap-1 overflow-auto">
+            {tasks.length === 0 ? (
+              <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.38)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+                No task observations loaded
+              </div>
+            ) : (
+              tasks.map((task) => {
+                const key = taskKey(task);
+                const meta = STATUS_META[task.status];
+                const Icon = meta.icon;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    data-viewport-task-option={key}
+                    data-task-status={task.status}
+                    data-task-secondary-label={meta.label}
+                    data-task-active={key === selectedTaskKey}
+                    onClick={() => setSelectedTaskId(key)}
+                    className={`grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
+                      key === selectedTaskKey
+                        ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
+                        : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
+                    }`}
+                  >
+                    <Icon size={12} style={{ color: meta.color }} />
+                    <span className="min-w-0">
+                      <span className="block truncate text-[11px] font-semibold text-[var(--text-primary)]">
+                        {task.description}
+                      </span>
+                      <span className="mono block truncate text-[9px] uppercase tracking-[0.7px]" style={{ color: meta.color }}>
+                        {meta.label}
+                      </span>
+                    </span>
+                    <span className="mono max-w-[96px] truncate text-[9px] text-[var(--text-muted)]">{task.assignedAgent ?? "unassigned"}</span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </section>
+    </PanelChrome>
+  );
+}
+
+function StatusTab({
+  task,
+  observations,
+  statusObservation,
+  live,
+  historical,
+}: {
+  task: TaskBoardTask | null;
+  observations: ObservationRecord[];
+  statusObservation: ObservationRecord;
+  live: boolean;
+  historical: boolean;
+}) {
+  const tokens = nestedRecord(statusObservation, "tokens");
+  const memory = nestedRecord(statusObservation, "memory");
+  const toolHistory = observations.filter((observation) =>
+    ["commandRan", "toolExecuted", "browserAction"].includes(obsType(observation)),
+  );
+  return (
+    <div
+      data-viewport-status-tab="true"
+      data-status-live={live && observations.length > 0}
+      data-status-historical={historical && observations.length > 0}
+      className="grid h-full grid-rows-[auto_1fr] overflow-hidden"
+    >
+      <div className="grid grid-cols-2 gap-2 border-b border-[var(--glass-border)] p-3">
+        <DataPanel title="Identity">
+          <DataRow label="Agent" value={task?.assignedAgent ?? obsString(statusObservation, "agentName") ?? "unassigned"} />
+          <DataRow label="Soul" value={obsString(statusObservation, "soul") || "none"} />
+          <DataRow label="Mode" value={obsString(statusObservation, "mode") || task?.taskType || "task"} />
+        </DataPanel>
+        <DataPanel title="Bound task">
+          <DataRow label="Task" value={task?.description ?? "No task selected"} />
+          <DataRow label="Status" value={task ? STATUS_META[task.status].label : "unknown"} />
+          <DataRow label="Source" value={task?.source ?? "none"} />
+        </DataPanel>
+      </div>
+      <div className="grid min-h-0 grid-cols-2 gap-2 overflow-auto p-3">
+        <DataPanel title="Tool history">
+          <div data-status-tool-history="true" className="flex flex-col gap-1.5">
+            {toolHistory.length === 0 ? (
+              <EmptyLine>No tool observations</EmptyLine>
+            ) : (
+              toolHistory.map((observation, index) => (
+                <div key={`${obsType(observation)}-${index}`} className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2 py-1.5">
+                  <div className="mono text-[9px] font-semibold uppercase tracking-[0.8px] text-[var(--accent-cyan)]">
+                    {obsType(observation)}
+                  </div>
+                  <div className="truncate text-[11px] text-[var(--text-secondary)]">{contentText(observation) || "recorded"}</div>
+                </div>
+              ))
+            )}
+          </div>
+        </DataPanel>
+        <DataPanel title="Token usage">
+          <DataRow label="Used" value={String(tokens.used ?? "0")} />
+          <DataRow label="Remaining" value={String(tokens.remaining ?? "0")} />
+          <DataRow label="Frontier" value={String(tokens.frontierCost ?? "$0.00")} />
+        </DataPanel>
+        <DataPanel title="Memory">
+          <DataRow label="KG read" value={String(memory.lastKgRead ?? "none")} />
+          <DataRow label="KG write" value={String(memory.lastKgWrite ?? "none")} />
+          <DataRow label="Skill" value={String(memory.lastSkillAccess ?? "none")} />
+          <DataRow label="Nodes" value={String(memory.nodeCount ?? countByType(observations, "memoryActivity"))} />
+        </DataPanel>
+        <DataPanel title="Observation record">
+          <DataRow label="Live" value={live ? "subscribed" : "frozen"} />
+          <DataRow label="Historical" value={historical ? "loaded" : "available"} />
+          <DataRow label="Count" value={String(observations.length)} />
+        </DataPanel>
+      </div>
+    </div>
+  );
+}
+
+function CodeTab({ observations }: { observations: ObservationRecord[] }) {
+  const hasStream = observations.some((observation) => obsString(observation, "mode") === "stream");
+  const hasDiff = observations.some((observation) => obsString(observation, "mode") === "diff");
+  return (
+    <div
+      data-viewport-code-tab="true"
+      data-code-stream={hasStream}
+      data-code-diff={hasDiff}
+      data-read-only="true"
+      aria-readonly="true"
+      className="flex h-full flex-col gap-2 overflow-auto p-3"
+    >
+      {observations.length === 0 ? (
+        <EmptyLine>No code observations</EmptyLine>
+      ) : (
+        observations.map((observation, index) => (
+          <div key={`${obsString(observation, "path")}-${index}`} className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.46)]">
+            <div className="mono flex h-8 items-center gap-2 border-b border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
+              <FileText size={11} className="text-[var(--accent-cyan)]" />
+              <span className="min-w-0 flex-1 truncate">{obsString(observation, "path") || "code activity"}</span>
+              <span className="uppercase">{obsString(observation, "mode") || "stream"}</span>
+            </div>
+            {obsString(observation, "mode") === "diff" ? (
+              <div className="mono p-3 text-[10.5px] leading-[1.55]">
+                {nestedArray(observation, "oldLines").map((line) => (
+                  <div key={`old-${line}`} className="text-[var(--status-red)]">{line}</div>
+                ))}
+                {nestedArray(observation, "newLines").map((line) => (
+                  <div key={`new-${line}`} className="text-[var(--status-green)]">{line}</div>
+                ))}
+              </div>
+            ) : (
+              <pre className="mono m-0 overflow-auto p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+                {obsString(observation, "content") || "No streamed source body"}
+              </pre>
+            )}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+function TerminalTab({ observations }: { observations: ObservationRecord[] }) {
+  return (
+    <div
+      data-viewport-terminal-tab="true"
+      data-terminal-readonly="true"
+      data-agent-only="true"
+      aria-readonly="true"
+      className="h-full overflow-auto bg-[rgba(3,7,13,0.7)] p-3"
+    >
+      <div className="mono mb-2 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">
+        Agent run_command stream
+      </div>
+      {observations.length === 0 ? (
+        <EmptyLine>No agent terminal output</EmptyLine>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {observations.map((observation, index) => (
+            <div key={`${obsString(observation, "command")}-${index}`} className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] p-3">
+              <div className="flex items-center gap-2 text-[10px] text-[var(--accent-cyan)]">
+                <Terminal size={12} />
+                <span className="mono min-w-0 flex-1 truncate">{obsString(observation, "command")}</span>
+                <span className="mono text-[var(--text-muted)]">{obsString(observation, "status")}</span>
+              </div>
+              <pre className="mono mt-2 max-h-[130px] overflow-auto whitespace-pre-wrap text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+                {obsString(observation, "stdout") || `exit ${obsNumber(observation, "exitCode") ?? "pending"}`}
+              </pre>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BrowserTab({
+  observations,
+  live,
+  historical,
+}: {
+  observations: ObservationRecord[];
+  live: boolean;
+  historical: boolean;
+}) {
+  return (
+    <div
+      data-viewport-browser-tab="true"
+      data-browser-passive="true"
+      data-browser-live={live}
+      data-browser-historical={historical && observations.length > 0}
+      className="grid h-full grid-rows-[minmax(180px,1fr)_auto] overflow-hidden"
+    >
+      <div className="min-h-0 overflow-hidden p-3">
+        {live ? <BrowserViewportPanel /> : <HistoricalBrowserShot observation={observations[0]} />}
+      </div>
+      <div className="max-h-[150px] overflow-auto border-t border-[var(--glass-border)] p-3">
+        <div className="mono mb-2 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">
+          Historical browser observations
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          {observations.map((observation, index) => (
+            <HistoricalBrowserShot key={`${obsString(observation, "timestamp")}-${index}`} observation={observation} compact />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function HistoricalBrowserShot({
+  observation,
+  compact = false,
+}: {
+  observation?: ObservationRecord;
+  compact?: boolean;
+}) {
+  const detail = observation ? nestedRecord(observation, "detail") : {};
+  const png = String(detail.pngBase64 ?? "");
+  return (
+    <div
+      data-historical-browser-shot={Boolean(png)}
+      className={`overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)] ${compact ? "min-h-[80px]" : "h-full min-h-[220px]"}`}
+    >
+      {png ? (
+        <img src={`data:image/png;base64,${png}`} alt="" className="h-full w-full object-contain" />
+      ) : (
+        <div className="flex h-full items-center justify-center p-4 text-center">
+          <span className="mono text-[10px] uppercase tracking-[1px] text-[var(--text-muted)]">
+            No historical screenshot
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReasoningTab({
+  observations,
+  live,
+  historical,
+}: {
+  observations: ObservationRecord[];
+  live: boolean;
+  historical: boolean;
+}) {
+  return (
+    <div
+      data-viewport-reasoning-tab="true"
+      data-reasoning-live={live && observations.length > 0}
+      data-reasoning-historical={historical && observations.length > 0}
+      data-authoritative-context="false"
+      data-excluded-from-context="T-08"
+      className="h-full overflow-auto p-3"
+    >
+      {observations.length === 0 ? (
+        <EmptyLine>No reasoning observations</EmptyLine>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {observations.map((observation, index) => (
+            <div key={`${obsString(observation, "timestamp")}-${index}`} className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] px-3 py-2">
+              <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-gold)]">
+                Reasoning step
+              </div>
+              <p className="m-0 text-[12px] leading-[1.55] text-[var(--text-secondary)]">{contentText(observation)}</p>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DataPanel({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="min-w-0 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] p-3">
+      <div className="mono mb-2 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">{title}</div>
+      <div className="flex min-w-0 flex-col gap-1.5">{children}</div>
+    </section>
+  );
+}
+
+function DataRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="grid min-w-0 grid-cols-[68px_minmax(0,1fr)] gap-2 text-[11px]">
+      <span className="mono truncate text-[var(--text-muted)]">{label}</span>
+      <span className="truncate text-[var(--text-secondary)]" title={value}>{value}</span>
+    </div>
+  );
+}
+
+function EmptyLine({ children }: { children: ReactNode }) {
+  return (
+    <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-3 py-2 text-[10px] text-[var(--text-muted)]">
+      {children}
+    </div>
+  );
+}
