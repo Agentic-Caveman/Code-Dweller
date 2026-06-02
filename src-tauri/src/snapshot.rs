@@ -740,6 +740,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::SessionFailed(message)
         | CommandError::SessionProbeFailed(message)
         | CommandError::IncognitoBlocked(message)
-        | CommandError::IncognitoProbeFailed(message) => message.clone(),
+        | CommandError::IncognitoProbeFailed(message)
+        | CommandError::SlashCommandFailed(message)
+        | CommandError::SlashProbeFailed(message) => message.clone(),
     }
 }

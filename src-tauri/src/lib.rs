@@ -6,6 +6,7 @@ mod model_profiles;
 mod paths;
 mod sessions;
 mod sidecar;
+mod slash;
 mod snapshot;
 
 use tauri::Manager;
@@ -65,7 +66,9 @@ pub fn run() {
             sessions::session_record_probe,
             incognito::incognito_attempt_knowledge_write,
             incognito::incognito_complete_task_probe,
-            incognito::incognito_record_probe
+            incognito::incognito_record_probe,
+            slash::slash_compact,
+            slash::slash_record_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;

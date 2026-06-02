@@ -252,6 +252,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "incognito verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/slash-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "slash-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "slash verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/session-list", async (_request, response) => {
         try {
           const sessions = await readDevSessionList();

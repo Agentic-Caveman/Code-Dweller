@@ -129,6 +129,7 @@ interface ChatStore {
   deleteSessionById: (sessionId: string) => Promise<DeleteSessionResult>;
   deleteAllSessions: () => Promise<DeleteAllSessionsResult>;
   attemptKnowledgeGraphWrite: (fact: string) => Promise<KnowledgeWriteAttempt>;
+  insertAssistantNotice: (content: string) => string;
   stopActive: () => Promise<boolean>;
   clearMessages: () => void;
   setIncognito: (active: boolean) => boolean;
@@ -514,6 +515,21 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         errorCode: commandErrorCode(error),
       };
     }
+  },
+
+  insertAssistantNotice: (content) => {
+    const messageId = createChatMessageId("assistant");
+    const message: ChatTimelineMessage = {
+      id: messageId,
+      role: "assistant",
+      content,
+      status: "notice",
+      createdAt: Date.now(),
+    };
+    set((state) => ({
+      messages: [...state.messages, message],
+    }));
+    return messageId;
   },
 
   sendMessage: async (content, options = {}) => {
