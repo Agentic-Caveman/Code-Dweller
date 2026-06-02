@@ -58,6 +58,7 @@ import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadg
 import { ErrorNotification } from "./components/ErrorNotification";
 import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
 import { InferenceVerificationBadge } from "./components/InferenceVerificationBadge";
+import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
 import { ModelProfileVerificationBadge } from "./components/ModelProfileVerificationBadge";
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
@@ -157,6 +158,7 @@ function App() {
       <ChatCompletionVerificationBadge />
       <TokenCounterVerificationBadge />
       <SessionVerificationBadge />
+      <IncognitoVerificationBadge />
       <TauriVerificationBadge />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -1941,6 +1943,7 @@ function ComposerToggle({
       title={title}
       aria-pressed={active}
       data-composer-toggle={dataKey}
+      data-active={active}
       onClick={onClick}
       className={cn(
         "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full border transition",

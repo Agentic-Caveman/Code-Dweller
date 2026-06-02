@@ -1278,6 +1278,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ChatCompletionProbeFailed(message)
         | CommandError::TokenCounterProbeFailed(message)
         | CommandError::SessionFailed(message)
-        | CommandError::SessionProbeFailed(message) => message.clone(),
+        | CommandError::SessionProbeFailed(message)
+        | CommandError::IncognitoBlocked(message)
+        | CommandError::IncognitoProbeFailed(message) => message.clone(),
     }
 }

@@ -37,6 +37,8 @@ pub enum CommandError {
     TokenCounterProbeFailed(String),
     SessionFailed(String),
     SessionProbeFailed(String),
+    IncognitoBlocked(String),
+    IncognitoProbeFailed(String),
 }
 
 impl From<io::Error> for CommandError {
