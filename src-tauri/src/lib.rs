@@ -18,6 +18,7 @@ mod slash;
 mod snapshot;
 mod subscription;
 mod task_board;
+mod task_executor;
 mod tools;
 
 use tauri::Manager;
@@ -33,6 +34,7 @@ pub fn run() {
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
         .manage(task_board::TaskBoardState::default())
+        .manage(task_executor::TaskExecutorState::default())
         .manage(tools::ToolRuntimeState::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
@@ -141,7 +143,9 @@ pub fn run() {
             task_board::task_board_issue_binding,
             task_board::task_board_remove_task,
             task_board::task_board_run_probe,
-            task_board::task_board_run_patch_probe
+            task_board::task_board_run_patch_probe,
+            task_executor::task_executor_wake,
+            task_executor::task_executor_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
