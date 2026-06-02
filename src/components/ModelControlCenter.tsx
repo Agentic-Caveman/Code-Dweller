@@ -264,6 +264,8 @@ function LocalModelPanel() {
                   <input
                     data-offload-slider
                     data-layer-offload-slider
+                    aria-label="GPU offload layers"
+                    data-help="Adjust how many model layers run on the GPU. Lower this if VRAM pressure makes inference unstable."
                     type="range"
                     min={0}
                     max={layerCount}
@@ -699,6 +701,8 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
             <input
               data-frontier-feature-toggle={provider.id}
               type="checkbox"
+              aria-label={`${provider.label} feature flag`}
+              data-help={`Toggle the ${provider.label} feature flag.`}
               checked={provider.enabled}
               onChange={(event) => void setEnabled(provider.id, event.currentTarget.checked).catch(() => undefined)}
               className="h-4 w-4 accent-[var(--accent-gold)]"
@@ -765,6 +769,8 @@ function FieldNumber({ label, value, min, max, step, onChange }: { label: string
     <label className="grid grid-cols-[1fr_110px] items-center gap-3">
       <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{label}</span>
       <input
+        aria-label={label}
+        data-help={`Set ${label}.`}
         value={Number.isFinite(value) ? value : 0}
         min={min}
         max={max}
@@ -802,7 +808,14 @@ function ToggleRow({ label, checked, onChange }: { label: string; checked: boole
     <label className="flex items-center gap-2 py-2">
       <span className="text-[12px] font-semibold text-[var(--text-primary)]">{label}</span>
       <span className="ml-auto" />
-      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.currentTarget.checked)} className="h-4 w-4 accent-[var(--accent-gold)]" />
+      <input
+        type="checkbox"
+        aria-label={label}
+        data-help={`Toggle ${label}.`}
+        checked={checked}
+        onChange={(event) => onChange(event.currentTarget.checked)}
+        className="h-4 w-4 accent-[var(--accent-gold)]"
+      />
     </label>
   );
 }

@@ -67,9 +67,11 @@ import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
 import { FirstRunFlow } from "./components/FirstRunFlow";
 import { InferenceVerificationBadge } from "./components/InferenceVerificationBadge";
 import { HuggingFaceExplorerVerificationBadge } from "./components/HuggingFaceExplorerVerificationBadge";
+import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
 import { FrontierVerificationBadge } from "./components/FrontierVerificationBadge";
 import { HintEngine } from "./components/HintEngine";
 import { HintVerificationBadge } from "./components/HintVerificationBadge";
+import { HelpModeVerificationBadge } from "./components/HelpModeVerificationBadge";
 import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
 import { InteractionModeVerificationBadge } from "./components/InteractionModeVerificationBadge";
 import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
@@ -223,6 +225,7 @@ function App() {
       <SecurityTamperBanner />
       <PermissionPrompt />
       <HintEngine />
+      <HelpTooltipLayer />
       <FirstRunFlow setActiveView={setActiveView} />
       {showVerification("T-02") && <ExecutionStreamProbeBadge />}
       {showVerification("T-03") && <ErrorVerificationBadge />}
@@ -265,6 +268,7 @@ function App() {
       {showVerification("T-26b") && <ViewportCompletionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-26c") && <CodeModeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-27") && <HintVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-27b") && <HelpModeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -3580,6 +3584,13 @@ function SoulsSection({
   return (
     <section>
       <WorkshopSectionHeader icon={FileText} tone="gold" title="Souls" count={`${souls.length} agents`} subtitle="identity · voice · scope · model assignment" newLabel="New soul" />
+      <div className="mb-2 flex justify-end">
+        <ShowMeAroundButton
+          source="t23b-soul-config"
+          data-show-me-around-t23b
+          className="border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.07)] text-[var(--accent-cyan)]"
+        />
+      </div>
       <div className="flex flex-col gap-2.5">
         {souls.map((soul) => (
           <SoulCard
@@ -4021,10 +4032,10 @@ function SettingsBody() {
     <div className="overflow-auto p-6">
       <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
         <SettingsRow label="Agent name" desc="Updates sidebar label, dashboard greeting, chat header.">
-          <SettingsTextInput value="Lisa" />
+          <SettingsTextInput label="Agent name" value="Lisa" />
         </SettingsRow>
         <SettingsRow label="Your name" desc="How the agent addresses you.">
-          <SettingsTextInput value="Adam" />
+          <SettingsTextInput label="Your name" value="Adam" />
         </SettingsRow>
         <SettingsRow label="Theme">
           <Segmented options={["Dark", "Light"]} active="Dark" />
@@ -4036,10 +4047,10 @@ function SettingsBody() {
           <Segmented options={["Compact", "Balanced"]} active="Balanced" />
         </SettingsRow>
         <SettingsRow label="Agent Viewport open by default">
-          <Toggle on />
+          <Toggle on label="Agent Viewport open by default" />
         </SettingsRow>
         <SettingsRow label="Auto-compact at 75% context">
-          <Toggle on={false} />
+          <Toggle on={false} label="Auto-compact at 75% context" />
         </SettingsRow>
         <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
           <HintsSettingsToggle />
@@ -4094,9 +4105,11 @@ function SettingsRow({ label, desc, children }: { label: string; desc?: string; 
   );
 }
 
-function SettingsTextInput({ value }: { value: string }) {
+function SettingsTextInput({ label, value }: { label: string; value: string }) {
   return (
     <input
+      aria-label={label}
+      data-help={`Edit ${label}.`}
       defaultValue={value}
       className="w-[200px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.5)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
     />
@@ -4146,17 +4159,23 @@ function Toggle({
   on,
   onClick,
   dataKey,
+  label,
 }: {
   on: boolean;
   onClick?: () => void;
   dataKey?: string;
+  label?: string;
 }) {
+  const helpLabel = label ?? dataKey ?? "setting";
   return (
     <button
       type="button"
+      aria-label={helpLabel}
       aria-pressed={on}
       data-settings-toggle={dataKey}
+      data-help={`Toggle ${helpLabel}.`}
       data-active={on}
+      title={helpLabel}
       onClick={onClick}
       className="relative h-5 w-9 rounded-[10px] border-0 p-0"
       style={{ background: on ? toneVar.cyan : "rgba(255,255,255,0.1)", boxShadow: on ? "0 0 10px rgba(77,184,200,0.25)" : "none" }}
@@ -4170,11 +4189,42 @@ function HintsSettingsToggle() {
   const enabled = useHintStore((state) => state.globalEnabled);
   const setGlobalEnabled = useHintStore((state) => state.setGlobalEnabled);
   return (
-    <Toggle
-      on={enabled}
-      dataKey="hints-global"
-      onClick={() => void setGlobalEnabled(!enabled).catch(() => undefined)}
-    />
+    <div className="flex items-center gap-2">
+      <Toggle
+        on={enabled}
+        dataKey="hints-global"
+        label="Hints"
+        onClick={() => void setGlobalEnabled(!enabled).catch(() => undefined)}
+      />
+      <ShowMeAroundButton source="settings" data-show-me-around-settings />
+    </div>
+  );
+}
+
+function ShowMeAroundButton({
+  source,
+  children = "Show Me Around",
+  ...buttonProps
+}: {
+  source: string;
+  children?: ReactNode;
+} & ButtonHTMLAttributes<HTMLButtonElement>) {
+  const showMeAround = useHintStore((state) => state.showMeAround);
+  return (
+    <button
+      type="button"
+      {...buttonProps}
+      onClick={(event) => {
+        buttonProps.onClick?.(event);
+        void showMeAround(source).catch(() => undefined);
+      }}
+      className={cn(
+        "rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.07)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-gold)]",
+        buttonProps.className,
+      )}
+    >
+      {children}
+    </button>
   );
 }
 

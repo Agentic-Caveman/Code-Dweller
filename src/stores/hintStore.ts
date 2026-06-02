@@ -92,6 +92,7 @@ interface HintStore {
   initialized: boolean;
   eventSubscriptionActive: boolean;
   lastError: string | null;
+  lastShowMeAroundSource: string | null;
   triggeredIds: HintId[];
   definitions: Record<HintId, HintDefinition>;
   initialize: () => Promise<HintStateSnapshot>;
@@ -102,6 +103,7 @@ interface HintStore {
   disableAll: () => Promise<void>;
   setGlobalEnabled: (enabled: boolean) => Promise<void>;
   resetAll: () => Promise<void>;
+  showMeAround: (source: string) => Promise<void>;
   toggleHelpMode: () => void;
   setHelpMode: (enabled: boolean) => void;
 }
@@ -150,6 +152,7 @@ export const useHintStore = create<HintStore>((set, get) => ({
   initialized: false,
   eventSubscriptionActive: false,
   lastError: null,
+  lastShowMeAroundSource: null,
   triggeredIds: [],
   definitions: HINT_DEFINITIONS,
 
@@ -219,6 +222,12 @@ export const useHintStore = create<HintStore>((set, get) => ({
   resetAll: async () => {
     const snapshot = await hintsResetAll();
     set({ activeHint: null, triggeredIds: [] });
+    get().hydrate(snapshot);
+  },
+
+  showMeAround: async (source) => {
+    const snapshot = await hintsResetAll();
+    set({ activeHint: null, triggeredIds: [], lastShowMeAroundSource: source });
     get().hydrate(snapshot);
   },
 
