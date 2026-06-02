@@ -35,6 +35,23 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskIntakeStatus {
+    NotRequired,
+    Needed,
+    Complete,
+    Failed,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationPolicy {
+    Manual,
+    ResumeWhenFree,
+    Autonomous,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskStateTransition {
@@ -66,6 +83,14 @@ pub struct TaskBoardTask {
     pub assigned_agent: Option<String>,
     pub priority: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake_status: Option<TaskIntakeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_policy: Option<ActivationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_injections: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_unread_activity: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,7 +246,7 @@ fn write_observations(
     })
 }
 
-fn read_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
+pub(crate) fn read_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
     let path = active_tasks_path(paths);
     if !path.exists() {
         return Ok(Vec::new());
@@ -234,7 +259,7 @@ fn read_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
     })
 }
 
-fn write_tasks(paths: &CodeDwellerPaths, tasks: &[TaskBoardTask]) -> CommandResult<()> {
+pub(crate) fn write_tasks(paths: &CodeDwellerPaths, tasks: &[TaskBoardTask]) -> CommandResult<()> {
     fs::create_dir_all(&paths.tasks)
         .map_err(|error| CommandError::TaskBoardFailed(format!("create tasks dir: {error}")))?;
     let path = active_tasks_path(paths);
@@ -246,7 +271,7 @@ fn write_tasks(paths: &CodeDwellerPaths, tasks: &[TaskBoardTask]) -> CommandResu
     .map_err(|error| CommandError::TaskBoardFailed(format!("write {}: {error}", path.display())))
 }
 
-fn emit_task_event(
+pub(crate) fn emit_task_event(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     event_type: ExecutionEventType,
@@ -262,11 +287,11 @@ fn emit_task_event(
     )
 }
 
-fn emit_board_updated(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
+pub(crate) fn emit_board_updated(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
     emit_task_event(app, paths, ExecutionEventType::TaskBoardUpdated, json!({}))
 }
 
-fn normalize_agent(agent_id: &str) -> String {
+pub(crate) fn normalize_agent(agent_id: &str) -> String {
     let trimmed = agent_id.trim();
     if trimmed.is_empty() || trimmed == "main" {
         "CAVEMAN".to_string()
@@ -326,6 +351,10 @@ pub fn task_board_create_task(
         assigned_agent: None,
         priority: request.priority,
         error: None,
+        intake_status: Some(TaskIntakeStatus::NotRequired),
+        activation_policy: Some(ActivationPolicy::ResumeWhenFree),
+        completion_criteria: None,
+        context_injections: Vec::new(),
         has_unread_activity: None,
         agent_summary: None,
         reviewer_notes: None,
@@ -445,7 +474,35 @@ pub fn task_board_issue_binding(
     agent_id: String,
     task_id: String,
 ) -> CommandResult<BindingSnapshot> {
+    issue_binding_inner(&app, &paths, state.inner(), &agent_id, &task_id)
+}
+
+pub(crate) fn held_binding(state: &TaskBoardState, agent_id: &str) -> Option<String> {
     let agent_id = normalize_agent(&agent_id);
+    state
+        .bindings
+        .lock()
+        .unwrap()
+        .agent_to_task
+        .get(&agent_id)
+        .cloned()
+}
+
+pub(crate) fn clear_bindings(state: &TaskBoardState) {
+    let mut registry = state.bindings.lock().unwrap();
+    registry.agent_to_task.clear();
+    registry.task_to_agent.clear();
+}
+
+pub(crate) fn issue_binding_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    agent_id: &str,
+    task_id: &str,
+) -> CommandResult<BindingSnapshot> {
+    let agent_id = normalize_agent(agent_id);
+    let task_id = task_id.to_string();
     let mut registry = state.bindings.lock().unwrap();
     if let Some(existing) = registry.agent_to_task.get(&agent_id) {
         return Err(CommandError::TaskBoardFailed(format!(
@@ -473,18 +530,129 @@ pub fn task_board_issue_binding(
         task.assigned_agent = Some(agent_id.clone());
         task.locked_at = Some(now());
         if task.status == TaskStatus::Queued {
+            let from = task.status.clone();
             task.status = TaskStatus::Active;
+            task.state_history.push(TaskStateTransition {
+                at: now(),
+                from,
+                to: TaskStatus::Active,
+                by: Some(agent_id.clone()),
+            });
         }
     }
     write_tasks(&paths, &tasks)?;
     emit_task_event(
-        &app,
-        &paths,
+        app,
+        paths,
+        ExecutionEventType::LockAcquired,
+        json!({ "taskId": task_id, "agentId": agent_id }),
+    )?;
+    emit_task_event(
+        app,
+        paths,
         ExecutionEventType::TaskStarted,
         json!({ "taskId": task_id, "agentId": agent_id }),
     )?;
-    emit_board_updated(&app, &paths)?;
+    emit_board_updated(app, paths)?;
     Ok(binding_snapshot(&state.bindings.lock().unwrap()))
+}
+
+pub(crate) fn dissolve_binding_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    agent_id: &str,
+) -> CommandResult<Option<String>> {
+    let agent_id = normalize_agent(agent_id);
+    let task_id = {
+        let mut registry = state.bindings.lock().unwrap();
+        let task_id = registry.agent_to_task.remove(&agent_id);
+        if let Some(task_id) = task_id.as_ref() {
+            registry.task_to_agent.remove(task_id);
+        }
+        task_id
+    };
+    if let Some(task_id) = task_id.as_ref() {
+        emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::LockReleased,
+            json!({ "taskId": task_id, "agentId": agent_id }),
+        )?;
+        emit_board_updated(app, paths)?;
+    }
+    Ok(task_id)
+}
+
+pub(crate) fn submit_for_review_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    agent_id: &str,
+    task_id: &str,
+    summary: &str,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = read_tasks(paths)?;
+    let task = tasks
+        .iter_mut()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    let from = task.status.clone();
+    task.status = TaskStatus::PendingUserReview;
+    task.agent_summary = Some(summary.trim().to_string());
+    task.has_unread_activity = Some(true);
+    task.state_history.push(TaskStateTransition {
+        at: now(),
+        from,
+        to: TaskStatus::PendingUserReview,
+        by: Some(normalize_agent(agent_id)),
+    });
+    let next = task.clone();
+    write_tasks(paths, &tasks)?;
+    let _ = dissolve_binding_inner(app, paths, state, agent_id)?;
+    emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::TaskStateChanged,
+        json!({ "taskId": task_id, "status": TaskStatus::PendingUserReview }),
+    )?;
+    emit_board_updated(app, paths)?;
+    Ok(next)
+}
+
+pub(crate) fn fail_task_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    agent_id: &str,
+    task_id: &str,
+    error: &str,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = read_tasks(paths)?;
+    let task = tasks
+        .iter_mut()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    let from = task.status.clone();
+    task.status = TaskStatus::Failed;
+    task.error = Some(error.trim().to_string());
+    task.state_history.push(TaskStateTransition {
+        at: now(),
+        from,
+        to: TaskStatus::Failed,
+        by: Some(normalize_agent(agent_id)),
+    });
+    let next = task.clone();
+    write_tasks(paths, &tasks)?;
+    let _ = dissolve_binding_inner(app, paths, state, agent_id)?;
+    emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::TaskFailed,
+        json!({ "taskId": task_id, "error": error }),
+    )?;
+    emit_board_updated(app, paths)?;
+    Ok(next)
 }
 
 #[tauri::command]
@@ -569,10 +737,14 @@ pub fn task_board_run_probe(
             created: now(),
             source: "agentic".to_string(),
             locked_at: None,
-            assigned_agent: None,
+            assigned_agent: Some("PROBE".to_string()),
             priority: Some("normal".to_string()),
             error: (status == &TaskStatus::FailedPendingReview)
                 .then_some("probe failure".to_string()),
+            intake_status: Some(TaskIntakeStatus::NotRequired),
+            activation_policy: Some(ActivationPolicy::ResumeWhenFree),
+            completion_criteria: None,
+            context_injections: Vec::new(),
             has_unread_activity: (status == &TaskStatus::Active).then_some(true),
             agent_summary: None,
             reviewer_notes: None,
@@ -591,9 +763,13 @@ pub fn task_board_run_probe(
             created: now(),
             source: "agentic".to_string(),
             locked_at: None,
-            assigned_agent: None,
+            assigned_agent: Some("PROBE".to_string()),
             priority: Some("normal".to_string()),
             error: None,
+            intake_status: Some(TaskIntakeStatus::NotRequired),
+            activation_policy: Some(ActivationPolicy::ResumeWhenFree),
+            completion_criteria: None,
+            context_injections: Vec::new(),
             has_unread_activity: None,
             agent_summary: None,
             reviewer_notes: None,
@@ -610,9 +786,13 @@ pub fn task_board_run_probe(
         created: now(),
         source: "agentic".to_string(),
         locked_at: None,
-        assigned_agent: None,
+        assigned_agent: Some("PROBE".to_string()),
         priority: Some("normal".to_string()),
         error: None,
+        intake_status: Some(TaskIntakeStatus::NotRequired),
+        activation_policy: Some(ActivationPolicy::ResumeWhenFree),
+        completion_criteria: None,
+        context_injections: Vec::new(),
         has_unread_activity: None,
         agent_summary: None,
         reviewer_notes: None,
@@ -697,6 +877,10 @@ fn patch_probe_task(
         assigned_agent: None,
         priority: Some("normal".to_string()),
         error: None,
+        intake_status: Some(TaskIntakeStatus::NotRequired),
+        activation_policy: Some(ActivationPolicy::ResumeWhenFree),
+        completion_criteria: None,
+        context_injections: Vec::new(),
         has_unread_activity: unread.then_some(true),
         agent_summary: None,
         reviewer_notes: None,

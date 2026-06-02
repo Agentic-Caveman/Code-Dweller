@@ -1188,6 +1188,20 @@ function codeDwellerVerificationPlugin() {
           response.end(JSON.stringify({ error: "boot verification state unavailable" }));
         }
       });
+      server.middlewares.use("/__codedweller/task-executor-verification-state", async (_request, response) => {
+        const verificationPath = path.join(dataRoot, "cache", "task-executor-verification-state.json");
+        try {
+          const body = await fs.readFile(verificationPath, "utf-8");
+          response.statusCode = 200;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.setHeader("cache-control", "no-store");
+          response.end(body);
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("content-type", "application/json; charset=utf-8");
+          response.end(JSON.stringify({ error: "task executor verification state unavailable" }));
+        }
+      });
       server.middlewares.use("/__codedweller/preferences", async (request, response) => {
         try {
           if (request.method === "POST") {

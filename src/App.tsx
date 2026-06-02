@@ -83,6 +83,7 @@ import { SubscriptionResponsesVerificationBadge } from "./components/Subscriptio
 import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import { TaskBoardPatchVerificationBadge } from "./components/TaskBoardPatchVerificationBadge";
 import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
+import { TaskExecutorVerificationBadge } from "./components/TaskExecutorVerificationBadge";
 import { ToolingVerificationBadge } from "./components/ToolingVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
 import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
@@ -225,6 +226,7 @@ function App() {
       {showVerification("T-19") && <SubscriptionVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-19b") && <SubscriptionResponsesVerificationBadge />}
       {showVerification("T-20") && <BootVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-20b") && <TaskExecutorVerificationBadge />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />

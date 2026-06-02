@@ -270,6 +270,19 @@ pub(crate) fn boot_context_for_paths(paths: &CodeDwellerPaths) -> CommandResult<
     })
 }
 
+pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResult<String> {
+    ensure_boot_files(paths)?;
+    let (preferences, _) = read_preferences(paths)?;
+    let caveman_path = paths.boot.join("CAVEMAN.md");
+    let caveman_content = read_prompt_file(&caveman_path)?;
+    let identity = AppPreferences {
+        agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
+        user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
+        first_run: preferences.first_run,
+    };
+    Ok(render_identity(&caveman_content, &identity))
+}
+
 fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> {
     fs::create_dir_all(&paths.boot)
         .map_err(|error| CommandError::BootFailed(format!("create boot dir: {error}")))?;
