@@ -19,6 +19,7 @@ export const INFERENCE_COMMANDS = {
   prepareProbeModel: "inference_prepare_probe_model",
   unloadProbeModel: "inference_unload_probe_model",
   runFrontierProbe: "inference_run_frontier_probe",
+  runSubscriptionResponsesProbe: "inference_run_subscription_responses_probe",
   prepareFrontierProbeRoute: "inference_prepare_frontier_probe_route",
   clearFrontierProbeRoute: "inference_clear_frontier_probe_route",
   recordProbeSummary: "inference_record_probe_summary",
@@ -94,6 +95,27 @@ export interface FrontierProbeResult {
   tokenCount: number;
   content: string;
   finishReason?: string | null;
+}
+
+export interface SubscriptionResponsesProbeSummary {
+  chunk: "T-19b";
+  dataRoot: string;
+  responsesApiRouteUsed: boolean;
+  responsesSseTextStreamed: boolean;
+  reasoningSseSupported: boolean;
+  functionCallItemParsed: boolean;
+  functionCallArgumentsDeltaParsed: boolean;
+  functionCallOutputReturned: boolean;
+  toolExecutorReused: boolean;
+  toolLoopCompletedFinalAnswer: boolean;
+  responsesInputShapeValid: boolean;
+  chatCompletionsShapeAbsent: boolean;
+  envelopeFallbackDisabled: boolean;
+  noAccessTokenReturnedToRenderer: boolean;
+  browserDomConfirmed: boolean;
+  tokenCount: number;
+  toolCallCount: number;
+  timestamp: string;
 }
 
 export interface InferenceProbeSummary {
@@ -220,6 +242,19 @@ export async function inferenceUnloadProbeModel(): Promise<UnloadResult> {
 
 export async function inferenceRunFrontierProbe(requestId: string): Promise<FrontierProbeResult> {
   return invoke<FrontierProbeResult>(INFERENCE_COMMANDS.runFrontierProbe, { requestId });
+}
+
+export async function inferenceRunSubscriptionResponsesProbe(
+  requestId: string,
+): Promise<SubscriptionResponsesProbeSummary> {
+  try {
+    return await invoke<SubscriptionResponsesProbeSummary>(INFERENCE_COMMANDS.runSubscriptionResponsesProbe, { requestId });
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    const response = await fetch("/__codedweller/subscription-responses-verification-state", { cache: "no-store" });
+    if (!response.ok) throw new Error("Subscription Responses verification state unavailable");
+    return response.json() as Promise<SubscriptionResponsesProbeSummary>;
+  }
 }
 
 export async function inferencePrepareFrontierProbeRoute(): Promise<FrontierProbeRoute> {
