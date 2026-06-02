@@ -1,11 +1,13 @@
 import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, Power, Search, ShieldCheck } from "lucide-react";
+import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, Mic, Power, Search, ShieldCheck, Volume2 } from "lucide-react";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
 import type { HuggingFaceExplorerResult, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
+import type { TtsProviderCard as TtsProvider } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
 import { useModelControlStore } from "../stores/modelControlStore";
 import { useSubscriptionStore } from "../stores/subscriptionStore";
+import { useTtsStore } from "../stores/ttsStore";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
@@ -566,32 +568,128 @@ function FrontierPanel() {
 }
 
 function IntegrationsPanel() {
-  const groups = [
-    ["TTS", "FasterQwen3TTS", "Pipeline active"],
-    ["Messaging", "Telegram", "@codedweller_bot"],
-    ["Plugins", "Browser Controller", "Bundled"],
-    ["Skills", "/compact", "Built-in"],
-  ];
+  const state = useTtsStore((store) => store.state);
+  const providers = useTtsStore((store) => store.providers);
+  const refresh = useTtsStore((store) => store.refresh);
+  const selectEngine = useTtsStore((store) => store.selectEngine);
+  const connectCloud = useTtsStore((store) => store.connectCloud);
+  const disconnectCloud = useTtsStore((store) => store.disconnectCloud);
+  const statusMessage = useTtsStore((store) => store.statusMessage);
+
+  useEffect(() => {
+    void refresh().catch(() => undefined);
+  }, [refresh]);
+
   return (
-    <section className="min-h-0 flex-1 overflow-auto px-6 py-5" data-model-control-integrations>
-      <div className="grid max-w-[1180px] grid-cols-2 gap-6">
-        {groups.map(([group, name, account]) => (
-          <section key={group}>
-            <SectionLabel>{group}</SectionLabel>
-            <article className="mt-3 flex items-center gap-3 rounded-[11px] border border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.07)] p-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.14)] text-[15px] font-bold text-[var(--accent-cyan)]">
-                {name.slice(0, 1)}
-              </div>
-              <div className="min-w-0 flex-1">
-                <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{name}</h3>
-                <div className="mono mt-1 text-[10px] text-[var(--accent-cyan)]">{account}</div>
-              </div>
-              <SmallButton tone="cyan">Connected</SmallButton>
-            </article>
-          </section>
-        ))}
+    <section
+      className="min-h-0 flex-1 overflow-auto px-6 py-5"
+      data-model-control-integrations
+      data-tts-panel="true"
+      data-tts-provider-count={providers.length}
+      data-tts-ffmpeg={state?.ffmpegAvailable ?? false}
+      data-tts-recommended-engine={state?.recommendedEngine ?? ""}
+      data-tts-managed-spawn-count={state?.managedSpawnCount ?? 0}
+    >
+      <div className="mb-5 flex items-start justify-between gap-4">
+        <div>
+          <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">TTS</h1>
+          <p className="m-0 mt-1 max-w-[760px] text-[12.5px] leading-5 text-[var(--text-muted)]">{state?.hardwareRecommendation ?? "Voice engines load through managed sidecars."}</p>
+        </div>
+        <div className="mono rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.45)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
+          ffmpeg {state?.ffmpegAvailable ? "ok" : "missing"}
+        </div>
+      </div>
+      {statusMessage && <div className="mb-3 text-[11.5px] font-semibold text-[var(--status-green)]">{statusMessage}</div>}
+      <div className="grid max-w-[1180px] grid-cols-[minmax(0,1fr)_320px] gap-5">
+        <div className="flex min-w-0 flex-col gap-3">
+          {providers.map((provider) => (
+            <TtsProviderCard
+              key={provider.id}
+              provider={provider}
+              onSelect={() => void selectEngine(provider.id)}
+              onConnect={() =>
+                void (provider.requiresApiKey
+                  ? connectCloud(provider.id, "tts-ui-placeholder-key")
+                  : selectEngine(provider.id))
+              }
+              onDisconnect={() => void disconnectCloud(provider.id)}
+            />
+          ))}
+        </div>
+        <PanelCard title="Voice Runtime">
+          <div className="flex items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3">
+            <Volume2 size={14} className="text-[var(--accent-cyan)]" />
+            <div className="min-w-0">
+              <div className="text-[12px] font-semibold text-[var(--text-primary)]">{state?.settings.selectedEngine ?? "kokoro"}</div>
+              <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">{state?.settings.ttsRoute ?? "cpu"} route</div>
+            </div>
+          </div>
+          <div className="rounded-[8px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.06)] p-3" data-tts-key-storage="keyring">
+            <div className="flex items-center gap-2">
+              <ShieldCheck size={13} className="text-[var(--accent-gold)]" />
+              <span className="text-[12px] font-semibold text-[var(--text-primary)]">Key Storage</span>
+            </div>
+            <p className="m-0 mt-2 text-[11.5px] leading-5 text-[var(--text-secondary)]">Cloud cards only expose connection state.</p>
+          </div>
+        </PanelCard>
       </div>
     </section>
+  );
+}
+
+function TtsProviderCard({
+  provider,
+  onSelect,
+  onConnect,
+  onDisconnect,
+}: {
+  provider: TtsProvider;
+  onSelect: () => void;
+  onConnect: () => void;
+  onDisconnect: () => void;
+}) {
+  const tone: Tone = provider.selected ? "cyan" : provider.connected ? "green" : provider.requiresApiKey ? "amber" : "muted";
+  return (
+    <article
+      data-tts-provider-card={provider.id}
+      data-tts-provider-kind={provider.kind}
+      data-tts-connected={provider.connected}
+      data-tts-selected={provider.selected}
+      data-tts-managed-sidecar={provider.managedSidecar}
+      data-tts-keyring-only={!provider.secretsReturnedToRenderer}
+      data-tts-allows-clone={provider.allowsClone}
+      className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+    >
+      <div className="flex items-start gap-3">
+        <div
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold"
+          style={{ borderColor: toneAlpha(tone, 0.42), background: toneAlpha(tone, 0.12), color: toneVar[tone] }}
+        >
+          {provider.kind === "local" ? <Mic size={15} /> : <KeyRound size={15} />}
+        </div>
+        <div className="min-w-0 flex-1">
+          <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{provider.label}</h3>
+          <div className="mono mt-1 text-[10px]" style={{ color: toneVar[tone] }}>
+            {provider.status} · {provider.recommendation}
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1">
+            {provider.voices.map((voice) => (
+              <span key={voice} className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
+                {voice}
+              </span>
+            ))}
+          </div>
+        </div>
+        <div className="flex shrink-0 gap-1">
+          <SmallButton tone={provider.selected ? "green" : "cyan"} onClick={onSelect}>
+            {provider.selected ? "Active" : "Use"}
+          </SmallButton>
+          <SmallButton tone={provider.connected ? "red" : "gold"} onClick={provider.connected && provider.requiresApiKey ? onDisconnect : onConnect}>
+            {provider.connected ? "Disconnect" : "Connect"}
+          </SmallButton>
+        </div>
+      </div>
+    </article>
   );
 }
 

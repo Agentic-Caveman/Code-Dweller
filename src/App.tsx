@@ -105,6 +105,7 @@ import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
 import { TaskBoardPatchVerificationBadge } from "./components/TaskBoardPatchVerificationBadge";
 import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
 import { TaskExecutorVerificationBadge } from "./components/TaskExecutorVerificationBadge";
+import { TtsVerificationBadge } from "./components/TtsVerificationBadge";
 import { ToolingVerificationBadge } from "./components/ToolingVerificationBadge";
 import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
 import { ViewportCompletionVerificationBadge } from "./components/ViewportCompletionVerificationBadge";
@@ -131,6 +132,7 @@ import { usePermissionStore } from "./stores/permissionStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
 import { useHintStore } from "./stores/hintStore";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
+import { useTtsStore } from "./stores/ttsStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
@@ -271,6 +273,7 @@ function App() {
       {showVerification("T-27") && <HintVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-27b") && <HelpModeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-28") && <RuntimeLaneVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-29") && <TtsVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -2401,6 +2404,9 @@ function ChatBubble({
   const incognito = useChatStore((state) => state.incognito);
   const toggleIncognito = useChatStore((state) => state.toggleIncognito);
   const receiveSmartPaste = useChatStore((state) => state.receiveSmartPaste);
+  const transcribeVoice = useTtsStore((state) => state.transcribe);
+  const lastTranscription = useTtsStore((state) => state.lastTranscription);
+  const [voiceBusy, setVoiceBusy] = useState(false);
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const noThink = usePanelStore((state) => state.noThink);
   const toggleNoThink = usePanelStore((state) => state.toggleNoThink);
@@ -2524,6 +2530,17 @@ function ChatBubble({
     if (active) void useHintStore.getState().triggerHint("incognito_enabled", "surface:incognito");
   };
 
+  const handleVoiceInput = async () => {
+    setVoiceBusy(true);
+    try {
+      const result = await transcribeVoice("composer-mic");
+      setDraft((current) => (current.trim() ? `${current.trim()} ${result.text}` : result.text));
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    } finally {
+      setVoiceBusy(false);
+    }
+  };
+
   return (
     <div
       className={cn(
@@ -2598,7 +2615,14 @@ function ChatBubble({
           <div className="flex-1" />
           <ModePicker mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"} onModeChange={onModeChange} />
           <ContextRing active={contextOpen} onClick={onContextToggle} />
-          <BubbleIcon icon={Mic} title="Voice" />
+          <BubbleIcon
+            icon={Mic}
+            title={voiceBusy ? "Transcribing" : "Voice"}
+            onClick={() => void handleVoiceInput()}
+            data-tts-mic-button="true"
+            data-stt-engine={lastTranscription?.engine ?? "faster-whisper"}
+            data-stt-noop-replaced={lastTranscription?.replacesWebSpeechNoop ?? false}
+          />
           <button
             type="submit"
             data-chat-send-button={!isStreaming}
@@ -2788,11 +2812,16 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
   );
 }
 
-function BubbleIcon({ icon: Icon, title }: { icon: LucideIcon; title: string }) {
+function BubbleIcon({
+  icon: Icon,
+  title,
+  ...buttonProps
+}: { icon: LucideIcon; title: string } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
       type="button"
       title={title}
+      {...buttonProps}
       className="flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-full bg-transparent text-[var(--text-muted)]"
     >
       <Icon size={14} />
@@ -4058,6 +4087,7 @@ function SettingsBody() {
           <HintsSettingsToggle />
         </SettingsRow>
       </SettingsCard>
+      <TtsSettingsCard />
       <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
         <PermsList />
@@ -4072,6 +4102,120 @@ function SettingsBody() {
         </SettingsRow>
       </SettingsCard>
     </div>
+  );
+}
+
+function TtsSettingsCard() {
+  const state = useTtsStore((store) => store.state);
+  const lastVoiceCheck = useTtsStore((store) => store.lastVoiceCheck);
+  const lastPreview = useTtsStore((store) => store.lastPreview);
+  const refresh = useTtsStore((store) => store.refresh);
+  const setChatTts = useTtsStore((store) => store.setChatTts);
+  const setSystemVoice = useTtsStore((store) => store.setSystemVoice);
+  const selectEngine = useTtsStore((store) => store.selectEngine);
+  const runVoiceCheck = useTtsStore((store) => store.runVoiceCheck);
+  const preview = useTtsStore((store) => store.preview);
+  const saveVoice = useTtsStore((store) => store.saveVoice);
+  const speak = useTtsStore((store) => store.speak);
+
+  useEffect(() => {
+    void refresh().catch(() => undefined);
+  }, [refresh]);
+
+  const settings = state?.settings;
+  const selectedEngine = settings?.selectedEngine ?? "kokoro";
+  const runCloneCheck = async () => {
+    const result = await runVoiceCheck({
+      filename: "ready.wav",
+      durationSeconds: 6,
+      sampleRateHz: 24_000,
+      channels: 1,
+      bitDepth: 16,
+      activeSpeechRatio: 0.82,
+      peakDb: -6,
+      snrDb: 30,
+    });
+    if (result.passed) {
+      const sample = await preview("This is Lisa's cloned voice preview.");
+      await saveVoice(sample.audioPath, result.refText ?? "");
+    }
+  };
+
+  return (
+    <SettingsCard title="TTS" sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
+      <span
+        className="hidden"
+        data-tts-settings-section="true"
+        data-chat-tts-enabled={settings?.chatTtsEnabled ?? false}
+        data-system-voice-enabled={settings?.systemVoiceEnabled ?? false}
+        data-selected-engine={selectedEngine}
+        data-recommended-engine={state?.recommendedEngine ?? ""}
+        data-voice-profile-saved={settings?.voiceProfileSaved ?? false}
+        data-ref-text={settings?.refText ?? ""}
+        data-preview-audio={settings?.previewAudioPath ?? ""}
+        data-ffmpeg-available={state?.ffmpegAvailable ?? false}
+      />
+      <SettingsRow label="Chat TTS" desc="Lisa reads chat responses when this is enabled.">
+        <Toggle
+          on={settings?.chatTtsEnabled ?? false}
+          dataKey="tts-chat"
+          label="Chat TTS"
+          onClick={() => void setChatTts(!(settings?.chatTtsEnabled ?? false))}
+        />
+      </SettingsRow>
+      <SettingsRow label="System voice" desc="Notifications and completion events use Lisa's voice.">
+        <Toggle
+          on={settings?.systemVoiceEnabled ?? false}
+          dataKey="tts-system"
+          label="System voice"
+          onClick={() => void setSystemVoice(!(settings?.systemVoiceEnabled ?? false))}
+        />
+      </SettingsRow>
+      <SettingsRow label="Engine">
+        <div className="flex gap-1" data-tts-engine-selector>
+          {(["faster-qwen", "orpheus", "kokoro", "elevenlabs", "openai-tts"] as const).map((engine) => (
+            <button
+              key={engine}
+              type="button"
+              data-tts-engine-option={engine}
+              data-active={selectedEngine === engine}
+              onClick={() => void selectEngine(engine)}
+              className={cn(
+                "rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold",
+                selectedEngine === engine
+                  ? "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
+                  : "border-[var(--border)] bg-[rgba(8,14,24,0.35)] text-[var(--text-secondary)]",
+              )}
+            >
+              {engine}
+            </button>
+          ))}
+        </div>
+      </SettingsRow>
+      <SettingsRow label="Voice clone" desc={lastVoiceCheck?.message ?? "FasterQwen clone checks populate the reference transcript."}>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-tts-clone-check
+            onClick={() => void runCloneCheck()}
+            className="rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+          >
+            Check
+          </button>
+          <button
+            type="button"
+            data-tts-system-speak
+            onClick={() => void speak("System voice notification.", "system")}
+            className="rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-gold)]"
+          >
+            Preview
+          </button>
+          <span className="mono text-[10px] text-[var(--text-muted)]" data-tts-preview-path={lastPreview?.audioPath ?? settings?.previewAudioPath ?? ""}>
+            {settings?.voiceProfileSaved ? "saved" : "unsaved"}
+          </span>
+        </div>
+      </SettingsRow>
+    </SettingsCard>
   );
 }
 

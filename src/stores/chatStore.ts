@@ -55,6 +55,7 @@ import {
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 import { useHintStore } from "./hintStore";
 import { useTaskBoardStore } from "./taskBoardStore";
+import { ttsSpeak } from "../ipc/tts";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
@@ -1295,6 +1296,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
         isStreaming: false,
       }));
       const finalMessage = get().messages.find((message) => message.id === assistantMessage.id);
+      if (!stopped && finalMessage?.content) {
+        void ttsSpeak(finalMessage.content, "chat").catch(() => undefined);
+      }
       if (options.persist !== false) {
         await get().saveCurrentSession().catch(() => undefined);
       }
