@@ -7,6 +7,7 @@ mod execution_stream;
 mod frontier;
 mod incognito;
 mod inference;
+mod knowledge;
 mod model_control;
 mod model_profiles;
 mod paths;
@@ -131,6 +132,19 @@ pub fn run() {
             incognito::incognito_attempt_knowledge_write,
             incognito::incognito_complete_task_probe,
             incognito::incognito_record_probe,
+            knowledge::knowledge_snapshot,
+            knowledge::knowledge_query,
+            knowledge::knowledge_search,
+            knowledge::knowledge_write,
+            knowledge::knowledge_get_node,
+            knowledge::knowledge_get_user_model,
+            knowledge::knowledge_get_registry,
+            knowledge::knowledge_register_type,
+            knowledge::knowledge_register_edge_type,
+            knowledge::knowledge_set_bookmark,
+            knowledge::knowledge_correct,
+            knowledge::knowledge_delete_node,
+            knowledge::knowledge_run_probe,
             slash::slash_compact,
             slash::slash_record_probe,
             compact::compact_run,

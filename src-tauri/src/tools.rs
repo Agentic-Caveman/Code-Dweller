@@ -546,7 +546,8 @@ pub(crate) async fn execute_call(
                     description: format!("Tool call: {tool_name}"),
                     target: tool_target(&tool_name, &call.arguments),
                     mode: metadata.autonomous_mode,
-                    snapshot_available: tool_name.starts_with("write_file"),
+                    snapshot_available: tool_name.starts_with("write_file")
+                        || tool_name == "knowledge_write",
                     snapshot_id: metadata
                         .task_id
                         .as_ref()
@@ -559,7 +560,7 @@ pub(crate) async fn execute_call(
             if gate.prompt_required {
                 Err(format!("Tool call requires prompt: {}", gate.reason))
             } else {
-                run_tool(app, paths, &tool_name, &call.arguments).await
+                run_tool(app, paths, &tool_name, &call.arguments, &metadata).await
             }
         }
         Err(error) => Err(error.message),
@@ -601,6 +602,7 @@ async fn run_tool(
     paths: &CodeDwellerPaths,
     tool_name: &str,
     args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
     match tool_name {
         "read_file" => read_file(args),
@@ -612,16 +614,22 @@ async fn run_tool(
         "search_files" => search_files(args),
         "read_json" => read_json(args),
         "run_command" => run_command(app, args).await,
+        "knowledge_search" => {
+            crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
+        }
+        "knowledge_query" => {
+            crate::knowledge::tool_query(paths, args, tool_session_id(args, metadata))
+        }
+        "knowledge_write" => {
+            crate::knowledge::tool_write(app, paths, args, tool_session_id(args, metadata))
+        }
+        "knowledge_get_registry" => crate::knowledge::tool_get_registry(paths),
         "echo_test" => Ok(json!({ "echo": args })),
         "watch_file"
         | "watch_directory"
         | "run_process_check"
         | "http_request"
-        | "tavily_search"
-        | "knowledge_search"
-        | "knowledge_query"
-        | "knowledge_write"
-        | "knowledge_get_registry" => Ok(
+        | "tavily_search" => Ok(
             json!({ "registered": true, "tool": tool_name, "available": "deferred-to-later-chunk" }),
         ),
         _ => Err(format!("No executor implemented for {tool_name}")),
@@ -1215,7 +1223,11 @@ fn tool_definition(name: &str) -> ToolDefinition {
         ),
         "knowledge_search" => (
             vec!["query"],
-            vec![("query", "string"), ("limit", "number")],
+            vec![
+                ("query", "string"),
+                ("limit", "number"),
+                ("sessionId", "string"),
+            ],
             "low",
             false,
         ),
@@ -1225,6 +1237,7 @@ fn tool_definition(name: &str) -> ToolDefinition {
                 ("context", "string"),
                 ("type", "string"),
                 ("limit", "number"),
+                ("sessionId", "string"),
             ],
             "low",
             false,
@@ -1237,6 +1250,11 @@ fn tool_definition(name: &str) -> ToolDefinition {
                 ("title", "string"),
                 ("summary", "string"),
                 ("content", "string"),
+                ("edges", "array"),
+                ("confidence", "number"),
+                ("bookmarked", "boolean"),
+                ("sessionId", "string"),
+                ("incognito", "boolean"),
             ],
             "medium",
             false,
@@ -1416,6 +1434,7 @@ fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> Str
         "read_file" | "read_file_range" | "read_around_match" | "list_directory"
         | "search_files" | "read_json" => "action:read-file".to_string(),
         "write_file" | "write_file_chunked" => "action:write-file".to_string(),
+        "knowledge_write" => "action:write-file".to_string(),
         "run_command" => {
             let command = args
                 .get("command")
@@ -1441,6 +1460,16 @@ fn tool_target(tool_name: &str, args: &BTreeMap<String, Value>) -> Option<String
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .or_else(|| Some(tool_name.to_string()))
+}
+
+fn tool_session_id(args: &BTreeMap<String, Value>, metadata: &ToolExecutionMetadata) -> String {
+    args.get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(ToString::to_string)
+        .or_else(|| metadata.request_id.clone())
+        .or_else(|| metadata.task_id.clone())
+        .unwrap_or_else(|| "default".to_string())
 }
 
 fn string_arg(args: &BTreeMap<String, Value>, key: &str) -> Result<String, String> {

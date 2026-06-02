@@ -2319,6 +2319,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SlashProbeFailed(message)
         | CommandError::BootFailed(message)
         | CommandError::BootProbeFailed(message)
+        | CommandError::KnowledgeFailed(message)
+        | CommandError::KnowledgeProbeFailed(message)
         | CommandError::PulseFailed(message)
         | CommandError::PulseProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),

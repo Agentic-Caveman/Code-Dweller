@@ -65,6 +65,8 @@ import { InferenceVerificationBadge } from "./components/InferenceVerificationBa
 import { HuggingFaceExplorerVerificationBadge } from "./components/HuggingFaceExplorerVerificationBadge";
 import { FrontierVerificationBadge } from "./components/FrontierVerificationBadge";
 import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
+import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
+import { KnowledgeVerificationBadge } from "./components/KnowledgeVerificationBadge";
 import { ModelProfileVerificationBadge } from "./components/ModelProfileVerificationBadge";
 import { ModelControlVerificationBadge } from "./components/ModelControlVerificationBadge";
 import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
@@ -230,6 +232,7 @@ function App() {
       {showVerification("T-20") && <BootVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-20b") && <TaskExecutorVerificationBadge />}
       {showVerification("T-20c") && <PulseVerificationBadge setActiveView={setActiveView} />}
+      {showVerification("T-21") && <KnowledgeVerificationBadge setActiveView={setActiveView} />}
       {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -3914,6 +3917,7 @@ function SettingsBody() {
           <Toggle on={false} />
         </SettingsRow>
       </SettingsCard>
+      <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
         <PermsList />
         <AutonomousPreApprovalPanel />
