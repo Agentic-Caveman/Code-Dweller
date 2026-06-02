@@ -1,6 +1,7 @@
 mod commands;
 mod execution_stream;
 mod paths;
+mod snapshot;
 
 use tauri::Manager;
 
@@ -20,7 +21,11 @@ pub fn run() {
             commands::execution_record_renderer_probe,
             commands::panel_get_runtime_paths,
             commands::panel_record_probe,
-            commands::error_record_probe
+            commands::error_record_probe,
+            snapshot::snapshot_create,
+            snapshot::snapshot_restore,
+            snapshot::snapshot_list,
+            snapshot::snapshot_run_probe
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
