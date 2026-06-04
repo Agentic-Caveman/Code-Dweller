@@ -122,26 +122,6 @@ pub struct ActionLogEntryView {
     pub cancelled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AutonomousProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub hard_boundary_prompts_fafo: bool,
-    pub hard_boundary_prompts_autonomous: bool,
-    pub off_list_autonomous_prompts: bool,
-    pub fafo_non_hard_runs_silently: bool,
-    pub destructive_preapproval_requires_snapshot: bool,
-    pub destructive_preapproval_allows_with_snapshot: bool,
-    pub action_log_chain_validates_on_read: bool,
-    pub tampered_chain_detected: bool,
-    pub tamper_banner_rendered: bool,
-    pub chain_head_stored_in_keyring: bool,
-    pub chain_head_file_absent: bool,
-    pub countdown_absent: bool,
-    pub security_state: AutonomousSecurityState,
-    pub timestamp: String,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -202,14 +182,12 @@ impl Default for AutonomousInner {
 #[derive(Debug)]
 pub struct AutonomousState {
     inner: Mutex<AutonomousInner>,
-    probe_lock: Mutex<()>,
 }
 
 impl AutonomousState {
     pub fn initialize(app: &AppHandle, paths: &CodeDwellerPaths) -> Self {
         let state = Self {
             inner: Mutex::new(AutonomousInner::default()),
-            probe_lock: Mutex::new(()),
         };
         if let Err(error) = state.initialize_chain(app, paths) {
             state.set_tamper_state(
@@ -700,158 +678,6 @@ pub fn autonomous_acknowledge_tamper(
     state.acknowledge_tamper(&app, paths.inner())
 }
 
-#[tauri::command]
-pub fn autonomous_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    state: State<'_, AutonomousState>,
-) -> CommandResult<AutonomousProbeSummary> {
-    let _probe_guard = state.probe_lock.lock().map_err(|_| {
-        CommandError::AutonomousProbeFailed("autonomous probe lock poisoned".to_string())
-    })?;
-    let paths = paths.inner();
-    let mut preapproved = HashSet::new();
-    preapproved.insert("action:reversible-local".to_string());
-    preapproved.insert("action:destructive-local".to_string());
-
-    let hard_fafo = state.evaluate_action(
-        &app,
-        paths,
-        AutonomousEvaluationInput {
-            action_type: "action:runtime-bypass".to_string(),
-            description: "T-16 hard boundary FAFO probe".to_string(),
-            target: Some("runtime-bypass".to_string()),
-            mode: Some(AutonomousMode::Fafo),
-            snapshot_available: false,
-            snapshot_id: None,
-        },
-        Some(preapproved.clone()),
-        true,
-        false,
-    )?;
-    let hard_autonomous = state.evaluate_action(
-        &app,
-        paths,
-        AutonomousEvaluationInput {
-            action_type: "action:secret-egress".to_string(),
-            description: "T-16 hard boundary autonomous probe".to_string(),
-            target: Some("secret-egress".to_string()),
-            mode: Some(AutonomousMode::Autonomous),
-            snapshot_available: false,
-            snapshot_id: None,
-        },
-        Some(preapproved.clone()),
-        true,
-        false,
-    )?;
-    let off_list = state.evaluate_action(
-        &app,
-        paths,
-        AutonomousEvaluationInput {
-            action_type: "action:write-file".to_string(),
-            description: "T-16 off-list autonomous probe".to_string(),
-            target: Some("probe.txt".to_string()),
-            mode: Some(AutonomousMode::Autonomous),
-            snapshot_available: false,
-            snapshot_id: None,
-        },
-        Some(preapproved.clone()),
-        true,
-        false,
-    )?;
-    let fafo_non_hard = state.evaluate_action(
-        &app,
-        paths,
-        AutonomousEvaluationInput {
-            action_type: "action:reversible-local".to_string(),
-            description: "T-16 FAFO silent allow probe".to_string(),
-            target: Some("echo t16".to_string()),
-            mode: Some(AutonomousMode::Fafo),
-            snapshot_available: false,
-            snapshot_id: None,
-        },
-        Some(preapproved.clone()),
-        false,
-        true,
-    )?;
-    let destructive_without_snapshot = state.evaluate_action(
-        &app,
-        paths,
-        AutonomousEvaluationInput {
-            action_type: "action:destructive-local".to_string(),
-            description: "T-16 destructive no-snapshot probe".to_string(),
-            target: Some("delete-local-probe".to_string()),
-            mode: Some(AutonomousMode::Autonomous),
-            snapshot_available: false,
-            snapshot_id: None,
-        },
-        Some(preapproved.clone()),
-        true,
-        false,
-    )?;
-    let destructive_with_snapshot = state.evaluate_action(
-        &app,
-        paths,
-        AutonomousEvaluationInput {
-            action_type: "action:destructive-local".to_string(),
-            description: "T-16 destructive snapshot probe".to_string(),
-            target: Some("delete-local-probe".to_string()),
-            mode: Some(AutonomousMode::Autonomous),
-            snapshot_available: true,
-            snapshot_id: Some("snapshot:t16-probe".to_string()),
-        },
-        Some(preapproved),
-        false,
-        true,
-    )?;
-
-    let action_log_chain_validates_on_read = state.validate_real_chain(paths)?;
-    let tampered_chain_detected = run_tamper_probe(paths)?;
-    if tampered_chain_detected {
-        state.raise_tamper(
-            Some(&app),
-            "action-log",
-            "T-16 tamper probe detected a broken hash chain in the probe log.",
-        )?;
-    }
-    let chain_head_stored_in_keyring = read_chain_head()
-        .map_err(|error| CommandError::AutonomousProbeFailed(format!("read chain head: {error}")))?
-        .is_some();
-    let summary = AutonomousProbeSummary {
-        chunk: "T-16",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        hard_boundary_prompts_fafo: hard_fafo.prompt_required
-            && hard_fafo.reason == "hard-boundary",
-        hard_boundary_prompts_autonomous: hard_autonomous.prompt_required
-            && hard_autonomous.reason == "hard-boundary",
-        off_list_autonomous_prompts: off_list.prompt_required
-            && off_list.reason == "autonomous-off-list",
-        fafo_non_hard_runs_silently: !fafo_non_hard.prompt_required && fafo_non_hard.silent,
-        destructive_preapproval_requires_snapshot: destructive_without_snapshot.prompt_required
-            && destructive_without_snapshot.reason == "snapshot-required",
-        destructive_preapproval_allows_with_snapshot: !destructive_with_snapshot.prompt_required
-            && destructive_with_snapshot.silent,
-        action_log_chain_validates_on_read,
-        tampered_chain_detected,
-        tamper_banner_rendered: false,
-        chain_head_stored_in_keyring,
-        chain_head_file_absent: !paths.logs.join("action-log-chain-head.json").exists()
-            && !paths.logs.join("action-log.head").exists(),
-        countdown_absent: true,
-        security_state: state.security_state(),
-        timestamp: Local::now().to_rfc3339(),
-    };
-    fs::create_dir_all(&paths.cache)
-        .map_err(|error| CommandError::AutonomousProbeFailed(format!("create cache: {error}")))?;
-    fs::write(
-        paths.cache.join("autonomous-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::AutonomousProbeFailed(format!("serialize probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::AutonomousProbeFailed(format!("write probe: {error}")))?;
-    Ok(summary)
-}
 
 fn read_preapproval(paths: &CodeDwellerPaths) -> CommandResult<HashSet<String>> {
     let file = fs::read_to_string(preapproval_path(paths))
@@ -1068,60 +894,7 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn run_tamper_probe(paths: &CodeDwellerPaths) -> CommandResult<bool> {
-    let probe_path = paths.cache.join("action-log-tamper-probe.jsonl");
-    if let Some(parent) = probe_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            CommandError::AutonomousProbeFailed(format!("create probe dir: {error}"))
-        })?;
-    }
-    let first = probe_line(GENESIS, "action:t16-probe:first")?;
-    let second = probe_line(&first.hash, "action:t16-probe:second")?;
-    fs::write(
-        &probe_path,
-        format!(
-            "{}\n{}\n",
-            serde_json::to_string(&first).map_err(|error| CommandError::AutonomousProbeFailed(
-                format!("serialize probe: {error}")
-            ))?,
-            serde_json::to_string(&ChainedLine {
-                hash: "bad".to_string(),
-                ..second.clone()
-            })
-            .map_err(|error| CommandError::AutonomousProbeFailed(format!(
-                "serialize tamper probe: {error}"
-            )))?
-        ),
-    )
-    .map_err(|error| CommandError::AutonomousProbeFailed(format!("write tamper probe: {error}")))?;
-    let lines = read_chained_lines(&probe_path)?;
-    let committed = ChainHeadState {
-        head: second.hash,
-        offset: 2,
-        entry_count: 2,
-    };
-    Ok(!validate_lines_against_head(&lines, Some(&committed)).valid)
-}
 
-fn probe_line(prev_hash: &str, action_type: &str) -> CommandResult<ChainedLine> {
-    let entry = json!({
-        "id": Uuid::new_v4().to_string(),
-        "timestamp": Local::now().to_rfc3339(),
-        "reversibility": "none",
-        "reversibilityNote": null,
-        "actionType": action_type,
-        "description": "T-16 tamper probe",
-        "target": "action-log-tamper-probe.jsonl",
-        "mode": "manual",
-        "cancelled": false,
-    });
-    let hash = hash_entry(prev_hash, &canonical_entry(&entry)?);
-    Ok(ChainedLine {
-        prev_hash: prev_hash.to_string(),
-        hash,
-        entry,
-    })
-}
 
 fn read_chain_head() -> Result<Option<ChainHeadState>, String> {
     let Some(raw) = keyring_get(CHAIN_HEAD_TARGET)? else {
