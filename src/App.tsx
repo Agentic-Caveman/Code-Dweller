@@ -2,6 +2,7 @@ import { motion } from "framer-motion";
 import clsx, { type ClassValue } from "clsx";
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ButtonHTMLAttributes,
@@ -109,6 +110,7 @@ import { useMessagingStore } from "./stores/messagingStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
+  isModeSwitchNotice,
   useChatHistoryStore,
   type InteractionMode,
   type ChatTimelineMessage,
@@ -229,11 +231,21 @@ function useConsoleShortcut(panelRoute: PanelId | null) {
       if (event.key !== "`" && event.code !== "Backquote") return;
       event.preventDefault();
       const mode = useSessionUiStore.getState().panels.console.mode;
-      void (mode === "closed" ? openPanelDocked("console") : closePanel("console"));
+      void (mode === "closed" ? openSoloDockedPanel("console") : closePanel("console"));
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [panelRoute]);
+}
+
+async function openSoloDockedPanel(panelId: PanelId): Promise<void> {
+  const panels = useSessionUiStore.getState().panels;
+  await Promise.all(
+    PANEL_IDS.filter((id) => id !== panelId && panels[id].mode === "docked").map((id) =>
+      closePanel(id).catch(() => undefined),
+    ),
+  );
+  await openPanelDocked(panelId);
 }
 
 function Frame({
@@ -377,10 +389,12 @@ function TopStrip({
   title,
   subtitle,
   right,
+  showActiveModel = true,
 }: {
   title: string;
   subtitle?: string;
   right?: ReactNode;
+  showActiveModel?: boolean;
 }) {
   return (
     <header className="absolute left-[60px] right-0 top-0 z-10 flex h-12 items-center justify-between bg-[rgba(8,14,24,0.35)] px-6 backdrop-blur-[20px]">
@@ -391,7 +405,7 @@ function TopStrip({
         {subtitle && <span className="mono text-[11px] tracking-[0.4px] text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
       </div>
       <div className="flex items-center gap-2.5">
-        <ActiveModelIndicator />
+        {showActiveModel && <ActiveModelIndicator />}
         {right}
       </div>
     </header>
@@ -405,12 +419,18 @@ function ViewContent({
   view: ViewId;
   setActiveView: (view: ViewId) => void;
 }) {
-  if (view === "dashboard") return <Dashboard />;
-  if (view === "models") return <ModelCenter />;
-  if (view === "sessions") return <SessionsView setActiveView={setActiveView} />;
-  if (view === "workshop") return <WorkshopView />;
-  if (view === "drawings") return <DrawingsView />;
-  return <SettingsView />;
+  return (
+    <>
+      <div className={view === "models" ? "contents" : "hidden"}>
+        <ModelCenter />
+      </div>
+      {view === "dashboard" && <Dashboard />}
+      {view === "sessions" && <SessionsView setActiveView={setActiveView} />}
+      {view === "workshop" && <WorkshopView />}
+      {view === "drawings" && <DrawingsView />}
+      {view === "settings" && <SettingsView />}
+    </>
+  );
 }
 
 function StatusDot({ tone = "green", pulse = false, size = 6 }: { tone?: Tone; pulse?: boolean; size?: number }) {
@@ -501,15 +521,15 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   };
 
   useEffect(() => {
-    if (chatState === "code") void openPanelDocked("viewport");
-    if (chatState === "agentic") void openPanelDocked("taskBoard");
+    if (chatState === "code") void openSoloDockedPanel("viewport");
+    if (chatState === "agentic") void openSoloDockedPanel("taskBoard");
   }, [chatState]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let active = true;
     void listenForPanelDockRequests((panelId) => {
-      void openPanelDocked(panelId);
+      void openSoloDockedPanel(panelId);
     }).then((nextUnlisten) => {
       if (!active) {
         nextUnlisten();
@@ -539,7 +559,6 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
       />
       {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
       {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} />}
-      <PanelHeaderControls />
       {chatState === "code" ? (
         <div data-code-dweller-surface="true" data-user-facing-soul="CAVEMAN.md">
           <CodeFilesDrawer />
@@ -554,7 +573,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
         </div>
       ) : chatState === "agentic" ? (
         <>
-          <TopStrip title="wire the agentic toggle" subtitle="· 2 hours ago" />
+          <TopStrip title="wire the agentic toggle" subtitle="· 2 hours ago" showActiveModel={false} />
           <ActiveAgenticCavemanSession />
           <ChatBubble
             variant="agentic"
@@ -570,6 +589,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
             title={sessionTitle || "New session"}
             subtitle={incognito ? "· private" : "· active"}
             right={incognito ? <IncognitoBadge /> : undefined}
+            showActiveModel={false}
           />
           <ActiveCavemanSession />
           <ChatBubble
@@ -587,42 +607,6 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
         </>
       )}
       <PanelDockLayer />
-    </div>
-  );
-}
-
-function PanelHeaderControls() {
-  const panels = useSessionUiStore((state) => state.panels);
-
-  return (
-    <div
-      data-panel-header-controls
-      className="absolute right-4 top-3 z-30 flex items-center gap-2 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-1.5 shadow-[0_10px_30px_rgba(0,0,0,0.22)] backdrop-blur-[18px]"
-    >
-      {PANEL_IDS.map((panelId) => {
-        const config = PANEL_CONFIG[panelId];
-        const Icon = config.icon;
-        const mode = panels[panelId].mode;
-        return (
-          <button
-            key={panelId}
-            data-panel-header-button={panelId}
-            data-dock-first="true"
-            title={`${config.chromeTitle}: dock`}
-            onClick={() => void openPanelDocked(panelId)}
-            className={cn(
-              "mono flex h-8 items-center gap-1.5 rounded-[8px] border px-2.5 text-[10px] font-semibold uppercase tracking-[0.8px] transition",
-              mode === "docked"
-                ? "border-[rgba(77,184,200,0.32)] bg-[rgba(77,184,200,0.11)] text-[var(--accent-cyan)]"
-                : "border-transparent bg-transparent text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--text-primary)]",
-            )}
-          >
-            <Icon size={12} />
-            <span>{config.chromeTitle}</span>
-            <span className="text-[var(--text-muted)]">{mode}</span>
-          </button>
-        );
-      })}
     </div>
   );
 }
@@ -679,7 +663,12 @@ function PanelChrome({
 }) {
   const config = PANEL_CONFIG[panelId];
   const Icon = config.icon;
-  const panelStyle = mode === "docked" ? { right: rightOffset, width: config.width } : undefined;
+  const interactionMode = useChatHistoryStore((state) => state.interactionMode);
+  const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
+  const showViewportCodePath = panelId === "viewport" && interactionMode === "code" && Boolean(codeActiveFilePath);
+  const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: config.width } : undefined;
+  const dockedInset =
+    panelId === "taskBoard" ? "absolute bottom-4 top-4 rounded-[18px]" : "absolute bottom-6 top-[60px] rounded-[18px]";
 
   return (
     <motion.aside
@@ -691,23 +680,30 @@ function PanelChrome({
       transition={{ duration: 0.22, ease: "easeOut" }}
       style={panelStyle}
       className={cn(
-        "z-20 flex flex-col overflow-hidden border-l border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.74)] shadow-[0_20px_48px_rgba(0,0,0,0.34)] backdrop-blur-[34px]",
-        mode === "docked" ? "absolute bottom-0 top-12" : "absolute inset-0 border-l-0",
+        "z-20 flex flex-col overflow-hidden border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[32px]",
+        mode === "docked" ? dockedInset : "absolute inset-0 rounded-none border-l-0",
       )}
     >
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-4">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3.5">
         <Icon size={13} style={{ color: toneVar[config.tone] }} />
-        <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
+        <span className="mono min-w-0 shrink-0 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
           {config.chromeTitle}
         </span>
+        {showViewportCodePath ? (
+          <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold tracking-[0.3px] text-[var(--text-muted)]">
+            &middot; {codeActiveFilePath}
+          </span>
+        ) : (
+          <span className="min-w-0 flex-1" />
+        )}
         {mode === "docked" ? (
           <button
             data-panel-popout={panelId}
             title={`Pop out ${config.chromeTitle}`}
             onClick={() => void detachPanel(panelId)}
-            className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+            className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
           >
-            <ExternalLink size={13} />
+            <ExternalLink size={11} />
           </button>
         ) : (
           <button
@@ -723,9 +719,9 @@ function PanelChrome({
           data-panel-close={panelId}
           title={`Close ${config.chromeTitle}`}
           onClick={() => void closePanel(panelId)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+          className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
         >
-          <X size={13} />
+          <X size={11} />
         </button>
       </div>
       {children}
@@ -1847,11 +1843,12 @@ function TaskDetailsPanel({
 
 function ActiveCavemanSession() {
   const messages = useChatHistoryStore((state) => state.messages);
+  const visibleMessages = useMemo(() => messages.filter((message) => !isModeSwitchNotice(message)), [messages]);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
-  }, [messages]);
+  }, [visibleMessages]);
 
   return (
     <section
@@ -1859,12 +1856,12 @@ function ActiveCavemanSession() {
       className="absolute bottom-[178px] left-[60px] right-0 top-14 z-10 flex justify-center overflow-hidden px-8 pt-6"
     >
       <div className="flex w-full max-w-[760px] flex-col gap-5 overflow-y-auto pb-8 pr-2">
-        {messages.length === 0 ? (
+        {visibleMessages.length === 0 ? (
           <div className="mt-auto rounded-[14px] border border-[rgba(77,184,200,0.22)] bg-[rgba(20,34,54,0.34)] px-4 py-3 text-[13px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
             CAVEMAN is listening.
           </div>
         ) : (
-          messages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)
+          visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)
         )}
         <div ref={bottomRef} />
       </div>
