@@ -13,7 +13,7 @@ import {
   type PendingDiff,
   type WorkspaceTree,
 } from "../ipc/codeMode";
-import { useChatStore } from "./chatStore";
+import { useChatHistoryStore } from "./chatHistoryStore";
 
 interface CodeModeStore {
   workspaceRoot: string | null;
@@ -37,6 +37,13 @@ interface CodeModeStore {
 
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
+  if (error && typeof error === "object") {
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return "Unknown workspace error";
+    }
+  }
   return String(error);
 }
 
@@ -87,7 +94,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         dialogAvailable: rootState.dialogAvailable,
       });
       if (options.persistSession !== false) {
-        await useChatStore.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
+        await useChatHistoryStore.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
       }
       await get().refresh();
       set({ loading: false, lastError: null });
@@ -160,6 +167,6 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
       loading: false,
       lastError: null,
     });
-    void useChatStore.getState().setWorkspaceRootForSession(summary.workspaceRoot, { persist: false });
+    void useChatHistoryStore.getState().setWorkspaceRootForSession(summary.workspaceRoot, { persist: false });
   },
 }));

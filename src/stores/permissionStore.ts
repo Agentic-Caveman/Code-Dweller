@@ -50,7 +50,7 @@ function removeRequest(requests: PermissionRequestEvent[], requestId: string) {
   return requests.filter((request) => request.requestId !== requestId);
 }
 
-let subscribed = false;
+let subscribedUnlisten: (() => void) | null = null;
 
 export const usePermissionStore = create<PermissionStore>((set, get) => ({
   requests: [],
@@ -60,9 +60,8 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
   initialize: async () => {
     const snapshot = await permissionGetState();
     set({ security: snapshot.security, standing: snapshot.standing });
-    if (subscribed) return;
-    subscribed = true;
-    await listenExecutionEvents((event) => {
+    if (subscribedUnlisten) return;
+    subscribedUnlisten = await listenExecutionEvents((event) => {
       if (isPermissionRequestEvent(event)) {
         get().enqueueRequest(event);
         return;
@@ -98,4 +97,11 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
 
 export function ensurePermissionSubscription() {
   void usePermissionStore.getState().initialize().catch(() => undefined);
+}
+
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    subscribedUnlisten?.();
+  });
 }

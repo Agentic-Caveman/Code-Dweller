@@ -225,13 +225,45 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   tensorSplitValues: () => parseTensorSplit(get().profile.tensorSplit),
 }));
 
+import { useEffect } from "react";
+
 export async function refreshActiveModelStatus(): Promise<SidecarStatus> {
   const status = await getSidecarStatus();
   const current = useModelControlStore.getState().state;
   if (current) {
-    useModelControlStore.setState({
-      state: { ...current, inferenceStatus: status },
-    });
+    const prev = current.inferenceStatus;
+    const changed = !prev || 
+      prev.loaded !== status.loaded || 
+      prev.modelId !== status.modelId || 
+      prev.healthReady !== status.healthReady || 
+      prev.contextMax !== status.contextMax || 
+      prev.pid !== status.pid;
+    
+    if (changed) {
+      useModelControlStore.setState({
+        state: { ...current, inferenceStatus: status },
+      });
+    }
   }
   return status;
+}
+
+let pollerInterval: number | null = null;
+let pollerSubscribers = 0;
+
+export function useModelPoller() {
+  useEffect(() => {
+    pollerSubscribers++;
+    if (pollerSubscribers === 1 && !pollerInterval) {
+      pollerInterval = window.setInterval(() => void refreshActiveModelStatus(), 4000) as unknown as number;
+      void refreshActiveModelStatus();
+    }
+    return () => {
+      pollerSubscribers--;
+      if (pollerSubscribers === 0 && pollerInterval) {
+        window.clearInterval(pollerInterval);
+        pollerInterval = null;
+      }
+    };
+  }, []);
 }

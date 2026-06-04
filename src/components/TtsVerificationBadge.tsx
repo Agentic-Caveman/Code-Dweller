@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { ttsRunProbe, type TtsProbeSummary } from "../ipc/tts";
-import { useTtsStore } from "../stores/ttsStore";
+import { ttsRunProbe, ttsGetState, ttsTranscribe, type TtsProbeSummary } from "../ipc/tts";
 
 type TtsView = "chat" | "settings" | "models";
 
@@ -31,7 +30,7 @@ function waitForElement(selector: string, timeoutMs = 5000): Promise<HTMLElement
 
 async function proveTts(setActiveView: (view: TtsView) => void): Promise<TtsBrowserSummary> {
   const summary = await ttsRunProbe();
-  await useTtsStore.getState().refresh().catch(() => undefined);
+  await ttsGetState().catch(() => undefined);
   setActiveView("settings");
   const settings = await waitForElement("[data-tts-settings-section='true']");
   const chatToggle = settings.dataset.chatTtsEnabled === "true";
@@ -44,7 +43,7 @@ async function proveTts(setActiveView: (view: TtsView) => void): Promise<TtsBrow
   await waitForElement("[data-model-control-center]");
   const integrationsTab = await waitForElement("[data-model-control-tab='Integrations']");
   integrationsTab.click();
-  await useTtsStore.getState().refresh().catch(() => undefined);
+  await ttsGetState().catch(() => undefined);
   const panel = await waitForElement("[data-tts-panel='true']");
   const cards = [...document.querySelectorAll<HTMLElement>("[data-tts-provider-card]")];
   const localSidecars = cards
@@ -60,7 +59,7 @@ async function proveTts(setActiveView: (view: TtsView) => void): Promise<TtsBrow
     panel.dataset.ttsFfmpeg === "true" &&
     Boolean(panel.dataset.ttsRecommendedEngine);
   setActiveView("chat");
-  await useTtsStore.getState().transcribe("composer-mic").catch(() => undefined);
+  await ttsTranscribe("composer-mic").catch(() => undefined);
   const mic = await waitForElement("[data-tts-mic-button='true']");
   const micDom = mic.dataset.sttEngine === "faster-whisper" && mic.dataset.sttNoopReplaced === "true";
 

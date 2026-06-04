@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { collectHelpAudit, type HelpAuditResult } from "../help/helpSystem";
 import { openPanelDocked } from "../panels/panelController";
-import { useHintStore } from "../stores/hintStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { useModelControlStore } from "../stores/modelControlStore";
 
 type HelpModeView = "chat" | "models" | "sessions" | "workshop" | "drawings" | "settings";
@@ -74,18 +74,18 @@ async function waitForHintCard(timeout = 4000): Promise<boolean> {
 }
 
 function allHintsEnabledAndUnfired(): boolean {
-  const state = useHintStore.getState();
+  const state = useSessionUiStore.getState();
   return (
-    state.globalEnabled &&
-    Object.values(state.records).every((record) => record.enabled && !record.fired)
+    state.hintsGlobalEnabled &&
+    Object.values(state.hintRecords).every((record) => record.enabled && !record.fired)
   );
 }
 
 async function proveHelpMode(setActiveView: (view: HelpModeView) => void): Promise<HelpModeSummary> {
-  const hintStore = useHintStore.getState();
+  const hintStore = useSessionUiStore.getState();
   hintStore.setHelpMode(false);
-  await hintStore.initialize().catch(() => undefined);
-  const helpModeStartedOff = !useHintStore.getState().helpMode;
+  await hintStore.initializeHints().catch(() => undefined);
+  const helpModeStartedOff = !useSessionUiStore.getState().helpMode;
   const helpModeNotInStorage = !Object.keys(localStorage)
     .concat(Object.keys(sessionStorage))
     .some((key) => /helpMode|help-mode/i.test(key));
@@ -134,19 +134,19 @@ async function proveHelpMode(setActiveView: (view: HelpModeView) => void): Promi
 
   helpButton?.click();
   await wait(180);
-  const helpModeSecondClickOff = useHintStore.getState().helpMode === false;
+  const helpModeSecondClickOff = useSessionUiStore.getState().helpMode === false;
 
-  await useHintStore.getState().disableAll();
+  await useSessionUiStore.getState().disableAllHints();
   const settingsShowButton = await waitForElement("[data-show-me-around-settings]");
   settingsShowButton?.click();
   await wait(300);
   const settingsShowMeAroundResets =
-    useHintStore.getState().lastShowMeAroundSource === "settings" && allHintsEnabledAndUnfired();
+    useSessionUiStore.getState().lastShowMeAroundSource === "settings" && allHintsEnabledAndUnfired();
 
   setActiveView("chat");
   await openPanelDocked("taskBoard").catch(() => undefined);
   await wait(250);
-  await useHintStore.getState().triggerHint("task_board_opened", "verification:t27b-show-me-around");
+  await useSessionUiStore.getState().triggerHint("task_board_opened", "verification:t27b-show-me-around");
   const hintFiresAfterShowMeAround = await waitForHintCard();
   document.querySelector<HTMLElement>("[data-hint-dismiss]")?.click();
   await wait(120);
@@ -154,14 +154,14 @@ async function proveHelpMode(setActiveView: (view: HelpModeView) => void): Promi
   setActiveView("workshop");
   await wait(400);
   const t23bButton = await waitForElement("[data-show-me-around-t23b]");
-  await useHintStore.getState().disableAll();
+  await useSessionUiStore.getState().disableAllHints();
   t23bButton?.click();
   await wait(300);
   const t23bEntryUsesSameReset =
-    useHintStore.getState().lastShowMeAroundSource === "t23b-soul-config" && allHintsEnabledAndUnfired();
+    useSessionUiStore.getState().lastShowMeAroundSource === "t23b-soul-config" && allHintsEnabledAndUnfired();
 
-  useHintStore.getState().setHelpMode(false);
-  await useHintStore.getState().resetAll();
+  useSessionUiStore.getState().setHelpMode(false);
+  await useSessionUiStore.getState().resetAllHints();
 
   const helpModeNonPersistent = helpModeStartedOff && helpModeNotInStorage;
   const summary: HelpModeSummary = {

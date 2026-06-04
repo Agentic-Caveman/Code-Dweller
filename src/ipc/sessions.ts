@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ChatTimelineMessage } from "../stores/chatStore";
-import type { InteractionMode } from "../stores/chatStore";
+import type { ChatTimelineMessage } from "../stores/chatHistoryStore";
+import type { InteractionMode } from "../stores/chatHistoryStore";
 
 export const SESSION_COMMANDS = {
   create: "create_session",

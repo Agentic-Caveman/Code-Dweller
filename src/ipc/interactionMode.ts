@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { InteractionMode } from "../stores/chatStore";
+import type { InteractionMode } from "../stores/chatHistoryStore";
 
 export const INTERACTION_MODE_COMMANDS = {
   recordProbe: "interaction_mode_record_probe",

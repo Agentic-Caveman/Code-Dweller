@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchViewportProbeState, viewportRunProbe, type ViewportProbeSummary } from "../ipc/viewport";
 import { detachPanel, openPanelDocked } from "../panels/panelController";
-import { usePanelStore } from "../stores/panelStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { useTaskBoardStore } from "../stores/taskBoardStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
@@ -126,7 +126,7 @@ async function proveDom(
   setActiveView("chat");
   await openPanelDocked("viewport").catch(() => undefined);
   await wait(500);
-  const docked = usePanelStore.getState().panels.viewport.mode === "docked";
+  const docked = useSessionUiStore.getState().panels.viewport.mode === "docked";
   const canUseNativeWindows = hasTauriRuntime();
   const popoutAlwaysOnTop = canUseNativeWindows
     ? await detachPanel("viewport", summary.activeTaskId).catch(() => false)

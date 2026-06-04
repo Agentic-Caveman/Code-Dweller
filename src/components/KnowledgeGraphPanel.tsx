@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Pencil, Save, Star, Trash2, X } from "lucide-react";
-import { useKnowledgeStore } from "../stores/knowledgeStore";
+import { useKnowledge } from "../hooks/useKnowledge";
 import type { KnowledgeNode } from "../ipc/knowledge";
 
 function formatDate(iso: string): string {
@@ -26,7 +26,7 @@ export function KnowledgeGraphPanel() {
     toggleBookmark,
     correctNode,
     deleteNode,
-  } = useKnowledgeStore();
+  } = useKnowledge();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftContent, setDraftContent] = useState("");
 

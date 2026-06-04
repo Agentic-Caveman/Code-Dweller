@@ -8,8 +8,8 @@ import type { TtsProviderCard as TtsProvider } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
 import { useModelControlStore } from "../stores/modelControlStore";
 import { useMessagingStore } from "../stores/messagingStore";
-import { useSubscriptionStore } from "../stores/subscriptionStore";
-import { useTtsStore } from "../stores/ttsStore";
+import { useSubscription } from "../hooks/useSubscription";
+import { useTts } from "../hooks/useTts";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
@@ -36,11 +36,11 @@ const toneRgb: Record<Tone, string> = {
 
 const toneAlpha = (tone: Tone, alpha: number) => `rgba(${toneRgb[tone]}, ${alpha})`;
 
-interface ModelControlCenterProps {
-  rail: ReactNode;
-}
-
-export function ModelControlCenter({ rail }: ModelControlCenterProps) {
+export function ModelControlCenter() {
+  useEffect(() => {
+    console.log("[ROUTE] Mount ModelControlCenter");
+    return () => console.log("[ROUTE] Unmount ModelControlCenter");
+  }, []);
   const [activeTab, setActiveTab] = useState<ModelControlTab>("Local");
   const refresh = useModelControlStore((state) => state.refresh);
   const error = useModelControlStore((state) => state.error);
@@ -61,10 +61,9 @@ export function ModelControlCenter({ rail }: ModelControlCenterProps) {
   }, []);
 
   return (
-    <div className="absolute inset-0 z-40 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
-      {rail}
-      <div className="ml-[60px] flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-16 shrink-0 items-center gap-5 bg-[rgba(8,14,24,0.35)] px-5">
+    <div className="absolute inset-y-0 left-[60px] right-0 z-40 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="flex h-[72px] shrink-0 items-center gap-7 bg-[rgba(8,14,24,0.35)] px-6">
           <div data-session-title="Model Control Center" className="min-w-[260px] text-[14.5px] font-semibold text-[var(--text-primary)]">
             Model Control Center
           </div>
@@ -127,7 +126,7 @@ function RuntimeLanePill() {
       data-runtime-binary={runtime.resolved.binaryFile}
       data-ffmpeg-available={runtime.ffmpegAvailable}
       title={runtime.resolved.reason}
-      className="mono flex h-8 items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] px-3 text-[10px] font-semibold text-[var(--text-secondary)]"
+      className="mono flex h-12 items-center gap-3 rounded-[11px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] px-4 text-[12px] font-semibold text-[var(--text-secondary)]"
     >
       <span className="text-[var(--accent-cyan)]">{runtime.resolved.laneLabel}</span>
       <span className={ffmpegMissing ? "text-[var(--status-amber)]" : "text-[var(--status-green)]"}>
@@ -141,7 +140,7 @@ function RuntimeLanePill() {
 function TabSwitcher({ activeTab, onChange }: { activeTab: ModelControlTab; onChange: (tab: ModelControlTab) => void }) {
   const tabs: ModelControlTab[] = ["Local", "Explorer", "Frontier", "Integrations"];
   return (
-    <div data-model-switcher className="grid h-8 w-[280px] grid-cols-4 rounded-[9px] border border-[var(--border)] bg-[rgba(8,14,24,0.34)] p-1">
+    <div data-model-switcher className="grid h-12 w-[420px] grid-cols-4 rounded-[14px] border border-[var(--border)] bg-[rgba(8,14,24,0.5)] p-1">
       {tabs.map((tab) => (
         <button
           key={tab}
@@ -149,9 +148,9 @@ function TabSwitcher({ activeTab, onChange }: { activeTab: ModelControlTab; onCh
           data-model-control-tab={tab}
           data-active={activeTab === tab}
           onClick={() => onChange(tab)}
-          className={`rounded-[6px] border-0 bg-transparent text-[11px] font-semibold transition ${
+          className={`rounded-[10px] border-0 bg-transparent text-[14px] font-semibold transition ${
             activeTab === tab
-              ? "bg-[rgba(212,228,247,0.08)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.18)]"
+              ? "bg-[rgba(20,34,54,0.78)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.2)]"
               : "text-[var(--text-muted)]"
           }`}
         >
@@ -518,10 +517,7 @@ function FrontierPanel() {
   const refresh = useFrontierStore((state) => state.refresh);
   const error = useFrontierStore((state) => state.error);
   const statusMessage = useFrontierStore((state) => state.statusMessage);
-  const refreshSubscription = useSubscriptionStore((state) => state.refresh);
-  const refreshSubscriptionModels = useSubscriptionStore((state) => state.refreshModels);
-  const subscriptionError = useSubscriptionStore((state) => state.error);
-  const subscriptionStatusMessage = useSubscriptionStore((state) => state.statusMessage);
+  const { refresh: refreshSubscription, refreshModels: refreshSubscriptionModels, error: subscriptionError, statusMessage: subscriptionStatusMessage } = useSubscription();
   const bannerMessage = error ?? subscriptionError ?? statusMessage ?? subscriptionStatusMessage;
   const bannerTone = error || subscriptionError ? toneVar.red : toneVar.green;
 
@@ -570,13 +566,7 @@ function FrontierPanel() {
 }
 
 function IntegrationsPanel() {
-  const ttsState = useTtsStore((store) => store.state);
-  const providers = useTtsStore((store) => store.providers);
-  const refreshTts = useTtsStore((store) => store.refresh);
-  const selectEngine = useTtsStore((store) => store.selectEngine);
-  const connectCloud = useTtsStore((store) => store.connectCloud);
-  const disconnectCloud = useTtsStore((store) => store.disconnectCloud);
-  const ttsStatusMessage = useTtsStore((store) => store.statusMessage);
+  const { state: ttsState, providers, refresh: refreshTts, selectEngine, connectCloud, disconnectCloud, statusMessage: ttsStatusMessage } = useTts();
   const messagingState = useMessagingStore((store) => store.state);
   const messagingBridges = useMessagingStore((store) => store.bridges);
   const refreshMessaging = useMessagingStore((store) => store.refresh);
@@ -805,10 +795,7 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
   const connect = useFrontierStore((state) => state.connect);
   const disconnect = useFrontierStore((state) => state.disconnect);
   const setEnabled = useFrontierStore((state) => state.setEnabled);
-  const subscriptionStatus = useSubscriptionStore((state) => state.status);
-  const startSubscriptionDeviceFlow = useSubscriptionStore((state) => state.startDeviceFlow);
-  const cancelSubscriptionDeviceFlow = useSubscriptionStore((state) => state.cancelDeviceFlow);
-  const disconnectSubscription = useSubscriptionStore((state) => state.disconnect);
+  const { status: subscriptionStatus, startDeviceFlow: startSubscriptionDeviceFlow, cancelDeviceFlow: cancelSubscriptionDeviceFlow, disconnect: disconnectSubscription } = useSubscription();
   const tone = frontierTone[provider.id];
   const isSubscription = provider.kind === "subscription" && provider.id === "chatgpt";
   const subscriptionPending = Boolean(isSubscription && subscriptionStatus?.pendingAuth);

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useChatStore } from "../stores/chatStore";
+import { runVerificationProbe } from "../lib/testProbes";
 import type { ChatProbeSummary } from "../ipc/chat";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
@@ -80,7 +80,7 @@ async function runProbeWithCache(): Promise<ChatProbeSummary> {
   if (isFresh(cached) && summaryPasses(cached)) return cached as ChatProbeSummary;
   try {
     await waitForEarlierInferenceProbes();
-    return await useChatStore.getState().runVerificationProbe();
+    return await runVerificationProbe();
   } catch (error) {
     const waited = await waitForBrowserChatState();
     if (waited) return waited;

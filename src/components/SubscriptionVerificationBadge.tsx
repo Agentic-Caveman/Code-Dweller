@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
-import { runSubscriptionProbe, type SubscriptionProbeSummary } from "../ipc/subscription";
+import { runSubscriptionProbe, getSubscriptionStatus, listSubscriptionModels, type SubscriptionProbeSummary } from "../ipc/subscription";
 import { useFrontierStore } from "../stores/frontierStore";
-import { useSubscriptionStore } from "../stores/subscriptionStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 type ModelControlView = "models";
@@ -85,8 +84,8 @@ async function proveDom(
   dispatchFrontierTabRequest();
   await Promise.all([
     useFrontierStore.getState().refresh().catch(() => undefined),
-    useSubscriptionStore.getState().refresh().catch(() => undefined),
-    useSubscriptionStore.getState().refreshModels().catch(() => undefined),
+    getSubscriptionStatus().catch(() => undefined),
+    listSubscriptionModels().catch(() => undefined),
   ]);
   const card = await waitForElement('[data-subscription-oauth-card="chatgpt"]');
   const connectButton = document.querySelector("[data-subscription-connect]");

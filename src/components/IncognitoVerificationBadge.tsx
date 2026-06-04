@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useChatStore } from "../stores/chatStore";
+import { runIncognitoVerificationProbe } from "../lib/testProbes";
 import type { IncognitoProbeSummary } from "../ipc/incognito";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
@@ -79,7 +79,7 @@ async function runProbeWithCache(): Promise<IncognitoProbeSummary> {
   if (isFresh(cached) && summaryPasses(cached)) return cached as IncognitoProbeSummary;
   try {
     await waitForSessionReadiness();
-    return await useChatStore.getState().runIncognitoVerificationProbe();
+    return await runIncognitoVerificationProbe();
   } catch (error) {
     const waited = await waitForBrowserIncognitoState();
     if (waited) return waited;

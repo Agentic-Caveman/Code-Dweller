@@ -302,7 +302,9 @@ pub fn knowledge_get_user_model(
 }
 
 #[tauri::command]
-pub fn knowledge_get_registry(paths: State<'_, CodeDwellerPaths>) -> CommandResult<KnowledgeRegistry> {
+pub fn knowledge_get_registry(
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<KnowledgeRegistry> {
     read_registry(paths.inner())
 }
 
@@ -368,7 +370,10 @@ pub(crate) fn tool_search(
     session_id: String,
 ) -> Result<Value, String> {
     let query = string_arg(args, "query")?;
-    let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
     let hits = search_inner(
         paths,
         query,
@@ -389,11 +394,20 @@ pub(crate) fn tool_query(
     let hits = query_inner(
         paths,
         KnowledgeQueryOptions {
-            node_type: args.get("type").and_then(Value::as_str).map(ToString::to_string),
-            context: args.get("context").and_then(Value::as_str).map(ToString::to_string),
+            node_type: args
+                .get("type")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            context: args
+                .get("context")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
             session_id: Some(session_id),
             increment_access: Some(true),
-            limit: args.get("limit").and_then(Value::as_u64).map(|v| v as usize),
+            limit: args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
         },
     )
     .map_err(command_error_to_string)?;
@@ -438,7 +452,9 @@ pub(crate) fn tool_write(
 }
 
 pub(crate) fn tool_get_registry(paths: &CodeDwellerPaths) -> Result<Value, String> {
-    read_registry(paths).map(|registry| json!(registry)).map_err(command_error_to_string)
+    read_registry(paths)
+        .map(|registry| json!(registry))
+        .map_err(command_error_to_string)
 }
 
 fn snapshot_for_paths(paths: &CodeDwellerPaths) -> CommandResult<KnowledgeSnapshot> {
@@ -570,7 +586,11 @@ fn write_inner(
     emit_graph_event(
         app,
         paths,
-        if created { "nodeCreated" } else { "nodeUpdated" },
+        if created {
+            "nodeCreated"
+        } else {
+            "nodeUpdated"
+        },
         json!({ "nodeId": node.node_id, "nodeType": node.node_type }),
     )?;
 
@@ -631,7 +651,11 @@ fn register_node_type_inner(
         return Ok(register_rejected("invalid_name"));
     }
     let mut registry = read_registry(paths)?;
-    if registry.node_types.iter().any(|node_type| node_type.name == input.name) {
+    if registry
+        .node_types
+        .iter()
+        .any(|node_type| node_type.name == input.name)
+    {
         return Ok(register_rejected("type_already_registered"));
     }
     let examples = input
@@ -644,7 +668,9 @@ fn register_node_type_inner(
     }
     for node_id in &examples {
         if !node_file_path(paths, node_id).is_file() {
-            return Ok(register_rejected(&format!("example_node_not_found:{node_id}")));
+            return Ok(register_rejected(&format!(
+                "example_node_not_found:{node_id}"
+            )));
         }
     }
     create_knowledge_snapshot(app, paths, SnapshotMode::Normal)?;
@@ -659,7 +685,10 @@ fn register_node_type_inner(
         "nodeTypeRegistered",
         json!({ "typeName": input.name, "exampleNodeIds": examples }),
     )?;
-    Ok(RegisterTypeResult { ok: true, reason: None })
+    Ok(RegisterTypeResult {
+        ok: true,
+        reason: None,
+    })
 }
 
 fn register_edge_type_inner(
@@ -677,7 +706,11 @@ fn register_edge_type_inner(
         return Ok(register_rejected("invalid_name"));
     }
     let mut registry = read_registry(paths)?;
-    if registry.edge_types.iter().any(|edge_type| edge_type.name == input.name) {
+    if registry
+        .edge_types
+        .iter()
+        .any(|edge_type| edge_type.name == input.name)
+    {
         return Ok(register_rejected("edge_type_already_registered"));
     }
     create_knowledge_snapshot(app, paths, SnapshotMode::Normal)?;
@@ -693,7 +726,10 @@ fn register_edge_type_inner(
         "edgeTypeRegistered",
         json!({ "typeName": input.name }),
     )?;
-    Ok(RegisterTypeResult { ok: true, reason: None })
+    Ok(RegisterTypeResult {
+        ok: true,
+        reason: None,
+    })
 }
 
 fn set_bookmark_inner(
@@ -774,7 +810,11 @@ fn correct_node_inner(
     Ok(true)
 }
 
-fn delete_node_inner(app: &AppHandle, paths: &CodeDwellerPaths, node_id: &str) -> CommandResult<bool> {
+fn delete_node_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    node_id: &str,
+) -> CommandResult<bool> {
     if !safe_node_id(node_id) {
         return Ok(false);
     }
@@ -834,7 +874,10 @@ fn increment_access_count(
     Ok(())
 }
 
-fn run_probe_sync(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<KnowledgeProbeSummary> {
+fn run_probe_sync(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+) -> CommandResult<KnowledgeProbeSummary> {
     ensure_dirs(paths)?;
     reset_probe_state(paths)?;
     reset_search_log();
@@ -855,7 +898,10 @@ fn run_probe_sync(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<Kn
     let search_before_write_enforced =
         !no_search.ok && no_search.reason.as_deref() == Some("search_before_write_required");
 
-    let blocker_id = format!("__t21_snapshot_blocker_{}", Local::now().format("%Y%m%d%H%M%S%3f"));
+    let blocker_id = format!(
+        "__t21_snapshot_blocker_{}",
+        Local::now().format("%Y%m%d%H%M%S%3f")
+    );
     fs::create_dir_all(&paths.snapshots).map_err(|error| {
         CommandError::KnowledgeProbeFailed(format!("create snapshots dir: {error}"))
     })?;
@@ -967,9 +1013,9 @@ fn run_probe_sync(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<Kn
     let parallel_results = handles
         .into_iter()
         .map(|handle| {
-            handle
-                .join()
-                .map_err(|_| CommandError::KnowledgeProbeFailed("parallel write panicked".to_string()))?
+            handle.join().map_err(|_| {
+                CommandError::KnowledgeProbeFailed("parallel write panicked".to_string())
+            })?
         })
         .collect::<CommandResult<Vec<_>>>()?;
     let index_after_parallel = read_index(paths)?.entries;
@@ -1079,7 +1125,9 @@ fn reset_probe_state(paths: &CodeDwellerPaths) -> CommandResult<()> {
             let _ = fs::remove_file(node_file_path(paths, &entry.node_id));
         }
     }
-    index.entries.retain(|entry| !entry.node_id.starts_with("t21-"));
+    index
+        .entries
+        .retain(|entry| !entry.node_id.starts_with("t21-"));
     atomic_write_json(&index_path(paths), &index)
 }
 
@@ -1209,10 +1257,15 @@ fn create_knowledge_snapshot(
     mode: SnapshotMode,
 ) -> CommandResult<String> {
     let metadata = match mode {
-        SnapshotMode::Normal => snapshot::create_snapshot_sync(app, paths, "pre-knowledge-graph-write")?,
-        SnapshotMode::ForcedId(id) => {
-            snapshot::create_snapshot_with_id_for_probe(app, paths, "pre-knowledge-graph-write", id)?
+        SnapshotMode::Normal => {
+            snapshot::create_snapshot_sync(app, paths, "pre-knowledge-graph-write")?
         }
+        SnapshotMode::ForcedId(id) => snapshot::create_snapshot_with_id_for_probe(
+            app,
+            paths,
+            "pre-knowledge-graph-write",
+            id,
+        )?,
     };
     Ok(metadata.id)
 }
@@ -1237,7 +1290,9 @@ fn read_index(paths: &CodeDwellerPaths) -> CommandResult<IndexFile> {
     ensure_dirs(paths)?;
     let path = index_path(paths);
     if !path.is_file() {
-        return Ok(IndexFile { entries: Vec::new() });
+        return Ok(IndexFile {
+            entries: Vec::new(),
+        });
     }
     let raw = fs::read_to_string(&path)
         .map_err(|error| CommandError::KnowledgeFailed(format!("read index: {error}")))?;
@@ -1247,7 +1302,9 @@ fn read_index(paths: &CodeDwellerPaths) -> CommandResult<IndexFile> {
     if let Ok(entries) = serde_json::from_str::<Vec<KnowledgeIndexEntry>>(&raw) {
         return Ok(IndexFile { entries });
     }
-    Ok(IndexFile { entries: Vec::new() })
+    Ok(IndexFile {
+        entries: Vec::new(),
+    })
 }
 
 fn read_node_file_raw(
@@ -1369,16 +1426,52 @@ fn default_registry() -> KnowledgeRegistry {
     })
     .collect();
     let edge_types = vec![
-        ("supports", "This node supports the claim of another.", "asymmetric: source supports target"),
-        ("contradicts", "This node contradicts another.", "asymmetric: source contradicts target"),
-        ("depends_on", "This node depends on another being true.", "asymmetric: source depends on target"),
-        ("derived_from", "This node was inferred from another.", "asymmetric: source derived from target"),
+        (
+            "supports",
+            "This node supports the claim of another.",
+            "asymmetric: source supports target",
+        ),
+        (
+            "contradicts",
+            "This node contradicts another.",
+            "asymmetric: source contradicts target",
+        ),
+        (
+            "depends_on",
+            "This node depends on another being true.",
+            "asymmetric: source depends on target",
+        ),
+        (
+            "derived_from",
+            "This node was inferred from another.",
+            "asymmetric: source derived from target",
+        ),
         ("related_to", "General relationship.", "symmetric"),
-        ("part_of", "This node is a component of another.", "asymmetric: source part of target"),
-        ("preceded_by", "This node follows another in sequence.", "asymmetric: source preceded by target"),
-        ("followed_by", "This node precedes another in sequence.", "asymmetric: source followed by target"),
-        ("authored", "Attribution, who or what produced this node.", "asymmetric: source authored target"),
-        ("tagged", "Loose association when no other edge type fits.", "symmetric"),
+        (
+            "part_of",
+            "This node is a component of another.",
+            "asymmetric: source part of target",
+        ),
+        (
+            "preceded_by",
+            "This node follows another in sequence.",
+            "asymmetric: source preceded by target",
+        ),
+        (
+            "followed_by",
+            "This node precedes another in sequence.",
+            "asymmetric: source followed by target",
+        ),
+        (
+            "authored",
+            "Attribution, who or what produced this node.",
+            "asymmetric: source authored target",
+        ),
+        (
+            "tagged",
+            "Loose association when no other edge type fits.",
+            "symmetric",
+        ),
     ]
     .into_iter()
     .map(|(name, description, direction)| KnowledgeEdgeTypeDef {
@@ -1466,7 +1559,10 @@ fn has_matching_search(session_id: &str, content_tokens: &HashSet<String>) -> bo
     entries.iter().rev().any(|entry| {
         !entry.query.trim().is_empty()
             && entry.timestamp > 0
-            && entry.tokens.iter().any(|token| content_tokens.contains(token))
+            && entry
+                .tokens
+                .iter()
+                .any(|token| content_tokens.contains(token))
     })
 }
 
@@ -1502,7 +1598,12 @@ fn bookmark_threshold(paths: &CodeDwellerPaths) -> u64 {
     fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value.get("knowledgeBookmarkThreshold").and_then(Value::as_u64).or(Some(DEFAULT_BOOKMARK_THRESHOLD)))
+        .and_then(|value| {
+            value
+                .get("knowledgeBookmarkThreshold")
+                .and_then(Value::as_u64)
+                .or(Some(DEFAULT_BOOKMARK_THRESHOLD))
+        })
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_BOOKMARK_THRESHOLD)
 }
@@ -1517,9 +1618,7 @@ fn safe_node_id(node_id: &str) -> bool {
 
 fn valid_type_name(name: &str) -> bool {
     let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|ch| ch.is_ascii_lowercase())
+    chars.next().is_some_and(|ch| ch.is_ascii_lowercase())
         && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
@@ -1572,7 +1671,11 @@ fn emit_graph_event(
     )
 }
 
-fn append_log_only_event(paths: &CodeDwellerPaths, kind: &str, payload: Value) -> CommandResult<()> {
+fn append_log_only_event(
+    paths: &CodeDwellerPaths,
+    kind: &str,
+    payload: Value,
+) -> CommandResult<()> {
     let path = crate::execution_stream::current_daily_log_path(paths);
     let line = serde_json::to_string(&ExecutionEvent {
         event_type: ExecutionEventType::CommandRan,

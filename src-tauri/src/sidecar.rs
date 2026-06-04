@@ -233,6 +233,14 @@ pub async fn load_model(
     profile: ModelProfile,
 ) -> CommandResult<SidecarStatus> {
     let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
+    // load_model is always an inference load — strip embedding flags that
+    // belong to load_embedding_model to prevent a stale UI profile state
+    // from causing a spurious "embeddingMode requires embeddingModelId" error.
+    let profile = ModelProfile {
+        embedding_mode: Some(false),
+        embedding_model_id: None,
+        ..profile
+    };
     load_model_inner(
         &app,
         paths.inner(),

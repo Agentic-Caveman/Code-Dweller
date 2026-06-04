@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { ChevronRight, Rows3 } from "lucide-react";
-import { useSubAgentStore } from "../stores/subAgentStore";
+import { useTaskBoardStore } from "../stores/taskBoardStore";
 import type { AgentLaneRecord } from "../ipc/subAgents";
 
 function laneStatusLabel(status: AgentLaneRecord["status"]) {
@@ -8,12 +8,12 @@ function laneStatusLabel(status: AgentLaneRecord["status"]) {
 }
 
 export function SubAgentLanePanel() {
-  const lanes = useSubAgentStore((state) => state.lanes);
-  const loaded = useSubAgentStore((state) => state.loaded);
-  const loading = useSubAgentStore((state) => state.loading);
-  const error = useSubAgentStore((state) => state.error);
-  const planSummary = useSubAgentStore((state) => state.planSummary);
-  const load = useSubAgentStore((state) => state.load);
+  const lanes = useTaskBoardStore((state) => state.subAgentLanes);
+  const loaded = useTaskBoardStore((state) => state.subAgentLoaded);
+  const loading = useTaskBoardStore((state) => state.loading);
+  const error = useTaskBoardStore((state) => state.lastError);
+  const planSummary = useTaskBoardStore((state) => state.subAgentPlanSummary);
+  const load = useTaskBoardStore((state) => state.loadSubAgentSnapshot);
   const completedCollapsed = lanes
     .filter((lane) => lane.status === "completed")
     .every((lane) => lane.collapsed);

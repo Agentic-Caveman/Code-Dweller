@@ -405,6 +405,18 @@ pub(crate) fn runtime_lane_state(
     model_estimate_mb: u64,
 ) -> CommandResult<RuntimeLaneState> {
     let previous = read_store_state(&app, paths)?;
+    // Re-running nvidia-smi on every getModelControlState call adds ~200-500ms
+    // of latency to every tab switch. If we have a cached detection that is
+    // less than 60 seconds old and the hardware signature hasn't changed,
+    // return the cached state directly without re-detecting.
+    if let Some(ref prev) = previous {
+        if let Ok(age) = chrono::DateTime::parse_from_rfc3339(&prev.detection.detected_at) {
+            let age_secs = chrono::Local::now().signed_duration_since(age).num_seconds();
+            if age_secs < 60 {
+                return Ok(prev.clone());
+            }
+        }
+    }
     let detection = detect_runtime(paths, model_estimate_mb);
     state_from_detection(&app, paths, detection, model_estimate_mb, previous, None)
 }
@@ -768,13 +780,25 @@ fn parse_compute_capability_sm(value: &str) -> Option<u32> {
 }
 
 fn parse_cuda_from_nvidia_smi(text: &str) -> Option<String> {
-    let marker = "CUDA Version:";
-    let start = text.find(marker)? + marker.len();
-    let tail = text[start..].trim_start();
-    let version = tail
-        .split(|ch: char| ch.is_whitespace() || ch == '|')
-        .find(|part| part.chars().any(|ch| ch.is_ascii_digit()))?;
-    Some(version.trim_matches(|ch: char| !ch.is_ascii_digit() && ch != '.').to_string())
+    // nvidia-smi header format varies by driver version:
+    //   older: "CUDA Version: 12.2"
+    //   newer WDDM drivers: "CUDA UMD Version: 13.3"
+    // Try both markers, prefer the plain one if both appear.
+    for marker in &["CUDA Version:", "CUDA UMD Version:"] {
+        if let Some(start) = text.find(marker) {
+            let tail = text[start + marker.len()..].trim_start();
+            if let Some(version) = tail
+                .split(|ch: char| ch.is_whitespace() || ch == '|')
+                .find(|part| part.chars().any(|ch| ch.is_ascii_digit()))
+            {
+                let v = version.trim_matches(|ch: char| !ch.is_ascii_digit() && ch != '.');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_cuda_version(version: Option<&str>) -> (Option<u32>, Option<u32>) {

@@ -5,7 +5,7 @@ import {
   type CodeModeProbeSummary,
 } from "../ipc/codeMode";
 import { openPanelDocked } from "../panels/panelController";
-import { useChatStore } from "../stores/chatStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useCodeModeStore } from "../stores/codeModeStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
@@ -106,7 +106,7 @@ async function proveDom(
   setActiveView: (view: "chat") => void,
 ): Promise<CodeModeCompletionSummary> {
   useCodeModeStore.getState().hydrateProbe(summary);
-  await useChatStore.getState().setInteractionMode("code", { persist: false, record: false });
+  await useChatHistoryStore.getState().setInteractionMode("code", { persist: false, record: false });
   setActiveView("chat");
   await openPanelDocked("viewport").catch(() => undefined);
   await wait(300);
@@ -120,7 +120,7 @@ async function proveDom(
   const inlineDiff = document.querySelector<HTMLElement>("[data-inline-code-diff='true']");
   const liveDiffTab = document.querySelector<HTMLElement>("[data-viewport-live-diff-tab='true']");
   const viewport = document.querySelector<HTMLElement>("[data-agent-viewport-panel='true']");
-  const activeSessionRoot = useChatStore.getState().workspaceRoot;
+  const activeSessionRoot = useChatHistoryStore.getState().workspaceRoot;
 
   const domProof: CodeModeDomProof = {
     codeModeSurfaceRouted: Boolean(surface && surface.dataset.userFacingSoul === "CAVEMAN.md"),

@@ -1,7 +1,7 @@
 import { motion } from "framer-motion";
 import { X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ensureHintEngineSubscription, useHintStore, type ActiveHint } from "../stores/hintStore";
+import { ensureHintEngineSubscription, useSessionUiStore, type ActiveHint } from "../stores/sessionUiStore";
 
 const AUTO_DISMISS_MS = 8000;
 
@@ -26,10 +26,10 @@ function targetRect(activeHint: ActiveHint | null): TargetRect | null {
 }
 
 export function HintEngine() {
-  const activeHint = useHintStore((state) => state.activeHint);
-  const initialize = useHintStore((state) => state.initialize);
-  const dismissActive = useHintStore((state) => state.dismissActive);
-  const disableAll = useHintStore((state) => state.disableAll);
+  const activeHint = useSessionUiStore((state) => state.activeHint);
+  const initialize = useSessionUiStore((state) => state.initializeHints);
+  const dismissActive = useSessionUiStore((state) => state.dismissActiveHint);
+  const disableAll = useSessionUiStore((state) => state.disableAllHints);
   const [rect, setRect] = useState<TargetRect | null>(null);
 
   useEffect(() => {

@@ -5,7 +5,7 @@ import {
   type BrowserProbeSummary,
 } from "../ipc/browserController";
 import { openPanelDocked } from "../panels/panelController";
-import { useBrowserControllerStore } from "../stores/browserControllerStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -95,7 +95,7 @@ async function proveDom(
 ): Promise<BrowserProbeSummary> {
   setActiveView("chat");
   await openPanelDocked("viewport").catch(() => undefined);
-  await useBrowserControllerStore.getState().load().catch(() => undefined);
+  await useSessionUiStore.getState().loadBrowser().catch(() => undefined);
   await wait(450);
   const panel = document.querySelector<HTMLElement>('[data-browser-viewport-panel="true"]');
   const image = document.querySelector<HTMLImageElement>('[data-browser-screenshot="true"]');

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Cpu } from "lucide-react";
 import type { SidecarStatus } from "../ipc/sidecar";
-import { refreshActiveModelStatus, useModelControlStore } from "../stores/modelControlStore";
+import { useModelPoller, useModelControlStore } from "../stores/modelControlStore";
 
 interface ActiveModelIndicatorProps {
   compact?: boolean;
@@ -16,23 +16,10 @@ export function ActiveModelIndicator({ compact = false }: ActiveModelIndicatorPr
   const storeStatus = useModelControlStore((state) => state.state?.inferenceStatus ?? null);
   const [status, setStatus] = useState<SidecarStatus | null>(storeStatus);
 
+  useModelPoller();
+  
   useEffect(() => {
-    let cancelled = false;
-    const refresh = () => {
-      void refreshActiveModelStatus()
-        .then((nextStatus) => {
-          if (!cancelled) setStatus(nextStatus);
-        })
-        .catch(() => {
-          if (!cancelled) setStatus((current) => current ?? storeStatus);
-        });
-    };
-    refresh();
-    const interval = window.setInterval(refresh, 4000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
+    setStatus(storeStatus);
   }, [storeStatus]);
 
   const loaded = Boolean(status?.loaded);

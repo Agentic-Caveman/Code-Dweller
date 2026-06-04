@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useDataPortabilityStore } from "../stores/dataPortabilityStore";
+import { dataPortabilityRunProbe, dataPortabilitySelectiveDefaults } from "../ipc/dataPortability";
 import type { DataPortabilityProbeSummary } from "../ipc/dataPortability";
 
 type DataPortabilityView = "settings";
@@ -35,9 +35,9 @@ function waitForElement(selector: string, timeoutMs = 9000): Promise<HTMLElement
 async function proveDataPortability(
   setActiveView: (view: DataPortabilityView) => void,
 ): Promise<DataPortabilityBrowserSummary> {
-  const summary = await useDataPortabilityStore.getState().runVerificationProbe();
+  const summary = await dataPortabilityRunProbe();
   setActiveView("settings");
-  await useDataPortabilityStore.getState().refreshDefaults().catch(() => undefined);
+  await dataPortabilitySelectiveDefaults().catch(() => undefined);
 
   const section = await waitForElement("[data-data-portability-section='true']");
   const rows = [...document.querySelectorAll<HTMLElement>("[data-import-category]")];

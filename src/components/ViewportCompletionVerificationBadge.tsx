@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchViewportProbeState, viewportRunProbe, type ViewportProbeSummary } from "../ipc/viewport";
 import { openPanelDocked } from "../panels/panelController";
-import { usePanelStore } from "../stores/panelStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { useTaskBoardStore } from "../stores/taskBoardStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
@@ -228,7 +228,7 @@ async function proveDom(
   setActiveView("chat");
   await openPanelDocked("viewport").catch(() => undefined);
   await wait(500);
-  const docked = usePanelStore.getState().panels.viewport.mode === "docked";
+  const docked = useSessionUiStore.getState().panels.viewport.mode === "docked";
   const live = await proveLiveTask(summary);
 
   await clickSelector(`[data-viewport-task-option="${summary.completedTaskId}"]`);

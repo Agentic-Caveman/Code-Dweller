@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { useChatStore } from "../stores/chatStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { runCompactRedesignVerificationProbe } from "../lib/testProbes";
 import type { CompactRedesignProbeSummary } from "../ipc/compact";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
@@ -58,7 +59,7 @@ async function proveSingleAssistantMessage(
 ) {
   setActiveView("chat");
   const assistantId = "t13c-midstream-assistant";
-  useChatStore.setState({
+  useChatHistoryStore.setState({
     messages: [
       {
         id: assistantId,
@@ -69,7 +70,7 @@ async function proveSingleAssistantMessage(
       },
     ],
   });
-  useChatStore.getState().appendCompactContinuation(assistantId, "here. Continued after compact.");
+  useChatHistoryStore.getState().appendCompactContinuation(assistantId, "here. Continued after compact.");
   await wait(100);
   const assistantMessages = document.querySelectorAll('[data-chat-message-role="assistant"]:not([data-chat-message-status="notice"])');
   const content = assistantMessages[0]?.textContent ?? "";
@@ -86,7 +87,7 @@ async function proveSingleAssistantMessage(
 async function runProbeWithCache(setActiveView: (view: CompactRedesignView) => void): Promise<CompactRedesignProbeSummary> {
   if (hasTauriRuntime()) {
     try {
-      const summary = await useChatStore.getState().runCompactRedesignVerificationProbe();
+      const summary = await runCompactRedesignVerificationProbe();
       return proveSingleAssistantMessage(summary, setActiveView);
     } catch (error) {
       const waited = await waitForBrowserState();

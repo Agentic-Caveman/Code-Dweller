@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { inferenceGetStatus, inferenceUnloadProbeModel } from "../ipc/inference";
 import { unloadModel } from "../ipc/sidecar";
 import { recordSmartPasteProbeSummary, type SmartPasteProbeSummary } from "../ipc/chat";
-import { useChatStore, SMART_PASTE_NO_MODEL_SUMMARY_ERROR } from "../stores/chatStore";
+import { useChatHistoryStore, SMART_PASTE_NO_MODEL_SUMMARY_ERROR } from "../stores/chatHistoryStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -140,7 +140,7 @@ async function runNativeSmartPasteProbe(setActiveView: (view: "chat") => void): 
   setActiveView("chat");
   await wait(150);
 
-  const store = useChatStore.getState();
+  const store = useChatHistoryStore.getState();
   store.clearMessages();
   store.setIncognito(false);
   await inferenceUnloadProbeModel().catch(() => undefined);
@@ -170,36 +170,36 @@ async function runNativeSmartPasteProbe(setActiveView: (view: "chat") => void): 
   const filenameGeneratedCorrectly =
     inputCard?.getAttribute("data-smart-paste-filename") === "alpha-beta-canyon-relay-plan-explains.txt";
 
-  const beforeDismissMessages = useChatStore.getState().messages.length;
+  const beforeDismissMessages = useChatHistoryStore.getState().messages.length;
   click("[data-smart-paste-dismiss-card]");
   await waitForCondition(() => elementCount("[data-smart-paste-input-card]") === 0);
   const dismissRemovesWithoutSending =
     elementCount("[data-smart-paste-input-card]") === 0 &&
-    useChatStore.getState().messages.length === beforeDismissMessages;
+    useChatHistoryStore.getState().messages.length === beforeDismissMessages;
 
-  useChatStore.getState().clearSmartPasteAttachments();
+  useChatHistoryStore.getState().clearSmartPasteAttachments();
   await waitForCondition(() => elementCount("[data-smart-paste-input-card]") === 0);
-  useChatStore.getState().receiveSmartPaste(textA, "native");
-  await useChatStore.getState().attachSmartPasteAsContext();
+  useChatHistoryStore.getState().receiveSmartPaste(textA, "native");
+  await useChatHistoryStore.getState().attachSmartPasteAsContext();
   await waitForCondition(() => elementCount("[data-smart-paste-input-card]") === 1);
-  useChatStore.getState().receiveSmartPaste(textB, "native");
-  await useChatStore.getState().attachSmartPasteAsContext();
+  useChatHistoryStore.getState().receiveSmartPaste(textB, "native");
+  await useChatHistoryStore.getState().attachSmartPasteAsContext();
   await waitForCondition(() => elementCount("[data-smart-paste-input-card]") === 2);
   const multipleCardsAttach = elementCount("[data-smart-paste-input-card]") === 2;
 
-  useChatStore.getState().setIncognito(true);
+  useChatHistoryStore.getState().setIncognito(true);
   setComposerValue(composer, "");
   await waitForCondition(() => composer.value === "");
   await inferenceUnloadProbeModel().catch(() => undefined);
-  await useChatStore.getState().sendMessage("Use the attached smart paste cards.", { persist: false });
+  await useChatHistoryStore.getState().sendMessage("Use the attached smart paste cards.", { persist: false });
   await waitForCondition(
     () =>
       elementCount("[data-smart-paste-timeline-card]") >= 2 ||
-      useChatStore.getState().messages.some((message) => (message.attachments?.length ?? 0) >= 2),
+      useChatHistoryStore.getState().messages.some((message) => (message.attachments?.length ?? 0) >= 2),
     20_000,
   );
   let timelineCards = [...document.querySelectorAll<HTMLElement>("[data-smart-paste-timeline-card]")];
-  const sentMessageWithCards = useChatStore
+  const sentMessageWithCards = useChatHistoryStore
     .getState()
     .messages.some((message) => message.role === "user" && (message.attachments?.length ?? 0) >= 2);
   const sentCardCollapsedTimeline =
@@ -223,17 +223,17 @@ async function runNativeSmartPasteProbe(setActiveView: (view: "chat") => void): 
 
   setComposerValue(composer, largeCodeText());
   const codePasteBypassesCard =
-    !useChatStore.getState().receiveSmartPaste(largeCodeText(), "native") &&
+    !useChatHistoryStore.getState().receiveSmartPaste(largeCodeText(), "native") &&
     composer.value.includes("alphaBetaCanyonRelay") &&
     !document.querySelector("[data-smart-paste-modal]");
 
-  useChatStore.getState().setIncognito(false);
-  useChatStore.getState().receiveSmartPaste(textA, "native");
+  useChatHistoryStore.getState().setIncognito(false);
+  useChatHistoryStore.getState().receiveSmartPaste(textA, "native");
   await waitForElement("[data-smart-paste-modal]");
   const noLoadedModel = await forceNoLoadedModel();
-  const summaryAttachment = await useChatStore.getState().summarizeSmartPaste();
+  const summaryAttachment = await useChatHistoryStore.getState().summarizeSmartPaste();
   const error = await waitForElement<HTMLElement>("[data-smart-paste-error]");
-  const summaryError = useChatStore.getState().smartPasteError;
+  const summaryError = useChatHistoryStore.getState().smartPasteError;
   const summarizeRequiresLoadedModelError =
     (noLoadedModel || Boolean(summaryError)) &&
     !summaryAttachment &&
@@ -242,8 +242,8 @@ async function runNativeSmartPasteProbe(setActiveView: (view: "chat") => void): 
       (error.getAttribute("data-smart-paste-no-model-error") === "true" &&
         error.textContent?.includes(SMART_PASTE_NO_MODEL_SUMMARY_ERROR)));
 
-  useChatStore.getState().closeSmartPaste();
-  useChatStore.getState().clearMessages();
+  useChatHistoryStore.getState().closeSmartPaste();
+  useChatHistoryStore.getState().clearMessages();
   setComposerValue(composer, "");
 
   return recordSmartPasteProbeSummary({

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { subAgentRunProbe, type SubAgentProbeSummary } from "../ipc/subAgents";
-import { useChatStore } from "../stores/chatStore";
-import { useSubAgentStore } from "../stores/subAgentStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { useTaskBoardStore } from "../stores/taskBoardStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -102,7 +102,7 @@ async function proveDom(
 ): Promise<SubAgentProbeSummary> {
   setActiveView("chat");
   await wait(350);
-  const chatStore = useChatStore.getState();
+  const chatStore = useChatHistoryStore.getState();
   const noticeText = `${summary.planSummary} ${summary.codingTaskId}`;
   if (!chatStore.messages.some((message) => message.content.includes(summary.codingTaskId))) {
     chatStore.insertAssistantNotice(noticeText);
@@ -111,7 +111,7 @@ async function proveDom(
   const chatTimelineSummary = chatContainsSummary(summary);
 
   setActiveView("dashboard");
-  await useSubAgentStore.getState().load().catch(() => undefined);
+  await useTaskBoardStore.getState().loadSubAgentSnapshot().catch(() => undefined);
   await wait(450);
   const panel = document.querySelector<HTMLElement>('[data-sub-agent-lane-panel="true"]');
   const lanePanelUi = Boolean(

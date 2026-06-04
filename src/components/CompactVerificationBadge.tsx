@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { useChatStore } from "../stores/chatStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { runCompactVerificationProbe } from "../lib/testProbes";
 import type { CompactProbeSummary } from "../ipc/compact";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
@@ -71,7 +72,7 @@ async function waitForSystemNotice(): Promise<boolean> {
 
 async function proveNoticeDom(summary: CompactProbeSummary, setActiveView: (view: CompactVerificationView) => void) {
   setActiveView("chat");
-  useChatStore.getState().insertAssistantNotice(summary.clean.systemNotice);
+  useChatHistoryStore.getState().insertAssistantNotice(summary.clean.systemNotice);
   const noticeDom = await waitForSystemNotice();
   return {
     ...summary,
@@ -82,7 +83,7 @@ async function proveNoticeDom(summary: CompactProbeSummary, setActiveView: (view
 async function runProbeWithCache(setActiveView: (view: CompactVerificationView) => void): Promise<CompactProbeSummary> {
   if (hasTauriRuntime()) {
     try {
-      const summary = await useChatStore.getState().runCompactVerificationProbe();
+      const summary = await runCompactVerificationProbe();
       return proveNoticeDom(summary, setActiveView);
     } catch (error) {
       const waited = await waitForBrowserState();
