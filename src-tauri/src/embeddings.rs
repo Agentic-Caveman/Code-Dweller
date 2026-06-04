@@ -66,7 +66,9 @@ pub(crate) async fn embed_texts(
         .json(&body)
         .send()
         .await
-        .map_err(|error| CommandError::EmbeddingFailed(format!("send embedding request: {error}")))?;
+        .map_err(|error| {
+            CommandError::EmbeddingFailed(format!("send embedding request: {error}"))
+        })?;
     if !response.status().is_success() {
         let status_code = response.status();
         let text = response.text().await.unwrap_or_default();
@@ -78,7 +80,9 @@ pub(crate) async fn embed_texts(
     let parsed = response
         .json::<OpenAiEmbeddingResponse>()
         .await
-        .map_err(|error| CommandError::EmbeddingFailed(format!("parse embedding response: {error}")))?;
+        .map_err(|error| {
+            CommandError::EmbeddingFailed(format!("parse embedding response: {error}"))
+        })?;
     let vectors = if let Some(data) = parsed.data {
         data.into_iter()
             .map(|item| item.embedding)

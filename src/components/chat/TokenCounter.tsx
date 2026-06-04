@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Cpu } from "lucide-react";
 import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "../../ipc/inference";
-import { useChatStore } from "../../stores/chatStore";
+import { useChatHistoryStore } from "../../stores/chatHistoryStore";
 
 const SOFT_WARNING_PERCENT = 80;
 const HARD_WARNING_PERCENT = 90;
@@ -53,7 +53,7 @@ export function TokenCounter({ surface = "composer" }: TokenCounterProps) {
       }
       if (percent >= AUTO_COMPACT_PERCENT) {
         setAutoCompactFired(true);
-        const chat = useChatStore.getState();
+        const chat = useChatHistoryStore.getState();
         const hasUserMessage = chat.messages.some((message) => message.role === "user" && message.content.trim());
         if (!autoCompactStarted.current && hasUserMessage && !chat.isStreaming) {
           autoCompactStarted.current = true;

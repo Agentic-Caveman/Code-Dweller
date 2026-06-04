@@ -4,8 +4,9 @@ import {
   type InteractionModeProbeSummary,
 } from "../ipc/interactionMode";
 import { openPanelDocked } from "../panels/panelController";
-import { usePanelStore } from "../stores/panelStore";
-import { useChatStore } from "../stores/chatStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { runInteractionModeVerificationProbe } from "../lib/testProbes";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -52,20 +53,10 @@ async function waitForCachedProbe(): Promise<InteractionModeProbeSummary | null>
 }
 
 function hydrateBrowserState(summary: InteractionModeProbeSummary) {
-  useChatStore.setState((state) => ({
+  useChatHistoryStore.setState({
     interactionMode: summary.restoredMode,
-    messages: [
-      ...state.messages,
-      {
-        id: `mode-cache-${Date.now()}`,
-        role: "assistant",
-        content: "Mode switched to Code Dweller. User-facing soul remains CAVEMAN.md.",
-        status: "notice",
-        createdAt: Date.now(),
-      },
-    ],
     lastAgenticTaskId: summary.agenticTaskId,
-  }));
+  });
 }
 
 async function waitForSelector(selector: string): Promise<HTMLElement> {
@@ -87,7 +78,7 @@ async function proveDom(
   await wait(400);
   const chatSurface = await waitForSelector('[data-chat-surface="true"]');
   if (chatSurface.dataset.interactionMode !== "code") {
-    useChatStore.setState({ interactionMode: "code" });
+    useChatHistoryStore.setState({ interactionMode: "code" });
     await wait(250);
   }
   const codePlaceholder = document.querySelector<HTMLElement>('[data-code-dweller-placeholder="true"]');
@@ -105,13 +96,13 @@ async function proveDom(
   document.querySelector<HTMLElement>('[data-mode-option="agentic"]')?.click();
   await wait(300);
   if (!hasTauriRuntime()) {
-    usePanelStore.getState().setPanelMode("taskBoard", "docked");
+    useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
   } else {
     await openPanelDocked("taskBoard").catch(() => undefined);
   }
   await wait(250);
   const agenticSurface = document.querySelector<HTMLElement>('[data-chat-surface="true"]')?.dataset.interactionMode === "agentic";
-  const taskBoardOpened = usePanelStore.getState().panels.taskBoard.mode === "docked";
+  const taskBoardOpened = useSessionUiStore.getState().panels.taskBoard.mode === "docked";
   const browserDomConfirmed = Boolean(
     modePickerRenders &&
       codePlaceholder &&
@@ -135,7 +126,7 @@ async function proveDom(
 async function runProbeWithCache(setActiveView: (view: "chat") => void): Promise<InteractionModeProbeSummary> {
   if (hasTauriRuntime()) {
     try {
-      const summary = await useChatStore.getState().runInteractionModeVerificationProbe();
+      const summary = await runInteractionModeVerificationProbe();
       return proveDom(summary, setActiveView);
     } catch (error) {
       const waited = await waitForCachedProbe();

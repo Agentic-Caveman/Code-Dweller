@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
+import { subAgentSnapshot, type AgentLaneRecord, type SubAgentSnapshot } from "../ipc/subAgents";
 import {
   taskBoardCreateTask,
   taskBoardGetObservations,
@@ -19,6 +20,27 @@ import {
   type TaskBoardTask,
   type TaskStatus,
 } from "../ipc/taskBoard";
+
+const BROWSER_TASKS: TaskBoardTask[] = [
+  browserTask("T-01", "Gate planning skill on send-path", "active", "3 steps - 1m elapsed"),
+  browserTask("T-02", "Wire injector behind feature flag", "queued", "2 steps"),
+  browserTask("T-03", "Verify cave path matches disk truth", "queued", "4 steps - blocks on T-01"),
+  browserTask("T-04", "Pulse: nightly memory compaction", "delegated", "every 24h - next 4:00"),
+  browserTask("T-00", "Trim FAFO bypass from inference", "completed", "5 steps - 4m 12s"),
+];
+
+function browserTask(taskId: string, description: string, status: TaskStatus, priority: string): TaskBoardTask {
+  return {
+    id: `browser-${taskId}`,
+    taskId,
+    description,
+    status,
+    created: "2026-06-03T07:30:00.000Z",
+    source: "browser-design-fixture",
+    priority,
+    stateHistory: [],
+  };
+}
 
 const TASK_BOARD_EVENTS = new Set([
   "taskBoardUpdated",
@@ -42,7 +64,13 @@ interface TaskBoardStore {
   eventRefreshCount: number;
   pollingDisabled: true;
   observationsByTask: Record<string, unknown[]>;
+  subAgentLanes: AgentLaneRecord[];
+  subAgentPhaseRegistry: unknown | null;
+  subAgentParentTaskId: string | null;
+  subAgentPlanSummary: string | null;
+  subAgentLoaded: boolean;
   loadSnapshot: () => Promise<void>;
+  loadSubAgentSnapshot: () => Promise<SubAgentSnapshot>;
   loadObservations: (taskId: string) => Promise<unknown[]>;
   createTask: (request: CreateTaskRequest) => Promise<TaskBoardTask>;
   setStatus: (taskId: string, status: TaskStatus, by?: string) => Promise<TaskBoardTask>;
@@ -67,7 +95,7 @@ function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
-let subscribed = false;
+let subscribedUnlisten: (() => void) | null = null;
 
 export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
   tasks: [],
@@ -77,10 +105,20 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
   eventRefreshCount: 0,
   pollingDisabled: true,
   observationsByTask: {},
+  subAgentLanes: [],
+  subAgentPhaseRegistry: null,
+  subAgentParentTaskId: null,
+  subAgentPlanSummary: null,
+  subAgentLoaded: false,
 
   loadSnapshot: async () => {
     if (!hasTauriRuntime()) {
-      set({ loading: false, lastError: null });
+      set((state) => ({
+        tasks: state.tasks.length > 0 ? state.tasks : BROWSER_TASKS,
+        bindings: { byAgent: { CAVEMAN: "T-01" } },
+        loading: false,
+        lastError: null,
+      }));
       return;
     }
     set({ loading: true });
@@ -94,6 +132,25 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
       });
     } catch (error) {
       set({ loading: false, lastError: errorText(error) });
+    }
+  },
+
+  loadSubAgentSnapshot: async () => {
+    set({ loading: true, lastError: null });
+    try {
+      const snapshot = await subAgentSnapshot();
+      set({
+        subAgentLanes: snapshot.lanes,
+        subAgentPhaseRegistry: snapshot.phaseRegistry ?? null,
+        subAgentParentTaskId: snapshot.parentTaskId ?? null,
+        subAgentPlanSummary: snapshot.planSummary ?? null,
+        subAgentLoaded: true,
+        loading: false,
+      });
+      return snapshot;
+    } catch (error) {
+      set({ loading: false, lastError: errorText(error) });
+      throw error;
     }
   },
 
@@ -167,15 +224,23 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
 }));
 
 export function ensureTaskBoardSubscription() {
-  if (subscribed) return;
-  subscribed = true;
+  if (subscribedUnlisten) return;
   void useTaskBoardStore.getState().loadSnapshot();
   if (!hasTauriRuntime()) return;
-  void listenExecutionEvents((event) => {
+  listenExecutionEvents((event) => {
     if (!isTaskBoardEvent(event)) return;
     useTaskBoardStore.setState((state) => ({ eventRefreshCount: state.eventRefreshCount + 1 }));
     void useTaskBoardStore.getState().loadSnapshot();
+  }).then((unlisten) => {
+    subscribedUnlisten = unlisten;
   }).catch((error) => {
     useTaskBoardStore.setState({ lastError: errorText(error) });
+  });
+}
+
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    subscribedUnlisten?.();
   });
 }

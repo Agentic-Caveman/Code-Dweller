@@ -4,7 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 import { Check, Pause, Play, Power, RotateCw, SplitSquareHorizontal, Terminal, ToggleLeft, ToggleRight } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { CONSOLE_OUTPUT_EVENT_NAME, type ConsoleShell } from "../ipc/console";
-import { useConsoleStore } from "../stores/consoleStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 
 interface ConsoleOutputEvent {
   sessionId: string;
@@ -67,17 +67,17 @@ export function BuiltInConsolePanel({
   const lineBufferRef = useRef("");
   const outputLoadedRef = useRef(false);
   const [domReady, setDomReady] = useState(false);
-  const snapshot = useConsoleStore((state) => state.snapshot);
-  const preferences = useConsoleStore((state) => state.preferences);
-  const loading = useConsoleStore((state) => state.loading);
-  const error = useConsoleStore((state) => state.error);
-  const load = useConsoleStore((state) => state.load);
-  const start = useConsoleStore((state) => state.start);
-  const stop = useConsoleStore((state) => state.stop);
-  const write = useConsoleStore((state) => state.write);
-  const submit = useConsoleStore((state) => state.submit);
-  const resize = useConsoleStore((state) => state.resize);
-  const setPreferences = useConsoleStore((state) => state.setPreferences);
+  const snapshot = useSessionUiStore((state) => state.consoleSnapshot);
+  const preferences = useSessionUiStore((state) => state.consolePreferences);
+  const loading = useSessionUiStore((state) => state.consoleLoading);
+  const error = useSessionUiStore((state) => state.consoleError);
+  const load = useSessionUiStore((state) => state.loadConsole);
+  const start = useSessionUiStore((state) => state.startConsole);
+  const stop = useSessionUiStore((state) => state.stopConsole);
+  const write = useSessionUiStore((state) => state.writeConsole);
+  const submit = useSessionUiStore((state) => state.submitConsole);
+  const resize = useSessionUiStore((state) => state.resizeConsole);
+  const setPreferences = useSessionUiStore((state) => state.setConsolePreferences);
 
   useEffect(() => {
     const term = new XTerm({
@@ -116,7 +116,7 @@ export function BuiltInConsolePanel({
     }
 
     const dataDisposable = term.onData((data) => {
-      const activeShell = useConsoleStore.getState().snapshot?.shell ?? "powerShell";
+      const activeShell = useSessionUiStore.getState().consoleSnapshot?.shell ?? "powerShell";
       const { next, submitted } = normalizeInputForBuffer(lineBufferRef.current, data);
       const command = lineBufferRef.current.trim();
       lineBufferRef.current = submitted ? "" : next;

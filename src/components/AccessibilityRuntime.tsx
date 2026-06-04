@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { useChatStore } from "../stores/chatStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { isPanelId, PANEL_IDS, type PanelId, type PanelMode } from "../panels/types";
-import { usePanelStore } from "../stores/panelStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { usePermissionStore } from "../stores/permissionStore";
 import { useTaskBoardStore } from "../stores/taskBoardStore";
 
@@ -101,11 +101,11 @@ export function AccessibilityRuntime() {
   const [politeMessage, setPoliteMessage] = useState("");
   const [assertiveMessage, setAssertiveMessage] = useState("");
   const tasksSignature = useTaskBoardStore((store) => store.tasks.map((task) => `${task.taskId}:${task.status}`).join("|"));
-  const panelModesSignature = usePanelStore((store) =>
+  const panelModesSignature = useSessionUiStore((store) =>
     PANEL_IDS.map((panelId) => `${panelId}:${store.panels[panelId].mode}`).join("|"),
   );
   const activePermission = usePermissionStore((store) => store.requests[0] ?? null);
-  const messages = useChatStore((store) => store.messages);
+  const messages = useChatHistoryStore((store) => store.messages);
   const previousTasks = useRef(tasksSignature);
   const previousPanelModes = useRef<Record<PanelId, PanelMode> | null>(null);
   const previousMessageStatuses = useRef<Record<string, string>>({});
@@ -137,13 +137,28 @@ export function AccessibilityRuntime() {
         modalReturnFocus.current = null;
       }
     };
+    // The scan walks every interactive element in the document, so running it
+    // once per mutation is pathological: during streaming / live task updates
+    // the MutationObserver fires continuously, scans stack up faster than they
+    // drain, the observer's record queue balloons, and the webview goes
+    // unresponsive. Coalesce all bursts into at most one scan per ~400ms.
+    let pending: number | null = null;
+    const scheduleScan = () => {
+      if (pending !== null) return;
+      pending = window.setTimeout(() => {
+        pending = null;
+        scan();
+      }, 400);
+    };
+
     scan();
-    const observer = new MutationObserver(scan);
+    const observer = new MutationObserver(scheduleScan);
     observer.observe(document.body, { childList: true, subtree: true });
-    const interval = window.setInterval(scan, 1200);
+    const interval = window.setInterval(scheduleScan, 2000);
     return () => {
       observer.disconnect();
       window.clearInterval(interval);
+      if (pending !== null) window.clearTimeout(pending);
     };
   }, []);
 
@@ -186,7 +201,7 @@ export function AccessibilityRuntime() {
         const panelId = panel?.dataset.panelId ?? null;
         if (isPanelId(panelId)) {
           event.preventDefault();
-          usePanelStore.getState().setPanelMode(panelId, "closed");
+          useSessionUiStore.getState().setPanelMode(panelId, "closed");
           const returnTarget =
             panelReturnFocus.current ?? document.querySelector<HTMLElement>(`[data-panel-header-button='${panelId}']`);
           window.setTimeout(() => returnTarget?.focus(), 0);

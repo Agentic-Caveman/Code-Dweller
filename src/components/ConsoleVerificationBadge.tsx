@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import { consoleRunProbe, fetchConsoleProbeState, type ConsoleProbeSummary } from "../ipc/console";
 import { closePanel, detachPanel, openPanelDocked } from "../panels/panelController";
-import { useConsoleStore } from "../stores/consoleStore";
-import { usePanelStore } from "../stores/panelStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -85,7 +84,7 @@ async function proveDom(
   await wait(120);
   dispatchConsoleShortcut();
   await wait(250);
-  const shortcutOpened = usePanelStore.getState().panels.console.mode === "docked";
+  const shortcutOpened = useSessionUiStore.getState().panels.console.mode === "docked";
   await openPanelDocked("console").catch(() => undefined);
   await wait(120);
   const canUseNativeWindows = Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -95,9 +94,9 @@ async function proveDom(
   if (canUseNativeWindows) {
     await wait(160);
     await openPanelDocked("console").catch(() => undefined);
-    await useConsoleStore.getState().load().catch(() => undefined);
-    if (!useConsoleStore.getState().snapshot?.running) {
-      await useConsoleStore.getState().start("powerShell").catch(() => undefined);
+    await useSessionUiStore.getState().loadConsole().catch(() => undefined);
+    if (!useSessionUiStore.getState().consoleSnapshot?.running) {
+      await useSessionUiStore.getState().startConsole("powerShell").catch(() => undefined);
     }
   }
   await wait(700);
@@ -111,7 +110,7 @@ async function proveDom(
       shortcut &&
       distinct &&
       panel.dataset.consoleDomReady === "true" &&
-      usePanelStore.getState().panels.console.mode === "docked",
+      useSessionUiStore.getState().panels.console.mode === "docked",
   );
 
   return {
@@ -121,7 +120,7 @@ async function proveDom(
     shortcutBindingRendered: summary.shortcutBindingRendered && shortcutOpened && shortcut,
     positionPreferenceUsesStore:
       summary.positionPreferenceUsesStore &&
-      (!canUseNativeWindows || usePanelStore.getState().panels.console.persisted),
+      (!canUseNativeWindows || useSessionUiStore.getState().panels.console.persisted),
     browserDomConfirmed: domConfirmed,
   };
 }

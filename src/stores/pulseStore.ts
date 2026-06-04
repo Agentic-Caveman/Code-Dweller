@@ -57,7 +57,7 @@ function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
-let subscribed = false;
+let subscribedUnlisten: (() => void) | null = null;
 
 export const usePulseStore = create<PulseStore>((set, get) => ({
   pulses: [],
@@ -116,14 +116,22 @@ export const usePulseStore = create<PulseStore>((set, get) => ({
 }));
 
 export function ensurePulseSubscription() {
-  if (subscribed) return;
-  subscribed = true;
+  if (subscribedUnlisten) return;
   void usePulseStore.getState().loadSnapshot();
   if (!hasTauriRuntime()) return;
-  void listenExecutionEvents((event) => {
+  listenExecutionEvents((event) => {
     if (!isPulseEvent(event)) return;
     void usePulseStore.getState().loadSnapshot();
+  }).then((unlisten) => {
+    subscribedUnlisten = unlisten;
   }).catch((error) => {
     usePulseStore.setState({ lastError: errorText(error) });
+  });
+}
+
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    subscribedUnlisten?.();
   });
 }

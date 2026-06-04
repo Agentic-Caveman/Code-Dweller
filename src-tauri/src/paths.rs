@@ -76,7 +76,13 @@ impl CodeDwellerPaths {
             Ok(value) if !value.trim().is_empty() => {
                 (PathBuf::from(value.trim()), format!("env:{DATA_ROOT_ENV}"))
             }
-            _ => (app.path().app_data_dir()?, "tauri:appDataDir".to_string()),
+            // Fresh-install default: ~/.codedweller (the user's home directory),
+            // matching the dev mock backend in vite.config.ts. The Tauri
+            // app_data_dir (AppData\Roaming on Windows) is intentionally NOT used.
+            _ => (
+                app.path().home_dir()?.join(".codedweller"),
+                "home:.codedweller".to_string(),
+            ),
         };
 
         let source_root = env::var(SOURCE_ROOT_ENV)

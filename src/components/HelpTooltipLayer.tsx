@@ -5,7 +5,7 @@ import {
   positionTooltip,
   type TooltipPosition,
 } from "../help/helpSystem";
-import { useHintStore } from "../stores/hintStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 
 interface ActiveHelp {
   element: HTMLElement;
@@ -13,7 +13,7 @@ interface ActiveHelp {
 }
 
 export function HelpTooltipLayer() {
-  const helpMode = useHintStore((state) => state.helpMode);
+  const helpMode = useSessionUiStore((state) => state.helpMode);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const [activeHelp, setActiveHelp] = useState<ActiveHelp | null>(null);
   const [position, setPosition] = useState<TooltipPosition | null>(null);

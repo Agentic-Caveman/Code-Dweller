@@ -60,6 +60,13 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import { useSessionUiStore } from "./stores/sessionUiStore";
+
+import type { SessionMetadata, TrashSessionMetadata } from "./ipc/sessions";
+import { useTts } from "./hooks/useTts";
+import { useSessionTrash } from "./hooks/useSessionTrash";
+import { useDataPortability } from "./hooks/useDataPortability";
+
 import { twMerge } from "tailwind-merge";
 import { ChatCompletionVerificationBadge } from "./components/ChatCompletionVerificationBadge";
 import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
@@ -139,26 +146,26 @@ import {
   filterSlashCommands,
   type SlashCommandDefinition,
 } from "./lib/slashCommands";
-import { usePanelStore } from "./stores/panelStore";
+
 import { usePermissionStore } from "./stores/permissionStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
-import { useHintStore } from "./stores/hintStore";
+
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
-import { useDataPortabilityStore } from "./stores/dataPortabilityStore";
-import { useSessionTrashStore } from "./stores/sessionTrashStore";
-import { useTtsStore } from "./stores/ttsStore";
+
+
+
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
-  useChatStore,
+  useChatHistoryStore,
   type InteractionMode,
   type ChatTimelineMessage,
   type SmartPasteAttachment,
-} from "./stores/chatStore";
+} from "./stores/chatHistoryStore";
 import type { PendingDiff } from "./ipc/codeMode";
 import type { MessagingBridgeId } from "./ipc/messaging";
-import type { SessionMetadata, TrashSessionMetadata } from "./ipc/sessions";
+
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import "./App.css";
 
@@ -324,7 +331,7 @@ function useConsoleShortcut(panelRoute: PanelId | null) {
       if (!event.ctrlKey || event.altKey || event.shiftKey) return;
       if (event.key !== "`" && event.code !== "Backquote") return;
       event.preventDefault();
-      const mode = usePanelStore.getState().panels.console.mode;
+      const mode = useSessionUiStore.getState().panels.console.mode;
       void (mode === "closed" ? openPanelDocked("console") : closePanel("console"));
     };
     window.addEventListener("keydown", handler);
@@ -377,8 +384,8 @@ function LeftRail({
   onDrawerToggle?: (drawer: "chat" | "tools") => void;
 }) {
   const items = chatChrome ? chatRailItems : navItems;
-  const helpMode = useHintStore((state) => state.helpMode);
-  const toggleHelpMode = useHintStore((state) => state.toggleHelpMode);
+  const helpMode = useSessionUiStore((state) => state.helpMode);
+  const toggleHelpMode = useSessionUiStore((state) => state.toggleHelpMode);
 
   return (
     <aside
@@ -502,7 +509,7 @@ function ViewContent({
   setActiveView: (view: ViewId) => void;
 }) {
   if (view === "dashboard") return <Dashboard setActiveView={setActiveView} />;
-  if (view === "models") return <ModelCenter setActiveView={setActiveView} />;
+  if (view === "models") return <ModelCenter />;
   if (view === "sessions") return <SessionsView setActiveView={setActiveView} />;
   if (view === "workshop") return <WorkshopView />;
   if (view === "drawings") return <DrawingsView />;
@@ -586,11 +593,11 @@ function GlassPanel({ children, className }: { children: ReactNode; className?: 
 function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   const [showContextDetails, setShowContextDetails] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
-  const sessionTitle = useChatStore((state) => state.sessionTitle);
-  const incognito = useChatStore((state) => state.incognito);
-  const messages = useChatStore((state) => state.messages);
-  const interactionMode = useChatStore((state) => state.interactionMode);
-  const setInteractionMode = useChatStore((state) => state.setInteractionMode);
+  const sessionTitle = useChatHistoryStore((state) => state.sessionTitle);
+  const incognito = useChatHistoryStore((state) => state.incognito);
+  const messages = useChatHistoryStore((state) => state.messages);
+  const interactionMode = useChatHistoryStore((state) => state.interactionMode);
+  const setInteractionMode = useChatHistoryStore((state) => state.setInteractionMode);
   const chatState = interactionMode === "code" ? "code" : interactionMode === "agentic" ? "agentic" : messages.length === 0 ? "empty" : "active";
   const handleModeChange = (mode: ChatMode) => {
     void setInteractionMode(mode).catch(() => undefined);
@@ -688,7 +695,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
 }
 
 function PanelHeaderControls() {
-  const panels = usePanelStore((state) => state.panels);
+  const panels = useSessionUiStore((state) => state.panels);
 
   return (
     <div
@@ -724,7 +731,7 @@ function PanelHeaderControls() {
 }
 
 function PanelDockLayer() {
-  const panels = usePanelStore((state) => state.panels);
+  const panels = useSessionUiStore((state) => state.panels);
   let rightOffset = 0;
 
   return (
@@ -830,7 +837,7 @@ function PanelChrome({
 }
 
 function CodeFilesDrawer() {
-  const sessionWorkspaceRoot = useChatStore((state) => state.workspaceRoot);
+  const sessionWorkspaceRoot = useChatHistoryStore((state) => state.workspaceRoot);
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const tree = useCodeModeStore((state) => state.tree);
   const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
@@ -1198,12 +1205,12 @@ function formatSessionMeta(session: SessionMetadata): string {
 }
 
 function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
-  const activeSessionId = useChatStore((state) => state.sessionId);
-  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
-  const createNewSession = useChatStore((state) => state.createNewSession);
-  const loadSessionById = useChatStore((state) => state.loadSessionById);
-  const deleteSessionById = useChatStore((state) => state.deleteSessionById);
-  const listSessions = useChatStore((state) => state.listSessions);
+  const activeSessionId = useChatHistoryStore((state) => state.sessionId);
+  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
+  const createNewSession = useChatHistoryStore((state) => state.createNewSession);
+  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
+  const deleteSessionById = useChatHistoryStore((state) => state.deleteSessionById);
+  const listSessions = useChatHistoryStore((state) => state.listSessions);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [query, setQuery] = useState("");
 
@@ -1608,7 +1615,7 @@ function TaskBoardDrawer({
   useEffect(() => {
     ensureTaskBoardSubscription();
     window.setTimeout(() => {
-      void useHintStore.getState().triggerHint("task_board_opened", "surface:task-board");
+      void useSessionUiStore.getState().triggerHint("task_board_opened", "surface:task-board");
     }, 120);
   }, []);
 
@@ -1942,7 +1949,7 @@ function TaskDetailsPanel({
 }
 
 function ActiveCavemanSession() {
-  const messages = useChatStore((state) => state.messages);
+  const messages = useChatHistoryStore((state) => state.messages);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -1970,10 +1977,10 @@ function ActiveCavemanSession() {
 
 function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const isUser = message.role === "user";
-  const copyMessage = useChatStore((state) => state.copyMessage);
-  const editUserMessage = useChatStore((state) => state.editUserMessage);
-  const regenerateAssistantMessage = useChatStore((state) => state.regenerateAssistantMessage);
-  const isStreaming = useChatStore((state) => state.isStreaming);
+  const copyMessage = useChatHistoryStore((state) => state.copyMessage);
+  const editUserMessage = useChatHistoryStore((state) => state.editUserMessage);
+  const regenerateAssistantMessage = useChatHistoryStore((state) => state.regenerateAssistantMessage);
+  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -2280,9 +2287,9 @@ function ChatMarkdown({ content }: { content: string }) {
 }
 
 function NewSessionEmptyState() {
-  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
-  const listSessions = useChatStore((state) => state.listSessions);
-  const loadSessionById = useChatStore((state) => state.loadSessionById);
+  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
+  const listSessions = useChatHistoryStore((state) => state.listSessions);
+  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
 
   useEffect(() => {
@@ -2415,23 +2422,23 @@ function ChatBubble({
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const isStreaming = useChatStore((state) => state.isStreaming);
-  const sendMessage = useChatStore((state) => state.sendMessage);
-  const stopActive = useChatStore((state) => state.stopActive);
-  const createNewSession = useChatStore((state) => state.createNewSession);
-  const insertAssistantNotice = useChatStore((state) => state.insertAssistantNotice);
-  const runCompact = useChatStore((state) => state.runCompact);
-  const smartPasteAttachments = useChatStore((state) => state.smartPasteAttachments);
-  const dismissSmartPasteAttachment = useChatStore((state) => state.dismissSmartPasteAttachment);
-  const incognito = useChatStore((state) => state.incognito);
-  const toggleIncognito = useChatStore((state) => state.toggleIncognito);
-  const receiveSmartPaste = useChatStore((state) => state.receiveSmartPaste);
-  const transcribeVoice = useTtsStore((state) => state.transcribe);
-  const lastTranscription = useTtsStore((state) => state.lastTranscription);
+  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
+  const sendMessage = useChatHistoryStore((state) => state.sendMessage);
+  const stopActive = useChatHistoryStore((state) => state.stopActive);
+  const createNewSession = useChatHistoryStore((state) => state.createNewSession);
+  const insertAssistantNotice = useChatHistoryStore((state) => state.insertAssistantNotice);
+  const runCompact = useChatHistoryStore((state) => state.runCompact);
+  const smartPasteAttachments = useChatHistoryStore((state) => state.smartPasteAttachments);
+  const dismissSmartPasteAttachment = useChatHistoryStore((state) => state.dismissSmartPasteAttachment);
+  const incognito = useChatHistoryStore((state) => state.incognito);
+  const toggleIncognito = useChatHistoryStore((state) => state.toggleIncognito);
+  const receiveSmartPaste = useChatHistoryStore((state) => state.receiveSmartPaste);
+  const transcribeVoice = useTts().transcribe;
+  const lastTranscription = useTts().lastTranscription;
   const [voiceBusy, setVoiceBusy] = useState(false);
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
-  const noThink = usePanelStore((state) => state.noThink);
-  const toggleNoThink = usePanelStore((state) => state.toggleNoThink);
+  const noThink = useSessionUiStore((state) => state.noThink);
+  const toggleNoThink = useSessionUiStore((state) => state.toggleNoThink);
   const focusGlow = isAgentic
     ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
       : isCaveman
@@ -2549,7 +2556,7 @@ function ChatBubble({
 
   const handleIncognitoToggle = () => {
     const active = toggleIncognito();
-    if (active) void useHintStore.getState().triggerHint("incognito_enabled", "surface:incognito");
+    if (active) void useSessionUiStore.getState().triggerHint("incognito_enabled", "surface:incognito");
   };
 
   const handleVoiceInput = async () => {
@@ -2737,12 +2744,12 @@ function ComposerSmartPasteCards({
 }
 
 function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
-  const modal = useChatStore((state) => state.smartPasteModal);
-  const closeSmartPaste = useChatStore((state) => state.closeSmartPaste);
-  const acceptSmartPaste = useChatStore((state) => state.acceptSmartPaste);
-  const attachSmartPasteAsContext = useChatStore((state) => state.attachSmartPasteAsContext);
-  const summarizeSmartPaste = useChatStore((state) => state.summarizeSmartPaste);
-  const smartPasteError = useChatStore((state) => state.smartPasteError);
+  const modal = useChatHistoryStore((state) => state.smartPasteModal);
+  const closeSmartPaste = useChatHistoryStore((state) => state.closeSmartPaste);
+  const acceptSmartPaste = useChatHistoryStore((state) => state.acceptSmartPaste);
+  const attachSmartPasteAsContext = useChatHistoryStore((state) => state.attachSmartPasteAsContext);
+  const summarizeSmartPaste = useChatHistoryStore((state) => state.summarizeSmartPaste);
+  const smartPasteError = useChatHistoryStore((state) => state.smartPasteError);
   const [summarizing, setSummarizing] = useState(false);
 
   if (!modal) return null;
@@ -3179,9 +3186,9 @@ function SystemPanel() {
 }
 
 function RecentSessions() {
-  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
-  const listSessions = useChatStore((state) => state.listSessions);
-  const loadSessionById = useChatStore((state) => state.loadSessionById);
+  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
+  const listSessions = useChatHistoryStore((state) => state.listSessions);
+  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
 
   useEffect(() => {
@@ -3264,25 +3271,25 @@ function MetricBar({ label, used, total, pct, tone }: { label: string; used: str
   );
 }
 
-function ModelCenter({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+function ModelCenter() {
   return (
-    <ModelControlCenter rail={<LeftRail activeView="models" setActiveView={setActiveView} />} />
+    <ModelControlCenter />
   );
 }
 
 function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
-  const activeSessionId = useChatStore((state) => state.sessionId);
-  const refreshToken = useChatStore((state) => state.sessionListRefreshToken);
-  const createNewSession = useChatStore((state) => state.createNewSession);
-  const loadSessionById = useChatStore((state) => state.loadSessionById);
-  const deleteSessionById = useChatStore((state) => state.deleteSessionById);
-  const deleteAllSessions = useChatStore((state) => state.deleteAllSessions);
-  const listSessions = useChatStore((state) => state.listSessions);
-  const trashedSessions = useSessionTrashStore((state) => state.trashedSessions);
-  const refreshTrash = useSessionTrashStore((state) => state.refresh);
-  const restoreTrash = useSessionTrashStore((state) => state.restore);
-  const permanentlyDeleteTrash = useSessionTrashStore((state) => state.permanentlyDelete);
-  const emptyTrash = useSessionTrashStore((state) => state.emptyTrash);
+  const activeSessionId = useChatHistoryStore((state) => state.sessionId);
+  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
+  const createNewSession = useChatHistoryStore((state) => state.createNewSession);
+  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
+  const deleteSessionById = useChatHistoryStore((state) => state.deleteSessionById);
+  const deleteAllSessions = useChatHistoryStore((state) => state.deleteAllSessions);
+  const listSessions = useChatHistoryStore((state) => state.listSessions);
+  const trashedSessions = useSessionTrash().trashedSessions;
+  const refreshTrash = useSessionTrash().refresh;
+  const restoreTrash = useSessionTrash().restore;
+  const permanentlyDeleteTrash = useSessionTrash().permanentlyDelete;
+  const emptyTrash = useSessionTrash().emptyTrash;
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [query, setQuery] = useState("");
   const [trashOpen, setTrashOpen] = useState(false);
@@ -4298,17 +4305,17 @@ function SettingsBody() {
 }
 
 function TtsSettingsCard() {
-  const state = useTtsStore((store) => store.state);
-  const lastVoiceCheck = useTtsStore((store) => store.lastVoiceCheck);
-  const lastPreview = useTtsStore((store) => store.lastPreview);
-  const refresh = useTtsStore((store) => store.refresh);
-  const setChatTts = useTtsStore((store) => store.setChatTts);
-  const setSystemVoice = useTtsStore((store) => store.setSystemVoice);
-  const selectEngine = useTtsStore((store) => store.selectEngine);
-  const runVoiceCheck = useTtsStore((store) => store.runVoiceCheck);
-  const preview = useTtsStore((store) => store.preview);
-  const saveVoice = useTtsStore((store) => store.saveVoice);
-  const speak = useTtsStore((store) => store.speak);
+  const state = useTts().state;
+  const lastVoiceCheck = useTts().lastVoiceCheck;
+  const lastPreview = useTts().lastPreview;
+  const refresh = useTts().refresh;
+  const setChatTts = useTts().setChatTts;
+  const setSystemVoice = useTts().setSystemVoice;
+  const selectEngine = useTts().selectEngine;
+  const runVoiceCheck = useTts().runVoiceCheck;
+  const preview = useTts().preview;
+  const saveVoice = useTts().saveVoice;
+  const speak = useTts().speak;
 
   useEffect(() => {
     void refresh().catch(() => undefined);
@@ -4412,13 +4419,13 @@ function TtsSettingsCard() {
 }
 
 function SessionTrashSettingsCard() {
-  const settings = useSessionTrashStore((store) => store.settings);
-  const trashedSessions = useSessionTrashStore((store) => store.trashedSessions);
-  const lastResult = useSessionTrashStore((store) => store.lastResult);
-  const refresh = useSessionTrashStore((store) => store.refresh);
-  const refreshSettings = useSessionTrashStore((store) => store.refreshSettings);
-  const setAutoPurge = useSessionTrashStore((store) => store.setAutoPurge);
-  const runAutoPurge = useSessionTrashStore((store) => store.runAutoPurge);
+  const settings = useSessionTrash().settings;
+  const trashedSessions = useSessionTrash().trashedSessions;
+  const lastResult = useSessionTrash().lastResult;
+  const refresh = useSessionTrash().refresh;
+  const refreshSettings = useSessionTrash().refreshSettings;
+  const setAutoPurge = useSessionTrash().setAutoPurge;
+  const runAutoPurge = useSessionTrash().runAutoPurge;
 
   useEffect(() => {
     void refreshSettings().catch(() => undefined);
@@ -4480,17 +4487,17 @@ function SessionTrashSettingsCard() {
 }
 
 function DataPortabilitySettingsCard() {
-  const options = useDataPortabilityStore((store) => store.options);
-  const selectedChoices = useDataPortabilityStore((store) => store.selectedChoices);
-  const loading = useDataPortabilityStore((store) => store.loading);
-  const error = useDataPortabilityStore((store) => store.error);
-  const lastExport = useDataPortabilityStore((store) => store.lastExport);
-  const lastImport = useDataPortabilityStore((store) => store.lastImport);
-  const refreshDefaults = useDataPortabilityStore((store) => store.refreshDefaults);
-  const setChoice = useDataPortabilityStore((store) => store.setChoice);
-  const exportData = useDataPortabilityStore((store) => store.exportData);
-  const fullOverwriteImport = useDataPortabilityStore((store) => store.fullOverwriteImport);
-  const selectiveImport = useDataPortabilityStore((store) => store.selectiveImport);
+  const options = useDataPortability().options;
+  const selectedChoices = useDataPortability().selectedChoices;
+  const loading = useDataPortability().loading;
+  const error = useDataPortability().error;
+  const lastExport = useDataPortability().lastExport;
+  const lastImport = useDataPortability().lastImport;
+  const refreshDefaults = useDataPortability().refreshDefaults;
+  const setChoice = useDataPortability().setChoice;
+  const exportData = useDataPortability().exportData;
+  const fullOverwriteImport = useDataPortability().fullOverwriteImport;
+  const selectiveImport = useDataPortability().selectiveImport;
 
   useEffect(() => {
     void refreshDefaults().catch(() => undefined);
@@ -4918,8 +4925,8 @@ function Toggle({
 }
 
 function HintsSettingsToggle() {
-  const enabled = useHintStore((state) => state.globalEnabled);
-  const setGlobalEnabled = useHintStore((state) => state.setGlobalEnabled);
+  const enabled = useSessionUiStore((state) => state.hintsGlobalEnabled);
+  const setGlobalEnabled = useSessionUiStore((state) => state.setHintsGlobalEnabled);
   return (
     <div className="flex items-center gap-2">
       <Toggle
@@ -4941,7 +4948,7 @@ function ShowMeAroundButton({
   source: string;
   children?: ReactNode;
 } & ButtonHTMLAttributes<HTMLButtonElement>) {
-  const showMeAround = useHintStore((state) => state.showMeAround);
+  const showMeAround = useSessionUiStore((state) => state.showMeAround);
   return (
     <button
       type="button"

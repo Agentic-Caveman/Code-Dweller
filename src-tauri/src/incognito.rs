@@ -60,14 +60,17 @@ pub fn incognito_attempt_knowledge_write(
             "Knowledge graph writes are blocked during incognito sessions.".to_string(),
         ));
     }
-    fs::create_dir_all(&paths.knowledge)
-        .map_err(|error| CommandError::IncognitoProbeFailed(format!("create knowledge dir: {error}")))?;
+    fs::create_dir_all(&paths.knowledge).map_err(|error| {
+        CommandError::IncognitoProbeFailed(format!("create knowledge dir: {error}"))
+    })?;
     let path = paths.knowledge.join("incognito-probe.jsonl");
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|error| CommandError::IncognitoProbeFailed(format!("open knowledge probe: {error}")))?;
+        .map_err(|error| {
+            CommandError::IncognitoProbeFailed(format!("open knowledge probe: {error}"))
+        })?;
     writeln!(
         file,
         "{}",
@@ -76,7 +79,9 @@ pub fn incognito_attempt_knowledge_write(
             "timestamp": Local::now().to_rfc3339(),
         })
     )
-    .map_err(|error| CommandError::IncognitoProbeFailed(format!("write knowledge probe: {error}")))?;
+    .map_err(|error| {
+        CommandError::IncognitoProbeFailed(format!("write knowledge probe: {error}"))
+    })?;
     Ok(KnowledgeWriteResult {
         wrote: true,
         path: path.to_string_lossy().to_string(),
@@ -88,10 +93,12 @@ pub fn incognito_complete_task_probe(
     paths: State<'_, CodeDwellerPaths>,
     incognito: bool,
 ) -> CommandResult<IncognitoTaskCompletionResult> {
-    fs::create_dir_all(&paths.tasks)
-        .map_err(|error| CommandError::IncognitoProbeFailed(format!("create tasks dir: {error}")))?;
-    fs::create_dir_all(paths.tasks.join("archive"))
-        .map_err(|error| CommandError::IncognitoProbeFailed(format!("create task archive: {error}")))?;
+    fs::create_dir_all(&paths.tasks).map_err(|error| {
+        CommandError::IncognitoProbeFailed(format!("create tasks dir: {error}"))
+    })?;
+    fs::create_dir_all(paths.tasks.join("archive")).map_err(|error| {
+        CommandError::IncognitoProbeFailed(format!("create task archive: {error}"))
+    })?;
 
     let task_id = format!("incognito-task-{}", unique_stamp());
     let active_path = paths.tasks.join(format!("{task_id}.json"));
@@ -103,16 +110,20 @@ pub fn incognito_complete_task_probe(
             "createdAt": Local::now().to_rfc3339(),
             "incognito": incognito,
         }))
-        .map_err(|error| CommandError::IncognitoProbeFailed(format!("serialize task probe: {error}")))?,
+        .map_err(|error| {
+            CommandError::IncognitoProbeFailed(format!("serialize task probe: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::IncognitoProbeFailed(format!("write task probe: {error}")))?;
 
     if incognito {
-        fs::remove_file(&active_path)
-            .map_err(|error| CommandError::IncognitoProbeFailed(format!("delete incognito task: {error}")))?;
+        fs::remove_file(&active_path).map_err(|error| {
+            CommandError::IncognitoProbeFailed(format!("delete incognito task: {error}"))
+        })?;
     } else {
-        fs::rename(&active_path, &archive_path)
-            .map_err(|error| CommandError::IncognitoProbeFailed(format!("archive task probe: {error}")))?;
+        fs::rename(&active_path, &archive_path).map_err(|error| {
+            CommandError::IncognitoProbeFailed(format!("archive task probe: {error}"))
+        })?;
     }
 
     let active_exists = active_path.exists();

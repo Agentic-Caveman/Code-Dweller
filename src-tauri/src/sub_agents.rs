@@ -1,10 +1,10 @@
 use crate::{
     agentic_types::{
         AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry,
-        DeliverableRecord, DependencyContract, EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
-        ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState, ResolvedDependencyInput,
-        ResolvedInputKind, ResolvedOutputRoot, ResolvedSourceInput, ResolvedTaskInputs,
-        RetryConstraints, RetryScope, ReviewerDecision, ReviewerVerdict,
+        DeliverableRecord, DependencyContract, EvidenceCheck, EvidenceSeverity,
+        ExpectedDeliverable, ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState,
+        ResolvedDependencyInput, ResolvedInputKind, ResolvedOutputRoot, ResolvedSourceInput,
+        ResolvedTaskInputs, RetryConstraints, RetryScope, ReviewerDecision, ReviewerVerdict,
     },
     commands::{CommandError, CommandResult},
     execution_stream::{current_daily_log_path, ExecutionEventType},
@@ -215,26 +215,24 @@ pub fn sub_agent_run_probe(
         &source_file,
         &output_root,
         Vec::new(),
-        vec![expected_file("duplicate", &output_root.join("duplicate.txt"))],
+        vec![expected_file(
+            "duplicate",
+            &output_root.join("duplicate.txt"),
+        )],
         true,
     ));
     write_tasks(&paths, &tasks)?;
     emit_board_updated(&app, &paths)?;
 
-    let coding_context = match spawn_sub_agent_inner(
-        &app,
-        &paths,
-        &board_state,
-        &coding_task_id,
-        "CODING",
-    )? {
-        SpawnOutcome::Spawned(context) => context,
-        other => {
-            return Err(CommandError::SubAgentProbeFailed(format!(
-                "coding spawn did not start: {other:?}"
-            )));
-        }
-    };
+    let coding_context =
+        match spawn_sub_agent_inner(&app, &paths, &board_state, &coding_task_id, "CODING")? {
+            SpawnOutcome::Spawned(context) => context,
+            other => {
+                return Err(CommandError::SubAgentProbeFailed(format!(
+                    "coding spawn did not start: {other:?}"
+                )));
+            }
+        };
     let context_package_isolated = context_isolated(&coding_context);
     let rejects_two_agents_same_task =
         issue_binding_inner(&app, &paths, &board_state, "WRITER", &coding_task_id).is_err();
@@ -253,19 +251,30 @@ pub fn sub_agent_run_probe(
     let pending_agent_review_route = pending_task.status == TaskStatus::PendingAgentReview;
 
     let hard_blocker_task_id = format!("{T23_PREFIX}hard-blocker-{stamp}");
-    seed_task(agentic_subtask(
+    seed_task(
+        agentic_subtask(
+            &hard_blocker_task_id,
+            &parent_task_id,
+            "phase_build",
+            "CODING",
+            "Verifier hard-blocker task.",
+            &source_file,
+            &output_root,
+            Vec::new(),
+            vec![expected_file(
+                "hard_blocker",
+                &output_root.join("hard-blocker.txt"),
+            )],
+            false,
+        ),
+        &paths,
+    )?;
+    set_task_status(
+        &paths,
         &hard_blocker_task_id,
-        &parent_task_id,
-        "phase_build",
-        "CODING",
-        "Verifier hard-blocker task.",
-        &source_file,
-        &output_root,
-        Vec::new(),
-        vec![expected_file("hard_blocker", &output_root.join("hard-blocker.txt"))],
-        false,
-    ), &paths)?;
-    set_task_status(&paths, &hard_blocker_task_id, TaskStatus::PendingAgentReview, "probe")?;
+        TaskStatus::PendingAgentReview,
+        "probe",
+    )?;
     let verifier_report = deterministic_verifier(&task_by_id(&paths, &hard_blocker_task_id)?)?;
     let verifier_reject = apply_verifier_reject(
         &app,
@@ -273,7 +282,11 @@ pub fn sub_agent_run_probe(
         &hard_blocker_task_id,
         "hard-blocker evidence missing",
     )?;
-    let hard_metadata = verifier_reject.agentic.as_ref().cloned().unwrap_or_default();
+    let hard_metadata = verifier_reject
+        .agentic
+        .as_ref()
+        .cloned()
+        .unwrap_or_default();
     let deterministic_verifier_first = !verifier_report.review_ready;
     let hard_blocker_no_model_call = hard_metadata
         .attempt_ledger
@@ -284,8 +297,9 @@ pub fn sub_agent_run_probe(
         .iter()
         .any(|entry| entry.actor == "SYSTEM_VERIFIER" && entry.decision == "reject");
 
-    fs::write(&build_path, "accepted build artifact")
-        .map_err(|error| CommandError::SubAgentProbeFailed(format!("write build artifact: {error}")))?;
+    fs::write(&build_path, "accepted build artifact").map_err(|error| {
+        CommandError::SubAgentProbeFailed(format!("write build artifact: {error}"))
+    })?;
     let accept_verdict = ReviewerVerdict {
         decision: ReviewerDecision::Accept,
         scope: None,
@@ -297,14 +311,26 @@ pub fn sub_agent_run_probe(
     };
     let accepted_coding =
         apply_reviewer_verdict_inner(&app, &paths, &coding_task_id, accept_verdict.clone())?;
-    mark_phase_state(&app, &paths, &parent_task_id, "phase_build", PhaseState::Completed)?;
+    mark_phase_state(
+        &app,
+        &paths,
+        &parent_task_id,
+        "phase_build",
+        PhaseState::Completed,
+    )?;
     emit_agentic_event(
         &app,
         &paths,
         ExecutionEventType::PhaseComplete,
         json!({ "phaseId": "phase_build", "taskId": parent_task_id }),
     )?;
-    mark_phase_state(&app, &paths, &parent_task_id, "phase_write", PhaseState::Active)?;
+    mark_phase_state(
+        &app,
+        &paths,
+        &parent_task_id,
+        "phase_write",
+        PhaseState::Active,
+    )?;
     emit_agentic_event(
         &app,
         &paths,
@@ -347,10 +373,22 @@ pub fn sub_agent_run_probe(
             forbidden: vec!["worker soul edits".to_string()],
         },
     )?;
-    mark_phase_state(&app, &paths, &parent_task_id, "phase_write", PhaseState::Completed)?;
-    mark_phase_state(&app, &paths, &parent_task_id, "phase_final_judgment", PhaseState::Skipped)?;
-    let empty_final_phase_skips = phase_state(&paths, &parent_task_id, "phase_final_judgment")
-        == Some(PhaseState::Skipped);
+    mark_phase_state(
+        &app,
+        &paths,
+        &parent_task_id,
+        "phase_write",
+        PhaseState::Completed,
+    )?;
+    mark_phase_state(
+        &app,
+        &paths,
+        &parent_task_id,
+        "phase_final_judgment",
+        PhaseState::Skipped,
+    )?;
+    let empty_final_phase_skips =
+        phase_state(&paths, &parent_task_id, "phase_final_judgment") == Some(PhaseState::Skipped);
     let plan_summary = format!(
         "Agentic plan ready: CODING built {}, WRITER produced {}, and both passed verifier plus REVIEWER.",
         build_path.display(),
@@ -360,19 +398,30 @@ pub fn sub_agent_run_probe(
         complete_parent_for_user_review(&app, &paths, &parent_task_id, &plan_summary)?;
 
     let transport_task_id = format!("{T23_PREFIX}transport-retry-{stamp}");
-    seed_task(agentic_subtask(
+    seed_task(
+        agentic_subtask(
+            &transport_task_id,
+            &parent_task_id,
+            "phase_write",
+            "WRITER",
+            "Reviewer transport retry task.",
+            &source_file,
+            &output_root,
+            Vec::new(),
+            vec![expected_file(
+                "transport",
+                &output_root.join("transport.txt"),
+            )],
+            true,
+        ),
+        &paths,
+    )?;
+    set_task_status(
+        &paths,
         &transport_task_id,
-        &parent_task_id,
-        "phase_write",
-        "WRITER",
-        "Reviewer transport retry task.",
-        &source_file,
-        &output_root,
-        Vec::new(),
-        vec![expected_file("transport", &output_root.join("transport.txt"))],
-        true,
-    ), &paths)?;
-    set_task_status(&paths, &transport_task_id, TaskStatus::PendingAgentReview, "probe")?;
+        TaskStatus::PendingAgentReview,
+        "probe",
+    )?;
     let transport_reject = apply_reviewer_verdict_inner(
         &app,
         &paths,
@@ -426,19 +475,31 @@ pub fn sub_agent_run_probe(
     )?;
 
     let failed_route_task_id = format!("{T23_PREFIX}failed-route-{stamp}");
-    seed_task(agentic_subtask(
+    seed_task(
+        agentic_subtask(
+            &failed_route_task_id,
+            &parent_task_id,
+            "phase_build",
+            "RESEARCH",
+            "Failure routing task.",
+            &source_file,
+            &output_root,
+            Vec::new(),
+            vec![expected_file(
+                "failure-route",
+                &output_root.join("failure.txt"),
+            )],
+            true,
+        ),
+        &paths,
+    )?;
+    let _ = spawn_sub_agent_inner(
+        &app,
+        &paths,
+        &board_state,
         &failed_route_task_id,
-        &parent_task_id,
-        "phase_build",
         "RESEARCH",
-        "Failure routing task.",
-        &source_file,
-        &output_root,
-        Vec::new(),
-        vec![expected_file("failure-route", &output_root.join("failure.txt"))],
-        true,
-    ), &paths)?;
-    let _ = spawn_sub_agent_inner(&app, &paths, &board_state, &failed_route_task_id, "RESEARCH")?;
+    )?;
     let failed_route = fail_subagent_for_review_inner(
         &app,
         &paths,
@@ -449,18 +510,24 @@ pub fn sub_agent_run_probe(
     )?;
     let failed_subtask_pending_review = failed_route.status == TaskStatus::FailedPendingReview;
     let failed_resolution_task_id = format!("{T23_PREFIX}failed-resolution-{stamp}");
-    seed_task(agentic_subtask(
-        &failed_resolution_task_id,
-        &parent_task_id,
-        "phase_build",
-        "RESEARCH",
-        "Failure decision unblocks phase.",
-        &source_file,
-        &output_root,
-        Vec::new(),
-        vec![expected_file("failure-resolution", &output_root.join("failure-resolution.txt"))],
-        true,
-    ), &paths)?;
+    seed_task(
+        agentic_subtask(
+            &failed_resolution_task_id,
+            &parent_task_id,
+            "phase_build",
+            "RESEARCH",
+            "Failure decision unblocks phase.",
+            &source_file,
+            &output_root,
+            Vec::new(),
+            vec![expected_file(
+                "failure-resolution",
+                &output_root.join("failure-resolution.txt"),
+            )],
+            true,
+        ),
+        &paths,
+    )?;
     set_task_status(
         &paths,
         &failed_resolution_task_id,
@@ -485,13 +552,12 @@ pub fn sub_agent_run_probe(
         &output_root,
     )?;
 
-    let reviewer_verdict_json =
-        serde_json::to_value(&accept_verdict).is_ok_and(|value| {
-            value.get("decision") == Some(&json!("accept"))
-                && value.get("preserve").is_some()
-                && value.get("changeOnly").is_some()
-                && value.get("forbidden").is_some()
-        });
+    let reviewer_verdict_json = serde_json::to_value(&accept_verdict).is_ok_and(|value| {
+        value.get("decision") == Some(&json!("accept"))
+            && value.get("preserve").is_some()
+            && value.get("changeOnly").is_some()
+            && value.get("forbidden").is_some()
+    });
     let reviewer_never_repairs = scoped_tools_for_soul(REVIEWER_SOUL)
         .iter()
         .all(|tool| !tool.starts_with("write_") && tool.as_str() != "run_command");
@@ -503,9 +569,14 @@ pub fn sub_agent_run_probe(
             .as_ref()
             .is_some_and(|metadata| !metadata.deliverables.is_empty());
     let reject_requeues_with_retry_constraints = transport_reject.status == TaskStatus::Queued
-        && transport_retry.as_ref().is_some_and(|retry| retry.scope == Some(RetryScope::TransportOnly));
+        && transport_retry
+            .as_ref()
+            .is_some_and(|retry| retry.scope == Some(RetryScope::TransportOnly));
     let transport_only_requires_chunked = transport_retry.as_ref().is_some_and(|retry| {
-        retry.required_tools.iter().any(|tool| tool == "write_file_chunked")
+        retry
+            .required_tools
+            .iter()
+            .any(|tool| tool == "write_file_chunked")
             && retry
                 .forbidden
                 .iter()
@@ -517,9 +588,8 @@ pub fn sub_agent_run_probe(
     let chat_summary_ready = plan_summary.contains("Agentic plan ready")
         && plan_summary.contains(&build_path.to_string_lossy().to_string());
     let tasks_json_phase_registry = tasks_json_has_phase_registry(&paths, &parent_task_id)?;
-    let two_phase_order_by_log =
-        execution_log_order(&paths, &coding_task_id, &writer_task_id)?
-            && coding_accept_timestamp <= writer_spawn_timestamp;
+    let two_phase_order_by_log = execution_log_order(&paths, &coding_task_id, &writer_task_id)?
+        && coding_accept_timestamp <= writer_spawn_timestamp;
 
     let lanes = vec![
         AgentLaneRecord {
@@ -704,7 +774,9 @@ fn base_task(task_id: &str, description: &str, status: TaskStatus) -> TaskBoardT
         task_type: Some("agentic".to_string()),
         intake_status: Some(TaskIntakeStatus::Complete),
         activation_policy: None,
-        completion_criteria: Some("Satisfy the expected deliverables and evidence checks.".to_string()),
+        completion_criteria: Some(
+            "Satisfy the expected deliverables and evidence checks.".to_string(),
+        ),
         context_injections: Vec::new(),
         has_unread_activity: None,
         agent_summary: None,
@@ -755,9 +827,7 @@ fn agentic_subtask(
     };
     let output = ResolvedOutputRoot {
         path: output_root.to_string_lossy().to_string(),
-        parent_exists: output_root
-            .parent()
-            .is_some_and(|parent| parent.exists()),
+        parent_exists: output_root.parent().is_some_and(|parent| parent.exists()),
         approved_root: true,
         creatable: true,
     };
@@ -818,7 +888,12 @@ fn expected_file(id: &str, path: &Path) -> ExpectedDeliverable {
 
 fn scoped_tools_for_soul(soul_id: &str) -> Vec<String> {
     match soul_id {
-        "CODING" => vec!["read_file", "write_file", "write_file_chunked", "run_command"],
+        "CODING" => vec![
+            "read_file",
+            "write_file",
+            "write_file_chunked",
+            "run_command",
+        ],
         "WRITER" => vec!["read_file", "write_file", "write_file_chunked"],
         "RESEARCH" => vec!["read_file", "read_json", "search_files"],
         REVIEWER_SOUL => vec!["read_file", "read_json"],
@@ -856,7 +931,12 @@ fn spawn_sub_agent_inner(
     }
     if active_workers >= DEFAULT_PARALLEL_WORKER_SLOTS {
         metadata.blocked_reason = Some("blocked_no_worker_slot".to_string());
-        metadata.lane_state = Some(lane_record(agent_id, task_id, AgentLaneStatus::Blocked, false));
+        metadata.lane_state = Some(lane_record(
+            agent_id,
+            task_id,
+            AgentLaneStatus::Blocked,
+            false,
+        ));
         write_tasks(paths, &tasks)?;
         emit_agentic_event(
             app,
@@ -870,7 +950,12 @@ fn spawn_sub_agent_inner(
     if let Some(reason) = readiness_failure(metadata) {
         if reason == "dependency_artifact_unavailable" {
             metadata.blocked_reason = Some(reason.to_string());
-            metadata.lane_state = Some(lane_record(agent_id, task_id, AgentLaneStatus::Blocked, false));
+            metadata.lane_state = Some(lane_record(
+                agent_id,
+                task_id,
+                AgentLaneStatus::Blocked,
+                false,
+            ));
             write_tasks(paths, &tasks)?;
             emit_agentic_event(
                 app,
@@ -905,7 +990,12 @@ fn spawn_sub_agent_inner(
         return Ok(SpawnOutcome::FailedBeforeSpawn(reason.to_string()));
     }
     metadata.blocked_reason = None;
-    metadata.lane_state = Some(lane_record(agent_id, task_id, AgentLaneStatus::Active, false));
+    metadata.lane_state = Some(lane_record(
+        agent_id,
+        task_id,
+        AgentLaneStatus::Active,
+        false,
+    ));
     let context = build_context_package(paths, task)?;
     write_tasks(paths, &tasks)?;
     let _ = issue_binding_inner(app, paths, board_state, agent_id, task_id)?;
@@ -940,7 +1030,10 @@ fn build_context_package(
     task: &TaskBoardTask,
 ) -> CommandResult<SubAgentContextPackage> {
     let metadata = task.agentic.as_ref().ok_or_else(|| {
-        CommandError::SubAgentFailed(format!("agentic metadata missing for task: {}", task.task_id))
+        CommandError::SubAgentFailed(format!(
+            "agentic metadata missing for task: {}",
+            task.task_id
+        ))
     })?;
     let soul_id = metadata.soul_id.as_deref().ok_or_else(|| {
         CommandError::SubAgentFailed(format!("soul id missing for task: {}", task.task_id))
@@ -954,7 +1047,10 @@ fn build_context_package(
         task_description: task.description.clone(),
         completion_criteria: task.completion_criteria.clone().unwrap_or_default(),
         resolved_inputs: metadata.resolved_inputs.clone().ok_or_else(|| {
-            CommandError::SubAgentFailed(format!("resolved inputs missing for task: {}", task.task_id))
+            CommandError::SubAgentFailed(format!(
+                "resolved inputs missing for task: {}",
+                task.task_id
+            ))
         })?,
         dependency_contracts: metadata.dependency_contracts.clone(),
         expected_deliverables: metadata.expected_deliverables.clone(),
@@ -989,17 +1085,14 @@ fn context_isolated(context: &SubAgentContextPackage) -> bool {
     ]
     .into_iter()
     .collect::<HashSet<_>>();
-    serde_json::to_value(context)
-        .ok()
-        .and_then(|value| {
-            value.as_object().map(|object| {
-                object.keys().map(String::as_str).collect::<HashSet<_>>() == expected
-                    && !value.to_string().contains("conversationHistory")
-                    && !value.to_string().contains("knowledgeGraph")
-                    && !value.to_string().contains("userName")
-            })
+    serde_json::to_value(context).ok().and_then(|value| {
+        value.as_object().map(|object| {
+            object.keys().map(String::as_str).collect::<HashSet<_>>() == expected
+                && !value.to_string().contains("conversationHistory")
+                && !value.to_string().contains("knowledgeGraph")
+                && !value.to_string().contains("userName")
         })
-        == Some(true)
+    }) == Some(true)
 }
 
 fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
@@ -1015,7 +1108,10 @@ fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
             return Some("source_input_wrong_kind");
         }
     }
-    if !inputs.output_root.parent_exists || !inputs.output_root.approved_root || !inputs.output_root.creatable {
+    if !inputs.output_root.parent_exists
+        || !inputs.output_root.approved_root
+        || !inputs.output_root.creatable
+    {
         return Some("output_root_unavailable");
     }
     if inputs
@@ -1111,7 +1207,10 @@ fn fail_subagent_for_review_inner(
 
 fn deterministic_verifier(task: &TaskBoardTask) -> CommandResult<VerifierReport> {
     let metadata = task.agentic.as_ref().ok_or_else(|| {
-        CommandError::SubAgentFailed(format!("agentic metadata missing for task: {}", task.task_id))
+        CommandError::SubAgentFailed(format!(
+            "agentic metadata missing for task: {}",
+            task.task_id
+        ))
     })?;
     let review_ready = metadata
         .evidence_checks
@@ -1151,7 +1250,11 @@ fn apply_verifier_reject(
         model_called: false,
         retry_constraints: Some(retry),
     });
-    transition_task_status(task, TaskStatus::Queued, Some("SYSTEM_VERIFIER".to_string()));
+    transition_task_status(
+        task,
+        TaskStatus::Queued,
+        Some("SYSTEM_VERIFIER".to_string()),
+    );
     let next = task.clone();
     write_tasks(paths, &tasks)?;
     emit_agentic_event(
@@ -1207,7 +1310,10 @@ fn apply_reviewer_verdict_inner(
                     accepted_at: now(),
                 });
             }
-            let soul_id = metadata.soul_id.clone().unwrap_or_else(|| "worker".to_string());
+            let soul_id = metadata
+                .soul_id
+                .clone()
+                .unwrap_or_else(|| "worker".to_string());
             metadata.lane_state = Some(lane_record(
                 &soul_id,
                 task_id,
@@ -1377,7 +1483,10 @@ fn run_pre_spawn_readiness_probe(
             source_file,
             output_root,
             Vec::new(),
-            vec![expected_file(case, &output_root.join(format!("{case}.txt")))],
+            vec![expected_file(
+                case,
+                &output_root.join(format!("{case}.txt")),
+            )],
             true,
         );
         if let Some(metadata) = task.agentic.as_mut() {
@@ -1392,7 +1501,8 @@ fn run_pre_spawn_readiness_probe(
         }
         seed_task(task, paths)?;
         let outcome = spawn_sub_agent_inner(app, paths, board_state, &task_id, "CODING")?;
-        let failed = matches!(outcome, SpawnOutcome::FailedBeforeSpawn(reason) if reason == expected_reason);
+        let failed =
+            matches!(outcome, SpawnOutcome::FailedBeforeSpawn(reason) if reason == expected_reason);
         let status_ok = task_by_id(paths, &task_id)?.status == TaskStatus::FailedPendingReview;
         blocked.push(failed && status_ok);
     }
@@ -1412,7 +1522,10 @@ fn run_pre_spawn_readiness_probe(
             inline_evidence: None,
             available: false,
         }],
-        vec![expected_file("dependency", &output_root.join("dependency.txt"))],
+        vec![expected_file(
+            "dependency",
+            &output_root.join("dependency.txt"),
+        )],
         true,
     );
     dep_task.assigned_agent = Some("WRITER".to_string());
@@ -1443,7 +1556,11 @@ fn run_worker_slot_probe(
     let slot_a = format!("{T23_PREFIX}slot-a-{stamp}");
     let slot_b = format!("{T23_PREFIX}slot-b-{stamp}");
     let slot_c = format!("{T23_PREFIX}slot-c-{stamp}");
-    for (task_id, soul) in [(&slot_a, "RESEARCH"), (&slot_b, "CODING"), (&slot_c, "WRITER")] {
+    for (task_id, soul) in [
+        (&slot_a, "RESEARCH"),
+        (&slot_b, "CODING"),
+        (&slot_c, "WRITER"),
+    ] {
         seed_task(
             agentic_subtask(
                 task_id,
@@ -1454,7 +1571,10 @@ fn run_worker_slot_probe(
                 source_file,
                 output_root,
                 Vec::new(),
-                vec![expected_file(task_id, &output_root.join(format!("{task_id}.txt")))],
+                vec![expected_file(
+                    task_id,
+                    &output_root.join(format!("{task_id}.txt")),
+                )],
                 true,
             ),
             paths,
@@ -1525,7 +1645,9 @@ fn mark_phase_state(
     let parent = tasks
         .iter_mut()
         .find(|candidate| candidate.task_id == parent_task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}")))?;
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}"))
+        })?;
     let registry = parent
         .phase_registry
         .as_mut()
@@ -1538,7 +1660,11 @@ fn mark_phase_state(
     emit_board_updated(app, paths)
 }
 
-fn phase_state(paths: &CodeDwellerPaths, parent_task_id: &str, phase_id: &str) -> Option<PhaseState> {
+fn phase_state(
+    paths: &CodeDwellerPaths,
+    parent_task_id: &str,
+    phase_id: &str,
+) -> Option<PhaseState> {
     read_tasks(paths)
         .ok()?
         .into_iter()
@@ -1597,9 +1723,16 @@ fn set_lane_state(
 
 fn mark_probe_workers_idle(paths: &CodeDwellerPaths, task_ids: &[String]) -> CommandResult<()> {
     let mut tasks = read_tasks(paths)?;
-    for task in tasks.iter_mut().filter(|task| task_ids.contains(&task.task_id)) {
+    for task in tasks
+        .iter_mut()
+        .filter(|task| task_ids.contains(&task.task_id))
+    {
         if task.status == TaskStatus::Active {
-            transition_task_status(task, TaskStatus::Completed, Some("probe-cleanup".to_string()));
+            transition_task_status(
+                task,
+                TaskStatus::Completed,
+                Some("probe-cleanup".to_string()),
+            );
         }
     }
     write_tasks(paths, &tasks)
@@ -1641,7 +1774,10 @@ fn emit_agentic_event(
     emit_task_event(app, paths, event_type, payload)
 }
 
-fn write_probe_summary(paths: &CodeDwellerPaths, summary: &SubAgentProbeSummary) -> CommandResult<()> {
+fn write_probe_summary(
+    paths: &CodeDwellerPaths,
+    summary: &SubAgentProbeSummary,
+) -> CommandResult<()> {
     fs::write(
         paths.cache.join("sub-agent-verification-state.json"),
         serde_json::to_vec_pretty(summary).map_err(|error| {
@@ -1666,11 +1802,13 @@ fn execution_log_has_plan_surface(
         CommandError::SubAgentProbeFailed(format!("read execution log: {error}"))
     })?;
     Ok(body.lines().any(|line| {
-        serde_json::from_str::<Value>(line).ok().is_some_and(|value| {
-            value.get("type") == Some(&json!("planSurface"))
-                && value.get("taskId") == Some(&json!(task_id))
-                && value.get("kind") == Some(&json!(kind))
-        })
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .is_some_and(|value| {
+                value.get("type") == Some(&json!("planSurface"))
+                    && value.get("taskId") == Some(&json!(task_id))
+                    && value.get("kind") == Some(&json!(kind))
+            })
     }))
 }
 
@@ -1699,16 +1837,19 @@ fn execution_log_order(
             writer_spawned = Some(index);
         }
     }
-    Ok(coding_accepted.zip(writer_spawned).is_some_and(|(left, right)| left < right))
+    Ok(coding_accepted
+        .zip(writer_spawned)
+        .is_some_and(|(left, right)| left < right))
 }
 
-fn tasks_json_has_phase_registry(paths: &CodeDwellerPaths, parent_task_id: &str) -> CommandResult<bool> {
-    let body = fs::read_to_string(paths.tasks.join("tasks.json")).map_err(|error| {
-        CommandError::SubAgentProbeFailed(format!("read tasks.json: {error}"))
-    })?;
-    let value = serde_json::from_str::<Value>(&body).map_err(|error| {
-        CommandError::SubAgentProbeFailed(format!("parse tasks.json: {error}"))
-    })?;
+fn tasks_json_has_phase_registry(
+    paths: &CodeDwellerPaths,
+    parent_task_id: &str,
+) -> CommandResult<bool> {
+    let body = fs::read_to_string(paths.tasks.join("tasks.json"))
+        .map_err(|error| CommandError::SubAgentProbeFailed(format!("read tasks.json: {error}")))?;
+    let value = serde_json::from_str::<Value>(&body)
+        .map_err(|error| CommandError::SubAgentProbeFailed(format!("parse tasks.json: {error}")))?;
     Ok(value.as_array().is_some_and(|tasks| {
         tasks.iter().any(|task| {
             task.get("taskId") == Some(&json!(parent_task_id))

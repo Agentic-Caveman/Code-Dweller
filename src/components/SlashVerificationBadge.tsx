@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { inferenceGetStatus } from "../ipc/inference";
 import { recordSlashProbeSummary, type SlashProbeSummary } from "../ipc/slash";
 import { dispatchSlashCommand, filterSlashCommands } from "../lib/slashCommands";
-import { useChatStore } from "../stores/chatStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -78,7 +78,7 @@ async function waitForBrowserSlashState(): Promise<SlashProbeSummary | null> {
 }
 
 async function runNativeSlashProbe(setActiveView: (view: "chat" | "models") => void): Promise<SlashProbeSummary> {
-  const store = useChatStore.getState();
+  const store = useChatHistoryStore.getState();
   setActiveView("chat");
   await wait(100);
   store.clearMessages();
@@ -86,29 +86,29 @@ async function runNativeSlashProbe(setActiveView: (view: "chat" | "models") => v
 
   const context = {
     startNewSession: async () => {
-      await useChatStore.getState().createNewSession();
+      await useChatHistoryStore.getState().createNewSession();
     },
     openModelCenter: () => setActiveView("models"),
-    interrupt: () => useChatStore.getState().stopActive(),
-    insertAssistantMessage: (content: string) => useChatStore.getState().insertAssistantNotice(content),
-    runCompact: (trigger: "manual", directive: string) => useChatStore.getState().runCompact(trigger, directive),
+    interrupt: () => useChatHistoryStore.getState().stopActive(),
+    insertAssistantMessage: (content: string) => useChatHistoryStore.getState().insertAssistantNotice(content),
+    runCompact: (trigger: "manual", directive: string) => useChatHistoryStore.getState().runCompact(trigger, directive),
   };
 
   const help = await dispatchSlashCommand("/help", context);
   const helpRendersCommandList = Boolean(
     help.handled &&
-      useChatStore.getState().messages.some((message) => message.content.includes("Available commands") && message.content.includes("/new")),
+      useChatHistoryStore.getState().messages.some((message) => message.content.includes("Available commands") && message.content.includes("/new")),
   );
 
-  const beforeSessionId = useChatStore.getState().sessionId;
+  const beforeSessionId = useChatHistoryStore.getState().sessionId;
   const newResult = await dispatchSlashCommand("/new", context);
   const statusAfterNew = await inferenceGetStatus();
-  const newSessionId = useChatStore.getState().sessionId;
+  const newSessionId = useChatHistoryStore.getState().sessionId;
   const newStartsFreshSession = Boolean(
     newResult.handled &&
       newSessionId &&
       newSessionId !== beforeSessionId &&
-      useChatStore.getState().messages.length === 0,
+      useChatHistoryStore.getState().messages.length === 0,
   );
   const newRebasesTokenCounter =
     statusAfterNew.contextUsed === 0 && statusAfterNew.cumulativeInferredTokens === 0;
@@ -119,7 +119,7 @@ async function runNativeSlashProbe(setActiveView: (view: "chat" | "models") => v
   const interrupt = await dispatchSlashCommand("/interrupt", context);
   const interruptDispatches = Boolean(
     interrupt.handled &&
-      useChatStore.getState().messages.some((message) => message.content.includes("No active generation")),
+      useChatHistoryStore.getState().messages.some((message) => message.content.includes("No active generation")),
   );
 
   const model = await dispatchSlashCommand("/model", context);

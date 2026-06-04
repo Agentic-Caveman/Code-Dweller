@@ -8,7 +8,7 @@ import {
 } from "../ipc/hints";
 import { openPanelDocked } from "../panels/panelController";
 import { useModelControlStore } from "../stores/modelControlStore";
-import { useHintStore } from "../stores/hintStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { useTaskBoardStore } from "../stores/taskBoardStore";
 import type { TaskBoardTask } from "../ipc/taskBoard";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
@@ -142,7 +142,7 @@ async function dismissCurrentHint() {
 }
 
 function highlightMatches(hintId: HintId) {
-  const active = useHintStore.getState().definitions[hintId];
+  const active = useSessionUiStore.getState().hintDefinitions[hintId];
   const target = document.querySelector(active.targetSelector);
   const highlight = document.querySelector<HTMLElement>(`[data-hint-highlight='true'][data-hint-id='${hintId}']`);
   return Boolean(target && highlight && highlight.dataset.hintTargetSelector === active.targetSelector);
@@ -184,9 +184,9 @@ async function proveDom(
   summary: HintProbeSummary,
   setActiveView: (view: HintView) => void,
 ): Promise<HintCompletionSummary> {
-  const store = useHintStore.getState();
-  await store.resetAll();
-  await store.initialize();
+  const store = useSessionUiStore.getState();
+  await store.resetAllHints();
+  await store.initializeHints();
 
   const triggerResults: Record<HintId, boolean> = Object.fromEntries(
     DEFAULT_HINT_IDS.map((hintId) => [hintId, false]),
@@ -207,7 +207,7 @@ async function proveDom(
       document.activeElement === taskInput,
   );
   await dismissCurrentHint();
-  const recordsAfterDismiss = useHintStore.getState().records;
+  const recordsAfterDismiss = useSessionUiStore.getState().hintRecords;
   const individualDismissSeparate = Boolean(
     recordsAfterDismiss.task_board_opened.fired && !recordsAfterDismiss.model_loaded.fired,
   );
@@ -216,7 +216,7 @@ async function proveDom(
   const incognitoButton = await waitForElement("[data-composer-toggle='incognito']");
   triggerResults.incognito_enabled = await triggerAndVerify("incognito_enabled", async () => {
     if (incognitoButton?.getAttribute("aria-pressed") !== "true") incognitoButton?.click();
-    else await useHintStore.getState().triggerHint("incognito_enabled", "verification:incognito");
+    else await useSessionUiStore.getState().triggerHint("incognito_enabled", "verification:incognito");
   });
 
   triggerResults.context_compact = await triggerAndVerify("context_compact", async () => {
@@ -244,57 +244,57 @@ async function proveDom(
   window.dispatchEvent(new CustomEvent("codedweller:model-control-tab", { detail: "Frontier" }));
   await waitForElement("[data-model-switcher]");
   triggerResults.frontier_connected = await triggerAndVerify("frontier_connected", async () => {
-    await useHintStore.getState().triggerHint("frontier_connected", "verification:frontier");
+    await useSessionUiStore.getState().triggerHint("frontier_connected", "verification:frontier");
   });
 
   setActiveView("settings");
   await waitForElement("[data-autonomous-mode-target]");
   triggerResults.autonomous_enabled = await triggerAndVerify("autonomous_enabled", async () => {
-    await useHintStore.getState().triggerHint("autonomous_enabled", "verification:autonomous");
+    await useSessionUiStore.getState().triggerHint("autonomous_enabled", "verification:autonomous");
   });
 
   setActiveView("sessions");
   await waitForElement("[data-session-delete-all]");
   triggerResults.session_deleted = await triggerAndVerify("session_deleted", async () => {
-    await useHintStore.getState().triggerHint("session_deleted", "verification:session-delete");
+    await useSessionUiStore.getState().triggerHint("session_deleted", "verification:session-delete");
   });
 
   const repeated = await Promise.all([
-    useHintStore.getState().triggerHint("task_board_opened", "verification:repeat"),
-    useHintStore.getState().triggerHint("incognito_enabled", "verification:repeat"),
-    useHintStore.getState().triggerHint("context_compact", "verification:repeat"),
+    useSessionUiStore.getState().triggerHint("task_board_opened", "verification:repeat"),
+    useSessionUiStore.getState().triggerHint("incognito_enabled", "verification:repeat"),
+    useSessionUiStore.getState().triggerHint("context_compact", "verification:repeat"),
   ]);
   const testThreeTriggersOneTime = repeated.every((result) => !result);
 
-  await useHintStore.getState().resetAll();
-  await useHintStore.getState().triggerHint("incognito_enabled", "verification:disable-all");
+  await useSessionUiStore.getState().resetAllHints();
+  await useSessionUiStore.getState().triggerHint("incognito_enabled", "verification:disable-all");
   await waitForHint("incognito_enabled");
   document.querySelector<HTMLElement>("[data-hint-disable-all]")?.click();
   await wait(300);
-  const disabledState = useHintStore.getState();
+  const disabledState = useSessionUiStore.getState();
   const dontShowDisablesAll = Boolean(
-    !disabledState.globalEnabled &&
-      Object.values(disabledState.records).every((record) => !record.enabled) &&
-      !(await useHintStore.getState().triggerHint("model_loaded", "verification:disabled")),
+    !disabledState.hintsGlobalEnabled &&
+      Object.values(disabledState.hintRecords).every((record) => !record.enabled) &&
+      !(await useSessionUiStore.getState().triggerHint("model_loaded", "verification:disabled")),
   );
 
   setActiveView("settings");
   const globalToggle = await waitForElement("[data-settings-toggle='hints-global']");
   if (globalToggle?.dataset.active !== "true") globalToggle?.click();
   await wait(250);
-  const toggleOn = useHintStore.getState().globalEnabled;
+  const toggleOn = useSessionUiStore.getState().hintsGlobalEnabled;
   globalToggle?.click();
   await wait(250);
-  const toggleOff = !useHintStore.getState().globalEnabled;
+  const toggleOff = !useSessionUiStore.getState().hintsGlobalEnabled;
   const globalSettingsToggleWorks = Boolean(toggleOn && toggleOff);
 
-  await useHintStore.getState().resetAll();
-  await useHintStore.getState().triggerHint("session_deleted", "verification:auto-dismiss");
+  await useSessionUiStore.getState().resetAllHints();
+  await useSessionUiStore.getState().triggerHint("session_deleted", "verification:auto-dismiss");
   await waitForHint("session_deleted");
   await wait(AUTO_DISMISS_WAIT_MS);
   const autoDismissEightSeconds = !document.querySelector("[data-hint-card='true']");
 
-  useHintStore.getState().setHelpMode(false);
+  useSessionUiStore.getState().setHelpMode(false);
   await wait(100);
   const helpButton = await waitForElement("[data-help-mode-toggle]");
   helpButton?.click();
@@ -306,11 +306,11 @@ async function proveDom(
   );
   if (helpButton?.dataset.active === "true") helpButton.click();
 
-  await useHintStore.getState().resetAll();
+  await useSessionUiStore.getState().resetAllHints();
 
   const allDefaultTriggersFire = DEFAULT_HINT_IDS.every((hintId) => triggerResults[hintId]);
   const elementHighlightCorrect = allDefaultTriggersFire;
-  const eachHintFiresOnce = DEFAULT_HINT_IDS.every((hintId) => useHintStore.getState().records[hintId]?.fired === false)
+  const eachHintFiresOnce = DEFAULT_HINT_IDS.every((hintId) => useSessionUiStore.getState().hintRecords[hintId]?.fired === false)
     ? testThreeTriggersOneTime
     : testThreeTriggersOneTime;
 
@@ -324,7 +324,7 @@ async function proveDom(
     autoDismissEightSeconds,
     globalSettingsToggleWorks,
     helpButtonToggles,
-    executionSubscriptionActive: useHintStore.getState().eventSubscriptionActive,
+    executionSubscriptionActive: useSessionUiStore.getState().hintEventSubscriptionActive,
     testThreeTriggersOneTime,
   };
 

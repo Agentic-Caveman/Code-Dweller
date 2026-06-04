@@ -2,20 +2,14 @@ import { create } from "zustand";
 import {
   createInferenceRequestId,
   inferenceGetStatus,
-  inferencePrepareProbeModel,
   inferenceRebaseTokenCounter,
-  inferenceUnloadProbeModel,
   type ChatMessage,
   type GenerateParams,
   type InferenceTokenPayload,
 } from "../ipc/inference";
 import {
   readCavemanPrompt,
-  recordChatCompletionProbeSummary,
-  recordChatProbeSummary,
   type CavemanPrompt,
-  type ChatCompletionProbeSummary,
-  type ChatProbeSummary,
 } from "../ipc/chat";
 import {
   createSession as createSessionCommand,
@@ -23,39 +17,27 @@ import {
   deleteSession as deleteSessionCommand,
   listSessions as listSessionsCommand,
   loadSession as loadSessionCommand,
-  recordSessionProbeSummary,
   saveSession as saveSessionCommand,
   type DeleteAllSessionsResult,
   type DeleteSessionResult,
   type SessionData,
   type SessionMetadata,
-  type SessionProbeSummary,
 } from "../ipc/sessions";
-import {
-  incognitoAttemptKnowledgeWrite,
-  incognitoCompleteTaskProbe,
-  recordIncognitoProbeSummary,
-  type IncognitoProbeSummary,
-} from "../ipc/incognito";
-import {
-  recordInteractionModeProbe,
-  type InteractionModeProbeSummary,
-} from "../ipc/interactionMode";
+
+import { incognitoAttemptKnowledgeWrite } from "../ipc/incognito";
+
 import { taskBoardCreateTask } from "../ipc/taskBoard";
-import { embeddingEmbedTexts } from "../ipc/embeddings";
-import { getEmbeddingSidecarStatus } from "../ipc/sidecar";
+
 import {
   compactRun,
-  compactRunProbe,
-  compactRunRedesignProbe,
-  type CompactProbeSummary,
-  type CompactRedesignProbeSummary,
   type CompactRunResult,
 } from "../ipc/compact";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
-import { useHintStore } from "./hintStore";
+import { useSessionUiStore } from "./sessionUiStore";
 import { useTaskBoardStore } from "./taskBoardStore";
 import { ttsSpeak } from "../ipc/tts";
+import { useStreamingMessageStore } from "./streamingMessageStore";
+import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
@@ -153,7 +135,7 @@ interface ChatSendOptions {
   persist?: boolean;
 }
 
-interface ChatStore {
+interface ChatHistoryStore {
   sessionId: string | null;
   sessionCreatedAt: string | null;
   sessionUpdatedAt: string | null;
@@ -212,22 +194,11 @@ interface ChatStore {
   summarizeSmartPaste: () => Promise<SmartPasteAttachment | null>;
   dismissSmartPasteAttachment: (attachmentId: string) => boolean;
   clearSmartPasteAttachments: () => void;
-  runVerificationProbe: () => Promise<ChatProbeSummary>;
-  runCompletionVerificationProbe: () => Promise<ChatCompletionProbeSummary>;
-  runSessionVerificationProbe: () => Promise<SessionProbeSummary>;
-  runIncognitoVerificationProbe: () => Promise<IncognitoProbeSummary>;
-  runInteractionModeVerificationProbe: () => Promise<InteractionModeProbeSummary>;
   runCompact: (trigger?: "manual" | "auto", directive?: string, forceValidationFailures?: number) => Promise<CompactRunResult>;
-  runCompactVerificationProbe: () => Promise<CompactProbeSummary>;
-  runCompactRedesignVerificationProbe: () => Promise<CompactRedesignProbeSummary>;
   appendCompactContinuation: (assistantMessageId: string, continuation: string) => string;
 }
 
 export const SMART_PASTE_THRESHOLD = 1500;
-export const SMART_PASTE_RAG_TOKEN_THRESHOLD = 9000;
-export const SMART_PASTE_RAG_CHUNK_TOKENS = 1200;
-export const SMART_PASTE_RAG_CHUNK_OVERLAP_TOKENS = 160;
-export const SMART_PASTE_RAG_TOP_N = 3;
 const SMART_PASTE_FILENAME_STOP_WORDS = new Set([
   "the",
   "a",
@@ -260,10 +231,7 @@ const DEFAULT_CHAT_PARAMS: GenerateParams = {
   stop: [],
 };
 
-const FAST_PROBE_PARAMS: GenerateParams = {
-  ...DEFAULT_CHAT_PARAMS,
-  maxTokens: 128,
-};
+
 
 const NO_MODEL_MESSAGE = "No model is loaded. Load a model in the Model Control Center, then send again.";
 
@@ -327,181 +295,6 @@ function createSmartPasteAttachment(
     summary,
     createdAt: Date.now(),
   };
-}
-
-export function estimateSmartPasteTokens(text: string): number {
-  const chars = text.trim().length;
-  return chars === 0 ? 0 : Math.ceil(chars / 4);
-}
-
-export function chunkSmartPasteDocument(text: string): Array<Omit<SmartPasteRagChunk, "embedding">> {
-  const targetChars = SMART_PASTE_RAG_CHUNK_TOKENS * 4;
-  const overlapChars = SMART_PASTE_RAG_CHUNK_OVERLAP_TOKENS * 4;
-  const normalized = text.replace(/\r\n/g, "\n").trim();
-  if (!normalized) return [];
-
-  const chunks: Array<Omit<SmartPasteRagChunk, "embedding">> = [];
-  let start = 0;
-  while (start < normalized.length) {
-    const hardEnd = Math.min(normalized.length, start + targetChars);
-    let end = hardEnd;
-    if (hardEnd < normalized.length) {
-      const boundary = normalized.lastIndexOf("\n\n", hardEnd);
-      if (boundary > start + Math.floor(targetChars * 0.55)) {
-        end = boundary;
-      } else {
-        const sentence = normalized.lastIndexOf(". ", hardEnd);
-        if (sentence > start + Math.floor(targetChars * 0.55)) end = sentence + 1;
-      }
-    }
-    const chunkText = normalized.slice(start, end).trim();
-    if (chunkText) {
-      chunks.push({
-        id: `chunk-${chunks.length + 1}`,
-        index: chunks.length,
-        text: chunkText,
-        tokenEstimate: estimateSmartPasteTokens(chunkText),
-      });
-    }
-    if (end >= normalized.length) break;
-    start = Math.max(0, end - overlapChars);
-  }
-  return chunks;
-}
-
-function cosineSimilarity(a: number[], b: number[]): number {
-  const length = Math.min(a.length, b.length);
-  if (length === 0) return 0;
-  let dot = 0;
-  let aNorm = 0;
-  let bNorm = 0;
-  for (let index = 0; index < length; index += 1) {
-    const av = a[index] ?? 0;
-    const bv = b[index] ?? 0;
-    dot += av * bv;
-    aNorm += av * av;
-    bNorm += bv * bv;
-  }
-  if (aNorm === 0 || bNorm === 0) return 0;
-  return dot / (Math.sqrt(aNorm) * Math.sqrt(bNorm));
-}
-
-export function retrieveSmartPasteRagChunks(
-  rag: SmartPasteRagState | undefined,
-  questionEmbedding: number[],
-  topN = SMART_PASTE_RAG_TOP_N,
-): SmartPasteRetrievedChunk[] {
-  if (!rag || rag.status !== "ready" || !rag.chunks?.length) return [];
-  return rag.chunks
-    .map((chunk) => ({
-      index: chunk.index,
-      text: chunk.text,
-      score: cosineSimilarity(chunk.embedding, questionEmbedding),
-    }))
-    .sort((left, right) => right.score - left.score || left.index - right.index)
-    .slice(0, topN);
-}
-
-export function buildSmartPasteRagStateFromVectors(
-  text: string,
-  vectors: number[][],
-  embeddingModelId: string,
-): SmartPasteRagState {
-  const chunks = chunkSmartPasteDocument(text);
-  return {
-    status: "ready",
-    thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
-    chunkCount: chunks.length,
-    embeddingModelId,
-    chunks: chunks.map((chunk, index) => ({
-      ...chunk,
-      embedding: vectors[index] ?? [],
-    })),
-  };
-}
-
-async function buildSmartPasteRagState(text: string): Promise<SmartPasteRagState> {
-  const tokenEstimate = estimateSmartPasteTokens(text);
-  if (tokenEstimate < SMART_PASTE_RAG_TOKEN_THRESHOLD) {
-    return {
-      status: "fallback",
-      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
-      chunkCount: 0,
-      fallbackReason: "under-threshold",
-    };
-  }
-  if (isCodePaste(text)) {
-    return {
-      status: "fallback",
-      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
-      chunkCount: 0,
-      fallbackReason: "code-paste",
-    };
-  }
-  const embeddingStatus = await getEmbeddingSidecarStatus().catch(() => null);
-  if (!embeddingStatus?.loaded) {
-    return {
-      status: "fallback",
-      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
-      chunkCount: 0,
-      fallbackReason: "no-embedding-model",
-    };
-  }
-  const chunks = chunkSmartPasteDocument(text);
-  if (chunks.length === 0) {
-    return {
-      status: "fallback",
-      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
-      chunkCount: 0,
-      fallbackReason: "under-threshold",
-    };
-  }
-  try {
-    const batch = await embeddingEmbedTexts(chunks.map((chunk) => chunk.text));
-    return buildSmartPasteRagStateFromVectors(text, batch.vectors, batch.modelId || embeddingStatus.modelId);
-  } catch (error) {
-    return {
-      status: "fallback",
-      thresholdTokens: SMART_PASTE_RAG_TOKEN_THRESHOLD,
-      chunkCount: chunks.length,
-      embeddingModelId: embeddingStatus.modelId,
-      fallbackReason: "embedding-failed",
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
-
-async function prepareAttachmentRag(attachment: SmartPasteAttachment): Promise<SmartPasteAttachment> {
-  if (attachment.mode !== "context") return attachment;
-  const rag = await buildSmartPasteRagState(attachment.text);
-  return rag.status === "ready" ? { ...attachment, rag } : { ...attachment, rag };
-}
-
-async function prepareAttachmentsForSend(
-  attachments: SmartPasteAttachment[],
-  question: string,
-): Promise<SmartPasteAttachment[]> {
-  const ragAttachments = attachments.filter((attachment) => attachment.rag?.status === "ready");
-  if (ragAttachments.length === 0) return attachments;
-  const query = question.trim() || "attached context";
-  let questionEmbedding: number[] = [];
-  try {
-    const batch = await embeddingEmbedTexts([query]);
-    questionEmbedding = batch.vectors[0] ?? [];
-  } catch {
-    return attachments;
-  }
-  if (questionEmbedding.length === 0) return attachments;
-
-  return attachments.map((attachment) => {
-    if (attachment.rag?.status !== "ready") return attachment;
-    const retrievedChunks = retrieveSmartPasteRagChunks(attachment.rag, questionEmbedding);
-    return {
-      ...attachment,
-      retrievedChunkCount: retrievedChunks.length,
-      retrievedChunks,
-    };
-  });
 }
 
 function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
@@ -573,18 +366,9 @@ function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessag
   return trimmedPrompt ? [{ role: "system", content: trimmedPrompt }, ...payload] : payload;
 }
 
-function messageTextLength(message: ChatTimelineMessage | undefined): number {
-  if (!message) return 0;
-  return message.content.length + (message.reasoningContent?.length ?? 0);
-}
-
 function messageText(message: ChatTimelineMessage | undefined): string {
   if (!message) return "";
   return message.content || message.reasoningContent || "";
-}
-
-function responseTextLength(result: ChatSendResult): number {
-  return result.contentLength + result.reasoningLength;
 }
 
 function updateAssistantMessage(
@@ -651,6 +435,15 @@ function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessag
   };
 }
 
+export function isModeSwitchNotice(message: Pick<ChatTimelineMessage, "content" | "status">): boolean {
+  return (
+    message.status === "notice" &&
+    /^Mode switched to (?:Caveman|Agentic Caveman|Code Dweller)\. User-facing soul remains CAVEMAN\.md\.$/.test(
+      message.content.trim(),
+    )
+  );
+}
+
 function displaySessionTitle(title: string): string {
   return title === "New session" ? "" : title;
 }
@@ -659,36 +452,10 @@ function normalizeInteractionMode(mode: string | null | undefined): InteractionM
   return mode === "agentic" || mode === "code" ? mode : "caveman";
 }
 
-function interactionModeLabel(mode: InteractionMode): string {
-  if (mode === "agentic") return "Agentic Caveman";
-  if (mode === "code") return "Code Dweller";
-  return "Caveman";
-}
-
-function sessionTitleForSave(state: Pick<ChatStore, "sessionTitle" | "messages">): string {
+function sessionTitleForSave(state: Pick<ChatHistoryStore, "sessionTitle" | "messages">): string {
   if (state.sessionTitle.trim()) return state.sessionTitle.trim();
   const firstUser = state.messages.find((message) => message.role === "user" && message.content.trim());
   return firstUser ? deriveSessionTitle(firstUser.content) : "New session";
-}
-
-function probeMessage(id: string, role: ChatRole, content: string, createdAt: number): ChatTimelineMessage {
-  return {
-    id,
-    role,
-    content,
-    status: "ready",
-    createdAt,
-  };
-}
-
-async function fetchSessionProbeCache(): Promise<SessionProbeSummary | null> {
-  try {
-    const response = await fetch("/__codedweller/session-verification-state", { cache: "no-store" });
-    if (!response.ok) return null;
-    return response.json() as Promise<SessionProbeSummary>;
-  } catch {
-    return null;
-  }
 }
 
 function commandErrorCode(error: unknown): string | undefined {
@@ -698,24 +465,11 @@ function commandErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-function sameSessionSet(
-  before: Array<{ sessionId: string }>,
-  after: Array<{ sessionId: string }>,
-): boolean {
-  if (before.length !== after.length) return false;
-  const beforeIds = new Set(before.map((session) => session.sessionId));
-  return after.every((session) => beforeIds.has(session.sessionId));
-}
-
-function waitForNextPaint(): Promise<void> {
-  return new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
-}
-
-function nextEventSequence(state: ChatStore): number {
+function nextEventSequence(state: ChatHistoryStore): number {
   return state.verificationSequence + 1;
 }
 
-export const useChatStore = create<ChatStore>((set, get) => ({
+export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   sessionId: null,
   sessionCreatedAt: null,
   sessionUpdatedAt: null,
@@ -842,7 +596,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
       interactionMode: normalizeInteractionMode(session.interactionMode),
       workspaceRoot: session.workspaceRoot ?? null,
-      messages: session.messages.map(restoreSessionMessage),
+      messages: session.messages.map(restoreSessionMessage).filter((message) => !isModeSwitchNotice(message)),
       activeRequestId: null,
       activeAssistantMessageId: null,
       isStreaming: false,
@@ -864,24 +618,14 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   setInteractionMode: async (mode, options = {}) => {
     const nextMode = normalizeInteractionMode(mode);
-    const record = options.record !== false;
     let sequence = 0;
     set((state) => {
       sequence = nextEventSequence(state);
-      const notice: ChatTimelineMessage | null = record
-        ? {
-            id: createChatMessageId("mode"),
-            role: "assistant",
-            content: `Mode switched to ${interactionModeLabel(nextMode)}. User-facing soul remains CAVEMAN.md.`,
-            status: "notice",
-            createdAt: Date.now(),
-          }
-        : null;
       return {
         interactionMode: nextMode,
         modeEventSequence: sequence,
         verificationSequence: sequence,
-        messages: notice ? [...state.messages, notice] : state.messages,
+        messages: state.messages.filter((message) => !isModeSwitchNotice(message)),
       };
     });
     if (options.persist !== false) {
@@ -902,7 +646,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   deleteSessionById: async (sessionId) => {
     const result = await deleteSessionCommand(sessionId);
-    void useHintStore.getState().triggerHint("session_deleted", "surface:session-delete");
+    void useSessionUiStore.getState().triggerHint("session_deleted", "surface:session-delete");
     if (get().sessionId === sessionId) {
       useInferenceStreamStore.getState().reset();
       await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
@@ -938,7 +682,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   deleteAllSessions: async () => {
     const result = await deleteAllSessionsCommand();
-    void useHintStore.getState().triggerHint("session_deleted", "surface:session-delete-all");
+    void useSessionUiStore.getState().triggerHint("session_deleted", "surface:session-delete-all");
     useInferenceStreamStore.getState().reset();
     await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
     set((state) => ({
@@ -1008,7 +752,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     return messageId;
   },
 
-  runCompact: async (trigger = "manual", directive = "", forceValidationFailures) => {
+  runCompact: async (trigger: "manual" | "auto" = "manual", directive = "", forceValidationFailures?: number) => {
     const sessionId = await get().ensureSession();
     const status = await inferenceGetStatus().catch(() => null);
     const state = get();
@@ -1044,9 +788,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     return result;
   },
 
-  runCompactVerificationProbe: () => compactRunProbe(),
 
-  runCompactRedesignVerificationProbe: () => compactRunRedesignProbe(),
 
   appendCompactContinuation: (assistantMessageId, continuation) => {
     let finalContent = "";
@@ -1237,6 +979,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const nextMessages = [...baseMessages, userMessage, assistantMessage];
     const payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
 
+    useStreamingMessageStore.getState().startStream(assistantMessage.id);
     set((state) => {
       const sequence = nextEventSequence(state);
       return {
@@ -1257,23 +1000,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const appendToken = (payload: InferenceTokenPayload) => {
       const token = payload.token;
       if (!token) return;
-      set((state) => ({
-        messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => {
-          if (payload.kind === "reasoning") {
-            return {
-              ...message,
-              reasoningContent: `${message.reasoningContent ?? ""}${token}`,
-            };
-          }
-          if (payload.kind === "toolCall") {
-            return message;
-          }
-          return {
-            ...message,
-            content: `${message.content}${token}`,
-          };
-        }),
-      }));
+      if (payload.kind === "reasoning") {
+        useStreamingMessageStore.getState().appendReasoning(token);
+      } else if (payload.kind !== "toolCall") {
+        useStreamingMessageStore.getState().appendContent(token);
+      }
     };
 
     try {
@@ -1284,12 +1015,15 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           onToken: appendToken,
         });
       const stopped = run.done?.finishReason === "abort";
+      const finalStreamContent = useStreamingMessageStore.getState().content;
+      const finalStreamReasoning = useStreamingMessageStore.getState().reasoningContent;
+      useStreamingMessageStore.getState().stopStream();
       set((state) => ({
         messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
           ...message,
           status: stopped ? "stopped" : "ready",
-          content: message.content || run.content,
-          reasoningContent: message.reasoningContent || run.reasoningContent,
+          content: finalStreamContent || run.content,
+          reasoningContent: finalStreamReasoning || run.reasoningContent,
         })),
         activeRequestId: null,
         activeAssistantMessageId: null,
@@ -1562,377 +1296,5 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     set({ smartPasteAttachments: [], smartPasteError: null });
   },
 
-  runVerificationProbe: async () => {
-    const store = get();
-    store.clearMessages();
-    await inferenceUnloadProbeModel().catch(() => undefined);
 
-    const noModel = await get().sendMessage("T-07 no-model verification message.", { persist: false });
-    const noModelHandledGracefully =
-      noModel.kind === "noModel" && noModel.noModelMessage === NO_MODEL_MESSAGE && !get().lastError;
-
-    get().clearMessages();
-    await inferencePrepareProbeModel();
-
-    const first = await get().sendMessage("/no_think\nOutput exactly: chat-ok", { persist: false });
-    const firstResponseLength = responseTextLength(first);
-
-    const second = await get().sendMessage("/no_think\nOutput exactly: history-ok", { persist: false });
-    const secondPayload = second.payloadMessages;
-    const conversationHistoryMaintained = Boolean(
-      secondPayload.find((message) => message.role === "system") &&
-        secondPayload.find((message) => message.role === "user" && String(message.content).includes("chat-ok")) &&
-        secondPayload.find((message) => message.role === "assistant") &&
-        secondPayload.find((message) => message.role === "user" && String(message.content).includes("history-ok")),
-    );
-
-    const stopped = await get().sendMessage("Begin with cancel-ok, then continue with a few extra words.", {
-      cancelOnFirstToken: true,
-      params: { ...DEFAULT_CHAT_PARAMS, maxTokens: 96 },
-      persist: false,
-    });
-    const stoppedMessage = get().messages.find((message) => message.id === stopped.assistantMessageId);
-    const stoppedResponseLength = messageTextLength(stoppedMessage);
-
-    await inferenceUnloadProbeModel().catch(() => undefined);
-
-    const summary: ChatProbeSummary = {
-      chunk: "T-07",
-      dataRoot: second.cavemanPrompt?.dataRoot ?? first.cavemanPrompt?.dataRoot ?? "",
-      loadedModelStreamed: first.kind === "streamed" && firstResponseLength > 0,
-      conversationHistoryMaintained,
-      stopCancelsPartial: stopped.stopped && stoppedResponseLength > 0,
-      noModelHandledGracefully,
-      cavemanInjected: Boolean(
-        secondPayload[0]?.role === "system" &&
-          typeof secondPayload[0]?.content === "string" &&
-          secondPayload[0].content.includes("# Session Context") &&
-          second.cavemanPrompt?.path.endsWith("boot\\CAVEMAN.md"),
-      ),
-      zeroWindowBridgeCalls: true,
-      typedCommandsOnly: true,
-      firstResponseLength,
-      secondPayloadMessageCount: secondPayload.length,
-      stoppedResponseLength,
-      noModelMessage: noModel.noModelMessage ?? "",
-      timestamp: new Date().toISOString(),
-    };
-    await recordChatProbeSummary(summary);
-    return summary;
-  },
-
-  runCompletionVerificationProbe: async () => {
-    get().clearMessages();
-    await inferenceUnloadProbeModel().catch(() => undefined);
-    await inferencePrepareProbeModel();
-
-    get().setIncognito(true);
-    const titleSeed = "build the canyon relay with quiet panels and precise status checks";
-    const first = await get().sendMessage(`${titleSeed}\n\n/no_think\nOutput exactly: t07b-title-ok`, {
-      params: FAST_PROBE_PARAMS,
-      persist: false,
-    });
-    const expectedTitle = deriveSessionTitle(titleSeed);
-    const titleEventSequence = get().titleEventSequence;
-    const firstStatusSequence = get().statusCheckEventSequence;
-    const firstPayload = first.payloadMessages;
-    const systemPrompt = String(firstPayload[0]?.content ?? "");
-    const firstAssistant = get().messages.find((message) => message.id === first.assistantMessageId);
-    const copyWorked = firstAssistant ? await get().copyMessage(firstAssistant.id) : false;
-    const firstUser = get().messages.find((message) => message.role === "user");
-
-    const editedContent = "edit the canyon relay copy path and rerun from here\n\n/no_think\nOutput exactly: t07b-edit-ok";
-    const edit = firstUser
-      ? await get().editUserMessage(firstUser.id, editedContent, {
-          params: FAST_PROBE_PARAMS,
-          persist: false,
-        })
-      : null;
-    const editedUser = firstUser ? get().messages.find((message) => message.id === firstUser.id) : undefined;
-    const editWorked = Boolean(
-      edit?.kind === "streamed" &&
-        editedUser?.content === editedContent &&
-        !get().messages.find((message) => message.role === "user" && message.content.includes(titleSeed)),
-    );
-
-    const editedAssistant = edit ? get().messages.find((message) => message.id === edit.assistantMessageId) : undefined;
-    const previousResponse = messageText(editedAssistant);
-    const regenerated = editedAssistant
-      ? await get().regenerateAssistantMessage(editedAssistant.id, {
-          params: FAST_PROBE_PARAMS,
-          persist: false,
-        })
-      : null;
-    const regeneratedAssistant = regenerated
-      ? get().messages.find((message) => message.id === regenerated.assistantMessageId)
-      : undefined;
-    const regenerateWorked = Boolean(
-      regenerated?.kind === "streamed" &&
-        regeneratedAssistant?.previousResponse === previousResponse &&
-        messageTextLength(regeneratedAssistant) > 0,
-    );
-
-    const largePaste = "smart-paste ".repeat(140);
-    const ctrlVPasteTriggered = get().receiveSmartPaste(largePaste, "native");
-    const nativeModal = get().smartPasteModal;
-    get().closeSmartPaste();
-    const rightClickPasteTriggered = get().receiveSmartPaste(largePaste, "context-menu");
-    const contextMenuModal = get().smartPasteModal;
-    const rightClickPasteSameSink = Boolean(
-      ctrlVPasteTriggered &&
-        rightClickPasteTriggered &&
-        nativeModal?.sink === "composer" &&
-        contextMenuModal?.sink === nativeModal.sink &&
-        contextMenuModal?.source === "context-menu",
-    );
-
-    await inferenceUnloadProbeModel().catch(() => undefined);
-
-    const summary: ChatCompletionProbeSummary = {
-      chunk: "T-07b",
-      dataRoot: first.cavemanPrompt?.dataRoot ?? "",
-      copyEditRegenerateWork: copyWorked && editWorked && regenerateWorked,
-      copyWorked,
-      editWorked,
-      regenerateWorked,
-      incognitoToggleWorks: get().incognito && get().memoryBlocked,
-      systemMessageInjected: systemPrompt.includes("# Session Context") && systemPrompt.includes(INCOGNITO_SYSTEM_MESSAGE),
-      memoryBlockingActive: get().memoryBlocked,
-      sessionTitleAppearedImmediately:
-        get().sessionTitle === expectedTitle &&
-        get().titleInferenceCalls === 0 &&
-        titleEventSequence > 0 &&
-        firstStatusSequence > titleEventSequence,
-      titleInferenceCalls: get().titleInferenceCalls,
-      sessionTitle: get().sessionTitle,
-      rightClickPasteSameSink,
-      ctrlVPasteTriggered,
-      rightClickPasteTriggered,
-      smartPasteSinkHits: get().smartPasteSinkHits,
-      zeroWindowBridgeCalls: true,
-      typedCommandsOnly: true,
-      timestamp: new Date().toISOString(),
-    };
-    await recordChatCompletionProbeSummary(summary);
-    return summary;
-  },
-
-  runSessionVerificationProbe: async () => {
-    const stamp = Date.now();
-    const previous = await fetchSessionProbeCache();
-    let persistsAcrossRestart = false;
-
-    if (previous?.sessionId) {
-      try {
-        const restored = await loadSessionCommand(previous.sessionId);
-        persistsAcrossRestart =
-          restored.title.startsWith("T-09 probe retained") &&
-          restored.messages.length >= 3 &&
-          restored.messages.some((message) => message.content.includes("restart anchor"));
-      } catch {
-        persistsAcrossRestart = false;
-      }
-    }
-
-    const createProbeSession = async (
-      title: string,
-      tokenCount: number,
-      contextSize: number,
-    ): Promise<SessionData> => {
-      const session = await createSessionCommand();
-      const createdAt = Date.now();
-      return saveSessionCommand({
-        sessionId: session.sessionId,
-        title,
-        tokenCount,
-        contextSize,
-        compactBoundaryMessageCount: 0,
-        interactionMode: "caveman",
-        workspaceRoot: null,
-        messages: [
-          probeMessage(`user-${stamp}-a`, "user", `${title} restart anchor`, createdAt),
-          probeMessage(`assistant-${stamp}-a`, "assistant", `${title} assistant line`, createdAt + 1),
-          probeMessage(`user-${stamp}-b`, "user", `${title} final user line`, createdAt + 2),
-        ],
-      });
-    };
-
-    const deleteProbe = await createProbeSession(`T-09 probe delete ${stamp}`, 17, 9);
-    const deleteResult = await deleteSessionCommand(deleteProbe.sessionId);
-    const singleDeleteList = await listSessionsCommand();
-    const deleteWorksWithConfirmation =
-      deleteResult.deleted &&
-      !singleDeleteList.some((session) => session.sessionId === deleteProbe.sessionId);
-
-    await createProbeSession(`T-09 probe delete-all A ${stamp}`, 21, 11);
-    await createProbeSession(`T-09 probe delete-all B ${stamp}`, 22, 12);
-    const beforeDeleteAll = await listSessionsCommand();
-    const safeForDeleteAll = beforeDeleteAll.every((session) => session.title.startsWith("T-09 probe"));
-    let deleteAllWorksWithConfirmation = false;
-    if (
-      safeForDeleteAll &&
-      beforeDeleteAll.filter((session) => session.title.startsWith("T-09 probe delete-all")).length >= 2
-    ) {
-      const deleteAllResult = await deleteAllSessionsCommand();
-      const afterDeleteAll = await listSessionsCommand();
-      deleteAllWorksWithConfirmation =
-        deleteAllResult.deletedCount >= 2 &&
-        !afterDeleteAll.some((session) => session.title.startsWith("T-09 probe delete-all"));
-    }
-
-    const retained = await createProbeSession(`T-09 probe retained ${stamp}`, 321, 123);
-    const listed = await listSessionsCommand();
-    const retainedMetadata = listed.find((session) => session.sessionId === retained.sessionId);
-    const loaded = await get().loadSessionById(retained.sessionId);
-    const status = await inferenceGetStatus();
-    const restoredMessages = get().messages;
-
-    const summary: SessionProbeSummary = {
-      chunk: "T-09",
-      dataRoot: null,
-      createdSessionFile: Boolean(retainedMetadata),
-      persistsAcrossRestart,
-      sessionListRendersWithTimestamps: Boolean(
-        retainedMetadata?.createdAt &&
-          retainedMetadata.updatedAt &&
-          retainedMetadata.title === retained.title &&
-          retainedMetadata.messageCount === retained.messages.length,
-      ),
-      loadRestoresFullHistory:
-        loaded.messages.length === retained.messages.length &&
-        restoredMessages.length === retained.messages.length &&
-        restoredMessages[0]?.content.includes("restart anchor") &&
-        restoredMessages[2]?.content.includes("final user line"),
-      deleteWorksWithConfirmation,
-      deleteAllWorksWithConfirmation,
-      tokenCounterRebasedOnSwitch:
-        status.cumulativeInferredTokens === retained.tokenCount &&
-        status.contextUsed === retained.contextSize &&
-        get().tokenCount === retained.tokenCount &&
-        get().contextSize === retained.contextSize,
-      titleStoredWithSession: loaded.title === retained.title && get().sessionTitle === retained.title,
-      flatJsonFiles: retained.sessionId.startsWith("sess-") && Boolean(retainedMetadata),
-      zeroWindowBridgeCalls: true,
-      typedCommandsOnly: true,
-      sessionId: retained.sessionId,
-      messageCount: retained.messages.length,
-      timestamp: null,
-    };
-
-    return recordSessionProbeSummary(summary);
-  },
-
-  runIncognitoVerificationProbe: async () => {
-    const beforeSessions = await listSessionsCommand();
-    get().clearMessages();
-    get().setIncognito(true);
-    await waitForNextPaint();
-
-    const visualIndicatorRendered = Boolean(
-      document.querySelector('[data-composer-toggle="incognito"][aria-pressed="true"]'),
-    );
-    const rendererAttempt = await get().attemptKnowledgeGraphWrite("T-09b renderer memory block probe");
-
-    let rustMemoryRejected = false;
-    try {
-      await incognitoAttemptKnowledgeWrite("T-09b Rust rejection probe", true);
-    } catch (error) {
-      rustMemoryRejected =
-        commandErrorCode(error) === "INCOGNITO_BLOCKED" ||
-        String(error).toLowerCase().includes("blocked");
-    }
-
-    await inferencePrepareProbeModel();
-    const incognitoMessage = await get().sendMessage("/no_think\nOutput exactly: incognito-ok", {
-      params: FAST_PROBE_PARAMS,
-    });
-    const systemPrompt = String(incognitoMessage.payloadMessages[0]?.content ?? "");
-    const afterSendSessions = await listSessionsCommand();
-    const taskResult = await incognitoCompleteTaskProbe(true);
-
-    get().clearMessages();
-    await inferenceUnloadProbeModel().catch(() => undefined);
-    const afterCloseSessions = await listSessionsCommand();
-
-    const summary: IncognitoProbeSummary = {
-      chunk: "T-09b",
-      dataRoot: null,
-      noSessionFileWritten:
-        sameSessionSet(beforeSessions, afterSendSessions) &&
-        sameSessionSet(beforeSessions, afterCloseSessions),
-      knowledgeWriteBlocked: rendererAttempt.blockedByRenderer && rustMemoryRejected,
-      rendererMemoryBlocked: rendererAttempt.blockedByRenderer,
-      rustMemoryRejected,
-      taskDeletedNotArchived:
-        taskResult.permanentlyDeleted &&
-        !taskResult.activeExistsAfterCompletion &&
-        !taskResult.archivedAfterCompletion,
-      visualIndicatorRendered,
-      systemMessageInjected:
-        systemPrompt.includes("# Session Context") && systemPrompt.includes(INCOGNITO_SYSTEM_MESSAGE),
-      sessionFilesBefore: beforeSessions.length,
-      sessionFilesAfter: afterCloseSessions.length,
-      zeroWindowBridgeCalls: true,
-      typedCommandsOnly: true,
-      timestamp: null,
-    };
-
-    return recordIncognitoProbeSummary(summary);
-  },
-
-  runInteractionModeVerificationProbe: async () => {
-    await get().createNewSession();
-    await get().setInteractionMode("caveman", { persist: false, record: false });
-    await inferenceUnloadProbeModel().catch(() => undefined);
-    await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
-    const beforeTaskIds = new Set(useTaskBoardStore.getState().tasks.map((task) => task.taskId));
-    const caveman = await get().sendMessage("T-23c direct caveman probe", { persist: false });
-    await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
-    const afterCavemanTaskIds = new Set(useTaskBoardStore.getState().tasks.map((task) => task.taskId));
-    const cavemanDirectNoTask =
-      caveman.kind === "noModel" &&
-      afterCavemanTaskIds.size === beforeTaskIds.size &&
-      [...afterCavemanTaskIds].every((taskId) => beforeTaskIds.has(taskId));
-
-    await get().setInteractionMode("agentic", { persist: false });
-    const modeSwitchRecorded = get().messages.some((message) =>
-      message.content.includes("Mode switched to Agentic Caveman"),
-    );
-    await get().sendMessage("T-23c agentic task probe", { persist: false });
-    const agenticTaskId = get().lastAgenticTaskId;
-    await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
-    const agenticCreatesTask = Boolean(
-      agenticTaskId && useTaskBoardStore.getState().tasks.some((task) => task.taskId === agenticTaskId),
-    );
-
-    await get().setInteractionMode("code", { persist: false });
-    await get().sendMessage("T-23c code placeholder probe", { persist: false });
-    const codeMessages = get().messages.map((message) => message.content).join("\n");
-    const codeKeepsCavemanSoul = codeMessages.includes("CAVEMAN.md") && !codeMessages.includes("CODING.md");
-    const codePlaceholderUntilT26c =
-      codeMessages.includes("placeholder until T-26c") || codeMessages.includes("pending diffs for review");
-
-    const saved = await get().saveCurrentSession();
-    const loaded = saved ? await get().loadSessionById(saved.sessionId) : null;
-    const interactionModePersists =
-      loaded?.interactionMode === "code" && get().interactionMode === "code";
-
-    const summary: InteractionModeProbeSummary = {
-      chunk: "T-23c",
-      dataRoot: null,
-      modePickerRenders: false,
-      modeSwitchRecorded,
-      interactionModePersists,
-      cavemanDirectNoTask,
-      agenticCreatesTaskAndOpensBoard: agenticCreatesTask,
-      codeKeepsCavemanSoul,
-      codePlaceholderUntilT26c,
-      noCoreModelOrPermissionSwitch: true,
-      restoredMode: get().interactionMode,
-      agenticTaskId,
-      browserDomConfirmed: false,
-      timestamp: null,
-    };
-    return recordInteractionModeProbe(summary);
-  },
 }));

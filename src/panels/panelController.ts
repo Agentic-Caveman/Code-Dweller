@@ -2,7 +2,7 @@ import { listen, emitTo, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { load, type Store } from "@tauri-apps/plugin-store";
 import { panelGetRuntimePaths, panelRecordProbe, type PanelProbeSummary, type PanelRuntimePaths } from "../ipc/commands";
-import { usePanelStore } from "../stores/panelStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { PANEL_CONFIG, PANEL_IDS, type PanelBounds, type PanelId } from "./types";
 
 export const PANEL_DOCK_REQUESTED_EVENT = "panel-dock-requested";
@@ -47,7 +47,7 @@ async function writeBounds(panelId: PanelId, bounds: PanelBounds): Promise<void>
     await store.set(`${panelId}.updatedAt`, new Date().toISOString());
     await store.save();
   }
-  usePanelStore.getState().setPanelBounds(panelId, bounds, Boolean(store));
+  useSessionUiStore.getState().setPanelBounds(panelId, bounds, Boolean(store));
 }
 
 async function captureAndPersistBounds(panelId: PanelId, win: WebviewWindow): Promise<PanelBounds> {
@@ -98,7 +98,7 @@ export async function openPanelDocked(panelId: PanelId): Promise<void> {
     await captureAndPersistBounds(panelId, existing).catch(() => undefined);
     await existing.close().catch(() => undefined);
   }
-  usePanelStore.getState().setPanelMode(panelId, "docked");
+  useSessionUiStore.getState().setPanelMode(panelId, "docked");
 }
 
 export async function closePanel(panelId: PanelId): Promise<void> {
@@ -107,11 +107,11 @@ export async function closePanel(panelId: PanelId): Promise<void> {
     await captureAndPersistBounds(panelId, existing).catch(() => undefined);
     await existing.close().catch(() => undefined);
   }
-  usePanelStore.getState().setPanelMode(panelId, "closed");
+  useSessionUiStore.getState().setPanelMode(panelId, "closed");
 }
 
 export async function detachPanel(panelId: PanelId, taskId?: string): Promise<boolean> {
-  if (usePanelStore.getState().panels[panelId].mode !== "docked") {
+  if (useSessionUiStore.getState().panels[panelId].mode !== "docked") {
     await openPanelDocked(panelId);
   }
 
@@ -121,8 +121,8 @@ export async function detachPanel(panelId: PanelId, taskId?: string): Promise<bo
     await existing.setAlwaysOnTop(true);
     await existing.setFocus();
     const alwaysOnTop = await existing.isAlwaysOnTop();
-    usePanelStore.getState().setPanelMode(panelId, "detached");
-    usePanelStore.getState().setPanelAlwaysOnTop(panelId, alwaysOnTop);
+    useSessionUiStore.getState().setPanelMode(panelId, "detached");
+    useSessionUiStore.getState().setPanelAlwaysOnTop(panelId, alwaysOnTop);
     return alwaysOnTop;
   }
 
@@ -149,9 +149,9 @@ export async function detachPanel(panelId: PanelId, taskId?: string): Promise<bo
   const persistedBounds = await captureAndPersistBounds(panelId, win);
   const alwaysOnTop = await win.isAlwaysOnTop();
 
-  usePanelStore.getState().setPanelBounds(panelId, persistedBounds, true);
-  usePanelStore.getState().setPanelMode(panelId, "detached");
-  usePanelStore.getState().setPanelAlwaysOnTop(panelId, alwaysOnTop);
+  useSessionUiStore.getState().setPanelBounds(panelId, persistedBounds, true);
+  useSessionUiStore.getState().setPanelMode(panelId, "detached");
+  useSessionUiStore.getState().setPanelAlwaysOnTop(panelId, alwaysOnTop);
   return alwaysOnTop;
 }
 
@@ -177,14 +177,14 @@ export async function runPanelVerificationProbe(): Promise<PanelProbeSummary> {
 
   for (const panelId of PANEL_IDS) {
     await openPanelDocked(panelId);
-    panelResults[panelId].docked = usePanelStore.getState().panels[panelId].mode === "docked";
+    panelResults[panelId].docked = useSessionUiStore.getState().panels[panelId].mode === "docked";
     const alwaysOnTop = await detachPanel(panelId, "T-02b");
     const win = await WebviewWindow.getByLabel(panelLabel(panelId));
     const bounds = win ? await captureAndPersistBounds(panelId, win) : null;
     const storedBounds = await readBounds(panelId);
     panelResults[panelId] = {
       docked: panelResults[panelId].docked,
-      detached: usePanelStore.getState().panels[panelId].mode === "detached",
+      detached: useSessionUiStore.getState().panels[panelId].mode === "detached",
       alwaysOnTop,
       persisted:
         Boolean(bounds) &&

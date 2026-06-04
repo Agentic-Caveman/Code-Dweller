@@ -1,12 +1,12 @@
 import { RefreshCw, ScreenShare } from "lucide-react";
 import { useEffect } from "react";
-import { useBrowserControllerStore } from "../stores/browserControllerStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 
 export function BrowserViewportPanel() {
-  const browserState = useBrowserControllerStore((state) => state.state);
-  const loaded = useBrowserControllerStore((state) => state.loaded);
-  const error = useBrowserControllerStore((state) => state.error);
-  const load = useBrowserControllerStore((state) => state.load);
+  const browserState = useSessionUiStore((state) => state.browserState);
+  const loaded = useSessionUiStore((state) => state.browserLoaded);
+  const error = useSessionUiStore((state) => state.browserError);
+  const load = useSessionUiStore((state) => state.loadBrowser);
 
   useEffect(() => {
     void load().catch(() => undefined);

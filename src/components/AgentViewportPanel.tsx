@@ -19,7 +19,7 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBoardStore";
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
-import { useChatStore } from "../stores/chatStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useCodeModeStore } from "../stores/codeModeStore";
 import type { PendingDiff } from "../ipc/codeMode";
 
@@ -35,8 +35,11 @@ const BASE_TABS = [
 ] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
 
 const CODE_TABS = [
-  { id: "live_diff", label: "LIVE DIFF", icon: Diff },
-  ...BASE_TABS,
+  { id: "live_diff", label: "Live Diff", icon: Diff },
+  { id: "code", label: "Code", icon: Code2 },
+  { id: "terminal", label: "Terminal", icon: Terminal },
+  { id: "browser", label: "Browser", icon: Eye },
+  { id: "reasoning", label: "Reason", icon: Sparkles },
 ] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
 
 const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {
@@ -154,8 +157,9 @@ export function AgentViewportPanel({
   }) => ReactElement;
 }) {
   const initialTaskId = useMemo(() => new URLSearchParams(window.location.search).get("taskId") ?? "", []);
+  const isCodeMode = useChatHistoryStore((state) => state.interactionMode) === "code";
   const [selectedTaskId, setSelectedTaskId] = useState(initialTaskId);
-  const [activeTab, setActiveTabState] = useState<ViewportTabId>("status");
+  const [activeTab, setActiveTabState] = useState<ViewportTabId>(() => (isCodeMode ? "live_diff" : "status"));
   const [activityByTab, setActivityByTab] = useState<Record<ViewportTabId, boolean>>(EMPTY_ACTIVITY);
   const activitySeedRef = useRef("");
   const liveRef = useRef({ activeTab: "status" as ViewportTabId, selectedTaskId: "", live: false });
@@ -163,13 +167,10 @@ export function AgentViewportPanel({
   const observationsByTask = useTaskBoardStore((state) => state.observationsByTask);
   const loadSnapshot = useTaskBoardStore((state) => state.loadSnapshot);
   const loadObservations = useTaskBoardStore((state) => state.loadObservations);
-  const isCodeMode = useChatStore((state) => state.interactionMode) === "code";
   const codePendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
   const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
   const codeActiveFileContent = useCodeModeStore((state) => state.activeFileContent);
   const acceptAllCodeDiffs = useCodeModeStore((state) => state.acceptAllDiffs);
-  const acceptCodeDiff = useCodeModeStore((state) => state.acceptDiff);
-  const rejectCodeDiff = useCodeModeStore((state) => state.rejectDiff);
   const tabs = isCodeMode ? CODE_TABS : BASE_TABS;
 
   const selectedTask = useMemo(
@@ -206,7 +207,7 @@ export function AgentViewportPanel({
   }, [activeTab, live, selectedTaskKey]);
 
   useEffect(() => {
-    if (isCodeMode && activeTab === "status" && codePendingDiffs.length > 0) {
+    if (isCodeMode && activeTab === "status") {
       setActiveTabState("live_diff");
     }
     if (!isCodeMode && activeTab === "live_diff") {
@@ -282,7 +283,7 @@ export function AgentViewportPanel({
         data-observation-count={observations.length}
         className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[rgba(8,14,24,0.22)]"
       >
-        <div className="flex h-11 shrink-0 items-center gap-1 border-b border-[var(--glass-border)] px-3">
+        <div className={`flex h-11 shrink-0 items-center border-b border-[var(--glass-border)] px-3 ${isCodeMode ? "gap-0.5" : "gap-1"}`}>
           {tabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -292,7 +293,11 @@ export function AgentViewportPanel({
               data-tab-has-activity={activityByTab[id]}
               onClick={() => setActiveTab(id)}
               title={label}
-              className={`mono relative flex h-8 min-w-0 items-center gap-1.5 border-b-2 px-2 text-[9.5px] font-semibold uppercase tracking-[0.7px] transition ${
+              className={`relative flex h-8 min-w-0 shrink-0 items-center gap-1.5 border-b-2 transition ${
+                isCodeMode
+                  ? "gap-1 px-1.5 text-[10.5px] font-semibold tracking-normal"
+                  : "mono px-2 text-[9.5px] font-semibold uppercase tracking-[0.7px]"
+              } ${
                 activeTab === id
                   ? "border-[var(--accent-cyan)] text-[var(--accent-cyan)]"
                   : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -300,6 +305,11 @@ export function AgentViewportPanel({
             >
               <Icon size={11} />
               <span className="truncate">{label}</span>
+              {id === "live_diff" && codePendingDiffs.length > 0 && (
+                <span className="mono rounded-[4px] bg-[rgba(77,184,200,0.12)] px-1 py-0.5 text-[8px] tracking-[0.2px] text-[var(--accent-cyan)]">
+                  +{codePendingDiffs.reduce((sum, diff) => sum + diff.added, 0)} -{codePendingDiffs.reduce((sum, diff) => sum + diff.removed, 0)}
+                </span>
+              )}
               {activityByTab[id] && (
                 <span
                   data-tab-activity-indicator={id}
@@ -308,14 +318,22 @@ export function AgentViewportPanel({
               )}
             </button>
           ))}
+          {isCodeMode && activeTab === "live_diff" && (
+            <button
+              type="button"
+              data-code-mode-accept-all="true"
+              disabled={codePendingDiffs.length === 0}
+              onClick={() => void acceptAllCodeDiffs()}
+              className="mono ml-auto h-6 min-w-[68px] whitespace-nowrap rounded-[7px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              Accept all
+            </button>
+          )}
         </div>
         <div className="min-h-0 flex-1 overflow-hidden">
           {activeTab === "live_diff" && (
             <LiveDiffTab
               pendingDiffs={codePendingDiffs}
-              onAcceptAll={() => void acceptAllCodeDiffs()}
-              onAccept={(path) => void acceptCodeDiff(path)}
-              onReject={(path) => void rejectCodeDiff(path)}
             />
           )}
           {activeTab === "status" && (
@@ -341,132 +359,93 @@ export function AgentViewportPanel({
             <ReasoningTab observations={reasoningObservations} live={live} historical={historical} />
           )}
         </div>
-        <div
-          data-viewport-task-selector="true"
-          data-selector-secondary-labels={selectorLabels.size > 0}
-          className="shrink-0 border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2"
-        >
-          <div className="mono mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
-            <span>Task selector</span>
-            <span data-task-selector-count={tasks.length}>{tasks.length} tasks</span>
-          </div>
-          <div className="flex max-h-[116px] flex-col gap-1 overflow-auto">
-            {tasks.length === 0 ? (
-              <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.38)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
-                No task observations loaded
-              </div>
-            ) : (
-              tasks.map((task) => {
-                const key = taskKey(task);
-                const meta = STATUS_META[task.status];
-                const Icon = meta.icon;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    data-viewport-task-option={key}
-                    data-task-status={task.status}
-                    data-task-secondary-label={meta.label}
-                    data-task-active={key === selectedTaskKey}
-                    onClick={() => setSelectedTaskId(key)}
-                    className={`grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
-                      key === selectedTaskKey
-                        ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
-                        : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
-                    }`}
-                  >
-                    <Icon size={12} style={{ color: meta.color }} />
-                    <span className="min-w-0">
-                      <span className="block truncate text-[11px] font-semibold text-[var(--text-primary)]">
-                        {task.description}
+        {!isCodeMode && (
+          <div
+            data-viewport-task-selector="true"
+            data-selector-secondary-labels={selectorLabels.size > 0}
+            className="shrink-0 border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2"
+          >
+            <div className="mono mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
+              <span>Task selector</span>
+              <span data-task-selector-count={tasks.length}>{tasks.length} tasks</span>
+            </div>
+            <div className="flex max-h-[116px] flex-col gap-1 overflow-auto">
+              {tasks.length === 0 ? (
+                <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.38)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+                  No task observations loaded
+                </div>
+              ) : (
+                tasks.map((task) => {
+                  const key = taskKey(task);
+                  const meta = STATUS_META[task.status];
+                  const Icon = meta.icon;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      data-viewport-task-option={key}
+                      data-task-status={task.status}
+                      data-task-secondary-label={meta.label}
+                      data-task-active={key === selectedTaskKey}
+                      onClick={() => setSelectedTaskId(key)}
+                      className={`grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
+                        key === selectedTaskKey
+                          ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
+                          : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
+                      }`}
+                    >
+                      <Icon size={12} style={{ color: meta.color }} />
+                      <span className="min-w-0">
+                        <span className="block truncate text-[11px] font-semibold text-[var(--text-primary)]">
+                          {task.description}
+                        </span>
+                        <span className="mono block truncate text-[9px] uppercase tracking-[0.7px]" style={{ color: meta.color }}>
+                          {meta.label}
+                        </span>
                       </span>
-                      <span className="mono block truncate text-[9px] uppercase tracking-[0.7px]" style={{ color: meta.color }}>
-                        {meta.label}
-                      </span>
-                    </span>
-                    <span className="mono max-w-[96px] truncate text-[9px] text-[var(--text-muted)]">{task.assignedAgent ?? "unassigned"}</span>
-                  </button>
-                );
-              })
-            )}
+                      <span className="mono max-w-[96px] truncate text-[9px] text-[var(--text-muted)]">{task.assignedAgent ?? "unassigned"}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </section>
     </PanelChrome>
   );
 }
 
-function LiveDiffTab({
-  pendingDiffs,
-  onAcceptAll,
-  onAccept,
-  onReject,
-}: {
-  pendingDiffs: PendingDiff[];
-  onAcceptAll: () => void;
-  onAccept: (path: string) => void;
-  onReject: (path: string) => void;
-}) {
+function LiveDiffTab({ pendingDiffs }: { pendingDiffs: PendingDiff[] }) {
   return (
     <div
       data-viewport-live-diff-tab="true"
       data-pending-count={pendingDiffs.length}
-      className="flex h-full flex-col overflow-hidden bg-[rgba(3,7,13,0.72)]"
+      className="mono h-full overflow-auto bg-[rgba(3,7,13,0.6)] py-1.5 text-[10.5px] leading-[1.65]"
     >
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3">
-        <span className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--accent-gold)]">
-          Pending diffs
-        </span>
-        <span className="mono text-[10px] text-[var(--text-muted)]">{pendingDiffs.length}</span>
-        <button
-          type="button"
-          data-code-mode-accept-all="true"
-          disabled={pendingDiffs.length === 0}
-          onClick={onAcceptAll}
-          className="mono ml-auto rounded-[6px] border border-[rgba(61,186,110,0.3)] bg-[rgba(61,186,110,0.08)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.8px] text-[var(--status-green)] disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          Accept all
-        </button>
-      </div>
-      <div className="min-h-0 flex-1 overflow-auto p-3">
-        {pendingDiffs.length === 0 ? (
+      {pendingDiffs.length === 0 ? (
+        <div className="px-3 py-2">
           <EmptyLine>No pending code diffs</EmptyLine>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {pendingDiffs.map((diff) => (
-              <div
-                key={diff.path}
-                data-live-diff-pending-file={diff.path}
-                className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)]"
-              >
-                <div className="mono flex h-9 items-center gap-2 border-b border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
-                  <Diff size={12} className="text-[var(--accent-gold)]" />
-                  <span className="min-w-0 flex-1 truncate">{diff.path}</span>
-                  <span className="text-[var(--status-green)]">+{diff.added}</span>
-                  <span className="text-[var(--status-red)]">-{diff.removed}</span>
-                  <button
-                    type="button"
-                    data-code-mode-accept-diff={diff.path}
-                    onClick={() => onAccept(diff.path)}
-                    className="rounded-[6px] border border-[rgba(61,186,110,0.3)] px-2 py-0.5 text-[var(--status-green)]"
-                  >
-                    Accept
-                  </button>
-                  <button
-                    type="button"
-                    data-code-mode-reject-diff={diff.path}
-                    onClick={() => onReject(diff.path)}
-                    className="rounded-[6px] border border-[rgba(217,85,85,0.28)] px-2 py-0.5 text-[var(--status-red)]"
-                  >
-                    Reject
-                  </button>
-                </div>
-                <DiffPreview diff={diff} />
+        </div>
+      ) : (
+        pendingDiffs.map((diff, index) => (
+          <div
+            key={diff.path}
+            data-live-diff-pending-file={diff.path}
+            className={index > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : undefined}
+          >
+            {pendingDiffs.length > 1 && (
+              <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
+                <Diff size={10} className="text-[var(--accent-gold)]" />
+                <span className="min-w-0 flex-1 truncate">{diff.path}</span>
+                <span className="text-[var(--status-green)]">+{diff.added}</span>
+                <span className="text-[var(--status-red)]">-{diff.removed}</span>
               </div>
-            ))}
+            )}
+            <DiffPreview diff={diff} />
           </div>
-        )}
-      </div>
+        ))
+      )}
     </div>
   );
 }
@@ -493,24 +472,125 @@ function WorkspaceCodeTab({ path, content }: { path: string | null; content: str
 }
 
 function DiffPreview({ diff }: { diff: PendingDiff }) {
-  const oldLines = diff.oldContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
-  const newLines = diff.newContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
+  const rows = buildDiffRows(diff);
   return (
-    <div className="mono max-h-[180px] overflow-auto py-2 text-[10.5px] leading-[1.6]">
-      {oldLines.map((line, index) => (
-        <div key={`old-${index}`} className="grid grid-cols-[38px_1fr] gap-2 bg-[rgba(217,85,85,0.12)] px-3 text-[rgba(244,177,177,0.86)]">
-          <span className="select-none text-right text-[var(--text-muted)]">{index + 1}</span>
-          <span className="min-w-0 truncate">- {line}</span>
-        </div>
-      ))}
-      {newLines.map((line, index) => (
-        <div key={`new-${index}`} className="grid grid-cols-[38px_1fr] gap-2 bg-[rgba(61,186,110,0.12)] px-3 text-[rgba(184,235,204,0.86)]">
-          <span className="select-none text-right text-[var(--text-muted)]">{index + 1}</span>
-          <span className="min-w-0 truncate">+ {line}</span>
+    <div className="min-w-full py-1">
+      {rows.map((row) => (
+        <div
+          key={row.key}
+          data-diff-row-type={row.type}
+          className={`grid min-w-full grid-cols-[42px_16px_minmax(0,1fr)] px-0 pr-3 ${
+            row.type === "add"
+              ? "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]"
+              : row.type === "rem"
+                ? "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]"
+                : "text-[var(--text-secondary)]"
+          }`}
+        >
+          <span className="select-none pr-2 text-right text-[var(--text-muted)] opacity-65">
+            {row.lineNumber}
+          </span>
+          <span
+            className={`select-none ${
+              row.type === "add"
+                ? "text-[var(--status-green)]"
+                : row.type === "rem"
+                  ? "text-[var(--status-red)]"
+                  : "text-[var(--text-muted)]"
+            }`}
+          >
+            {row.prefix}
+          </span>
+          <span className="min-w-0 overflow-hidden whitespace-pre">{row.code}</span>
         </div>
       ))}
     </div>
   );
+}
+
+type DiffRow = {
+  key: string;
+  type: "ctx" | "rem" | "add";
+  lineNumber: number;
+  prefix: " " | "-" | "+";
+  code: string;
+};
+
+function splitDiffContent(content: string) {
+  const lines = content.split(/\r?\n/);
+  return lines.filter((line, index) => line || index < lines.length - 1);
+}
+
+function buildDiffRows(diff: PendingDiff): DiffRow[] {
+  if (diff.previewRows?.length) {
+    return diff.previewRows.map((row, index) => ({
+      key: `preview-${index}`,
+      type: row.type,
+      lineNumber: row.n,
+      prefix: row.type === "add" ? "+" : row.type === "rem" ? "-" : " ",
+      code: row.code,
+    }));
+  }
+
+  const oldLines = splitDiffContent(diff.oldContent);
+  const newLines = splitDiffContent(diff.newContent);
+  const matrix = Array.from({ length: oldLines.length + 1 }, () => Array<number>(newLines.length + 1).fill(0));
+
+  for (let oldIndex = oldLines.length - 1; oldIndex >= 0; oldIndex -= 1) {
+    for (let newIndex = newLines.length - 1; newIndex >= 0; newIndex -= 1) {
+      matrix[oldIndex][newIndex] =
+        oldLines[oldIndex] === newLines[newIndex]
+          ? matrix[oldIndex + 1][newIndex + 1] + 1
+          : Math.max(matrix[oldIndex + 1][newIndex], matrix[oldIndex][newIndex + 1]);
+    }
+  }
+
+  const rows: DiffRow[] = [];
+  let oldIndex = 0;
+  let newIndex = 0;
+  let oldLineNumber = 1;
+  let newLineNumber = 1;
+
+  while (oldIndex < oldLines.length || newIndex < newLines.length) {
+    if (oldIndex < oldLines.length && newIndex < newLines.length && oldLines[oldIndex] === newLines[newIndex]) {
+      rows.push({
+        key: `ctx-${oldIndex}-${newIndex}`,
+        type: "ctx",
+        lineNumber: newLineNumber,
+        prefix: " ",
+        code: oldLines[oldIndex],
+      });
+      oldIndex += 1;
+      newIndex += 1;
+      oldLineNumber += 1;
+      newLineNumber += 1;
+    } else if (
+      newIndex < newLines.length &&
+      (oldIndex === oldLines.length || matrix[oldIndex][newIndex + 1] >= matrix[oldIndex + 1][newIndex])
+    ) {
+      rows.push({
+        key: `add-${newIndex}-${rows.length}`,
+        type: "add",
+        lineNumber: newLineNumber,
+        prefix: "+",
+        code: newLines[newIndex],
+      });
+      newIndex += 1;
+      newLineNumber += 1;
+    } else if (oldIndex < oldLines.length) {
+      rows.push({
+        key: `rem-${oldIndex}-${rows.length}`,
+        type: "rem",
+        lineNumber: oldLineNumber,
+        prefix: "-",
+        code: oldLines[oldIndex],
+      });
+      oldIndex += 1;
+      oldLineNumber += 1;
+    }
+  }
+
+  return rows;
 }
 
 function StatusTab({

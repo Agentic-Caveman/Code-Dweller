@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { useChatStore } from "../stores/chatStore";
-import { usePanelStore } from "../stores/panelStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { useSessionUiStore } from "../stores/sessionUiStore";
 import { useTaskBoardStore } from "../stores/taskBoardStore";
 
 type AccessibilityView = "chat" | "settings" | "dashboard";
@@ -95,7 +95,7 @@ async function proveAccessibility(setActiveView: (view: AccessibilityView) => vo
   await waitForCondition(() => document.querySelector("[data-chat-composer]") as HTMLElement | null);
   const composer = document.querySelector<HTMLTextAreaElement>("[data-chat-composer]");
   composer?.focus();
-  useChatStore.getState().receiveSmartPaste("x".repeat(1601), "native");
+  useChatHistoryStore.getState().receiveSmartPaste("x".repeat(1601), "native");
   const modal = await waitForCondition(() => document.querySelector<HTMLElement>("[data-smart-paste-modal]"));
   await waitForCondition(() => modal.contains(document.activeElement));
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
@@ -111,7 +111,7 @@ async function proveAccessibility(setActiveView: (view: AccessibilityView) => vo
   await waitForCondition(() => document.querySelector("[data-panel-header-button='taskBoard']") as HTMLElement | null);
   const opener = document.querySelector<HTMLElement>("[data-panel-header-button='taskBoard']");
   opener?.focus();
-  usePanelStore.getState().setPanelMode("taskBoard", "docked");
+  useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
   await waitForCondition(() => document.querySelector("[data-panel-id='taskBoard']") as HTMLElement | null);
   await waitForCondition(() => {
     const panel = document.querySelector<HTMLElement>("[data-panel-id='taskBoard']");
@@ -123,7 +123,7 @@ async function proveAccessibility(setActiveView: (view: AccessibilityView) => vo
   const panelFocusAndEscape = panelFocusMoved && !document.querySelector("[data-panel-id='taskBoard']");
   const focusReturnsAfterClose = modalFocusReturned && document.activeElement === opener;
 
-  usePanelStore.getState().setPanelMode("taskBoard", "docked");
+  useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
   useTaskBoardStore.setState((state) => ({
     tasks: [
       ...state.tasks.filter((task) => task.taskId !== "t32-keyboard-review"),

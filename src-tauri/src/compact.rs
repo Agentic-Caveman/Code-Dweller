@@ -260,7 +260,12 @@ fn latest_user(messages: &[CompactMessage]) -> Option<(usize, &CompactMessage)> 
         .find(|(_, message)| message.role == "user" && !message.content.trim().is_empty())
 }
 
-fn compact_tail(session_id: &str, created_at: &str, messages: &[CompactMessage], context_max: u32) -> TailBuild {
+fn compact_tail(
+    session_id: &str,
+    created_at: &str,
+    messages: &[CompactMessage],
+    context_max: u32,
+) -> TailBuild {
     let model_messages = messages
         .iter()
         .enumerate()
@@ -282,7 +287,9 @@ fn compact_tail(session_id: &str, created_at: &str, messages: &[CompactMessage],
         .iter()
         .rev()
         .find(|(_, message)| message.role == "assistant")
-        .map(|(source_index, message)| (message_id(message, *source_index), message.content.clone()));
+        .map(|(source_index, message)| {
+            (message_id(message, *source_index), message.content.clone())
+        });
     let should_bound = context_max > 0
         && old_middle_tokens < 800
         && raw_tail_tokens > ((context_max as f64) * 0.35).floor() as u32;
@@ -332,20 +339,24 @@ fn compact_tail(session_id: &str, created_at: &str, messages: &[CompactMessage],
         .unwrap_or(true);
     TailBuild {
         tail: CompactTailFile {
-        version: "1.0",
-        session_id: session_id.to_string(),
-        created_at: created_at.to_string(),
-        message_count: tail.len(),
-        start_message_id: tail.first().map(|message| message.id.clone()),
-        end_message_id: tail.last().map(|message| message.id.clone()),
-        messages: tail,
+            version: "1.0",
+            session_id: session_id.to_string(),
+            created_at: created_at.to_string(),
+            message_count: tail.len(),
+            start_message_id: tail.first().map(|message| message.id.clone()),
+            end_message_id: tail.last().map(|message| message.id.clone()),
+            messages: tail,
         },
         bounded_tail_applied: should_bound,
         most_recent_assistant_preserved,
     }
 }
 
-fn build_state(request: &CompactRunRequest, created_at: &str, tail: &CompactTailFile) -> CompactStateFile {
+fn build_state(
+    request: &CompactRunRequest,
+    created_at: &str,
+    tail: &CompactTailFile,
+) -> CompactStateFile {
     let latest = latest_user(&request.messages);
     let latest_user_message_id = latest.map(|(index, message)| message_id(message, index));
     CompactStateFile {
@@ -372,7 +383,11 @@ fn build_state(request: &CompactRunRequest, created_at: &str, tail: &CompactTail
     }
 }
 
-fn memory_candidates(session_id: &str, created_at: &str, messages: &[CompactMessage]) -> CompactMemoryCandidatesFile {
+fn memory_candidates(
+    session_id: &str,
+    created_at: &str,
+    messages: &[CompactMessage],
+) -> CompactMemoryCandidatesFile {
     let candidates = messages
         .iter()
         .enumerate()
@@ -397,7 +412,11 @@ fn memory_candidates(session_id: &str, created_at: &str, messages: &[CompactMess
     }
 }
 
-fn valid_compact_content(state: &CompactStateFile, tail: &CompactTailFile, directive: &str) -> String {
+fn valid_compact_content(
+    state: &CompactStateFile,
+    tail: &CompactTailFile,
+    directive: &str,
+) -> String {
     [
         "# Session Compact",
         "",
@@ -463,7 +482,11 @@ fn fallback_content(state: &CompactStateFile, tail: &CompactTailFile, reason: &s
     .join("\n")
 }
 
-fn validate_compact(content: &str, state: &CompactStateFile, tail: &CompactTailFile) -> (bool, Vec<String>, Vec<String>, Option<String>) {
+fn validate_compact(
+    content: &str,
+    state: &CompactStateFile,
+    tail: &CompactTailFile,
+) -> (bool, Vec<String>, Vec<String>, Option<String>) {
     let mut passed = Vec::new();
     let mut failed = Vec::new();
     let missing = REQUIRED_SECTIONS
@@ -481,7 +504,10 @@ fn validate_compact(content: &str, state: &CompactStateFile, tail: &CompactTailF
     } else {
         failed.push("compact_state_valid".to_string());
     }
-    if tail.version == "1.0" && tail.message_count == tail.messages.len() && !tail.messages.is_empty() {
+    if tail.version == "1.0"
+        && tail.message_count == tail.messages.len()
+        && !tail.messages.is_empty()
+    {
         passed.push("compact_tail_valid".to_string());
     } else {
         failed.push("compact_tail_valid".to_string());
@@ -496,7 +522,11 @@ fn validate_compact(content: &str, state: &CompactStateFile, tail: &CompactTailF
     (ok, passed, failed, reason)
 }
 
-fn continuation_payload(state: &CompactStateFile, compact_content: &str, tail: &CompactTailFile) -> String {
+fn continuation_payload(
+    state: &CompactStateFile,
+    compact_content: &str,
+    tail: &CompactTailFile,
+) -> String {
     let raw_tail = tail
         .messages
         .iter()
@@ -523,22 +553,30 @@ fn continuation_payload(state: &CompactStateFile, compact_content: &str, tail: &
 fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> CommandResult<()> {
     fs::write(
         path,
-        serde_json::to_vec_pretty(value)
-            .map_err(|error| CommandError::CompactFailed(format!("serialize {}: {error}", path.display())))?,
+        serde_json::to_vec_pretty(value).map_err(|error| {
+            CommandError::CompactFailed(format!("serialize {}: {error}", path.display()))
+        })?,
     )
     .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", path.display())))
 }
 
-fn append_compact_observation(paths: &CodeDwellerPaths, task_id: &str, compact_path: &str) -> CommandResult<bool> {
+fn append_compact_observation(
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    compact_path: &str,
+) -> CommandResult<bool> {
     let dir = paths.tasks.join("observations");
-    fs::create_dir_all(&dir)
-        .map_err(|error| CommandError::CompactFailed(format!("create observations dir: {error}")))?;
+    fs::create_dir_all(&dir).map_err(|error| {
+        CommandError::CompactFailed(format!("create observations dir: {error}"))
+    })?;
     let path = dir.join(format!("{task_id}.jsonl"));
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|error| CommandError::CompactFailed(format!("open {}: {error}", path.display())))?;
+        .map_err(|error| {
+            CommandError::CompactFailed(format!("open {}: {error}", path.display()))
+        })?;
     writeln!(
         file,
         "{}",
@@ -547,7 +585,9 @@ fn append_compact_observation(paths: &CodeDwellerPaths, task_id: &str, compact_p
             "compactPath": compact_path,
             "timestamp": now(),
         }))
-        .map_err(|error| CommandError::CompactFailed(format!("serialize compact checkpoint: {error}")))?
+        .map_err(|error| CommandError::CompactFailed(format!(
+            "serialize compact checkpoint: {error}"
+        )))?
     )
     .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", path.display())))?;
     Ok(path.is_file())
@@ -563,7 +603,12 @@ fn run_compact_inner(
     let created_at = now();
     let input_tokens = estimate_messages(&request.messages).max(request.context_before);
     let budget = output_budget(input_tokens, request.context_max);
-    let tail_build = compact_tail(&request.session_id, &created_at, &request.messages, request.context_max);
+    let tail_build = compact_tail(
+        &request.session_id,
+        &created_at,
+        &request.messages,
+        request.context_max,
+    );
     let tail = tail_build.tail;
     let state = build_state(&request, &created_at, &tail);
     let memory = memory_candidates(&request.session_id, &created_at, &request.messages);
@@ -589,7 +634,8 @@ fn run_compact_inner(
         valid_compact_content(&state, &tail, &directive)
     };
     let first_tokens = estimate_tokens(&first_content);
-    let (first_ok, mut passed, mut failed, first_reason) = validate_compact(&first_content, &state, &tail);
+    let (first_ok, mut passed, mut failed, first_reason) =
+        validate_compact(&first_content, &state, &tail);
     let mut attempt_count = 1_u8;
     let mut retry_used = false;
     let mut fallback_used = false;
@@ -622,7 +668,11 @@ fn run_compact_inner(
 
     if !validation_passed {
         fallback_used = true;
-        content = fallback_content(&state, &tail, failure_reason.as_deref().unwrap_or("validation_failed"));
+        content = fallback_content(
+            &state,
+            &tail,
+            failure_reason.as_deref().unwrap_or("validation_failed"),
+        );
         let validation = validate_compact(&content, &state, &tail);
         validation_passed = validation.0;
         passed = validation.1;
@@ -690,10 +740,13 @@ fn run_compact_inner(
     write_json(&tail_path, &tail)?;
     write_json(&meta_path, &meta)?;
     write_json(&memory_path, &memory)?;
-    fs::write(&compact_path, &content)
-        .map_err(|error| CommandError::CompactFailed(format!("write {}: {error}", compact_path.display())))?;
+    fs::write(&compact_path, &content).map_err(|error| {
+        CommandError::CompactFailed(format!("write {}: {error}", compact_path.display()))
+    })?;
     let compact_checkpoint_observation_appended = match request.active_task_id.as_deref() {
-        Some(task_id) => append_compact_observation(paths, task_id, &compact_path.to_string_lossy())?,
+        Some(task_id) => {
+            append_compact_observation(paths, task_id, &compact_path.to_string_lossy())?
+        }
         None => false,
     };
 
@@ -726,7 +779,8 @@ fn run_compact_inner(
         data_root: paths.data_root.to_string_lossy().to_string(),
         session_id: request.session_id,
         trigger: request.trigger.clone(),
-        auto_trigger_threshold_reached: request.context_max > 0 && request.context_before >= threshold,
+        auto_trigger_threshold_reached: request.context_max > 0
+            && request.context_before >= threshold,
         manual_compact: request.trigger == "manual",
         files_written: [&state_path, &tail_path, &meta_path, &memory_path]
             .iter()
@@ -847,18 +901,28 @@ pub fn compact_run_probe(
     let summary = CompactProbeSummary {
         chunk: "T-13",
         data_root: paths.data_root.to_string_lossy().to_string(),
-        auto_compact_fires_at_75: clean.auto_trigger_threshold_reached && fallback.auto_trigger_threshold_reached,
+        auto_compact_fires_at_75: clean.auto_trigger_threshold_reached
+            && fallback.auto_trigger_threshold_reached,
         manual_compact_works: clean.manual_compact,
-        all_checkpoint_files_written: clean.files_written && retry.files_written && fallback.files_written,
-        validation_passes_clean: clean.validation_passed && !clean.retry_used && !clean.fallback_installed,
-        retry_fires_on_validation_failure: retry.validation_passed && retry.retry_used && !retry.fallback_installed,
-        fallback_installs_on_second_failure: fallback.validation_passed && fallback.fallback_installed,
+        all_checkpoint_files_written: clean.files_written
+            && retry.files_written
+            && fallback.files_written,
+        validation_passes_clean: clean.validation_passed
+            && !clean.retry_used
+            && !clean.fallback_installed,
+        retry_fires_on_validation_failure: retry.validation_passed
+            && retry.retry_used
+            && !retry.fallback_installed,
+        fallback_installs_on_second_failure: fallback.validation_passed
+            && fallback.fallback_installed,
         continuation_injection_verified: clean.continuation_injection_order_correct
             && retry.continuation_injection_order_correct
             && fallback.continuation_injection_order_correct,
         compact_result_is_system_notice: clean.system_notice.contains("Compact checkpoint"),
-        cumulative_inferred_tokens_preserved: clean.cumulative_inferred_tokens_before == clean.cumulative_inferred_tokens_after
-            && fallback.cumulative_inferred_tokens_before == fallback.cumulative_inferred_tokens_after,
+        cumulative_inferred_tokens_preserved: clean.cumulative_inferred_tokens_before
+            == clean.cumulative_inferred_tokens_after
+            && fallback.cumulative_inferred_tokens_before
+                == fallback.cumulative_inferred_tokens_after,
         clean,
         retry,
         fallback,
@@ -866,8 +930,9 @@ pub fn compact_run_probe(
     };
     fs::write(
         paths.cache.join("compact-verification-state.json"),
-        serde_json::to_vec_pretty(&summary)
-            .map_err(|error| CommandError::CompactProbeFailed(format!("serialize probe: {error}")))?,
+        serde_json::to_vec_pretty(&summary).map_err(|error| {
+            CommandError::CompactProbeFailed(format!("serialize probe: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::CompactProbeFailed(format!("write probe: {error}")))?;
     Ok(summary)
@@ -892,7 +957,8 @@ pub fn compact_run_redesign_probe(
                 CompactMessage {
                     id: Some("u-old".to_string()),
                     role: "user".to_string(),
-                    content: "remember bounded tail should compress older assistant tails".to_string(),
+                    content: "remember bounded tail should compress older assistant tails"
+                        .to_string(),
                     timestamp: Some(now()),
                 },
                 CompactMessage {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useSessionTrashStore } from "../stores/sessionTrashStore";
+import { runSessionTrashProbe, listTrashedSessions, getSessionTrashSettings } from "../ipc/sessions";
 import type { SessionTrashProbeSummary } from "../ipc/sessions";
 
 type SessionTrashView = "sessions" | "settings";
@@ -37,10 +37,10 @@ function waitForElement(selector: string, timeoutMs = 8000): Promise<HTMLElement
 }
 
 async function proveSessionTrash(setActiveView: (view: SessionTrashView) => void): Promise<SessionTrashBrowserSummary> {
-  const summary = await useSessionTrashStore.getState().runVerificationProbe();
+  const summary = await runSessionTrashProbe();
 
   setActiveView("sessions");
-  await useSessionTrashStore.getState().refresh().catch(() => undefined);
+  await listTrashedSessions().catch(() => undefined);
   const section = await waitForElement("[data-session-trash-section='true']");
   const trashCollapsedByDefault = section.dataset.collapsed === "true";
   const toggle = await waitForElement("[data-session-trash-toggle]");
@@ -71,7 +71,7 @@ async function proveSessionTrash(setActiveView: (view: SessionTrashView) => void
     );
 
   setActiveView("settings");
-  await useSessionTrashStore.getState().refreshSettings().catch(() => undefined);
+  await getSessionTrashSettings().catch(() => undefined);
   const settings = await waitForElement("[data-session-trash-settings-section='true']");
   const options = [...document.querySelectorAll<HTMLElement>("[data-session-trash-auto-purge-days]")].map(
     (option) => option.dataset.sessionTrashAutoPurgeDays,

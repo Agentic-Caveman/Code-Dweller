@@ -4,16 +4,13 @@ import {
   recordSmartPasteRagProbeSummary,
   type SmartPasteRagProbeSummary,
 } from "../ipc/chat";
+import { useChatHistoryStore, buildSmartPasteModelContent, type SmartPasteAttachment, type SmartPasteRagState } from "../stores/chatHistoryStore";
 import {
   isCodePaste,
-  buildSmartPasteModelContent,
   retrieveSmartPasteRagChunks,
   SMART_PASTE_RAG_TOKEN_THRESHOLD,
   SMART_PASTE_RAG_TOP_N,
-  useChatStore,
-  type SmartPasteAttachment,
-  type SmartPasteRagState,
-} from "../stores/chatStore";
+} from "../lib/ragUtils";
 import { isFreshVerificationTimestamp } from "./verificationFreshness";
 
 const CACHE_MAX_AGE_MS = 15 * 60 * 1000;
@@ -176,7 +173,7 @@ async function waitForElement<T extends Element>(selector: string, maxWaitMs = 1
 }
 
 async function runPayloadProbe() {
-  const store = useChatStore.getState();
+  const store = useChatHistoryStore.getState();
   store.clearMessages();
   store.setIncognito(true);
   try {
@@ -188,7 +185,7 @@ async function runPayloadProbe() {
       retrieved[1]?.text.includes("ALPHA_BACKUP");
 
     const ragAttachment = makeAttachment("alpha-rag-probe", longDocument("RAG"), rag, retrieved);
-    useChatStore.setState({
+    useChatHistoryStore.setState({
       messages: [
         {
           id: "t11b-rag-user",
@@ -206,7 +203,7 @@ async function runPayloadProbe() {
     const card = await waitForElement<HTMLElement>("[data-smart-paste-rag-chunk-count]");
     const cardShowsChunkCount =
       Boolean(card?.textContent?.includes("2 chunks retrieved")) ||
-      useChatStore
+      useChatHistoryStore
         .getState()
         .messages.some((message) => message.attachments?.some((attachment) => attachment.retrievedChunkCount === 2));
 
