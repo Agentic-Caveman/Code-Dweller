@@ -164,7 +164,6 @@ pub fn run() {
             autonomous::autonomous_read_action_log,
             autonomous::autonomous_get_security_state,
             autonomous::autonomous_acknowledge_tamper,
-            autonomous::autonomous_run_probe,
             tools::tools_registry_list,
             tools::tools_collect_calls,
             tools::tools_execute_call,

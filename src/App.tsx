@@ -68,68 +68,19 @@ import { useSessionTrash } from "./hooks/useSessionTrash";
 import { useDataPortability } from "./hooks/useDataPortability";
 
 import { twMerge } from "tailwind-merge";
-import { ChatCompletionVerificationBadge } from "./components/ChatCompletionVerificationBadge";
-import { ChatVerificationBadge } from "./components/ChatVerificationBadge";
-import { BootVerificationBadge } from "./components/BootVerificationBadge";
-import { CompactRedesignVerificationBadge } from "./components/CompactRedesignVerificationBadge";
-import { CompactVerificationBadge } from "./components/CompactVerificationBadge";
-import { ConsoleVerificationBadge } from "./components/ConsoleVerificationBadge";
-import { CodeModeVerificationBadge } from "./components/CodeModeVerificationBadge";
-import { DataPortabilityVerificationBadge } from "./components/DataPortabilityVerificationBadge";
-import { ExecutionStreamProbeBadge } from "./components/ExecutionStreamProbeBadge";
 import { ErrorNotification } from "./components/ErrorNotification";
-import { ErrorVerificationBadge } from "./components/ErrorVerificationBadge";
 import { FirstRunFlow } from "./components/FirstRunFlow";
-import { InferenceVerificationBadge } from "./components/InferenceVerificationBadge";
-import { HuggingFaceExplorerVerificationBadge } from "./components/HuggingFaceExplorerVerificationBadge";
 import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
-import { FrontierVerificationBadge } from "./components/FrontierVerificationBadge";
 import { HintEngine } from "./components/HintEngine";
-import { HintVerificationBadge } from "./components/HintVerificationBadge";
-import { HelpModeVerificationBadge } from "./components/HelpModeVerificationBadge";
-import { IncognitoVerificationBadge } from "./components/IncognitoVerificationBadge";
-import { InteractionModeVerificationBadge } from "./components/InteractionModeVerificationBadge";
 import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
-import { KnowledgeVerificationBadge } from "./components/KnowledgeVerificationBadge";
-import { ModelProfileVerificationBadge } from "./components/ModelProfileVerificationBadge";
-import { ModelControlVerificationBadge } from "./components/ModelControlVerificationBadge";
-import { PanelVerificationBadge } from "./components/PanelVerificationBadge";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
-import { AutonomousVerificationBadge } from "./components/AutonomousVerificationBadge";
-import { AccessibilityVerificationBadge } from "./components/AccessibilityVerificationBadge";
 import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
 import { AgentViewportPanel } from "./components/AgentViewportPanel";
-import { BrowserControllerVerificationBadge } from "./components/BrowserControllerVerificationBadge";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
-import { DebugBridgeTargetFixture } from "./components/DebugBridgeTargetFixture";
-import { DebugBridgeVerificationBadge } from "./components/DebugBridgeVerificationBadge";
 import { PermissionPrompt } from "./components/PermissionPrompt";
-import { PermissionVerificationBadge } from "./components/PermissionVerificationBadge";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
-import { PulseVerificationBadge } from "./components/PulseVerificationBadge";
-import { RuntimeLaneVerificationBadge } from "./components/RuntimeLaneVerificationBadge";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
-import { SlashVerificationBadge } from "./components/SlashVerificationBadge";
-import { SidecarVerificationBadge } from "./components/SidecarVerificationBadge";
-import { SmartPasteRagVerificationBadge } from "./components/SmartPasteRagVerificationBadge";
-import { SmartPasteVerificationBadge } from "./components/SmartPasteVerificationBadge";
-import { SnapshotVerificationBadge } from "./components/SnapshotVerificationBadge";
 import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
-import { SubAgentVerificationBadge } from "./components/SubAgentVerificationBadge";
-import { SubscriptionVerificationBadge } from "./components/SubscriptionVerificationBadge";
-import { SubscriptionResponsesVerificationBadge } from "./components/SubscriptionResponsesVerificationBadge";
-import { TauriVerificationBadge } from "./components/TauriVerificationBadge";
-import { TaskBoardPatchVerificationBadge } from "./components/TaskBoardPatchVerificationBadge";
-import { TaskBoardVerificationBadge } from "./components/TaskBoardVerificationBadge";
-import { TaskExecutorVerificationBadge } from "./components/TaskExecutorVerificationBadge";
-import { TtsVerificationBadge } from "./components/TtsVerificationBadge";
-import { MessagingVerificationBadge } from "./components/MessagingVerificationBadge";
-import { ToolingVerificationBadge } from "./components/ToolingVerificationBadge";
-import { TokenCounterVerificationBadge } from "./components/TokenCounterVerificationBadge";
-import { ViewportCompletionVerificationBadge } from "./components/ViewportCompletionVerificationBadge";
-import { ViewportVerificationBadge } from "./components/ViewportVerificationBadge";
-import { SessionVerificationBadge } from "./components/SessionVerificationBadge";
-import { SessionTrashVerificationBadge } from "./components/SessionTrashVerificationBadge";
 import { ActiveModelIndicator } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
 import { TokenCounter } from "./components/chat/TokenCounter";
@@ -193,16 +144,7 @@ const toneVar: Record<Tone, string> = {
   muted: "var(--text-muted)",
 };
 
-const verificationFilter = new Set(
-  String(import.meta.env.VITE_CODE_DWELLER_VERIFICATION_FILTER ?? "")
-    .split(",")
-    .map((chunk) => chunk.trim())
-    .filter(Boolean),
-);
 
-function showVerification(chunk: string): boolean {
-  return verificationFilter.size === 0 || verificationFilter.has(chunk);
-}
 
 const toneRgb: Record<Tone, string> = {
   cyan: "77, 184, 200",
@@ -241,6 +183,10 @@ function App() {
   const panelRoute = getDetachedPanelRoute();
   useConsoleShortcut(panelRoute);
 
+  useEffect(() => {
+    // Intentionally empty
+  }, []);
+
   if (panelRoute) {
     return <DetachedPanelShell panelId={panelRoute} />;
   }
@@ -254,55 +200,6 @@ function App() {
       <HintEngine />
       <HelpTooltipLayer />
       <FirstRunFlow setActiveView={setActiveView} />
-      {showVerification("T-02") && <ExecutionStreamProbeBadge />}
-      {showVerification("T-03") && <ErrorVerificationBadge />}
-      {showVerification("T-02b") && <PanelVerificationBadge />}
-      {showVerification("T-04") && <SnapshotVerificationBadge />}
-      {showVerification("T-05") && <SidecarVerificationBadge />}
-      {showVerification("T-05b") && <InferenceVerificationBadge />}
-      {showVerification("T-06") && <ModelProfileVerificationBadge />}
-      {showVerification("T-07") && <ChatVerificationBadge />}
-      {showVerification("T-07b") && <ChatCompletionVerificationBadge />}
-      {showVerification("T-08") && <TokenCounterVerificationBadge />}
-      {showVerification("T-09") && <SessionVerificationBadge />}
-      {showVerification("T-31a") && <SessionTrashVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-31b") && <DataPortabilityVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-09b") && <IncognitoVerificationBadge />}
-      {showVerification("T-10") && <SlashVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-11") && <SmartPasteVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-11b") && <SmartPasteRagVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-12") && <TaskBoardVerificationBadge />}
-      {showVerification("T-12b") && <TaskBoardPatchVerificationBadge />}
-      {showVerification("T-13") && <CompactVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-13c") && <CompactRedesignVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-14") && <ModelControlVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-15") && <PermissionVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-16") && <AutonomousVerificationBadge />}
-      {showVerification("T-16b") && <ToolingVerificationBadge />}
-      {showVerification("T-17") && <HuggingFaceExplorerVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-18") && <FrontierVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-19") && <SubscriptionVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-19b") && <SubscriptionResponsesVerificationBadge />}
-      {showVerification("T-20") && <BootVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-20b") && <TaskExecutorVerificationBadge />}
-      {showVerification("T-20c") && <PulseVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-21") && <KnowledgeVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-23") && <SubAgentVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-23c") && <InteractionModeVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-24") && <BrowserControllerVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-24b") && <DebugBridgeTargetFixture />}
-      {showVerification("T-24b") && <DebugBridgeVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-25") && <ConsoleVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-26a") && <ViewportVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-26b") && <ViewportCompletionVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-26c") && <CodeModeVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-27") && <HintVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-27b") && <HelpModeVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-28") && <RuntimeLaneVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-29") && <TtsVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-30") && <MessagingVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-32") && <AccessibilityVerificationBadge setActiveView={setActiveView} />}
-      {showVerification("T-01b") && <TauriVerificationBadge />}
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
       ) : (
@@ -508,7 +405,7 @@ function ViewContent({
   view: ViewId;
   setActiveView: (view: ViewId) => void;
 }) {
-  if (view === "dashboard") return <Dashboard setActiveView={setActiveView} />;
+  if (view === "dashboard") return <Dashboard />;
   if (view === "models") return <ModelCenter />;
   if (view === "sessions") return <SessionsView setActiveView={setActiveView} />;
   if (view === "workshop") return <WorkshopView />;
@@ -3042,7 +2939,7 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
   );
 }
 
-function Dashboard({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+function Dashboard() {
   return (
     <div
       className="contents"
@@ -3059,41 +2956,18 @@ function Dashboard({ setActiveView }: { setActiveView: (view: ViewId) => void })
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
         <div className="flex min-w-0 flex-col gap-5 overflow-hidden">
-          <ActiveTaskHero setActiveView={setActiveView} />
-          <TaskQueue />
+          <div className="flex h-full min-h-[300px] flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-[var(--glass-border)] bg-[rgba(8,16,28,0.2)] text-[var(--dashboard-muted)]">
+            <span className="text-[13px] font-semibold">No active tasks</span>
+            <span className="text-[11px]">Task board is empty</span>
+          </div>
         </div>
         <div className="ml-[-4px] flex min-w-0 flex-col gap-5 overflow-hidden border-l border-[var(--glass-border)] pl-6">
-          <SystemPanel />
           <SubAgentLanePanel />
           <LivePulsePanel />
           <RecentSessions />
         </div>
       </div>
     </div>
-  );
-}
-
-function ActiveTaskHero({ setActiveView: _setActiveView }: { setActiveView: (view: ViewId) => void }) {
-  return (
-    <section className="rounded-2xl border border-[rgba(77,184,200,0.19)] bg-[linear-gradient(180deg,rgba(77,184,200,0.06),rgba(77,184,200,0.02))] px-[22px] py-[18px] shadow-[0_0_32px_rgba(77,184,200,0.03),inset_0_0_0_1px_rgba(77,184,200,0.03)]">
-      <div className="mb-2.5 flex items-center gap-2.5">
-        <StatusDot tone="green" pulse size={8} />
-        <SectionLabel tone="green">active task</SectionLabel>
-      </div>
-      <h2 className="m-0 mb-1.5 text-[17px] font-semibold leading-[1.35] text-[var(--text-primary)]">
-        Wire the agentic toggle to gate the planning skill injector
-      </h2>
-      <div className="mt-2.5 flex flex-wrap items-center gap-3.5">
-        <span className="mono text-[10.5px] tracking-[0.3px] text-[var(--accent-gold)]">-&gt; sub-agent: code_dweller</span>
-        <span className="mono text-[10.5px] text-[var(--text-muted)]">phase 1 of 3 · 34% complete</span>
-      </div>
-      <div className="mt-3 h-1 overflow-hidden rounded-sm bg-[rgba(255,255,255,0.05)]">
-        <div className="h-full w-[34%] rounded-sm bg-[linear-gradient(90deg,var(--accent-cyan),var(--accent-blue))] shadow-[0_0_8px_rgba(77,184,200,0.38)]" />
-      </div>
-      <div className="mono mt-2.5 text-[10.5px] tracking-[0.2px] text-[var(--text-muted)]">
-        pulse log · 4:12 ago · edited inferenceModule.ts (+24 −21)
-      </div>
-    </section>
   );
 }
 
@@ -3120,68 +2994,6 @@ function SmallButton({
     >
       {children}
     </button>
-  );
-}
-
-function TaskQueue() {
-  const tasks = [
-    { id: "T-02", title: "Wire injector behind feature flag", status: "queued", meta: "2 steps", tone: "muted" },
-    { id: "T-03", title: "Verify cave path matches disk truth", status: "queued", meta: "4 steps · blocks on T-01", tone: "muted" },
-    { id: "T-04", title: "Audit standing permissions surface", status: "delegated", meta: "delegated to research_agent · 12m ago", tone: "gold" },
-    { id: "T-05", title: "Pulse: nightly memory compaction", status: "review", meta: "needs your review · 2m ago", tone: "blue" },
-  ] as const;
-
-  return (
-    <section className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
-      <div className="flex items-center gap-3">
-        <SectionLabel>task queue</SectionLabel>
-        <div className="h-px flex-1 bg-[var(--glass-border)]" />
-      </div>
-      <div className="flex gap-2">
-        {[
-          ["Queued", "3", "muted"],
-          ["Delegated", "1", "gold"],
-          ["Pending Review", "2", "blue"],
-          ["Completed", "17", "green"],
-        ].map(([label, count, tone]) => {
-          const taskTone = tone as Tone;
-          const chipText = taskTone === "muted" ? "var(--dashboard-muted, var(--text-muted))" : toneVar[taskTone];
-
-          return (
-            <div
-              key={label}
-              className="flex items-center gap-1.5 rounded-md border px-2.5 py-1"
-              style={{ borderColor: toneAlpha(taskTone, 0.19), background: toneAlpha(taskTone, 0.07) }}
-            >
-              <span className="mono text-[9.5px] font-semibold uppercase tracking-[0.6px]" style={{ color: chipText }}>
-                {label}
-              </span>
-              <span className="mono text-[10px] font-semibold text-[var(--text-secondary)]">{count}</span>
-            </div>
-          );
-        })}
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-auto">
-        {tasks.map((task) => (
-          <div key={task.id} className="flex items-center gap-2.5 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3.5 py-3">
-            <Grid2X2 size={11} className="text-[var(--dashboard-muted,var(--text-muted))]" />
-            <StatusDot tone={task.tone as Tone} size={6} />
-            <span className="mono text-[10px] tracking-[0.5px] text-[var(--dashboard-muted,var(--text-muted))]">{task.id}</span>
-            <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--text-primary)]">{task.title}</span>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-function SystemPanel() {
-  return (
-    <PanelBlock label="system">
-      <MetricBar label="GPU 1 · RTX 4090" used="18.2" total="24 GB" pct={76} tone="cyan" />
-      <MetricBar label="GPU 2 · RTX 3090" used="9.4" total="24 GB" pct={39} tone="blue" />
-      <MetricBar label="Context" used="8.2k" total="128k" pct={6} tone="gold" />
-    </PanelBlock>
   );
 }
 
@@ -3252,22 +3064,6 @@ function PanelBlock({
       </div>
       <div className="flex flex-col gap-2">{children}</div>
     </section>
-  );
-}
-
-function MetricBar({ label, used, total, pct, tone }: { label: string; used: string; total: string; pct: number; tone: Tone }) {
-  return (
-    <div>
-      <div className="mb-1.5 flex justify-between">
-        <span className="mono text-[10.5px] tracking-[0.2px] text-[var(--text-secondary)]">{label}</span>
-        <span className="mono text-[10.5px] text-[var(--text-secondary)]">
-          {used} / {total}
-        </span>
-      </div>
-      <div className="h-1.5 overflow-hidden rounded-[3px] bg-[rgba(255,255,255,0.04)]">
-        <div className="h-full rounded-[3px]" style={{ width: `${pct}%`, background: toneVar[tone], boxShadow: `0 0 6px ${toneVar[tone]}60` }} />
-      </div>
-    </div>
   );
 }
 
