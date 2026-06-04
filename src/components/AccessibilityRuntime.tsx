@@ -154,10 +154,11 @@ export function AccessibilityRuntime() {
     scan();
     const observer = new MutationObserver(scheduleScan);
     observer.observe(document.body, { childList: true, subtree: true });
-    const interval = window.setInterval(scheduleScan, 2000);
+    // TEMPORARY: disabled for CPU profiling
+    // const interval = window.setInterval(scheduleScan, 2000);
     return () => {
       observer.disconnect();
-      window.clearInterval(interval);
+      // window.clearInterval(interval);
       if (pending !== null) window.clearTimeout(pending);
     };
   }, []);

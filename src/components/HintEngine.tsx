@@ -44,11 +44,12 @@ export function HintEngine() {
     }
     const update = () => setRect(targetRect(activeHint));
     update();
-    const id = window.setInterval(update, 250);
+    // TEMPORARY: disabled for CPU profiling
+    // const id = window.setInterval(update, 250);
     window.addEventListener("resize", update);
     window.addEventListener("scroll", update, true);
     return () => {
-      window.clearInterval(id);
+      // window.clearInterval(id);
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update, true);
     };
