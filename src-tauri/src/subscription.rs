@@ -132,26 +132,7 @@ pub struct SubscriptionStatus {
     timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionProbeSummary {
-    chunk: &'static str,
-    data_root: String,
-    device_flow_config_valid: bool,
-    oauth_config_cache_readable: bool,
-    bundled_fallback_readable: bool,
-    responses_endpoint_configured: bool,
-    refresh_token_uses_keyring: bool,
-    refresh_token_never_written_to_disk: bool,
-    refresh_token_never_returned_to_renderer: bool,
-    namespace_enforced: bool,
-    reauth_flow_sets_status: bool,
-    reauth_event_emitted: bool,
-    status_command_hides_tokens: bool,
-    browser_dom_confirmed: bool,
-    config_source: String,
-    timestamp: String,
-}
+
 
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
@@ -338,117 +319,9 @@ pub fn subscription_disconnect(
     state.snapshot(paths.inner())
 }
 
-#[tauri::command]
-pub fn subscription_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    state: State<'_, SubscriptionState>,
-) -> CommandResult<SubscriptionProbeSummary> {
-    subscription_run_probe_for_paths(Some(&app), paths.inner(), state.inner())
-}
 
-fn subscription_run_probe_for_paths(
-    app: Option<&AppHandle>,
-    paths: &CodeDwellerPaths,
-    state: &SubscriptionState,
-) -> CommandResult<SubscriptionProbeSummary> {
-    fs::create_dir_all(&paths.config).map_err(|error| {
-        CommandError::SubscriptionProbeFailed(format!("create config dir: {error}"))
-    })?;
-    let cache_path = paths.config.join(OAUTH_CONFIG_FILE);
-    if !cache_path.is_file() {
-        fs::write(&cache_path, BUNDLED_OAUTH_PROVIDERS).map_err(|error| {
-            CommandError::SubscriptionProbeFailed(format!("write oauth cache: {error}"))
-        })?;
-    }
-    let cached_config = load_subscription_config(paths)?;
-    let bundled_config = parse_subscription_config(BUNDLED_OAUTH_PROVIDERS, "bundled")?;
-    let provider = &cached_config.chatgpt;
-    let device_flow_config_valid = provider.id == "chatgpt"
-        && provider
-            .device_authorization_endpoint
-            .starts_with("https://auth.openai.com/")
-        && provider
-            .token_poll_endpoint
-            .starts_with("https://auth.openai.com/")
-        && provider
-            .token_endpoint
-            .starts_with("https://auth.openai.com/")
-        && provider
-            .device_redirect_uri
-            .starts_with("https://auth.openai.com/")
-        && provider
-            .verification_uri
-            .starts_with("https://auth.openai.com/")
-        && !provider.client_id.trim().is_empty()
-        && provider.default_poll_interval_seconds > 0
-        && provider.default_expires_in_seconds > 0;
-    let configured_endpoint = subscription_responses_endpoint(paths).ok();
-    let responses_endpoint_configured =
-        configured_endpoint.as_deref() == Some("https://chatgpt.com/backend-api/codex/responses");
-    let refresh_token_uses_keyring =
-        secure_keyring::round_trip(PROBE_CREDENTIAL_TARGET, PROBE_REFRESH_TOKEN).unwrap_or(false);
-    let namespace_enforced = secure_keyring::validate_target(CREDENTIAL_TARGET).is_ok()
-        && secure_keyring::validate_target(PROBE_CREDENTIAL_TARGET).is_ok()
-        && secure_keyring::validate_target("CodeDweller Subscription: chatgpt").is_err();
-    let refresh_token_never_written_to_disk =
-        !contains_secret_in_tree(&paths.config, PROBE_REFRESH_TOKEN)
-            && !contains_secret_in_tree(&paths.cache, PROBE_REFRESH_TOKEN)
-            && !contains_secret_in_tree(&paths.logs, PROBE_REFRESH_TOKEN);
 
-    let saved = state.inner.lock().unwrap().clone();
-    mark_probe_reauth_required(app, paths, state)?;
-    let reauth_status = state.snapshot(paths)?;
-    let reauth_flow_sets_status = reauth_status.needs_reauth && !reauth_status.connected;
-    let reauth_event_emitted =
-        fs::read_to_string(crate::execution_stream::current_daily_log_path(paths))
-            .unwrap_or_default()
-            .contains("\"code\":\"subscription_reauth_required\"");
-    state.restore_inner(saved);
 
-    let status = state.snapshot(paths)?;
-    let serialized_status = serde_json::to_string(&status).map_err(|error| {
-        CommandError::SubscriptionProbeFailed(format!("serialize status: {error}"))
-    })?;
-    let refresh_token_never_returned_to_renderer = !serialized_status.contains(PROBE_REFRESH_TOKEN)
-        && !serialized_status
-            .to_ascii_lowercase()
-            .contains("refresh_token")
-        && !serialized_status
-            .to_ascii_lowercase()
-            .contains("access_token");
-    let status_command_hides_tokens = refresh_token_never_returned_to_renderer;
-
-    let summary = SubscriptionProbeSummary {
-        chunk: "T-19",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        device_flow_config_valid,
-        oauth_config_cache_readable: cached_config.source == "data-root",
-        bundled_fallback_readable: bundled_config.source == "bundled",
-        responses_endpoint_configured,
-        refresh_token_uses_keyring,
-        refresh_token_never_written_to_disk,
-        refresh_token_never_returned_to_renderer,
-        namespace_enforced,
-        reauth_flow_sets_status,
-        reauth_event_emitted,
-        status_command_hides_tokens,
-        browser_dom_confirmed: false,
-        config_source: cached_config.source,
-        timestamp: now(),
-    };
-    fs::create_dir_all(&paths.cache).map_err(|error| {
-        CommandError::SubscriptionProbeFailed(format!("create cache dir: {error}"))
-    })?;
-    fs::write(
-        paths.cache.join("subscription-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::SubscriptionProbeFailed(format!("serialize probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::SubscriptionProbeFailed(format!("write probe: {error}")))?;
-    Ok(summary)
-}
 
 fn mark_probe_reauth_required(
     app: Option<&AppHandle>,
@@ -961,50 +834,4 @@ fn ms_to_rfc3339(ms: u64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
         .unwrap_or_else(chrono::Utc::now)
         .to_rfc3339()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{env, path::PathBuf};
-
-    #[test]
-    fn subscription_probe_writes_verification_cache() {
-        let root = env::var("CODE_DWELLER_APP_DATA_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| env::temp_dir().join("codedweller-subscription-probe"));
-        for relative in ["config", "cache", "logs"] {
-            fs::create_dir_all(root.join(relative)).expect("create probe data dir");
-        }
-        let paths = CodeDwellerPaths {
-            data_root: root.clone(),
-            source: "test:subscription".to_string(),
-            source_root: env::current_dir().expect("current dir"),
-            sessions: root.join("sessions"),
-            models: root.join("models"),
-            memory: root.join("memory"),
-            knowledge: root.join("knowledge"),
-            skills: root.join("skills"),
-            snapshots: root.join("snapshots"),
-            logs: root.join("logs"),
-            config: root.join("config"),
-            boot: root.join("boot"),
-            cavemen: root.join("cavemen"),
-            cache: root.join("cache"),
-            pulse: root.join("pulse"),
-            tasks: root.join("tasks"),
-            souls: root.join("souls"),
-            the_cave: root.join("the_cave"),
-        };
-        let state = SubscriptionState::initialize(&paths);
-        let summary = subscription_run_probe_for_paths(None, &paths, &state)
-            .expect("subscription probe should pass");
-        assert!(summary.device_flow_config_valid);
-        assert!(summary.oauth_config_cache_readable);
-        assert!(summary.responses_endpoint_configured);
-        assert!(summary.refresh_token_uses_keyring);
-        assert!(summary.refresh_token_never_written_to_disk);
-        assert!(summary.refresh_token_never_returned_to_renderer);
-        assert!(summary.reauth_flow_sets_status);
-    }
 }

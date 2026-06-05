@@ -45,8 +45,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     minHeight: 220,
     icon: Eye,
     tone: "cyan",
-    defaultBounds: { x: 980, y: 120, width: 760, height: 560 },
-  },
+    defaultBounds: { x: 980, y: 120, width: 760, height: 560 } },
   taskBoard: {
     id: "taskBoard",
     label: "panel-task-board",
@@ -58,8 +57,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     minHeight: 300,
     icon: Grid2X2,
     tone: "blue",
-    defaultBounds: { x: 1040, y: 140, width: 440, height: 620 },
-  },
+    defaultBounds: { x: 1040, y: 140, width: 440, height: 620 } },
   taskDetails: {
     id: "taskDetails",
     label: "panel-task-details",
@@ -71,8 +69,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     minHeight: 420,
     icon: Code2,
     tone: "gold",
-    defaultBounds: { x: 1120, y: 180, width: 560, height: 520 },
-  },
+    defaultBounds: { x: 1120, y: 180, width: 560, height: 520 } },
   console: {
     id: "console",
     label: "panel-console",
@@ -84,9 +81,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     minHeight: 300,
     icon: Terminal,
     tone: "cyan",
-    defaultBounds: { x: 920, y: 180, width: 760, height: 440 },
-  },
-};
+    defaultBounds: { x: 920, y: 180, width: 760, height: 440 } } };
 
 export function isPanelId(value: string | null): value is PanelId {
   return PANEL_IDS.includes(value as PanelId);

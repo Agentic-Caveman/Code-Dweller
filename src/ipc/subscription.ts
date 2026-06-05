@@ -5,9 +5,7 @@ export const SUBSCRIPTION_COMMANDS = {
   listModels: "subscription_list_models",
   startDeviceFlow: "subscription_start_device_flow",
   cancelDeviceFlow: "subscription_cancel_device_flow",
-  disconnect: "subscription_disconnect",
-  runProbe: "subscription_run_probe",
-} as const;
+  disconnect: "subscription_disconnect",} as const;
 
 export interface ChatGptSubscriptionModel {
   id: string;
@@ -39,24 +37,7 @@ export interface SubscriptionStatus {
   timestamp: string;
 }
 
-export interface SubscriptionProbeSummary {
-  chunk: "T-19";
-  dataRoot: string;
-  deviceFlowConfigValid: boolean;
-  oauthConfigCacheReadable: boolean;
-  bundledFallbackReadable: boolean;
-  responsesEndpointConfigured: boolean;
-  refreshTokenUsesKeyring: boolean;
-  refreshTokenNeverWrittenToDisk: boolean;
-  refreshTokenNeverReturnedToRenderer: boolean;
-  namespaceEnforced: boolean;
-  reauthFlowSetsStatus: boolean;
-  reauthEventEmitted: boolean;
-  statusCommandHidesTokens: boolean;
-  browserDomConfirmed: boolean;
-  configSource: string;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -119,11 +100,3 @@ export async function disconnectSubscription(): Promise<SubscriptionStatus> {
   }
 }
 
-export async function runSubscriptionProbe(): Promise<SubscriptionProbeSummary> {
-  try {
-    return await invoke<SubscriptionProbeSummary>(SUBSCRIPTION_COMMANDS.runProbe);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevSubscriptionJson<SubscriptionProbeSummary>("/__codedweller/subscription-verification-state");
-  }
-}

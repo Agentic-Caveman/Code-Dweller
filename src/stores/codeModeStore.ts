@@ -9,7 +9,6 @@ import {
   codeModeRejectDiff,
   codeModeSetWorkspaceRoot,
   codeModeWorkspaceTree,
-  type CodeModeProbeSummary,
   type PendingDiff,
   type WorkspaceTree,
 } from "../ipc/codeMode";
@@ -32,7 +31,6 @@ interface CodeModeStore {
   acceptDiff: (path: string) => Promise<void>;
   acceptAllDiffs: () => Promise<void>;
   rejectDiff: (path: string) => Promise<void>;
-  hydrateProbe: (summary: CodeModeProbeSummary) => void;
 }
 
 function errorText(error: unknown): string {
@@ -74,8 +72,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         const rootState = await codeModeGetWorkspaceRoot();
         set({
           workspaceRoot: rootState.root ?? null,
-          dialogAvailable: rootState.dialogAvailable,
-        });
+          dialogAvailable: rootState.dialogAvailable });
       }
       await get().refresh();
       set({ loading: false, lastError: null });
@@ -91,8 +88,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
       const workspaceRoot = rootState.root ?? null;
       set({
         workspaceRoot,
-        dialogAvailable: rootState.dialogAvailable,
-      });
+        dialogAvailable: rootState.dialogAvailable });
       if (options.persistSession !== false) {
         await useChatHistoryStore.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
       }
@@ -121,8 +117,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
       set({
         activeFilePath: path,
         activeFileContent: pending?.oldContent ?? "",
-        lastError: pending ? null : errorText(error),
-      });
+        lastError: pending ? null : errorText(error) });
     }
   },
 
@@ -153,20 +148,5 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     const activeFilePath = firstFile(tree, pendingDiffs);
     set({ tree, pendingDiffs, activeFilePath, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
-  },
-
-  hydrateProbe: (summary) => {
-    const pendingDiffs = summary.pendingDiff ? [summary.pendingDiff] : [];
-    set({
-      workspaceRoot: summary.workspaceRoot,
-      dialogAvailable: false,
-      tree: summary.tree,
-      pendingDiffs,
-      activeFilePath: summary.pendingPath,
-      activeFileContent: summary.pendingDiff?.oldContent ?? "",
-      loading: false,
-      lastError: null,
-    });
-    void useChatHistoryStore.getState().setWorkspaceRootForSession(summary.workspaceRoot, { persist: false });
   },
 }));

@@ -31,5 +31,4 @@ export const usePreferencesStore = create<PreferencesStore>((set) => ({
     const preferences = await setPreferences({ firstRun: false });
     set({ preferences, loaded: true, error: null });
     return preferences;
-  },
-}));
+  } }));

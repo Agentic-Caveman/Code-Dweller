@@ -34,24 +34,7 @@ pub struct ModelProfileSaveResult {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelProfileProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub model_id: String,
-    pub mmproj_id: Option<String>,
-    pub missing_profile_returns_defaults: bool,
-    pub profile_loads_correctly: bool,
-    pub profile_saves_with_snapshot: bool,
-    pub atomic_write_used: bool,
-    pub flags_translated: bool,
-    pub embedding_model_persisted: bool,
-    pub mmproj_persisted: bool,
-    pub spawned_args: Vec<String>,
-    pub snapshot_id: String,
-    pub timestamp: String,
-}
+
 
 #[tauri::command]
 pub fn load_model_profile(
@@ -72,118 +55,7 @@ pub async fn save_model_profile(
     run_profile_blocking(move || save_model_profile_sync(&app, &paths, model_id, profile)).await
 }
 
-#[tauri::command]
-pub async fn model_profile_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-) -> CommandResult<ModelProfileProbeSummary> {
-    let paths = paths.inner().clone();
-    let model_id = find_probe_model_id(&paths)?;
-    let mmproj_id = find_mmproj_for_model(&paths, &model_id).or_else(|| find_any_mmproj(&paths));
-    let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
-    let missing = load_model_profile_sync(&paths, &format!("__missing_t06_profile_{stamp}.gguf"))?;
-    let missing_profile_returns_defaults = missing.ctx_size == Some(DEFAULT_CONTEXT_SIZE)
-        && missing.n_gpu_layers == Some(0)
-        && missing.flash_attention == Some(DEFAULT_FLASH_ATTENTION)
-        && missing.cache_type_k.as_deref() == Some(DEFAULT_CACHE_TYPE)
-        && missing.cache_type_v.as_deref() == Some(DEFAULT_CACHE_TYPE);
 
-    let profile = normalize_profile(ModelProfile {
-        n_gpu_layers: Some(0),
-        tensor_split: Some(vec![1.0]),
-        ctx_size: Some(512),
-        threads: None,
-        mmproj: mmproj_id.clone(),
-        embedding_model_id: Some(model_id.clone()),
-        embedding_mode: Some(false),
-        flash_attention: Some(false),
-        cache_type_k: Some(DEFAULT_CACHE_TYPE.to_string()),
-        cache_type_v: Some(DEFAULT_CACHE_TYPE.to_string()),
-        batch_size: Some(128),
-        ubatch_size: Some(64),
-        seed: Some(42),
-        mmap: Some(true),
-        mlock: Some(false),
-        parallel: Some(1),
-        parallel_slots: None,
-        spec_type: Some("disabled".to_string()),
-        spec_draft_n_max: Some(2),
-        repair_load: None,
-    });
-    let save = save_model_profile_sync(&app, &paths, model_id.clone(), profile.clone())?;
-    let loaded = load_model_profile_sync(&paths, &model_id)?;
-    let profile_loads_correctly = loaded.ctx_size == Some(512)
-        && loaded.n_gpu_layers == Some(0)
-        && loaded.tensor_split == Some(vec![1.0])
-        && loaded.flash_attention == Some(false)
-        && loaded.batch_size == Some(128)
-        && loaded.ubatch_size == Some(64)
-        && loaded.parallel == Some(1);
-    let embedding_model_persisted = loaded.embedding_model_id.as_deref() == Some(&model_id);
-    let mmproj_persisted = loaded.mmproj == mmproj_id;
-
-    let spawned = sidecar::load_model_for_profile_probe(
-        &app,
-        &paths,
-        sidecar.inner(),
-        model_id.clone(),
-        loaded.clone(),
-    )
-    .await?;
-    let spawned_args = spawned.args.clone();
-    let _ = sidecar::unload_model_for_inference(&app, &paths, sidecar.inner()).await;
-
-    let flags_translated = arg_value(&spawned_args, "--ctx-size") == Some("512")
-        && arg_value(&spawned_args, "--n-gpu-layers") == Some("0")
-        && arg_value(&spawned_args, "--flash-attn") == Some("off")
-        && arg_value(&spawned_args, "--cache-type-k") == Some(DEFAULT_CACHE_TYPE)
-        && arg_value(&spawned_args, "--cache-type-v") == Some(DEFAULT_CACHE_TYPE)
-        && arg_value(&spawned_args, "--batch-size") == Some("128")
-        && arg_value(&spawned_args, "--ubatch-size") == Some("64")
-        && arg_value(&spawned_args, "--parallel") == Some("1")
-        && arg_value(&spawned_args, "--tensor-split") == Some("1")
-        && flag_present(&spawned_args, "--mmap")
-        && mmproj_id
-            .as_deref()
-            .map(|mmproj| {
-                arg_value(&spawned_args, "--mmproj")
-                    .is_some_and(|value| value.replace('\\', "/").ends_with(mmproj))
-            })
-            .unwrap_or(true);
-    let profile_saves_with_snapshot = snapshot_manifest_trigger(&paths, &save.snapshot_id)
-        .as_deref()
-        == Some("model-profile-save");
-
-    let summary = ModelProfileProbeSummary {
-        chunk: "T-06",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        model_id,
-        mmproj_id,
-        missing_profile_returns_defaults,
-        profile_loads_correctly,
-        profile_saves_with_snapshot,
-        atomic_write_used: save.atomic_write,
-        flags_translated,
-        embedding_model_persisted,
-        mmproj_persisted,
-        spawned_args,
-        snapshot_id: save.snapshot_id,
-        timestamp: Local::now().to_rfc3339(),
-    };
-
-    fs::write(
-        paths.cache.join("model-profile-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::ModelProfileProbeFailed(format!("serialize probe summary: {error}"))
-        })?,
-    )
-    .map_err(|error| {
-        CommandError::ModelProfileProbeFailed(format!("write probe summary: {error}"))
-    })?;
-
-    Ok(summary)
-}
 
 pub(crate) fn load_model_profile_sync(
     paths: &CodeDwellerPaths,

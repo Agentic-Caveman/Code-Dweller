@@ -8,10 +8,7 @@ export const TASK_BOARD_COMMANDS = {
   verifyTask: "task_board_verify_task",
   rejectTask: "task_board_reject_task",
   issueBinding: "task_board_issue_binding",
-  removeTask: "task_board_remove_task",
-  runProbe: "task_board_run_probe",
-  runPatchProbe: "task_board_run_patch_probe",
-} as const;
+  removeTask: "task_board_remove_task",} as const;
 
 export type TaskStatus =
   | "queued"
@@ -84,46 +81,9 @@ export interface TaskArchiveResult {
   archived: boolean;
 }
 
-export interface TaskBoardProbeSummary {
-  chunk: "T-12";
-  dataRoot: string;
-  allTaskStatesRender: boolean;
-  renderedStates: TaskStatus[];
-  rejectsTwoAgentsSameTask: boolean;
-  rejectsOneAgentTwoTasks: boolean;
-  archiveWritesCorrectly: boolean;
-  reactiveEventsEmitted: boolean;
-  eventCount: number;
-  archivedTaskId: string;
-  archivePath: string;
-  timestamp: string;
-}
 
-export interface TaskBoardPatchProbeSummary {
-  chunk: "T-12b";
-  dataRoot: string;
-  observationsGroupReasoning: boolean;
-  toolCallsPaired: boolean;
-  taskTitlesUseDescription: boolean;
-  pendingAgentUserSplit: boolean;
-  activeDotVisible: boolean;
-  cardReviewActionsAccessible: boolean;
-  acceptedArchiveReflectedFalse: boolean;
-  rejectedArchiveReflectedFalse: boolean;
-  failedArchiveReflectedFalse: boolean;
-  pendingReviewHasNoReflectedFlag: boolean;
-  reflectedPersistsAcrossRestart: boolean;
-  displayTasks: TaskBoardTask[];
-  probeObservations: Record<string, unknown[]>;
-  observationTaskId: string;
-  activeTaskId: string;
-  pendingAgentTaskId: string;
-  pendingUserTaskId: string;
-  acceptedArchivePath: string;
-  rejectedArchivePath: string;
-  failedArchivePath: string;
-  timestamp: string;
-}
+
+
 
 export function taskBoardSnapshot(): Promise<TaskBoardSnapshot> {
   return invoke<TaskBoardSnapshot>(TASK_BOARD_COMMANDS.snapshot);
@@ -155,12 +115,4 @@ export function taskBoardIssueBinding(agentId: string, taskId: string): Promise<
 
 export function taskBoardRemoveTask(taskId: string): Promise<TaskArchiveResult> {
   return invoke<TaskArchiveResult>(TASK_BOARD_COMMANDS.removeTask, { taskId });
-}
-
-export function taskBoardRunProbe(): Promise<TaskBoardProbeSummary> {
-  return invoke<TaskBoardProbeSummary>(TASK_BOARD_COMMANDS.runProbe);
-}
-
-export function taskBoardRunPatchProbe(): Promise<TaskBoardPatchProbeSummary> {
-  return invoke<TaskBoardPatchProbeSummary>(TASK_BOARD_COMMANDS.runPatchProbe);
 }

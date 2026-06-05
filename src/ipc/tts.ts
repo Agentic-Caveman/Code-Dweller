@@ -10,9 +10,7 @@ export const TTS_COMMANDS = {
   generatePreview: "tts_generate_preview",
   saveVoiceProfile: "tts_save_voice_profile",
   speak: "tts_speak",
-  transcribe: "tts_transcribe",
-  runProbe: "tts_run_probe",
-} as const;
+  transcribe: "tts_transcribe",} as const;
 
 export type TtsEngineId = "faster-qwen" | "orpheus" | "kokoro" | "elevenlabs" | "openai-tts";
 
@@ -125,34 +123,7 @@ export interface TtsTranscribeResult {
   replacesWebSpeechNoop: boolean;
 }
 
-export interface TtsProbeSummary {
-  chunk: "T-29";
-  dataRoot: string;
-  chatTtsToggleWorks: boolean;
-  systemVoiceToggleWorks: boolean;
-  fasterQwenExistingInstallConnects: boolean;
-  fasterQwenGuidedSetupManagedVenv: boolean;
-  orpheusPresetVoiceWorks: boolean;
-  kokoroPresetVoiceWorks: boolean;
-  cloudProviderKeyring: boolean;
-  cloudProviderRoutesTts: boolean;
-  noCloudSecretOnDisk: boolean;
-  noSecretReturnedToRenderer: boolean;
-  voiceCloneChecksSequential: boolean;
-  voiceCloneFailureMessages: string[];
-  autoTranscriptionPopulatesRefText: boolean;
-  previewBeforeCommit: boolean;
-  reRecordWorks: boolean;
-  cpuRouteWhenGpuSaturated: boolean;
-  inferenceNeverLosesVram: boolean;
-  sttReplacesWebSpeechNoop: boolean;
-  noFirstChunkClipping: boolean;
-  managedSidecarsBackendSpawn: boolean;
-  whatsappOutputManifestReady: boolean;
-  ffmpegDetectedFromT28: boolean;
-  browserDomConfirmed: boolean;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -250,7 +221,3 @@ export async function ttsTranscribe(fixture = "composer-mic", audioPath?: string
   });
 }
 
-export async function ttsRunProbe(): Promise<TtsProbeSummary> {
-  if (hasTauriRuntime()) return invoke<TtsProbeSummary>(TTS_COMMANDS.runProbe);
-  return fetchDevTtsJson<TtsProbeSummary>("/__codedweller/tts-verification-state");
-}

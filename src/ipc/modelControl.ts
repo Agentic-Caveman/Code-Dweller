@@ -5,8 +5,6 @@ export const MODEL_CONTROL_COMMANDS = {
   getState: "model_control_get_state",
   searchHuggingFace: "model_control_search_huggingface",
   downloadHuggingFace: "model_control_download_huggingface",
-  runHuggingFaceProbe: "model_control_run_huggingface_probe",
-  runProbe: "model_control_run_probe",
 } as const;
 
 export interface ModelLibraryEntry {
@@ -77,19 +75,6 @@ export interface RuntimeLaneResolution {
   migrationNoticeRequired: boolean;
 }
 
-export interface RuntimeProbeState {
-  systemChanged: boolean;
-  probeRan: boolean;
-  probeSkipped: boolean;
-  probeSucceeded: boolean;
-  fallbackUsed: boolean;
-  primaryLane: RuntimeLane;
-  finalLane: RuntimeLane;
-  notice?: string | null;
-  updateSuggestion?: string | null;
-  latencyMs: number;
-}
-
 export interface RuntimeLaneState {
   chunk: "T-28";
   dataRoot: string;
@@ -103,7 +88,6 @@ export interface RuntimeLaneState {
   recommendedParallel: number;
   ffmpegAvailable: boolean;
   signature: string;
-  probe: RuntimeProbeState;
   timestamp: string;
 }
 
@@ -172,40 +156,9 @@ export interface ModelControlState {
   timestamp: string;
 }
 
-export interface ModelControlProbeSummary {
-  chunk: "T-14";
-  dataRoot: string;
-  libraryListsAllGguf: boolean;
-  libraryModelCount: number;
-  layerOffloadVramUpdatesLive: boolean;
-  tensorSplitControlWorks: boolean;
-  profileSaveLoadWithSnapshot: boolean;
-  embeddingDropdownLoadsSidecar: boolean;
-  huggingFaceSearchReturnsResults: boolean;
-  huggingFaceDownloadCompletes: boolean;
-  activeModelIndicatorVisible: boolean;
-  activeModelId?: string | null;
-  downloadProgress: ModelDownloadProgress;
-  timestamp: string;
-}
 
-export interface HuggingFaceExplorerProbeSummary {
-  chunk: "T-17";
-  dataRoot: string;
-  liveSearchReturnsResults: boolean;
-  liveSearchError?: string | null;
-  searchResultCount: number;
-  ggufFileResolved: boolean;
-  ggufResolveError?: string | null;
-  hardwareFilterApplies: boolean;
-  safeRepoRejected: boolean;
-  pathTraversalRejected: boolean;
-  encodedResolveUrl: boolean;
-  downloadProgressPersisted: boolean;
-  downloadProgressComplete: boolean;
-  browserDomConfirmed: boolean;
-  timestamp: string;
-}
+
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -249,24 +202,6 @@ export async function downloadHuggingFaceModel(request: ModelDownloadRequest): P
       headers: { "content-type": "application/json" },
       body: JSON.stringify(request),
     });
-  }
-}
-
-export async function runModelControlProbe(): Promise<ModelControlProbeSummary> {
-  try {
-    return await invoke<ModelControlProbeSummary>(MODEL_CONTROL_COMMANDS.runProbe);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevModelControlJson<ModelControlProbeSummary>("/__codedweller/model-control-verification-state");
-  }
-}
-
-export async function runHuggingFaceExplorerProbe(): Promise<HuggingFaceExplorerProbeSummary> {
-  try {
-    return await invoke<HuggingFaceExplorerProbeSummary>(MODEL_CONTROL_COMMANDS.runHuggingFaceProbe);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevModelControlJson<HuggingFaceExplorerProbeSummary>("/__codedweller/hf-explorer-verification-state");
   }
 }
 

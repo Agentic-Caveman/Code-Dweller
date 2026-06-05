@@ -3,10 +3,8 @@ import {
   defaultModelProfile,
   downloadHuggingFaceModel,
   getModelControlState,
-  runModelControlProbe,
   searchHuggingFaceModels,
   type HuggingFaceExplorerResult,
-  type ModelControlProbeSummary,
   type ModelControlState,
   type ModelDownloadProgress,
   type ModelLibraryEntry,
@@ -18,8 +16,7 @@ import {
   loadModel,
   unloadModel,
   type ModelProfile,
-  type SidecarStatus,
-} from "../ipc/sidecar";
+  type SidecarStatus } from "../ipc/sidecar";
 
 interface ModelControlStore {
   state: ModelControlState | null;
@@ -42,7 +39,6 @@ interface ModelControlStore {
   selectEmbeddingModel: (modelId: string | null) => Promise<SidecarStatus | null>;
   searchExplorer: (query?: string, fitVramOnly?: boolean) => Promise<HuggingFaceExplorerResult[]>;
   downloadExplorerModel: (model: HuggingFaceExplorerResult) => Promise<ModelDownloadProgress>;
-  runVerificationProbe: () => Promise<ModelControlProbeSummary>;
   selectedModel: () => ModelLibraryEntry | null;
   projectedVramMb: () => number;
   tensorSplitValues: () => number[] | null;
@@ -101,8 +97,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       selectedModelId: selected,
       profile,
       explorerResults: get().explorerResults.length > 0 ? get().explorerResults : nextState.explorerResults,
-      error: null,
-    });
+      error: null });
     return nextState;
   },
 
@@ -117,14 +112,12 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
 
   setOffloadLayers: (layers) => {
     set((state) => ({
-      profile: { ...state.profile, nGpuLayers: Math.max(0, Math.floor(layers)) },
-    }));
+      profile: { ...state.profile, nGpuLayers: Math.max(0, Math.floor(layers)) } }));
   },
 
   setTensorSplitText: (value) => {
     set((state) => ({
-      profile: { ...state.profile, tensorSplit: parseTensorSplit(value) },
-    }));
+      profile: { ...state.profile, tensorSplit: parseTensorSplit(value) } }));
   },
 
   saveSelectedProfile: async () => {
@@ -155,8 +148,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     const nextProfile = {
       ...get().profile,
       embeddingModelId: modelId,
-      embeddingMode: Boolean(modelId),
-    };
+      embeddingMode: Boolean(modelId) };
     set({ profile: nextProfile });
     const selected = get().selectedModelId;
     if (selected) await saveModelProfile(selected, nextProfile).catch(() => undefined);
@@ -186,25 +178,16 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
         totalBytes: model.sizeBytes,
         percent: 0,
         modelName: model.name,
-        filename: model.filename,
-      },
-    });
+        filename: model.filename } });
     const progress = await downloadHuggingFaceModel({
       downloadId,
       hfRepo: model.hfRepo,
       modelName: model.name,
       filename: model.filename,
-      sizeBytes: model.sizeBytes,
-    });
+      sizeBytes: model.sizeBytes });
     set({ activeDownload: progress, statusMessage: "Download complete", error: null });
     await get().refresh();
     return progress;
-  },
-
-  runVerificationProbe: async () => {
-    const summary = await runModelControlProbe();
-    await get().refresh().catch(() => undefined);
-    return summary;
   },
 
   selectedModel: () => {
@@ -215,8 +198,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
 
   projectedVramMb: () => estimateProjectedVram(get().selectedModel(), get().profile, get().state),
 
-  tensorSplitValues: () => parseTensorSplit(get().profile.tensorSplit),
-}));
+  tensorSplitValues: () => parseTensorSplit(get().profile.tensorSplit) }));
 
 import { useEffect } from "react";
 
@@ -230,8 +212,7 @@ const FALLBACK_SIDECAR_STATUS: SidecarStatus = {
   modelPath: "",
   runtimeLane: "",
   runtimeBinary: "",
-  recommendedParallel: 0,
-};
+  recommendedParallel: 0 };
 
 let statusRefreshInFlight = false;
 
@@ -255,8 +236,7 @@ export async function refreshActiveModelStatus(): Promise<SidecarStatus> {
 
       if (changed) {
         useModelControlStore.setState({
-          state: { ...current, inferenceStatus: status },
-        });
+          state: { ...current, inferenceStatus: status } });
       }
     }
     return status;

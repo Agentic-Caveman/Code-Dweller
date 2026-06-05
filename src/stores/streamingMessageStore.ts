@@ -26,5 +26,4 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set) => (
   stopStream: () => 
     set({ status: "stopped" }),
   clearStream: () => 
-    set({ activeMessageId: null, content: "", reasoningContent: "", status: "idle" }),
-}));
+    set({ activeMessageId: null, content: "", reasoningContent: "", status: "idle" }) }));

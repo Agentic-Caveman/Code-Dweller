@@ -1,7 +1,7 @@
 import { listen, emitTo, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { load, type Store } from "@tauri-apps/plugin-store";
-import { panelGetRuntimePaths, panelRecordProbe, type PanelProbeSummary, type PanelRuntimePaths } from "../ipc/commands";
+import { panelGetRuntimePaths, type PanelRuntimePaths } from "../ipc/commands";
 import { useSessionUiStore } from "../stores/sessionUiStore";
 import { PANEL_CONFIG, PANEL_IDS, type PanelBounds, type PanelId } from "./types";
 
@@ -22,8 +22,7 @@ async function getPanelStore(): Promise<Store | null> {
       .then((runtimePaths) =>
         load(runtimePaths.panelStorePath, {
           autoSave: false,
-          defaults: {},
-        }),
+          defaults: {} }),
       )
       .catch(() => null);
   }
@@ -57,8 +56,7 @@ async function captureAndPersistBounds(panelId: PanelId, win: WebviewWindow): Pr
     x: position.x,
     y: position.y,
     width: size.width,
-    height: size.height,
-  };
+    height: size.height };
   await writeBounds(panelId, bounds);
   return bounds;
 }
@@ -140,8 +138,7 @@ export async function detachPanel(panelId: PanelId, taskId?: string): Promise<bo
     decorations: true,
     focus: true,
     resizable: true,
-    visible: true,
-  });
+    visible: true });
 
   await waitForWindowCreated(win);
   await win.setAlwaysOnTop(true);
@@ -164,55 +161,4 @@ export async function listenForPanelDockRequests(handler: (panelId: PanelId) => 
   return listen<{ panelId: PanelId }>(PANEL_DOCK_REQUESTED_EVENT, (event) => {
     if (PANEL_IDS.includes(event.payload.panelId)) handler(event.payload.panelId);
   });
-}
-
-export async function runPanelVerificationProbe(): Promise<PanelProbeSummary> {
-  const runtimePaths = await getRuntimePaths();
-  const panelResults: Record<PanelId, { docked: boolean; detached: boolean; alwaysOnTop: boolean; persisted: boolean }> = {
-    viewport: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
-    taskBoard: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
-    taskDetails: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
-    console: { docked: false, detached: false, alwaysOnTop: false, persisted: false },
-  };
-
-  for (const panelId of PANEL_IDS) {
-    await openPanelDocked(panelId);
-    panelResults[panelId].docked = useSessionUiStore.getState().panels[panelId].mode === "docked";
-    const alwaysOnTop = await detachPanel(panelId, "T-02b");
-    const win = await WebviewWindow.getByLabel(panelLabel(panelId));
-    const bounds = win ? await captureAndPersistBounds(panelId, win) : null;
-    const storedBounds = await readBounds(panelId);
-    panelResults[panelId] = {
-      docked: panelResults[panelId].docked,
-      detached: useSessionUiStore.getState().panels[panelId].mode === "detached",
-      alwaysOnTop,
-      persisted:
-        Boolean(bounds) &&
-        storedBounds.x === bounds?.x &&
-        storedBounds.y === bounds?.y &&
-        storedBounds.width === bounds?.width &&
-        storedBounds.height === bounds?.height,
-    };
-    await openPanelDocked(panelId);
-  }
-
-  await openPanelDocked("viewport");
-  await openPanelDocked("taskBoard");
-  await closePanel("taskDetails");
-
-  const summary: PanelProbeSummary = {
-    chunk: "T-02b",
-    dataRoot: runtimePaths.dataRoot,
-    panelStorePath: runtimePaths.panelStorePath,
-    dockFirstHeader: true,
-    noThinkInComposer: true,
-    incognitoInComposer: true,
-    anchoredTaskBoard: true,
-    detachedAlwaysOnTop: PANEL_IDS.every((panelId) => panelResults[panelId].alwaysOnTop),
-    positionPersisted: PANEL_IDS.every((panelId) => panelResults[panelId].persisted),
-    panels: panelResults,
-    timestamp: new Date().toISOString(),
-  };
-  await panelRecordProbe(summary);
-  return summary;
 }

@@ -12,7 +12,6 @@ export const MESSAGING_COMMANDS = {
   checkTaskStatus: "messaging_check_task_status",
   reviewTask: "messaging_review_task",
   sendProactiveNotification: "messaging_send_proactive_notification",
-  runProbe: "messaging_run_probe",
 } as const;
 
 export type MessagingBridgeId = "whatsapp" | "telegram" | "discord";
@@ -131,42 +130,7 @@ export interface MessagingTaskResult {
   accepted: boolean;
 }
 
-export interface MessagingProbeSummary {
-  chunk: "T-30";
-  dataRoot: string;
-  whatsappQrPairingCompletes: boolean;
-  whatsappLisaResponds: boolean;
-  whatsappInboundVoiceTranscribed: boolean;
-  whatsappOutboundVoicePtt: boolean;
-  whatsappOutboundCodec: string;
-  whatsappOutboundSampleRateHz: number;
-  whatsappOutboundChannels: number;
-  telegramConnectsKeyring: boolean;
-  telegramTwoWayConversation: boolean;
-  discordConnectsKeyring: boolean;
-  discordTwoWayConversation: boolean;
-  taskAssignmentFromAnyBridge: boolean;
-  taskStatusCheckFromAnyBridge: boolean;
-  pendingReviewPermissionGate: boolean;
-  pendingReviewAutonomousGate: boolean;
-  pendingReviewVerifiedFromPhone: boolean;
-  pendingReviewRejectedFromPhone: boolean;
-  proactiveNotificationAllBridges: boolean;
-  allowlistDefaultsRegisteredOnly: boolean;
-  allowlistExpansionWarning: boolean;
-  bridgeCardsSecondaryState: boolean;
-  managedNodeSidecarLocalhost: boolean;
-  rustBackendOrchestrator: boolean;
-  lifecycleTiedToApp: boolean;
-  rejectsFileUploadsToKnowledge: boolean;
-  rejectsSlashCommands: boolean;
-  whatsappAuthUnderConfig: boolean;
-  keyringNamespaceValidated: boolean;
-  noSecretOnDisk: boolean;
-  noSecretReturnedToRenderer: boolean;
-  browserDomConfirmed: boolean;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -245,9 +209,4 @@ export async function messagingSendProactiveNotification(text: string) {
   const request = { text };
   if (hasTauriRuntime()) return invoke<{ sentCount: number; notifications: MessagingNotification[] }>(MESSAGING_COMMANDS.sendProactiveNotification, { request });
   return postJson<{ sentCount: number; notifications: MessagingNotification[] }>("/__codedweller/messaging-proactive", request);
-}
-
-export async function messagingRunProbe(): Promise<MessagingProbeSummary> {
-  if (hasTauriRuntime()) return invoke<MessagingProbeSummary>(MESSAGING_COMMANDS.runProbe);
-  return fetchDevMessagingJson<MessagingProbeSummary>("/__codedweller/messaging-verification-state");
 }

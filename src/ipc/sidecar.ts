@@ -6,10 +6,7 @@ export const SIDECAR_COMMANDS = {
   getStatus: "sidecar_get_status",
   loadEmbeddingModel: "load_embedding_model",
   unloadEmbeddingModel: "unload_embedding_model",
-  getEmbeddingStatus: "embedding_sidecar_get_status",
-  runSmartPasteRagSidecarProbe: "smart_paste_rag_sidecar_probe",
-  runProbe: "sidecar_run_probe",
-} as const;
+  getEmbeddingStatus: "embedding_sidecar_get_status",} as const;
 
 export interface ModelProfile {
   nGpuLayers?: number;
@@ -55,43 +52,9 @@ export interface UnloadResult {
   orphanProcessRunning: boolean;
 }
 
-export interface SidecarProbeSummary {
-  chunk: "T-05";
-  dataRoot: string;
-  modelId: string;
-  firstPort: number;
-  secondPort: number;
-  randomPorts: boolean;
-  healthReadyBeforeModelLoaded: boolean;
-  modelLoadedEventInLog: boolean;
-  unloadKilledSidecar: boolean;
-  orphanProcessRunning: boolean;
-  pathTraversalRejected: boolean;
-  pathTraversalRejectedBeforeArgs: boolean;
-  processCrashEmitted: boolean;
-  modelLoadFailedEmitted: boolean;
-  sidecarSpawnedWithExternalBin: boolean;
-  kvUnifiedArg: boolean;
-  cacheIdleSlotsArg: boolean;
-  contextSize: number;
-  effectiveContextMax: number;
-  nvidiaSmiKnownPathOnly: boolean;
-  nvidiaSmiStatus: string;
-  firstPid?: number;
-  secondPid?: number;
-  timestamp: string;
-}
 
-export interface SmartPasteRagSidecarProbe {
-  chunk: "T-11b";
-  modelId: string;
-  inferencePid?: number;
-  embeddingPid?: number;
-  inferencePort: number;
-  embeddingPort: number;
-  embeddingSidecarRunsAlongsideInference: boolean;
-  embeddingArgsIncludeEmbeddingFlag: boolean;
-}
+
+
 
 export async function loadModel(modelId: string, profile: ModelProfile): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadModel, { modelId, profile });
@@ -117,10 +80,3 @@ export async function getEmbeddingSidecarStatus(): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.getEmbeddingStatus);
 }
 
-export async function runSmartPasteRagSidecarProbe(): Promise<SmartPasteRagSidecarProbe> {
-  return invoke<SmartPasteRagSidecarProbe>(SIDECAR_COMMANDS.runSmartPasteRagSidecarProbe);
-}
-
-export async function runSidecarProbe(): Promise<SidecarProbeSummary> {
-  return invoke<SidecarProbeSummary>(SIDECAR_COMMANDS.runProbe);
-}

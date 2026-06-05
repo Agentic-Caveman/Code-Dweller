@@ -10,8 +10,7 @@ import {
   type GenerateParams,
   type InferenceDonePayload,
   type InferenceErrorPayload,
-  type InferenceTokenPayload,
-} from "../ipc/inference";
+  type InferenceTokenPayload } from "../ipc/inference";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 type StreamStatus = "idle" | "streaming" | "done" | "cancelled" | "error";
@@ -101,8 +100,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       done: null,
       errors: [],
       error: null,
-      subscribedBeforeCommand: false,
-    };
+      subscribedBeforeCommand: false };
 
     set({
       activeRequestId: requestId,
@@ -110,8 +108,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       content: "",
       tokenCount: 0,
       done: null,
-      error: null,
-    });
+      error: null });
 
     const tokenUnlisten = await listenInferenceTokens((payload) => {
       if (payload.requestId !== requestId) return;
@@ -139,8 +136,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       set({
         status: payload.finishReason === "abort" ? "cancelled" : "done",
         done: payload,
-        activeRequestId: null,
-      });
+        activeRequestId: null });
     });
 
     const errorUnlisten = await listenInferenceErrors((payload) => {
@@ -163,8 +159,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
         set({
           status: done.finishReason === "abort" ? "cancelled" : "done",
           done,
-          activeRequestId: null,
-        });
+          activeRequestId: null });
       }
       await wait(0);
       return { ...run, errors: [...run.errors] };
@@ -189,6 +184,4 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       content: "",
       tokenCount: 0,
       done: null,
-      error: null,
-    }),
-}));
+      error: null }) }));

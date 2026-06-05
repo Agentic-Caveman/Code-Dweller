@@ -195,20 +195,7 @@ pub struct SidecarProbeSummary {
     pub first_pid: Option<u32>,
     pub second_pid: Option<u32>,
     pub timestamp: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SmartPasteRagSidecarProbe {
-    pub chunk: &'static str,
-    pub model_id: String,
-    pub inference_pid: Option<u32>,
-    pub embedding_pid: Option<u32>,
-    pub inference_port: u16,
-    pub embedding_port: u16,
-    pub embedding_sidecar_runs_alongside_inference: bool,
-    pub embedding_args_include_embedding_flag: bool,
-}
+}
 
 #[derive(Debug)]
 struct ResolvedLaunch {
@@ -316,106 +303,7 @@ pub async fn unload_embedding_model(
 #[tauri::command]
 pub fn embedding_sidecar_get_status(embedding: State<'_, EmbeddingSidecarState>) -> SidecarStatus {
     sidecar_status(embedding.inner().inner())
-}
-
-#[tauri::command]
-pub async fn smart_paste_rag_sidecar_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-    embedding: State<'_, EmbeddingSidecarState>,
-) -> CommandResult<SmartPasteRagSidecarProbe> {
-    let _inference_guard = acquire_lifecycle_lock(sidecar.inner()).await;
-    let _embedding_guard = acquire_lifecycle_lock(embedding.inner().inner()).await;
-    let _ = unload_model_inner(
-        &app,
-        paths.inner(),
-        embedding.inner().inner(),
-        SidecarKind::Embedding,
-    )
-    .await;
-    let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
-
-    let model_id = find_probe_model_id(paths.inner())?;
-    let inference = load_model_inner(
-        &app,
-        paths.inner(),
-        sidecar.inner(),
-        model_id.clone(),
-        ModelProfile {
-            ctx_size: Some(INFERENCE_PROBE_CONTEXT_SIZE),
-            n_gpu_layers: Some(0),
-            parallel: Some(1),
-            flash_attention: Some(false),
-            batch_size: Some(128),
-            ubatch_size: Some(64),
-            ..ModelProfile::default()
-        },
-        SidecarKind::Inference,
-    )
-    .await?;
-
-    let embedding_result = load_model_inner(
-        &app,
-        paths.inner(),
-        embedding.inner().inner(),
-        model_id.clone(),
-        ModelProfile {
-            embedding_model_id: Some(model_id.clone()),
-            embedding_mode: Some(true),
-            ctx_size: Some(2048),
-            n_gpu_layers: Some(0),
-            parallel: Some(1),
-            flash_attention: Some(false),
-            batch_size: Some(128),
-            ubatch_size: Some(64),
-            ..ModelProfile::default()
-        },
-        SidecarKind::Embedding,
-    )
-    .await;
-
-    let embedding_status = match embedding_result {
-        Ok(status) => status,
-        Err(error) => {
-            let _ =
-                unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference)
-                    .await;
-            return Err(error);
-        }
-    };
-
-    let inference_during = sidecar_status(sidecar.inner());
-    let embedding_during = sidecar_status(embedding.inner().inner());
-    let proof = SmartPasteRagSidecarProbe {
-        chunk: "T-11b",
-        model_id,
-        inference_pid: inference_during.pid.or(inference.pid),
-        embedding_pid: embedding_during.pid.or(embedding_status.pid),
-        inference_port: inference_during.port,
-        embedding_port: embedding_during.port,
-        embedding_sidecar_runs_alongside_inference: inference_during.loaded
-            && embedding_during.loaded
-            && inference_during.pid.is_some()
-            && embedding_during.pid.is_some()
-            && inference_during.pid != embedding_during.pid
-            && inference_during.port != embedding_during.port,
-        embedding_args_include_embedding_flag: embedding_during
-            .args
-            .iter()
-            .any(|arg| arg == "--embedding"),
-    };
-
-    let _ = unload_model_inner(
-        &app,
-        paths.inner(),
-        embedding.inner().inner(),
-        SidecarKind::Embedding,
-    )
-    .await;
-    let _ = unload_model_inner(&app, paths.inner(), sidecar.inner(), SidecarKind::Inference).await;
-    Ok(proof)
-}
+}
 
 #[tauri::command]
 pub async fn sidecar_run_probe(

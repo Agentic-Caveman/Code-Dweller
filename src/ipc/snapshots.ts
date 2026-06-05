@@ -3,9 +3,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 export const SNAPSHOT_COMMANDS = {
   create: "snapshot_create",
   restore: "snapshot_restore",
-  list: "snapshot_list",
-  runProbe: "snapshot_run_probe",
-} as const;
+  list: "snapshot_list",} as const;
 
 export interface SnapshotMetadata {
   id: string;
@@ -22,26 +20,7 @@ export interface SnapshotRestoreResult {
   timestamp: string;
 }
 
-export interface SnapshotProbeSummary {
-  chunk: "T-04";
-  dataRoot: string;
-  createId: string;
-  createTrigger: string;
-  manifestHasFields: boolean;
-  correctDirStructure: boolean;
-  modelsExcluded: boolean;
-  restoreCreatedPreSnapshot: boolean;
-  restoreAbortedOnPreSnapshotFailure: boolean;
-  statePreservedAfterAbort: boolean;
-  listSortedNewestFirst: boolean;
-  snapshotCreatedEventInLog: boolean;
-  snapshotFailedEventEmitted: boolean;
-  snapshotFailedNotPanic: boolean;
-  writePermissionErrorCode: string;
-  includedDirs: string[];
-  excludedDirs: string[];
-  timestamp: string;
-}
+
 
 export async function createSnapshot(trigger: string): Promise<SnapshotMetadata> {
   return invoke<SnapshotMetadata>(SNAPSHOT_COMMANDS.create, { trigger });
@@ -53,8 +32,4 @@ export async function restoreSnapshot(id: string): Promise<SnapshotRestoreResult
 
 export async function listSnapshots(): Promise<SnapshotMetadata[]> {
   return invoke<SnapshotMetadata[]>(SNAPSHOT_COMMANDS.list);
-}
-
-export async function runSnapshotProbe(): Promise<SnapshotProbeSummary> {
-  return invoke<SnapshotProbeSummary>(SNAPSHOT_COMMANDS.runProbe);
 }

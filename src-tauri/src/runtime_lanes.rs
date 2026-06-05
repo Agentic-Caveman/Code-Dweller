@@ -120,20 +120,7 @@ pub struct RuntimeLaneResolution {
     pub migration_notice_required: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeProbeState {
-    pub system_changed: bool,
-    pub probe_ran: bool,
-    pub probe_skipped: bool,
-    pub probe_succeeded: bool,
-    pub fallback_used: bool,
-    pub primary_lane: RuntimeLane,
-    pub final_lane: RuntimeLane,
-    pub notice: Option<String>,
-    pub update_suggestion: Option<String>,
-    pub latency_ms: u128,
-}
+
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,7 +137,6 @@ pub struct RuntimeLaneState {
     pub recommended_parallel: u32,
     pub ffmpeg_available: bool,
     pub signature: String,
-    pub probe: RuntimeProbeState,
     pub timestamp: String,
 }
 
@@ -166,33 +152,7 @@ pub struct RuntimeLaunchResolution {
     pub nvidia_smi_status: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeLaneProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub store_path: String,
-    pub model_launch_config_path: String,
-    pub all_lanes_resolve: bool,
-    pub resolved_lanes: Vec<String>,
-    pub store_persisted: bool,
-    pub store_under_data_root: bool,
-    pub probe_skipped_when_unchanged: bool,
-    pub skip_latency_ms: u128,
-    pub probe_runs_on_change: bool,
-    pub fallback_lane_used: bool,
-    pub recommended_parallel_written: bool,
-    pub sidecar_consumes_parallel: bool,
-    pub ffmpeg_detection_persisted: bool,
-    pub ffmpeg_absent_fixture_surfaces: bool,
-    pub wsl_requires_opt_in: bool,
-    pub migration_notice_path_confirmed: bool,
-    pub update_suggestion_only_on_changed_failure: bool,
-    pub lane_binary_declared: bool,
-    pub first_run_not_duplicated: bool,
-    pub browser_dom_confirmed: bool,
-    pub timestamp: String,
-}
+
 
 #[tauri::command]
 pub fn runtime_lane_get_state(
@@ -202,197 +162,7 @@ pub fn runtime_lane_get_state(
     runtime_lane_state(app, paths.inner(), DEFAULT_MODEL_ESTIMATE_MB)
 }
 
-#[tauri::command]
-pub fn runtime_lane_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<RuntimeLaneProbeSummary> {
-    let paths = paths.inner();
-    let initial = runtime_lane_state(app.clone(), paths, DEFAULT_MODEL_ESTIMATE_MB)?;
-    let store_persisted = Path::new(&initial.store_path).is_file();
-    let store_under_data_root = Path::new(&initial.store_path).starts_with(&paths.data_root);
 
-    let fixture_detections = lane_fixtures(paths, DEFAULT_MODEL_ESTIMATE_MB);
-    let resolved_lanes = fixture_detections
-        .iter()
-        .map(|detection| resolve_lane(detection).lane)
-        .collect::<BTreeSet<_>>();
-    let all_lanes_resolve = [
-        RuntimeLane::CudaBlackwell,
-        RuntimeLane::CudaModern,
-        RuntimeLane::CudaLegacy,
-        RuntimeLane::CpuOnly,
-        RuntimeLane::Wsl2,
-    ]
-    .into_iter()
-    .all(|lane| resolved_lanes.contains(&lane));
-
-    let unchanged_start = Instant::now();
-    let unchanged = state_from_detection(
-        &app,
-        paths,
-        initial.detection.clone(),
-        DEFAULT_MODEL_ESTIMATE_MB,
-        Some(initial.clone()),
-        None,
-    )?;
-    let skip_latency_ms = unchanged_start.elapsed().as_millis();
-    let probe_skipped_when_unchanged = unchanged.probe.probe_skipped && !unchanged.probe.probe_ran;
-
-    let changed_detection = fixture_detection(
-        paths,
-        "change-cpu-only",
-        Vec::new(),
-        None,
-        false,
-        false,
-        false,
-        DEFAULT_MODEL_ESTIMATE_MB,
-    );
-    let changed = state_from_detection(
-        &app,
-        paths,
-        changed_detection,
-        DEFAULT_MODEL_ESTIMATE_MB,
-        Some(initial.clone()),
-        None,
-    )?;
-    let probe_runs_on_change = changed.probe.probe_ran && changed.probe.system_changed;
-
-    let modern = fixture_detections
-        .iter()
-        .find(|detection| resolve_lane(detection).lane == RuntimeLane::CudaModern)
-        .cloned()
-        .unwrap_or_else(|| initial.detection.clone());
-    let primary = resolve_lane(&modern).lane;
-    let fallback_probe = repair_probe(
-        &resolve_lane(&modern),
-        &modern,
-        &[primary],
-        true,
-    );
-    let fallback_lane_used =
-        fallback_probe.fallback_used && fallback_probe.probe_succeeded && fallback_probe.final_lane != primary;
-
-    let all_fail_probe = repair_probe(
-        &resolve_lane(&modern),
-        &modern,
-        &[
-            RuntimeLane::CudaModern,
-            RuntimeLane::CudaLegacy,
-            RuntimeLane::CudaBlackwell,
-            RuntimeLane::CpuOnly,
-        ],
-        true,
-    );
-    let working_probe = repair_probe(&resolve_lane(&modern), &modern, &[], false);
-    let update_suggestion_only_on_changed_failure =
-        all_fail_probe.update_suggestion.is_some() && working_probe.update_suggestion.is_none();
-
-    let absent_ffmpeg = detect_ffmpeg(Some(""));
-    let ffmpeg_absent_fixture_surfaces = !absent_ffmpeg.0 && absent_ffmpeg.1.is_none();
-
-    let wsl_off = fixture_detection(
-        paths,
-        "wsl-off",
-        Vec::new(),
-        None,
-        true,
-        true,
-        false,
-        DEFAULT_MODEL_ESTIMATE_MB,
-    );
-    let wsl_on = fixture_detection(
-        paths,
-        "wsl-on",
-        Vec::new(),
-        None,
-        true,
-        true,
-        true,
-        DEFAULT_MODEL_ESTIMATE_MB,
-    );
-    let wsl_requires_opt_in =
-        resolve_lane(&wsl_off).lane != RuntimeLane::Wsl2 && resolve_lane(&wsl_on).lane == RuntimeLane::Wsl2;
-
-    let migration_notice_path = paths.cache.join("t28-wsl-migration-notice.flag");
-    fs::create_dir_all(&paths.cache)
-        .map_err(|error| CommandError::ModelControlProbeFailed(format!("create cache: {error}")))?;
-    fs::write(&migration_notice_path, "wsl migration notice path confirmed\n").map_err(|error| {
-        CommandError::ModelControlProbeFailed(format!("write migration notice path: {error}"))
-    })?;
-    let migration_notice_path_confirmed = migration_notice_path.is_file();
-
-    let launch_probe = resolve_launch_runtime(&app, paths, DEFAULT_MODEL_ESTIMATE_MB, None)?;
-    let model_launch_config = read_json(paths.config.join("model-launch.json"));
-    let recommended_parallel_written = model_launch_config
-        .as_ref()
-        .and_then(|value| value.get("recommendedParallel"))
-        .and_then(Value::as_u64)
-        .is_some_and(|value| value >= 1);
-    let sidecar_consumes_parallel = model_launch_config
-        .as_ref()
-        .is_some_and(|value| {
-            value
-                .get("consumedBySidecar")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && value
-                    .get("parallel")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|parallel| parallel == u64::from(launch_probe.parallel))
-        });
-
-    let tauri_conf = fs::read_to_string(tauri_conf_path()).unwrap_or_default();
-    let lane_binary_declared = [
-        RuntimeLane::CudaBlackwell,
-        RuntimeLane::CudaModern,
-        RuntimeLane::CudaLegacy,
-        RuntimeLane::CpuOnly,
-        RuntimeLane::Wsl2,
-    ]
-    .into_iter()
-    .all(|lane| {
-        tauri_conf.contains(&format!("binaries/{}", lane.sidecar_name()))
-            && paths_from_binary_lane(lane).is_file()
-    });
-
-    let summary = RuntimeLaneProbeSummary {
-        chunk: "T-28",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        store_path: initial.store_path.clone(),
-        model_launch_config_path: initial.model_launch_config_path.clone(),
-        all_lanes_resolve,
-        resolved_lanes: resolved_lanes
-            .iter()
-            .map(|lane| lane.as_str().to_string())
-            .collect(),
-        store_persisted,
-        store_under_data_root,
-        probe_skipped_when_unchanged,
-        skip_latency_ms,
-        probe_runs_on_change,
-        fallback_lane_used,
-        recommended_parallel_written,
-        sidecar_consumes_parallel,
-        ffmpeg_detection_persisted: initial.ffmpeg_available == initial.detection.ffmpeg_available,
-        ffmpeg_absent_fixture_surfaces,
-        wsl_requires_opt_in,
-        migration_notice_path_confirmed,
-        update_suggestion_only_on_changed_failure,
-        lane_binary_declared,
-        first_run_not_duplicated: !module_contains_first_run_wizard(),
-        browser_dom_confirmed: false,
-        timestamp: now(),
-    };
-
-    write_json(
-        paths.cache.join("runtime-lane-verification-state.json"),
-        &summary,
-    )
-    .map_err(|error| CommandError::ModelControlProbeFailed(format!("write probe: {error}")))?;
-    Ok(summary)
-}
 
 pub fn initialize_runtime_lane(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
     let _ = runtime_lane_state(app.clone(), paths, DEFAULT_MODEL_ESTIMATE_MB)?;
@@ -468,42 +238,7 @@ fn state_from_detection(
     } else {
         resolve_lane(&detection)
     };
-    let probe = if system_changed {
-        repair_probe(
-            &resolved,
-            &detection,
-            fail_lanes.unwrap_or_default(),
-            true,
-        )
-    } else {
-        RuntimeProbeState {
-            system_changed: false,
-            probe_ran: false,
-            probe_skipped: true,
-            probe_succeeded: true,
-            fallback_used: false,
-            primary_lane: resolved.lane,
-            final_lane: resolved.lane,
-            notice: None,
-            update_suggestion: None,
-            latency_ms: start.elapsed().as_millis(),
-        }
-    };
-    let final_resolved = if probe.final_lane == resolved.lane {
-        resolved
-    } else {
-        let mut fallback = resolved.clone();
-        fallback.lane = probe.final_lane;
-        fallback.lane_label = probe.final_lane.as_str().to_string();
-        fallback.sidecar_name = probe.final_lane.sidecar_name().to_string();
-        fallback.binary_file = probe.final_lane.binary_file().to_string();
-        fallback.external_bin = format!("binaries/{}", probe.final_lane.sidecar_name());
-        fallback.reason = probe
-            .notice
-            .clone()
-            .unwrap_or_else(|| "Runtime repair selected a compatible fallback lane.".to_string());
-        fallback
-    };
+    let final_resolved = resolved.clone();
     let state = RuntimeLaneState {
         chunk: "T-28".to_string(),
         data_root: paths.data_root.to_string_lossy().to_string(),
@@ -517,7 +252,6 @@ fn state_from_detection(
         detection,
         resolved: final_resolved,
         signature,
-        probe,
         timestamp: now(),
     };
     write_store_state(app, paths, &state)?;
@@ -525,70 +259,7 @@ fn state_from_detection(
     Ok(state)
 }
 
-fn repair_probe(
-    resolved: &RuntimeLaneResolution,
-    detection: &RuntimeDetection,
-    fail_lanes: &[RuntimeLane],
-    system_changed: bool,
-) -> RuntimeProbeState {
-    let start = Instant::now();
-    let failed = fail_lanes.iter().copied().collect::<BTreeSet<_>>();
-    let primary = resolved.lane;
-    if !failed.contains(&primary) {
-        return RuntimeProbeState {
-            system_changed,
-            probe_ran: true,
-            probe_skipped: false,
-            probe_succeeded: true,
-            fallback_used: false,
-            primary_lane: primary,
-            final_lane: primary,
-            notice: None,
-            update_suggestion: None,
-            latency_ms: start.elapsed().as_millis(),
-        };
-    }
 
-    for candidate in resolved
-        .compatible_fallbacks
-        .iter()
-        .copied()
-        .chain([RuntimeLane::CpuOnly])
-    {
-        if candidate != primary && !failed.contains(&candidate) {
-            return RuntimeProbeState {
-                system_changed,
-                probe_ran: true,
-                probe_skipped: false,
-                probe_succeeded: true,
-                fallback_used: true,
-                primary_lane: primary,
-                final_lane: candidate,
-                notice: Some(
-                    "System change detected; switched to a compatible runtime mode. Generation may be slower, and a GPU driver update may restore the faster lane."
-                        .to_string(),
-                ),
-                update_suggestion: None,
-                latency_ms: start.elapsed().as_millis(),
-            };
-        }
-    }
-
-    RuntimeProbeState {
-        system_changed,
-        probe_ran: true,
-        probe_skipped: false,
-        probe_succeeded: false,
-        fallback_used: false,
-        primary_lane: primary,
-        final_lane: RuntimeLane::CpuOnly,
-        notice: Some(runtime_failure_steps(detection)),
-        update_suggestion: system_changed.then_some(
-            "A system change was detected. Updating Code Dweller may resolve this.".to_string(),
-        ),
-        latency_ms: start.elapsed().as_millis(),
-    }
-}
 
 fn runtime_failure_steps(detection: &RuntimeDetection) -> String {
     if detection.gpus.is_empty() {

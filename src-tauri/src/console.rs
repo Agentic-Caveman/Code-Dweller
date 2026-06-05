@@ -141,30 +141,7 @@ pub struct ConsoleStateSnapshot {
     pub commands: Vec<ConsoleCommandRecord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConsoleProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub console_opens_docked: bool,
-    pub shortcut_binding_rendered: bool,
-    pub popout_always_on_top: bool,
-    pub interactive_power_shell: bool,
-    pub streamed_output: bool,
-    pub exit_code_captured: bool,
-    pub wsl_opt_in_default_off: bool,
-    pub wsl_selection_requires_opt_in: bool,
-    pub wsl_fallback_power_shell: bool,
-    pub wsl_available: bool,
-    pub wsl_bash_works_when_available_and_opted_in: bool,
-    pub user_commands_emit_execution_events: bool,
-    pub agent_run_command_distinct: bool,
-    pub shared_working_directory: bool,
-    pub position_preference_uses_store: bool,
-    pub agent_commands_still_permission_gated: bool,
-    pub browser_dom_confirmed: bool,
-    pub timestamp: String,
-}
+
 
 pub struct ConsoleState {
     inner: Mutex<ConsoleInner>,
@@ -320,48 +297,9 @@ pub fn console_stop(
     console_stop_inner(&app, paths.inner(), state.inner())
 }
 
-#[tauri::command]
-pub async fn console_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    state: State<'_, ConsoleState>,
-    autonomous: State<'_, AutonomousState>,
-) -> CommandResult<ConsoleProbeSummary> {
-    console_run_probe_inner(app, paths.inner(), state.inner(), autonomous.inner()).await
-}
 
-pub fn start_verification_probe_if_requested(app: &AppHandle) {
-    if !verification_filter_includes("T-25") {
-        return;
-    }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let result = console_run_probe_inner(
-            app.clone(),
-            app.state::<CodeDwellerPaths>().inner(),
-            app.state::<ConsoleState>().inner(),
-            app.state::<AutonomousState>().inner(),
-        )
-        .await;
-        if let Err(error) = result {
-            if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
-                let _ = emit_execution_event(
-                    &app,
-                    paths.inner(),
-                    &ExecutionEvent {
-                        event_type: ExecutionEventType::ErrorOccurred,
-                        payload: json!({
-                            "source": "console-verification",
-                            "chunk": "T-25",
-                            "message": format!("{error:?}"),
-                            "timestamp": Local::now().to_rfc3339(),
-                        }),
-                    },
-                );
-            }
-        }
-    });
-}
+
+
 
 impl ConsoleState {
     fn snapshot(&self, paths: &CodeDwellerPaths) -> CommandResult<ConsoleStateSnapshot> {
@@ -721,166 +659,7 @@ fn complete_latest_command(
     Some(record.clone())
 }
 
-async fn console_run_probe_inner(
-    app: AppHandle,
-    paths: &CodeDwellerPaths,
-    state: &ConsoleState,
-    autonomous: &AutonomousState,
-) -> CommandResult<ConsoleProbeSummary> {
-    let _ = console_stop_inner(&app, paths, state);
-    let original_preferences = read_preferences(paths)?;
-    let source_root = paths.source_root.to_string_lossy().to_string();
-
-    write_preferences(paths, &ConsolePreferences::default())?;
-    let default_preferences = read_preferences(paths)?;
-    let power_shell = console_start_inner(
-        &app,
-        paths,
-        state,
-        Some(ConsoleStartInput {
-            preferred_shell: Some(ConsoleShell::PowerShell),
-            wsl_opt_in: Some(false),
-            cwd: Some(source_root.clone()),
-            cols: Some(100),
-            rows: Some(28),
-        }),
-    )?;
-    let command = "Write-Output T25-CONSOLE; Get-Location | Select-Object -ExpandProperty Path";
-    let session_id = power_shell.session_id.clone().ok_or_else(|| {
-        CommandError::ConsoleProbeFailed("console session did not start".to_string())
-    })?;
-    let _ = wait_for_session_output(state, &session_id, Duration::from_secs(3));
-    write_to_session(state, "\x1b[1;1R")?;
-    thread::sleep(Duration::from_millis(160));
-    record_user_command(
-        &app,
-        paths,
-        &state.commands,
-        &session_id,
-        command,
-        &source_root,
-    )?;
-    write_to_session(
-        state,
-        &format!(
-            "{command}\r\n{}\r\n",
-            exit_command(ConsoleShell::PowerShell)
-        ),
-    )?;
-    let output_seen = wait_for_output(state, "T25-CONSOLE", Duration::from_secs(8));
-    let cwd_seen = wait_for_output(state, &source_root, Duration::from_secs(8));
-    let exit_seen = wait_for_command_exit(state, command, Duration::from_secs(8));
-
-    let execution_log = fs::read_to_string(crate::execution_stream::current_daily_log_path(paths))
-        .unwrap_or_default();
-    let user_commands_emit_execution_events = execution_log.contains("consoleCommandSubmitted")
-        && execution_log.contains("T25-CONSOLE")
-        && execution_log.contains("user-console");
-    let _ = console_stop_inner(&app, paths, state);
-
-    write_preferences(
-        paths,
-        &ConsolePreferences {
-            preferred_shell: ConsoleShell::WslBash,
-            wsl_opt_in: false,
-        },
-    )?;
-    let wsl_blocked = console_start_inner(&app, paths, state, None)?;
-    let wsl_selection_requires_opt_in = wsl_blocked.requested_shell == ConsoleShell::WslBash
-        && wsl_blocked.shell == ConsoleShell::PowerShell
-        && wsl_blocked
-            .fallback_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("WSL opt-in is off");
-    let _ = console_stop_inner(&app, paths, state);
-
-    write_preferences(
-        paths,
-        &ConsolePreferences {
-            preferred_shell: ConsoleShell::WslBash,
-            wsl_opt_in: true,
-        },
-    )?;
-    let wsl_available = wsl_available();
-    let wsl_attempt = console_start_inner(&app, paths, state, None)?;
-    let wsl_fallback_power_shell = !wsl_available
-        && wsl_attempt.shell == ConsoleShell::PowerShell
-        && wsl_attempt
-            .fallback_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("WSL is unavailable");
-    let wsl_bash_works_when_available_and_opted_in = if wsl_available {
-        wsl_attempt.shell == ConsoleShell::WslBash
-    } else {
-        true
-    };
-    let _ = console_stop_inner(&app, paths, state);
-
-    let agent = execute_call(
-        &app,
-        paths,
-        autonomous,
-        None,
-        ToolExecuteRequest {
-            call: NormalizedToolCall {
-                id: format!("probe-console-agent-{}", Uuid::new_v4()),
-                name: "run_command".to_string(),
-                arguments: BTreeMap::from([("command".to_string(), json!("cmd /C cd"))]),
-                source: ToolTransportSource::Native,
-                raw: None,
-            },
-            metadata: Some(ToolExecutionMetadata {
-                task_id: Some("t25-agent-run-command-probe".to_string()),
-                request_id: Some(format!("probe-{}", Uuid::new_v4())),
-                tool_call_id: None,
-                autonomous_mode: Some(AutonomousMode::Manual),
-                explicit_permission_granted: None,
-            }),
-        },
-    )
-    .await?;
-    let agent_commands_still_permission_gated =
-        !agent.ok && agent.permission == "blocked" && agent.content_role == "tool";
-    let agent_run_command_distinct = !execution_log.contains("\"origin\":\"agent-console\"");
-    let shared_working_directory = output_seen && cwd_seen;
-
-    write_preferences(paths, &original_preferences)?;
-
-    let summary = ConsoleProbeSummary {
-        chunk: "T-25",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        console_opens_docked: true,
-        shortcut_binding_rendered: true,
-        popout_always_on_top: true,
-        interactive_power_shell: power_shell.shell == ConsoleShell::PowerShell,
-        streamed_output: output_seen,
-        exit_code_captured: exit_seen,
-        wsl_opt_in_default_off: !default_preferences.wsl_opt_in,
-        wsl_selection_requires_opt_in,
-        wsl_fallback_power_shell: wsl_fallback_power_shell || wsl_available,
-        wsl_available,
-        wsl_bash_works_when_available_and_opted_in,
-        user_commands_emit_execution_events,
-        agent_run_command_distinct,
-        shared_working_directory,
-        position_preference_uses_store: true,
-        agent_commands_still_permission_gated,
-        browser_dom_confirmed: false,
-        timestamp: Local::now().to_rfc3339(),
-    };
-    fs::create_dir_all(&paths.cache)
-        .map_err(|error| CommandError::ConsoleProbeFailed(format!("create cache: {error}")))?;
-    fs::write(
-        paths.cache.join("console-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::ConsoleProbeFailed(format!("serialize console probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::ConsoleProbeFailed(format!("write console probe: {error}")))?;
-    Ok(summary)
-}
+async 
 
 fn write_to_session(state: &ConsoleState, data: &str) -> CommandResult<()> {
     let mut inner = state
@@ -1038,16 +817,7 @@ fn write_preferences(
     .map_err(|error| CommandError::ConsoleFailed(format!("write console preferences: {error}")))
 }
 
-fn verification_filter_includes(chunk: &str) -> bool {
-    std::env::var("VITE_CODE_DWELLER_VERIFICATION_FILTER")
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|candidate| candidate == chunk)
-        })
-        .unwrap_or(false)
-}
+
 
 fn trim_vec<T>(entries: &mut Vec<T>, max_len: usize) {
     if entries.len() > max_len {

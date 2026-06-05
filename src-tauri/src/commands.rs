@@ -1,8 +1,7 @@
 use crate::{
     boot,
     execution_stream::{
-        current_daily_log_path, emit_execution_event, emit_renderer_event, test_error_event,
-        test_error_event_with, write_renderer_probe_summary, ExecutionEvent, RendererProbeSummary,
+        current_daily_log_path, emit_execution_event, emit_renderer_event, ExecutionEvent,
     },
     paths::CodeDwellerPaths,
 };
@@ -286,57 +285,6 @@ pub fn execution_emit_renderer_event(
     Ok(event)
 }
 
-#[tauri::command]
-pub fn execution_emit_test_error(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<ExecutionEvent> {
-    let event = test_error_event();
-    emit_execution_event(&app, &paths, &event)?;
-    Ok(event)
-}
-
-#[tauri::command]
-pub fn execution_emit_rapid_test_errors(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<ErrorBurstResult> {
-    let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
-    let mut codes = Vec::new();
-    let mut events = Vec::new();
-
-    for index in 1..=3 {
-        let code = format!("T03_RAPID_ERROR_{stamp}_{index}");
-        let event = test_error_event_with(
-            code.clone(),
-            format!("T-03 rapid-fire test error {index}"),
-            "error-notification",
-            format!("test stack line {index}\nsecond line {index}"),
-        );
-        emit_execution_event(&app, &paths, &event)?;
-        codes.push(code);
-        events.push(event);
-    }
-
-    Ok(ErrorBurstResult {
-        chunk: "T-03",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        execution_log_matches: count_code_matches(&current_daily_log_path(&paths), &codes)?,
-        errors_log_matches: count_code_matches(&paths.logs.join("errors.log"), &codes)?,
-        errors_log_non_error_events: count_non_error_lines(&paths.logs.join("errors.log"))?,
-        codes,
-        events,
-        timestamp: Local::now().to_rfc3339(),
-    })
-}
-
-#[tauri::command]
-pub fn execution_record_renderer_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: RendererProbeSummary,
-) -> CommandResult<()> {
-    write_renderer_probe_summary(&paths, summary)
-}
 
 #[tauri::command]
 pub fn panel_get_runtime_paths(paths: State<'_, CodeDwellerPaths>) -> PanelRuntimePaths {

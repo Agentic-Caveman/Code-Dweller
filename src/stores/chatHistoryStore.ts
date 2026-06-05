@@ -5,12 +5,10 @@ import {
   inferenceRebaseTokenCounter,
   type ChatMessage,
   type GenerateParams,
-  type InferenceTokenPayload,
-} from "../ipc/inference";
+  type InferenceTokenPayload } from "../ipc/inference";
 import {
   readCavemanPrompt,
-  type CavemanPrompt,
-} from "../ipc/chat";
+  type CavemanPrompt } from "../ipc/chat";
 import {
   createSession as createSessionCommand,
   deleteAllSessions as deleteAllSessionsCommand,
@@ -21,8 +19,7 @@ import {
   type DeleteAllSessionsResult,
   type DeleteSessionResult,
   type SessionData,
-  type SessionMetadata,
-} from "../ipc/sessions";
+  type SessionMetadata } from "../ipc/sessions";
 
 import { incognitoAttemptKnowledgeWrite } from "../ipc/incognito";
 
@@ -30,8 +27,7 @@ import { taskBoardCreateTask } from "../ipc/taskBoard";
 
 import {
   compactRun,
-  type CompactRunResult,
-} from "../ipc/compact";
+  type CompactRunResult } from "../ipc/compact";
 import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 import { useSessionUiStore } from "./sessionUiStore";
 import { useTaskBoardStore } from "./taskBoardStore";
@@ -228,8 +224,7 @@ const DEFAULT_CHAT_PARAMS: GenerateParams = {
   minP: 0.05,
   repeatPenalty: 1.1,
   presencePenalty: 0,
-  stop: [],
-};
+  stop: [] };
 
 
 
@@ -293,8 +288,7 @@ function createSmartPasteAttachment(
     characterCount: text.length,
     mode,
     summary,
-    createdAt: Date.now(),
-  };
+    createdAt: Date.now() };
 }
 
 function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
@@ -312,8 +306,7 @@ function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
     })
     .map((message) => ({
       role: message.role,
-      content: modelContentForMessage(message),
-    }));
+      content: modelContentForMessage(message) }));
 }
 
 function modelContentForMessage(message: ChatTimelineMessage): string {
@@ -391,8 +384,7 @@ function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimeline
       status: message.status === "streaming" ? "ready" : message.status,
       error: message.status === "error" ? message.error : undefined,
       attachments: message.attachments,
-      createdAt: message.createdAt,
-    }));
+      createdAt: message.createdAt }));
 }
 
 function serializeCompactMessages(messages: ChatTimelineMessage[]) {
@@ -400,8 +392,7 @@ function serializeCompactMessages(messages: ChatTimelineMessage[]) {
     id: message.id,
     role: message.role,
     content: messageText(message),
-    timestamp: new Date(message.createdAt).toISOString(),
-  }));
+    timestamp: new Date(message.createdAt).toISOString() }));
 }
 
 function trimDuplicateContinuationPrefix(partialContent: string, continuation: string): string {
@@ -431,8 +422,7 @@ function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessag
     status: message.status === "streaming" ? "ready" : message.status || "ready",
     error: message.error,
     attachments: Array.isArray(message.attachments) ? message.attachments : undefined,
-    createdAt: typeof message.createdAt === "number" ? message.createdAt : Date.now(),
-  };
+    createdAt: typeof message.createdAt === "number" ? message.createdAt : Date.now() };
 }
 
 export function isModeSwitchNotice(message: Pick<ChatTimelineMessage, "content" | "status">): boolean {
@@ -531,8 +521,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       smartPasteModal: null,
       smartPasteAttachments: [],
       smartPasteError: null,
-      sessionListRefreshToken: state.sessionListRefreshToken + 1,
-    }));
+      sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     return session;
   },
 
@@ -549,8 +538,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
       interactionMode: normalizeInteractionMode(session.interactionMode),
       workspaceRoot: state.workspaceRoot ?? session.workspaceRoot ?? null,
-      sessionListRefreshToken: state.sessionListRefreshToken + 1,
-    }));
+      sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     return session.sessionId;
   },
 
@@ -568,8 +556,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: freshState.compactBoundaryMessageCount,
       title: sessionTitleForSave(freshState),
       interactionMode: freshState.interactionMode,
-      workspaceRoot: freshState.workspaceRoot,
-    });
+      workspaceRoot: freshState.workspaceRoot });
     set((current) => ({
       sessionId: saved.sessionId,
       sessionCreatedAt: saved.createdAt,
@@ -579,8 +566,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: saved.compactBoundaryMessageCount,
       sessionTitle: displaySessionTitle(saved.title),
       workspaceRoot: saved.workspaceRoot ?? null,
-      sessionListRefreshToken: current.sessionListRefreshToken + 1,
-    }));
+      sessionListRefreshToken: current.sessionListRefreshToken + 1 }));
     return saved;
   },
 
@@ -610,8 +596,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       smartPasteModal: null,
       smartPasteAttachments: [],
       smartPasteError: null,
-      sessionListRefreshToken: state.sessionListRefreshToken + 1,
-    }));
+      sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     await inferenceRebaseTokenCounter(session.tokenCount, session.contextSize);
     return session;
   },
@@ -625,8 +610,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         interactionMode: nextMode,
         modeEventSequence: sequence,
         verificationSequence: sequence,
-        messages: state.messages.filter((message) => !isModeSwitchNotice(message)),
-      };
+        messages: state.messages.filter((message) => !isModeSwitchNotice(message)) };
     });
     if (options.persist !== false) {
       await get().saveCurrentSession().catch(() => undefined);
@@ -672,8 +656,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         smartPasteModal: null,
         smartPasteAttachments: [],
         smartPasteError: null,
-        sessionListRefreshToken: state.sessionListRefreshToken + 1,
-      }));
+        sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     } else {
       set((state) => ({ sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     }
@@ -707,8 +690,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       smartPasteModal: null,
       smartPasteAttachments: [],
       smartPasteError: null,
-      sessionListRefreshToken: state.sessionListRefreshToken + 1,
-    }));
+      sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     return result;
   },
 
@@ -717,23 +699,20 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       return {
         blockedByRenderer: true,
         rustRejected: false,
-        wrote: false,
-      };
+        wrote: false };
     }
     try {
       const result = await incognitoAttemptKnowledgeWrite(fact, get().incognito);
       return {
         blockedByRenderer: false,
         rustRejected: false,
-        wrote: result.wrote,
-      };
+        wrote: result.wrote };
     } catch (error) {
       return {
         blockedByRenderer: false,
         rustRejected: commandErrorCode(error) === "INCOGNITO_BLOCKED",
         wrote: false,
-        errorCode: commandErrorCode(error),
-      };
+        errorCode: commandErrorCode(error) };
     }
   },
 
@@ -744,11 +723,9 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       role: "assistant",
       content,
       status: "notice",
-      createdAt: Date.now(),
-    };
+      createdAt: Date.now() };
     set((state) => ({
-      messages: [...state.messages, message],
-    }));
+      messages: [...state.messages, message] }));
     return messageId;
   },
 
@@ -764,8 +741,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       contextBefore: status?.contextUsed ?? state.contextSize,
       contextMax: status?.contextMax ?? Math.max(state.contextSize, 1),
       cumulativeInferredTokens: status?.cumulativeInferredTokens ?? state.tokenCount,
-      forceValidationFailures: forceValidationFailures ?? null,
-    });
+      forceValidationFailures: forceValidationFailures ?? null });
     await inferenceRebaseTokenCounter(result.cumulativeInferredTokensAfter, result.estimatedContextAfter).catch(
       () => undefined,
     );
@@ -775,15 +751,13 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       role: "assistant",
       content: result.systemNotice,
       status: "notice",
-      createdAt: Date.now(),
-    };
+      createdAt: Date.now() };
     set((current) => ({
       messages: [...current.messages, notice],
       tokenCount: result.cumulativeInferredTokensAfter,
       compactBoundaryMessageCount: result.compactBoundaryMessageCount,
       contextSize: result.estimatedContextAfter,
-      lastError: null,
-    }));
+      lastError: null }));
     await get().saveCurrentSession().catch(() => undefined);
     return result;
   },
@@ -799,10 +773,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         return {
           ...message,
           content: finalContent,
-          status: "ready",
-        };
-      }),
-    }));
+          status: "ready" };
+      }) }));
     return finalContent;
   },
 
@@ -825,8 +797,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         return {
           sessionTitle: deriveSessionTitle(trimmed || pendingAttachments[0]?.filename || userContent),
           titleEventSequence: sequence,
-          verificationSequence: sequence,
-        };
+          verificationSequence: sequence };
       });
     }
 
@@ -834,8 +805,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       const sequence = nextEventSequence(state);
       return {
         statusCheckEventSequence: sequence,
-        verificationSequence: sequence,
-      };
+        verificationSequence: sequence };
     });
     const status = await inferenceGetStatus();
     const attachments = status.loaded
@@ -847,24 +817,21 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       content: userContent,
       attachments: attachments.length > 0 ? attachments : undefined,
       status: "ready",
-      createdAt: Date.now(),
-    };
+      createdAt: Date.now() };
     const mode = get().interactionMode;
     if (mode === "agentic") {
       const task = await taskBoardCreateTask({
         description: userContent,
         status: "queued",
         source: "chat-agentic",
-        priority: "normal",
-      });
+        priority: "normal" });
       await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
       const assistantMessage: ChatTimelineMessage = {
         id: createChatMessageId("assistant"),
         role: "assistant",
         content: `Queued agentic task ${task.taskId}. User-facing soul remains CAVEMAN.md.`,
         status: "notice",
-        createdAt: Date.now(),
-      };
+        createdAt: Date.now() };
       set({
         messages: [...baseMessages, userMessage, assistantMessage],
         smartPasteAttachments: [],
@@ -872,8 +839,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
         lastError: null,
-        lastAgenticTaskId: task.taskId,
-      });
+        lastAgenticTaskId: task.taskId });
       if (options.persist !== false) {
         await get().saveCurrentSession().catch(() => undefined);
       }
@@ -886,24 +852,21 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         run: null,
         stopped: false,
         contentLength: assistantMessage.content.length,
-        reasoningLength: 0,
-      };
+        reasoningLength: 0 };
     }
     if (mode === "code") {
       const task = await taskBoardCreateTask({
         description: userContent,
         status: "queued",
         source: "chat-code",
-        priority: "normal",
-      });
+        priority: "normal" });
       await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
       const assistantMessage: ChatTimelineMessage = {
         id: createChatMessageId("assistant"),
         role: "assistant",
         content: `Queued Code Dweller task ${task.taskId}. File edits appear as pending diffs for review before any write. User-facing soul remains CAVEMAN.md.`,
         status: "notice",
-        createdAt: Date.now(),
-      };
+        createdAt: Date.now() };
       set({
         messages: [...baseMessages, userMessage, assistantMessage],
         smartPasteAttachments: [],
@@ -911,8 +874,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
         lastError: null,
-        lastAgenticTaskId: task.taskId,
-      });
+        lastAgenticTaskId: task.taskId });
       if (options.persist !== false) {
         await get().saveCurrentSession().catch(() => undefined);
       }
@@ -925,8 +887,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         run: null,
         stopped: false,
         contentLength: assistantMessage.content.length,
-        reasoningLength: 0,
-      };
+        reasoningLength: 0 };
     }
 
     if (!status.loaded) {
@@ -937,16 +898,14 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         status: "notice",
         noModel: true,
         previousResponse: options.assistantPreviousResponse,
-        createdAt: Date.now(),
-      };
+        createdAt: Date.now() };
       set({
         messages: [...baseMessages, userMessage, assistantMessage],
         smartPasteAttachments: [],
         smartPasteError: null,
         lastError: null,
         lastPayloadMessages: [],
-        lastCavemanPrompt: null,
-      });
+        lastCavemanPrompt: null });
       if (options.persist !== false) {
         await get().saveCurrentSession().catch(() => undefined);
       }
@@ -960,8 +919,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         stopped: false,
         contentLength: 0,
         reasoningLength: 0,
-        noModelMessage: NO_MODEL_MESSAGE,
-      };
+        noModelMessage: NO_MODEL_MESSAGE };
     }
 
     const cavemanPrompt = await readCavemanPrompt();
@@ -974,8 +932,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       previousResponse: options.assistantPreviousResponse,
       status: "streaming",
       requestId,
-      createdAt: Date.now(),
-    };
+      createdAt: Date.now() };
     const nextMessages = [...baseMessages, userMessage, assistantMessage];
     const payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
 
@@ -993,8 +950,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         lastCavemanPrompt: cavemanPrompt,
         lastError: null,
         generationEventSequence: sequence,
-        verificationSequence: sequence,
-      };
+        verificationSequence: sequence };
     });
 
     const appendToken = (payload: InferenceTokenPayload) => {
@@ -1012,8 +968,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         .getState()
         .startStream(payloadMessages, options.params ?? DEFAULT_CHAT_PARAMS, requestId, {
           cancelOnFirstToken: options.cancelOnFirstToken,
-          onToken: appendToken,
-        });
+          onToken: appendToken });
       const stopped = run.done?.finishReason === "abort";
       const finalStreamContent = useStreamingMessageStore.getState().content;
       const finalStreamReasoning = useStreamingMessageStore.getState().reasoningContent;
@@ -1023,12 +978,10 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           ...message,
           status: stopped ? "stopped" : "ready",
           content: finalStreamContent || run.content,
-          reasoningContent: finalStreamReasoning || run.reasoningContent,
-        })),
+          reasoningContent: finalStreamReasoning || run.reasoningContent })),
         activeRequestId: null,
         activeAssistantMessageId: null,
-        isStreaming: false,
-      }));
+        isStreaming: false }));
       const finalMessage = get().messages.find((message) => message.id === assistantMessage.id);
       if (!stopped && finalMessage?.content) {
         void ttsSpeak(finalMessage.content, "chat").catch(() => undefined);
@@ -1045,8 +998,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         run,
         stopped,
         contentLength: finalMessage?.content.length ?? run.content.length,
-        reasoningLength: finalMessage?.reasoningContent?.length ?? run.reasoningContent.length,
-      };
+        reasoningLength: finalMessage?.reasoningContent?.length ?? run.reasoningContent.length };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       set((state) => ({
@@ -1054,13 +1006,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           ...chatMessage,
           status: "error",
           error: message,
-          content: chatMessage.content || message,
-        })),
+          content: chatMessage.content || message })),
         activeRequestId: null,
         activeAssistantMessageId: null,
         isStreaming: false,
-        lastError: message,
-      }));
+        lastError: message }));
       if (options.persist !== false) {
         await get().saveCurrentSession().catch(() => undefined);
       }
@@ -1073,8 +1023,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         run: null,
         stopped: false,
         contentLength: 0,
-        reasoningLength: 0,
-      };
+        reasoningLength: 0 };
     }
   },
 
@@ -1085,9 +1034,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       set((state) => ({
         messages: updateAssistantMessage(state.messages, assistantMessageId, (message) => ({
           ...message,
-          status: "stopped",
-        })),
-      }));
+          status: "stopped" })) }));
     }
     return cancelled;
   },
@@ -1125,15 +1072,13 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       verificationSequence: 0,
       titleEventSequence: 0,
       statusCheckEventSequence: 0,
-      generationEventSequence: 0,
-    });
+      generationEventSequence: 0 });
   },
 
   setIncognito: (active) => {
     set({
       incognito: active,
-      memoryBlocked: active,
-    });
+      memoryBlocked: active });
     return active;
   },
 
@@ -1156,8 +1101,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     }
     set({
       lastCopiedMessageId: messageId,
-      lastCopiedText: text,
-    });
+      lastCopiedText: text });
     return wrote || text.length > 0;
   },
 
@@ -1170,8 +1114,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       ...options,
       baseMessages,
       userMessageId: messageId,
-      attachments: messages[userIndex].attachments ?? [],
-    });
+      attachments: messages[userIndex].attachments ?? [] });
   },
 
   regenerateAssistantMessage: async (messageId, options = {}) => {
@@ -1194,8 +1137,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       baseMessages: messages.slice(0, userIndex),
       userMessageId: user.id,
       assistantPreviousResponse: messageText(assistant),
-      attachments: user.attachments ?? [],
-    });
+      attachments: user.attachments ?? [] });
   },
 
   receiveSmartPaste: (text, source) => {
@@ -1206,11 +1148,9 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         source,
         sink: "composer",
         characterCount: text.length,
-        openedAt: Date.now(),
-      },
+        openedAt: Date.now() },
       smartPasteError: null,
-      smartPasteSinkHits: state.smartPasteSinkHits + 1,
-    }));
+      smartPasteSinkHits: state.smartPasteSinkHits + 1 }));
     return true;
   },
 
@@ -1231,14 +1171,12 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     set((state) => ({
       smartPasteModal: null,
       smartPasteError: null,
-      smartPasteAttachments: [...state.smartPasteAttachments, attachment],
-    }));
+      smartPasteAttachments: [...state.smartPasteAttachments, attachment] }));
     const nextAttachment = await prepareAttachmentRag(attachment);
     set((state) => ({
       smartPasteAttachments: state.smartPasteAttachments.map((candidate) =>
         candidate.id === attachment.id ? nextAttachment : candidate,
-      ),
-    }));
+      ) }));
     return nextAttachment;
   },
 
@@ -1260,12 +1198,10 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         {
           role: "system",
           content:
-            "Summarize the pasted document into a concise context card for a coding assistant. Keep key facts, names, constraints, and action items.",
-        },
+            "Summarize the pasted document into a concise context card for a coding assistant. Keep key facts, names, constraints, and action items." },
         {
           role: "user",
-          content: modal.text,
-        },
+          content: modal.text },
       ],
       { ...DEFAULT_CHAT_PARAMS, maxTokens: 220, temperature: 0 },
       requestId,
@@ -1279,22 +1215,17 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     set((state) => ({
       smartPasteModal: null,
       smartPasteError: null,
-      smartPasteAttachments: [...state.smartPasteAttachments, attachment],
-    }));
+      smartPasteAttachments: [...state.smartPasteAttachments, attachment] }));
     return attachment;
   },
 
   dismissSmartPasteAttachment: (attachmentId) => {
     const before = get().smartPasteAttachments.length;
     set((state) => ({
-      smartPasteAttachments: state.smartPasteAttachments.filter((attachment) => attachment.id !== attachmentId),
-    }));
+      smartPasteAttachments: state.smartPasteAttachments.filter((attachment) => attachment.id !== attachmentId) }));
     return get().smartPasteAttachments.length < before;
   },
 
   clearSmartPasteAttachments: () => {
     set({ smartPasteAttachments: [], smartPasteError: null });
-  },
-
-
-}));
+  } }));
