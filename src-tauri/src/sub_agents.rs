@@ -149,7 +149,7 @@ pub fn sub_agent_run_probe(
     paths: State<'_, CodeDwellerPaths>,
     board_state: State<'_, TaskBoardState>,
 ) -> CommandResult<SubAgentProbeSummary> {
-    ensure_probe_souls(&paths)?;
+    crate::bootstrap::ensure_worker_souls(&paths)?;
     clear_bindings(&board_state);
     let mut tasks = read_tasks(&paths)?
         .into_iter()
@@ -691,37 +691,6 @@ struct VerifierReport {
 
 fn now() -> String {
     Local::now().to_rfc3339()
-}
-
-fn ensure_probe_souls(paths: &CodeDwellerPaths) -> CommandResult<()> {
-    fs::create_dir_all(&paths.cavemen)
-        .map_err(|error| CommandError::SubAgentFailed(format!("create cavemen dir: {error}")))?;
-    for (name, body) in [
-        (
-            "RESEARCH.md",
-            "# RESEARCH.md\n\nRead approved inputs and return concise findings only.\n",
-        ),
-        (
-            "CODING.md",
-            "# CODING.md\n\nProduce code or artifacts inside the resolved output root only.\n",
-        ),
-        (
-            "WRITER.md",
-            "# WRITER.md\n\nWrite handoffs from accepted dependency artifacts only.\n",
-        ),
-        (
-            "REVIEWER.md",
-            "# REVIEWER.md\n\nRead artifacts and emit accept/reject verdict JSON. Never repair output.\n",
-        ),
-    ] {
-        let path = paths.cavemen.join(name);
-        if !path.exists() {
-            fs::write(&path, body).map_err(|error| {
-                CommandError::SubAgentFailed(format!("seed {}: {error}", path.display()))
-            })?;
-        }
-    }
-    Ok(())
 }
 
 fn initial_phase_registry(coding_task_id: &str, writer_task_id: &str) -> PhaseRegistry {
