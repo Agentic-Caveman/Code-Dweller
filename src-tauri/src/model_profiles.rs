@@ -1,7 +1,7 @@
 use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
-    sidecar::{self, LlamaSidecarState, ModelProfile},
+    sidecar::ModelProfile,
     snapshot,
 };
 use chrono::Local;

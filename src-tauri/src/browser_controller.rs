@@ -1,12 +1,8 @@
 use crate::{
-    autonomous::{AutonomousMode, AutonomousState},
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
-    tools::{
-        execute_call, NormalizedToolCall, ToolExecuteRequest, ToolExecutionMetadata,
-        ToolExecutionResult, ToolTransportSource,
-    },
+    tools::{ToolExecutionMetadata, ToolExecutionResult},
 };
 use base64::{engine::general_purpose, Engine as _};
 use chromiumoxide::{
@@ -28,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    env,
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -37,7 +32,6 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
-use uuid::Uuid;
 
 const BUNDLED_BROWSER_BASE: &str = "binaries/chrome-headless-shell-win64/chromium-headless-shell";
 #[cfg(target_os = "windows")]
@@ -45,7 +39,6 @@ const BUNDLED_BROWSER_FILE: &str =
     "binaries/chrome-headless-shell-win64/chromium-headless-shell-x86_64-pc-windows-msvc.exe";
 #[cfg(not(target_os = "windows"))]
 const BUNDLED_BROWSER_FILE: &str = "binaries/chrome-headless-shell-win64/chromium-headless-shell";
-const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const BROWSER_TASK_AGENT: &str = "BROWSER";
 const DEBUG_TASK_AGENT: &str = "DEBUG_BRIDGE";
 const DEBUG_ENDPOINT_ENV: &str = "CODE_DWELLER_DEBUG_BRIDGE_ENDPOINT";

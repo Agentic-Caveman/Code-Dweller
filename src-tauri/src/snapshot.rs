@@ -1,8 +1,6 @@
 use crate::{
     commands::{CommandError, CommandResult},
-    execution_stream::{
-        current_daily_log_path, emit_execution_event, ExecutionEvent, ExecutionEventType,
-    },
+    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
 };
 use chrono::Local;
@@ -11,7 +9,6 @@ use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 use tauri::{AppHandle, State};
 
@@ -28,8 +25,6 @@ const SNAPSHOT_DIRS: &[&str] = &[
     "souls",
     "the_cave",
 ];
-
-const EXCLUDED_DIRS: &[&str] = &["models", "snapshots", "logs", "cache"];
 
 const FIXED_TRIGGERS: &[&str] = &[
     "pre-restore",

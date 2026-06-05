@@ -6,7 +6,6 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -224,9 +223,9 @@ fn state_from_detection(
     detection: RuntimeDetection,
     _model_estimate_mb: u64,
     previous: Option<RuntimeLaneState>,
-    fail_lanes: Option<&[RuntimeLane]>,
+    _fail_lanes: Option<&[RuntimeLane]>,
 ) -> CommandResult<RuntimeLaneState> {
-    let start = Instant::now();
+    let _start = Instant::now();
     let signature = detection_signature(&detection);
     let previous_signature = previous.as_ref().map(|state| state.signature.as_str());
     let system_changed = previous_signature != Some(signature.as_str());
