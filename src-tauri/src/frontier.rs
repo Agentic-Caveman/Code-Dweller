@@ -16,7 +16,6 @@ use std::{
 use tauri::State;
 
 const FRONTIER_CONFIG_FILE: &str = "frontier-providers.json";
-const FRONTIER_PROBE_CONFIG_FILE: &str = "frontier-providers-probe.json";
 const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers.json");
 const PROBE_SECRET: &str = "t18-secret-not-on-disk";

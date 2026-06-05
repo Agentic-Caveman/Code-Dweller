@@ -32,7 +32,6 @@ const PULSE_DEFAULT_FAILURE_THRESHOLD: u32 = 3;
 const PULSE_DEFAULT_DEFER_RETRY_SECONDS: u64 = 60;
 const PULSE_RUN_HISTORY_LIMIT: usize = 500;
 const SCHEDULER_TICK_SECONDS: u64 = 15;
-const T20C_PREFIX: &str = "t20c-probe-";
 
 #[derive(Default)]
 pub struct PulseState {
@@ -739,11 +738,7 @@ fn queue_pulse_task(
 ) -> CommandResult<String> {
     let behavior = behavior_for(&pulse.behavior)
         .ok_or_else(|| CommandError::PulseFailed("unknown pulse behavior".to_string()))?;
-    let task_id = if pulse.id.starts_with(T20C_PREFIX) {
-        format!("{T20C_PREFIX}task-{}", Uuid::new_v4())
-    } else {
-        format!("pulse-task-{}", Uuid::new_v4())
-    };
+    let task_id = format!("pulse-task-{}", Uuid::new_v4());
     let description = format!(
         "[Pulse] {}\n\n{}",
         pulse.title,
@@ -1326,91 +1321,6 @@ fn is_probe_task(task: &TaskBoardTask) -> bool {
     task.task_id.starts_with("t12-probe-")
         || task.task_id.starts_with("t12b-probe-")
         || task.task_id.starts_with("t20b-probe-")
-        || task.task_id.starts_with(T20C_PREFIX)
-}
-
-fn remove_probe_state(paths: &CodeDwellerPaths) -> CommandResult<()> {
-    let mut pulse_store = read_pulses(paths)?;
-    pulse_store
-        .pulses
-        .retain(|pulse| !pulse.id.starts_with(T20C_PREFIX));
-    write_pulses(paths, &pulse_store)?;
-    let mut run_store = read_runs(paths)?;
-    run_store
-        .runs
-        .retain(|run| !run.pulse_id.starts_with(T20C_PREFIX));
-    write_runs(paths, &run_store)?;
-    let tasks = read_tasks(paths)?
-        .into_iter()
-        .filter(|task| !task.task_id.starts_with(T20C_PREFIX) && !task.source.eq("pulse-probe"))
-        .collect::<Vec<_>>();
-    write_tasks(paths, &tasks)
-}
-
-fn probe_pulse(
-    store: &mut PulseStoreFile,
-    suffix: &str,
-    defer_when_busy: bool,
-    failure_threshold: u32,
-) -> String {
-    store.pulse_seq += 1;
-    let id = format!("{T20C_PREFIX}{suffix}-{}", store.pulse_seq);
-    store.pulses.push(Pulse {
-        id: id.clone(),
-        title: format!("T-20c {suffix}"),
-        behavior: PulseBehaviorId::CustomTask,
-        task_description: Some(format!("T-20c probe custom task {suffix}")),
-        interval_seconds: PULSE_MIN_INTERVAL_SECONDS,
-        interval_count: 1,
-        interval_unit: PulseIntervalUnit::Minutes,
-        start_at_hour: Local::now().hour(),
-        start_at_minute: Local::now().minute(),
-        missed_run_behavior: PulseMissedRunBehavior::RunOnStartup,
-        enabled: true,
-        require_user_review: false,
-        notify_on_failure: true,
-        defer_when_busy,
-        defer_retry_seconds: 15,
-        max_deferred_age_ms: None,
-        failure_threshold,
-        last_run_at: None,
-        next_run_at: Some((Local::now() - ChronoDuration::seconds(1)).to_rfc3339()),
-        consecutive_failures: 0,
-        paused_reason: None,
-        created_at: now(),
-        updated_at: now(),
-    });
-    id
-}
-
-fn run_has_status_reason(
-    runs: &[PulseRun],
-    pulse_id: &str,
-    status: PulseRunStatus,
-    reason: PulseBusyReason,
-) -> bool {
-    runs.iter().any(|run| {
-        run.pulse_id == pulse_id
-            && run.status == status
-            && run.defer_reason.as_deref() == Some(reason.as_str())
-    })
-}
-
-fn set_probe_task_failed(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    task_board_state: &TaskBoardState,
-    task_id: &str,
-) -> CommandResult<()> {
-    let _ = fail_task_inner(
-        app,
-        paths,
-        task_board_state,
-        "CAVEMAN",
-        task_id,
-        "T-20c probe failure",
-    )?;
-    Ok(())
 }
 
 trait LocalDateParts {

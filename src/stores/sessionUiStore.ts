@@ -466,11 +466,6 @@ export function ensureHintEngineSubscription() {
       .catch((error) => {
         useSessionUiStore.setState({ hintLastError: errorText(error), hintEventSubscriptionActive: false });
       });
-  } else {
-    window.addEventListener("codedweller:hint-probe-event", (event) => {
-      void useSessionUiStore.getState().acceptExecutionEvent((event as CustomEvent<ExecutionEvent>).detail);
-    });
-    useSessionUiStore.setState({ hintEventSubscriptionActive: true });
   }
 }
 

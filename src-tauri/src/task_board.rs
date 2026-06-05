@@ -685,37 +685,7 @@ pub fn task_board_remove_task(
     })
 }
 
-fn patch_probe_task(
-    task_id: String,
-    description: &str,
-    status: TaskStatus,
-    unread: bool,
-) -> TaskBoardTask {
-    TaskBoardTask {
-        id: task_id.clone(),
-        task_id,
-        description: description.to_string(),
-        status,
-        created: now(),
-        source: "agentic".to_string(),
-        locked_at: None,
-        assigned_agent: None,
-        priority: Some("normal".to_string()),
-        error: None,
-        task_type: None,
-        intake_status: Some(TaskIntakeStatus::NotRequired),
-        activation_policy: Some(ActivationPolicy::ResumeWhenFree),
-        completion_criteria: None,
-        context_injections: Vec::new(),
-        has_unread_activity: unread.then_some(true),
-        agent_summary: None,
-        reviewer_notes: None,
-        rejection_history: Vec::new(),
-        phase_registry: None,
-        agentic: None,
-        state_history: Vec::new(),
-    }
-}
+
 
 fn archive_reflected_false(path: &str) -> bool {
     fs::read_to_string(path)

@@ -876,17 +876,7 @@ pub(crate) fn tts_enable_chat_for_bridge(paths: &CodeDwellerPaths) -> CommandRes
     save_settings(paths, &settings)
 }
 
-fn run_managed_spawn_probe(runtime: &TtsRuntimeState) -> CommandResult<bool> {
-    runtime.record_spawn();
-    let output = if cfg!(windows) {
-        Command::new("cmd").args(["/C", "echo tts-sidecar-ok"]).output()
-    } else {
-        Command::new("sh").args(["-c", "printf tts-sidecar-ok"]).output()
-    }
-    .map_err(|error| CommandError::ModelControlProbeFailed(format!("spawn TTS sidecar probe: {error}")))?;
-    Ok(output.status.success()
-        && String::from_utf8_lossy(&output.stdout).contains("tts-sidecar-ok"))
-}
+
 
 fn settings_path(paths: &CodeDwellerPaths) -> PathBuf {
     paths.config.join(SETTINGS_FILE)
