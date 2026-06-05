@@ -2,7 +2,6 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const COMMANDS = {
   ping: "ping",
-  pingFailForVerification: "ping_fail_for_verification",
   panelGetRuntimePaths: "panel_get_runtime_paths",
 } as const;
 
@@ -29,10 +28,6 @@ export interface PanelRuntimePaths {
  */
 export async function ping(): Promise<Pong> {
   return invoke<Pong>(COMMANDS.ping);
-}
-
-export async function pingFailForVerification(): Promise<never> {
-  return invoke<never>(COMMANDS.pingFailForVerification);
 }
 
 export async function panelGetRuntimePaths(): Promise<PanelRuntimePaths> {
