@@ -1396,9 +1396,7 @@ fn has_matching_search(session_id: &str, content_tokens: &HashSet<String>) -> bo
     })
 }
 
-fn reset_search_log() {
-    search_log().lock().unwrap().clear();
-}
+
 
 fn score_entry(entry: &KnowledgeIndexEntry, query_tokens: &HashSet<String>) -> f64 {
     if query_tokens.is_empty() {
@@ -1526,10 +1524,7 @@ fn append_log_only_event(
         .map_err(|error| CommandError::KnowledgeFailed(format!("write execution log: {error}")))
 }
 
-fn bypass_reasons_are_limited_to_seed_import() -> bool {
-    matches!(KnowledgeBypassReason::Seed, KnowledgeBypassReason::Seed)
-        && matches!(KnowledgeBypassReason::Import, KnowledgeBypassReason::Import)
-}
+
 
 fn string_arg(args: &BTreeMap<String, Value>, key: &str) -> Result<String, String> {
     args.get(key)

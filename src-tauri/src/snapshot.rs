@@ -449,29 +449,7 @@ fn dir_size_bytes(path: &Path) -> CommandResult<u64> {
     Ok(size)
 }
 
-fn read_manifest(path: &Path) -> CommandResult<SnapshotMetadata> {
-    let raw = fs::read_to_string(path).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("read manifest {}: {error}", path.display()))
-    })?;
-    serde_json::from_str(&raw).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("parse manifest {}: {error}", path.display()))
-    })
-}
 
-fn set_readonly(path: &Path, readonly: bool) -> CommandResult<()> {
-    let mut permissions = fs::metadata(path)
-        .map_err(|error| {
-            CommandError::SnapshotProbeFailed(format!(
-                "read permissions {}: {error}",
-                path.display()
-            ))
-        })?
-        .permissions();
-    permissions.set_readonly(readonly);
-    fs::set_permissions(path, permissions).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("set readonly {}: {error}", path.display()))
-    })
-}
 
 fn snapshot_dir_for_id(paths: &CodeDwellerPaths, id: &str) -> CommandResult<PathBuf> {
     if id.trim().is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
@@ -508,12 +486,7 @@ fn make_snapshot_id(trigger: &str) -> String {
     format!("{timestamp}-{safe_trigger}")
 }
 
-fn index_of_snapshot(snapshots: &[SnapshotMetadata], id: &str) -> usize {
-    snapshots
-        .iter()
-        .position(|snapshot| snapshot.id == id)
-        .unwrap_or(usize::MAX)
-}
+
 
 fn command_error_message(error: &CommandError) -> String {
     match error {

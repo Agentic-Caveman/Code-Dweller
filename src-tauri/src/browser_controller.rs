@@ -1789,45 +1789,7 @@ async fn current_handler_polled(state: &BrowserControllerState) -> bool {
 
 
 
-fn snapshot_refs(result: &ToolExecutionResult) -> Vec<String> {
-    result
-        .output
-        .as_ref()
-        .and_then(|value| value.get("elements"))
-        .and_then(Value::as_array)
-        .map(|elements| {
-            elements
-                .iter()
-                .filter_map(|element| element.get("refId").and_then(Value::as_str))
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-}
 
-fn snapshot_ref_by_name(result: &ToolExecutionResult, name: &str) -> Option<String> {
-    result
-        .output
-        .as_ref()
-        .and_then(|value| value.get("elements"))
-        .and_then(Value::as_array)
-        .and_then(|elements| {
-            elements.iter().find_map(|element| {
-                let item_name = element
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if item_name.eq_ignore_ascii_case(name) {
-                    element
-                        .get("refId")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                } else {
-                    None
-                }
-            })
-        })
-}
 
 fn browser_action_class(args: &BTreeMap<String, Value>) -> &'static str {
     match args.get("intent").and_then(Value::as_str) {
@@ -1843,14 +1805,7 @@ fn string_arg(args: &BTreeMap<String, Value>, key: &str) -> Result<String, Strin
         .ok_or_else(|| format!("missing string argument '{key}'"))
 }
 
-fn known_page_url(title: &str, body: &str) -> String {
-    let html = format!(
-        "<!doctype html><html><head><meta charset='utf-8'><title>{}</title></head><body>{}</body></html>",
-        html_escape(title),
-        body
-    );
-    format!("data:text/html;charset=utf-8,{}", percent_encode(&html))
-}
+
 
 fn js_value(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
@@ -1869,13 +1824,7 @@ fn percent_encode(value: &str) -> String {
         .collect()
 }
 
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+
 
 fn browser_error(error: impl std::fmt::Display) -> String {
     format!("browser controller failed: {error}")
