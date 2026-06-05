@@ -22,7 +22,7 @@ const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers.json");
 const CREDENTIAL_TARGET: &str = "CodeDweller_Subscription_ChatGPT";
 const PROBE_CREDENTIAL_TARGET: &str = "CodeDweller_SubscriptionProbe_ChatGPT";
-const PROBE_REFRESH_TOKEN: &str = "t19-refresh-token-not-on-disk";
+
 const ACCESS_TOKEN_SAFETY_WINDOW_MS: u64 = 60_000;
 const SUBSCRIPTION_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -323,60 +323,7 @@ pub fn subscription_disconnect(
 
 
 
-fn mark_probe_reauth_required(
-    app: Option<&AppHandle>,
-    paths: &CodeDwellerPaths,
-    state: &SubscriptionState,
-) -> CommandResult<()> {
-    match app {
-        Some(app) => handle_subscription_unauthorized(app, paths, state),
-        None => {
-            let message = "Your ChatGPT connection needs refreshing - please sign in again.";
-            {
-                let mut inner = state.inner.lock().unwrap();
-                inner.connected = false;
-                inner.needs_reauth = true;
-                inner.last_error = Some(message.to_string());
-                inner.access_token = None;
-                inner.pending = None;
-            }
-            let event = ExecutionEvent {
-                event_type: ExecutionEventType::ErrorOccurred,
-                payload: json!({
-                    "module": "chatgptSubscription",
-                    "code": "subscription_reauth_required",
-                    "message": message,
-                    "stack": "",
-                    "reauth": {
-                        "provider": "chatgpt",
-                        "action": "startDeviceFlow"
-                    }
-                }),
-            };
-            append_probe_event_line(
-                &crate::execution_stream::current_daily_log_path(paths),
-                &event,
-            )?;
-            append_probe_event_line(&paths.logs.join("errors.log"), &event)
-        }
-    }
-}
 
-fn append_probe_event_line(path: &Path, event: &ExecutionEvent) -> CommandResult<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| {
-            CommandError::SubscriptionProbeFailed(format!("open probe event log: {error}"))
-        })?;
-    let line = serde_json::to_string(event).map_err(|error| {
-        CommandError::SubscriptionProbeFailed(format!("serialize probe event: {error}"))
-    })?;
-    writeln!(file, "{line}").map_err(|error| {
-        CommandError::SubscriptionProbeFailed(format!("write probe event: {error}"))
-    })
-}
 
 pub(crate) fn subscription_responses_endpoint(paths: &CodeDwellerPaths) -> CommandResult<String> {
     Ok(load_subscription_config(paths)?.chatgpt.responses_endpoint)

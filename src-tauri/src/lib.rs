@@ -12,7 +12,7 @@ mod embeddings;
 mod execution_stream;
 mod frontier;
 mod hints;
-mod incognito;
+
 mod inference;
 mod knowledge;
 mod messaging;
@@ -34,7 +34,7 @@ mod task_board;
 mod task_executor;
 mod tools;
 mod tts;
-mod viewport;
+
 
 use tauri::Manager;
 
@@ -154,7 +154,6 @@ pub fn run() {
             data_portability::data_portability_export,
             data_portability::data_portability_import,
             data_portability::data_portability_selective_defaults,
-            incognito::incognito_attempt_knowledge_write,
             knowledge::knowledge_snapshot,
             knowledge::knowledge_query,
             knowledge::knowledge_search,

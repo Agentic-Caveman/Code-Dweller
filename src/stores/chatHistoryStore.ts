@@ -21,8 +21,6 @@ import {
   type SessionData,
   type SessionMetadata } from "../ipc/sessions";
 
-import { incognitoAttemptKnowledgeWrite } from "../ipc/incognito";
-
 import { taskBoardCreateTask } from "../ipc/taskBoard";
 
 import {
@@ -101,12 +99,6 @@ export interface SmartPasteModalState {
   openedAt: number;
 }
 
-export interface KnowledgeWriteAttempt {
-  blockedByRenderer: boolean;
-  rustRejected: boolean;
-  wrote: boolean;
-  errorCode?: string;
-}
 
 export interface ChatSendResult {
   kind: "streamed" | "noModel" | "error";
@@ -174,7 +166,6 @@ interface ChatHistoryStore {
   listSessions: () => Promise<SessionMetadata[]>;
   deleteSessionById: (sessionId: string) => Promise<DeleteSessionResult>;
   deleteAllSessions: () => Promise<DeleteAllSessionsResult>;
-  attemptKnowledgeGraphWrite: (fact: string) => Promise<KnowledgeWriteAttempt>;
   insertAssistantNotice: (content: string) => string;
   stopActive: () => Promise<boolean>;
   clearMessages: () => void;
@@ -448,12 +439,7 @@ function sessionTitleForSave(state: Pick<ChatHistoryStore, "sessionTitle" | "mes
   return firstUser ? deriveSessionTitle(firstUser.content) : "New session";
 }
 
-function commandErrorCode(error: unknown): string | undefined {
-  if (typeof error === "object" && error && "code" in error) {
-    return String((error as { code?: unknown }).code ?? "");
-  }
-  return undefined;
-}
+
 
 function nextEventSequence(state: ChatHistoryStore): number {
   return state.verificationSequence + 1;
@@ -694,27 +680,6 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     return result;
   },
 
-  attemptKnowledgeGraphWrite: async (fact) => {
-    if (get().memoryBlocked) {
-      return {
-        blockedByRenderer: true,
-        rustRejected: false,
-        wrote: false };
-    }
-    try {
-      const result = await incognitoAttemptKnowledgeWrite(fact, get().incognito);
-      return {
-        blockedByRenderer: false,
-        rustRejected: false,
-        wrote: result.wrote };
-    } catch (error) {
-      return {
-        blockedByRenderer: false,
-        rustRejected: commandErrorCode(error) === "INCOGNITO_BLOCKED",
-        wrote: false,
-        errorCode: commandErrorCode(error) };
-    }
-  },
 
   insertAssistantNotice: (content) => {
     const messageId = createChatMessageId("assistant");

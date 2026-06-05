@@ -205,7 +205,6 @@ impl Default for PermissionInner {
 #[derive(Debug, Default)]
 pub struct PermissionBrokerState {
     inner: Mutex<PermissionInner>,
-    probe_lock: Mutex<()>,
 }
 
 impl PermissionBrokerState {
@@ -214,22 +213,6 @@ impl PermissionBrokerState {
         state.initialize_inner(paths);
         let _ = state.write_startup_log(paths);
         state
-    }
-
-    fn degraded_for_probe() -> Self {
-        Self {
-            inner: Mutex::new(PermissionInner {
-                mode: BrokerMode::Degraded,
-                key: None,
-                sequence: 0,
-                degraded_reason: Some("probe forced degraded broker".to_string()),
-                tamper_active: false,
-                session_standing: HashSet::new(),
-                pending: HashMap::new(),
-                prompt_count: 0,
-            }),
-            probe_lock: Mutex::new(()),
-        }
     }
 
     fn initialize_inner(&self, paths: &CodeDwellerPaths) {
