@@ -244,7 +244,7 @@ pub struct ContextGuardResult {
     pub payload_tokens: u32,
     pub percent: u32,
     pub auto_compact_recommended: bool,
-}
+}
 
 
 
@@ -343,24 +343,6 @@ pub fn guard_inference_generate(
 ) -> ContextGuardResult {
     build_context_guard_result(&messages, context_used, context_max)
 }
-
-#[tauri::command]
-pub async fn inference_prepare_probe_model(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-) -> CommandResult<sidecar::SidecarStatus> {
-    sidecar::load_probe_model_for_inference(&app, paths.inner(), sidecar.inner()).await
-}
-
-#[tauri::command]
-pub async fn inference_unload_probe_model(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-) -> CommandResult<sidecar::UnloadResult> {
-    sidecar::unload_model_for_inference(&app, paths.inner(), sidecar.inner()).await
-}
 
 
 

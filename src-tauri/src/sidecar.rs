@@ -28,7 +28,6 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 const MISSING_SIDECAR_FOR_VERIFICATION: &str = "__missing_llama_server";
 const DEFAULT_CONTEXT_SIZE: u32 = 4096;
 const REPAIR_LOAD_CONTEXT_SIZE: u32 = 512;
-const INFERENCE_PROBE_CONTEXT_SIZE: u32 = 4096;
 const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
@@ -920,70 +919,6 @@ pub(crate) fn sidecar_status_snapshot(sidecar: &LlamaSidecarState) -> SidecarSta
     sidecar_status(sidecar)
 }
 
-pub(crate) async fn load_probe_model_for_inference(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    sidecar: &LlamaSidecarState,
-) -> CommandResult<SidecarStatus> {
-    let _guard = acquire_lifecycle_lock(sidecar).await;
-    let model_id = find_probe_model_id(paths)?;
-    load_model_inner(
-        app,
-        paths,
-        sidecar,
-        model_id,
-        ModelProfile {
-            ctx_size: Some(INFERENCE_PROBE_CONTEXT_SIZE),
-            n_gpu_layers: Some(0),
-            parallel: Some(1),
-            flash_attention: Some(false),
-            batch_size: Some(128),
-            ubatch_size: Some(64),
-            ..ModelProfile::default()
-        },
-        SidecarKind::Inference,
-    )
-    .await
-}
-
-pub(crate) async fn load_model_for_profile_probe(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    sidecar: &LlamaSidecarState,
-    model_id: String,
-    profile: ModelProfile,
-) -> CommandResult<SidecarStatus> {
-    let _guard = acquire_lifecycle_lock(sidecar).await;
-    load_model_inner(
-        app,
-        paths,
-        sidecar,
-        model_id,
-        profile,
-        SidecarKind::Inference,
-    )
-    .await
-}
-
-pub(crate) async fn load_model_for_embedding_probe(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    sidecar: &LlamaSidecarState,
-    model_id: String,
-    profile: ModelProfile,
-) -> CommandResult<SidecarStatus> {
-    let _guard = acquire_lifecycle_lock(sidecar).await;
-    load_model_inner(
-        app,
-        paths,
-        sidecar,
-        model_id,
-        profile,
-        SidecarKind::Embedding,
-    )
-    .await
-}
-
 pub(crate) async fn unload_model_for_inference(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1070,57 +1005,6 @@ fn wait_for_log(paths: &CodeDwellerPaths, pattern: &str, timeout: Duration) -> C
     Err(CommandError::SidecarProbeFailed(format!(
         "execution log did not contain {pattern}"
     )))
-}
-
-pub(crate) fn find_probe_model_id(paths: &CodeDwellerPaths) -> CommandResult<String> {
-    let mut candidates = Vec::new();
-    collect_gguf_candidates(&paths.models, &mut candidates)?;
-    candidates.sort_by_key(|(_, size)| *size);
-    let (path, _) = candidates
-        .into_iter()
-        .find(|(path, _)| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| !name.to_ascii_lowercase().contains("mmproj"))
-        })
-        .ok_or_else(|| {
-            CommandError::SidecarProbeFailed("no non-mmproj GGUF model found".to_string())
-        })?;
-    let relative = path.strip_prefix(&paths.models).map_err(|error| {
-        CommandError::SidecarProbeFailed(format!("strip model prefix: {error}"))
-    })?;
-    Ok(relative.to_string_lossy().replace('\\', "/"))
-}
-
-fn collect_gguf_candidates(dir: &Path, candidates: &mut Vec<(PathBuf, u64)>) -> CommandResult<()> {
-    for entry in fs::read_dir(dir)
-        .map_err(|error| CommandError::SidecarProbeFailed(format!("read models dir: {error}")))?
-    {
-        let entry = entry.map_err(|error| {
-            CommandError::SidecarProbeFailed(format!("read models entry: {error}"))
-        })?;
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|error| {
-            CommandError::SidecarProbeFailed(format!("read model file type: {error}"))
-        })?;
-        if file_type.is_dir() {
-            collect_gguf_candidates(&path, candidates)?;
-        } else if file_type.is_file()
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        {
-            let size = entry
-                .metadata()
-                .map_err(|error| {
-                    CommandError::SidecarProbeFailed(format!("read model metadata: {error}"))
-                })?
-                .len();
-            candidates.push((path, size));
-        }
-    }
-    Ok(())
 }
 
 fn process_is_running(pid: u32) -> bool {

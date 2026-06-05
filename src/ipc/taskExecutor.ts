@@ -21,8 +21,6 @@ export interface TaskExecutorWakeRequest {
   modelLoaded?: boolean;
   inferenceBusy?: boolean;
   taskIdScope?: string[];
-  allowProbeTasks?: boolean;
-  probeOutcome?: "review" | "failed";
 }
 
 export interface TaskExecutorDecision {
