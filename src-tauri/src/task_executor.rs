@@ -1,17 +1,21 @@
 use crate::{
+    agentic_types::PhaseState,
     boot,
     commands::CommandResult,
     execution_stream::ExecutionEventType,
     paths::CodeDwellerPaths,
+    sub_agents::{spawn_sub_agent_inner, SpawnOutcome},
     task_board::{
-        emit_task_event, held_binding,
-        issue_binding_inner, normalize_agent, read_tasks,
-        ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
+        emit_task_event, held_binding, issue_binding_inner, normalize_agent, read_tasks,
+        task_bound, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::HashSet,
+    sync::Mutex,
+};
 use tauri::{AppHandle, State};
 
 const CAVEMAN_AGENT_ID: &str = "CAVEMAN";
@@ -25,6 +29,31 @@ pub struct TaskExecutorState {
 struct TaskExecutorRuntime {
     queue_decision_in_progress: bool,
     caveman_task_in_flight: Option<String>,
+    /// Task ids the pump has bound and delegated to a worker sub-agent this
+    /// session. Slice C tracks the active set; the worker inference loop that
+    /// drains it lands in Slice D.
+    active_sub_agents: HashSet<String>,
+}
+
+impl TaskExecutorState {
+    fn track_sub_agent(&self, task_id: &str) {
+        self.runtime
+            .lock()
+            .unwrap()
+            .active_sub_agents
+            .insert(task_id.to_string());
+    }
+
+    #[allow(dead_code)] // reader for the Slice D worker loop; populated in Slice C.
+    pub(crate) fn active_sub_agents(&self) -> Vec<String> {
+        self.runtime
+            .lock()
+            .unwrap()
+            .active_sub_agents
+            .iter()
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -154,6 +183,13 @@ fn wake_inner(
         request.trigger,
         request.reason.as_deref().unwrap_or("queue wake"),
     )?;
+
+    // Pump worker sub-agents on every wake (mirrors Electron `maybePumpSubAgents`).
+    // Workers run on slots independent of CAVEMAN's slot 0, so the pump runs even
+    // when a CAVEMAN task is in flight. A pump failure must not break the CAVEMAN
+    // wake decision, so its result is observed via its own events, not the return.
+    let _ = pump_sub_agents(app, paths, board_state, executor_state);
+
     {
         let mut runtime = executor_state.runtime.lock().unwrap();
         if runtime.queue_decision_in_progress {
@@ -268,6 +304,10 @@ fn next_eligible_task(tasks: &[TaskBoardTask], trigger: QueueWakeTrigger) -> Opt
     tasks
         .iter()
         .filter(|task| task.status == TaskStatus::Queued)
+        // Worker subtasks belong to the pump, not the CAVEMAN slot-0 path. A
+        // non-executable parent (`executable == false`) is a plan container, not
+        // a standalone task — never grab it as CAVEMAN work.
+        .filter(|task| !is_agentic_subtask(task) && !is_non_executable(task))
         .filter(|task| {
             normalize_agent(task.assigned_agent.as_deref().unwrap_or(CAVEMAN_AGENT_ID))
                 == CAVEMAN_AGENT_ID
@@ -289,6 +329,198 @@ fn next_eligible_task(tasks: &[TaskBoardTask], trigger: QueueWakeTrigger) -> Opt
         })
         .cloned()
         .next()
+}
+
+// ---------------------------------------------------------------------------
+// Sub-agent pump (Slice C) — eligibility, binding, delegation. No inference.
+// ---------------------------------------------------------------------------
+
+/// A subtask is a worker subtask when its agentic metadata names a parent task.
+fn is_agentic_subtask(task: &TaskBoardTask) -> bool {
+    task.agentic
+        .as_ref()
+        .is_some_and(|metadata| metadata.parent_task_id.is_some())
+}
+
+/// A task is non-executable when its agentic metadata explicitly says so — the
+/// plan parent and `needs_planning_review` placeholders carry `executable:false`.
+fn is_non_executable(task: &TaskBoardTask) -> bool {
+    task.agentic
+        .as_ref()
+        .and_then(|metadata| metadata.executable)
+        == Some(false)
+}
+
+/// The result of evaluating a single subtask against the pre-spawn gates the
+/// pump owns (phase / dependency-phase / parked). Source/output/dependency
+/// readiness and worker-slot gates live in `spawn_sub_agent_inner` and surface
+/// as `SpawnOutcome` so they are recorded with the existing event/state model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubtaskGate {
+    /// All pump-owned gates pass; the named soul is the binding agent.
+    Eligible { agent_id: String },
+    /// Not a spawnable subtask (missing metadata / not executable). No event.
+    Skip(&'static str),
+    /// A real gate blocked the task; it stays queued for a future wake and the
+    /// reason is emitted as `queueSkippedBlocked`.
+    Blocked(&'static str),
+}
+
+/// Evaluate the pump-owned eligibility gates for one subtask. Pure (no IO, no
+/// events) so the gate behavior is directly unit-testable:
+/// - parked behind a prerequisite → blocked (never cleared here — Slice F owns it)
+/// - phase must be `Active`
+/// - a dependency phase must be `Completed` before its dependents spawn
+fn subtask_gate(task: &TaskBoardTask, all_tasks: &[TaskBoardTask]) -> SubtaskGate {
+    let Some(metadata) = task.agentic.as_ref() else {
+        return SubtaskGate::Skip("not_agentic");
+    };
+    let Some(parent_id) = metadata.parent_task_id.as_deref() else {
+        return SubtaskGate::Skip("not_subtask");
+    };
+    if metadata.executable == Some(false) {
+        return SubtaskGate::Skip("not_executable");
+    }
+    let Some(soul) = metadata
+        .soul_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|soul| !soul.is_empty())
+    else {
+        return SubtaskGate::Skip("missing_soul");
+    };
+    // Parked behind an inserted prerequisite — refuse to spawn. Slice C never
+    // clears the flag or creates the prerequisite (Slice F owns that).
+    if task.waiting_for_prerequisite.is_some() {
+        return SubtaskGate::Blocked("waiting_for_prerequisite");
+    }
+    let Some(parent) = all_tasks.iter().find(|t| t.task_id == parent_id) else {
+        return SubtaskGate::Skip("parent_missing");
+    };
+    let Some(registry) = parent.phase_registry.as_ref() else {
+        return SubtaskGate::Skip("no_phase_registry");
+    };
+    let Some(phase_id) = metadata.phase_id.as_deref() else {
+        return SubtaskGate::Skip("missing_phase");
+    };
+    let Some(phase) = registry.get(phase_id) else {
+        return SubtaskGate::Skip("phase_missing");
+    };
+    if phase.state != PhaseState::Active {
+        return SubtaskGate::Blocked("phase_not_active");
+    }
+    // A dependent phase may only spawn once its dependency phase is complete.
+    if let Some(dep) = phase.depends_on.as_deref() {
+        let dependency_complete = registry
+            .get(dep)
+            .is_some_and(|d| d.state == PhaseState::Completed);
+        if !dependency_complete {
+            return SubtaskGate::Blocked("phase_dependency_incomplete");
+        }
+    }
+    SubtaskGate::Eligible {
+        agent_id: soul.to_string(),
+    }
+}
+
+/// What one pump pass decided. Side effects (binding, delegation, events) have
+/// already happened; this is the observable record for the wake path / tests.
+/// The fields are read by tests and by the Slice D worker loop that drains the
+/// spawned set; the wake path observes the pump only through its events.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PumpSummary {
+    pub spawned: Vec<String>,
+    pub blocked: Vec<(String, String)>,
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Scan every queued worker subtask and try to bind+delegate each eligible one.
+/// Runs on every wake. Slice C scope: it decides eligibility, acquires bindings,
+/// and transitions `Queued → Delegated`. It does **not** run worker inference,
+/// execute tools, submit for review, or produce reviewer/verifier verdicts —
+/// that is Slice D and later.
+pub(crate) fn pump_sub_agents(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    board_state: &TaskBoardState,
+    executor_state: &TaskExecutorState,
+) -> CommandResult<PumpSummary> {
+    let tasks = read_tasks(paths)?;
+    let mut summary = PumpSummary::default();
+
+    let candidates: Vec<TaskBoardTask> = tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Queued && is_agentic_subtask(task))
+        .cloned()
+        .collect();
+
+    for task in candidates {
+        let agent_id = match subtask_gate(&task, &tasks) {
+            SubtaskGate::Eligible { agent_id } => agent_id,
+            SubtaskGate::Skip(reason) => {
+                summary.skipped.push((task.task_id.clone(), reason.to_string()));
+                continue;
+            }
+            SubtaskGate::Blocked(reason) => {
+                emit_worker_blocked(app, paths, &task.task_id, reason)?;
+                summary.blocked.push((task.task_id.clone(), reason.to_string()));
+                continue;
+            }
+        };
+
+        // Binding availability: one agent ⇒ one active task, one task ⇒ one
+        // active agent. A busy agent or already-bound task stays queued.
+        if held_binding(board_state, &agent_id).is_some() {
+            summary
+                .skipped
+                .push((task.task_id.clone(), "agent_busy".to_string()));
+            continue;
+        }
+        if task_bound(board_state, &task.task_id).is_some() {
+            summary
+                .skipped
+                .push((task.task_id.clone(), "task_already_bound".to_string()));
+            continue;
+        }
+
+        match spawn_sub_agent_inner(app, paths, board_state, &task.task_id, &agent_id)? {
+            SpawnOutcome::Spawned(_) => {
+                executor_state.track_sub_agent(&task.task_id);
+                summary.spawned.push(task.task_id.clone());
+            }
+            SpawnOutcome::BlockedNoWorkerSlot => {
+                summary
+                    .blocked
+                    .push((task.task_id.clone(), "blocked_no_worker_slot".to_string()));
+            }
+            SpawnOutcome::DependencyBlocked => {
+                summary.blocked.push((
+                    task.task_id.clone(),
+                    "dependency_artifact_unavailable".to_string(),
+                ));
+            }
+            SpawnOutcome::FailedBeforeSpawn(reason) => {
+                summary.blocked.push((task.task_id.clone(), reason));
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+fn emit_worker_blocked(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    reason: &str,
+) -> CommandResult<()> {
+    emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::QueueSkippedBlocked,
+        json!({ "taskId": task_id, "reason": reason }),
+    )
 }
 
 fn build_task_messages(
@@ -328,6 +560,7 @@ fn clear_executor_runtime(state: &TaskExecutorState) {
     let mut runtime = state.runtime.lock().unwrap();
     runtime.queue_decision_in_progress = false;
     runtime.caveman_task_in_flight = None;
+    runtime.active_sub_agents.clear();
 }
 
 fn blocked_decision(
@@ -399,4 +632,249 @@ fn task_has_transition(task: &TaskBoardTask, from: TaskStatus, to: TaskStatus) -
                 })
             })
         })
+}
+
+// SLICE_C_TEST_BOUNDARY — source below is test-only; the guard tests scan only
+// the production source above this marker.
+
+#[cfg(test)]
+mod slice_c_tests {
+    use super::*;
+    use crate::agentic_types::{AgenticTaskMetadata, PhaseRecord, PhaseRegistry};
+    use crate::task_board::{activate_bound_task, reserve_binding};
+    use std::collections::BTreeMap;
+
+    fn now_str() -> String {
+        chrono::Local::now().to_rfc3339()
+    }
+
+    fn base_task(task_id: &str, status: TaskStatus) -> TaskBoardTask {
+        TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: format!("desc {task_id}"),
+            status,
+            created: now_str(),
+            source: "test".to_string(),
+            locked_at: None,
+            assigned_agent: None,
+            priority: None,
+            error: None,
+            task_type: None,
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: None,
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        }
+    }
+
+    fn subtask(task_id: &str, parent_id: &str, phase_id: &str, soul: &str) -> TaskBoardTask {
+        let mut task = base_task(task_id, TaskStatus::Queued);
+        task.task_type = Some("agentic_subtask".to_string());
+        task.agentic = Some(AgenticTaskMetadata {
+            parent_task_id: Some(parent_id.to_string()),
+            phase_id: Some(phase_id.to_string()),
+            soul_id: Some(soul.to_string()),
+            executable: Some(true),
+            ..AgenticTaskMetadata::default()
+        });
+        task
+    }
+
+    fn parent(parent_id: &str, registry: PhaseRegistry) -> TaskBoardTask {
+        let mut task = base_task(parent_id, TaskStatus::Queued);
+        task.task_type = Some("agentic_parent".to_string());
+        task.phase_registry = Some(registry);
+        task.agentic = Some(AgenticTaskMetadata {
+            executable: Some(false),
+            ..AgenticTaskMetadata::default()
+        });
+        task
+    }
+
+    fn phase(id: &str, depends_on: Option<&str>, state: PhaseState, tasks: &[&str]) -> PhaseRecord {
+        PhaseRecord {
+            id: id.to_string(),
+            description: format!("phase {id}"),
+            depends_on: depends_on.map(str::to_string),
+            tasks: tasks.iter().map(|t| t.to_string()).collect(),
+            state,
+        }
+    }
+
+    fn registry(records: Vec<PhaseRecord>) -> PhaseRegistry {
+        let mut map: BTreeMap<String, PhaseRecord> = BTreeMap::new();
+        for record in records {
+            map.insert(record.id.clone(), record);
+        }
+        map
+    }
+
+    #[test]
+    fn queued_subtask_in_active_phase_is_eligible() {
+        let reg = registry(vec![phase("phase_build", None, PhaseState::Active, &["sub-1"])]);
+        let p = parent("parent-1", reg);
+        let sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
+        let all = vec![p, sub.clone()];
+        assert_eq!(
+            subtask_gate(&sub, &all),
+            SubtaskGate::Eligible {
+                agent_id: "CODING".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn queued_subtask_in_waiting_phase_does_not_spawn() {
+        let reg = registry(vec![phase(
+            "phase_write",
+            Some("phase_build"),
+            PhaseState::Waiting,
+            &["sub-1"],
+        )]);
+        let p = parent("parent-1", reg);
+        let sub = subtask("sub-1", "parent-1", "phase_write", "WRITER");
+        let all = vec![p, sub.clone()];
+        assert_eq!(subtask_gate(&sub, &all), SubtaskGate::Blocked("phase_not_active"));
+    }
+
+    #[test]
+    fn dependent_phase_blocks_until_dependency_complete() {
+        // Phase is (anomalously) Active but its dependency is not yet complete:
+        // the dependency-phase gate still refuses to spawn.
+        let reg = registry(vec![
+            phase("phase_build", None, PhaseState::Active, &["sub-build"]),
+            phase("phase_write", Some("phase_build"), PhaseState::Active, &["sub-write"]),
+        ]);
+        let p = parent("parent-1", reg);
+        let sub = subtask("sub-write", "parent-1", "phase_write", "WRITER");
+        let all = vec![p, sub.clone()];
+        assert_eq!(
+            subtask_gate(&sub, &all),
+            SubtaskGate::Blocked("phase_dependency_incomplete")
+        );
+    }
+
+    #[test]
+    fn dependent_phase_spawns_once_dependency_complete() {
+        let reg = registry(vec![
+            phase("phase_build", None, PhaseState::Completed, &["sub-build"]),
+            phase("phase_write", Some("phase_build"), PhaseState::Active, &["sub-write"]),
+        ]);
+        let p = parent("parent-1", reg);
+        let sub = subtask("sub-write", "parent-1", "phase_write", "WRITER");
+        let all = vec![p, sub.clone()];
+        assert_eq!(
+            subtask_gate(&sub, &all),
+            SubtaskGate::Eligible {
+                agent_id: "WRITER".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn parked_prerequisite_subtask_does_not_spawn() {
+        let reg = registry(vec![phase("phase_build", None, PhaseState::Active, &["sub-1"])]);
+        let p = parent("parent-1", reg);
+        let mut sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
+        sub.waiting_for_prerequisite = Some("prereq-task".to_string());
+        let all = vec![p, sub.clone()];
+        assert_eq!(
+            subtask_gate(&sub, &all),
+            SubtaskGate::Blocked("waiting_for_prerequisite")
+        );
+    }
+
+    #[test]
+    fn binding_prevents_two_actors_on_one_task() {
+        let state = TaskBoardState::default();
+        reserve_binding(&state, "CODING", "sub-1").expect("first binding");
+        // A second agent cannot take the same task.
+        let err = reserve_binding(&state, "WRITER", "sub-1");
+        assert!(err.is_err(), "task already bound must reject a second actor");
+    }
+
+    #[test]
+    fn one_agent_cannot_hold_two_active_bindings() {
+        let state = TaskBoardState::default();
+        reserve_binding(&state, "CODING", "sub-1").expect("first binding");
+        let err = reserve_binding(&state, "CODING", "sub-2");
+        assert!(err.is_err(), "one agent must not hold two active bindings");
+    }
+
+    #[test]
+    fn binding_activates_subtask_to_delegated() {
+        let mut sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
+        assert_eq!(sub.status, TaskStatus::Queued);
+        activate_bound_task(&mut sub, "CODING", TaskStatus::Delegated);
+        assert_eq!(sub.status, TaskStatus::Delegated);
+        assert_eq!(sub.assigned_agent.as_deref(), Some("CODING"));
+        assert!(sub.locked_at.is_some());
+    }
+
+    #[test]
+    fn caveman_path_skips_worker_subtasks_and_nonexecutable_parents() {
+        let reg = registry(vec![phase("phase_build", None, PhaseState::Active, &["sub-1"])]);
+        let p = parent("parent-1", reg);
+        let sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
+        // A plain CAVEMAN task is the only thing the slot-0 path should pick.
+        let mut caveman_task = base_task("caveman-1", TaskStatus::Queued);
+        caveman_task.intake_status = Some(TaskIntakeStatus::Complete);
+        let all = vec![p, sub, caveman_task];
+        let picked = next_eligible_task(&all, QueueWakeTrigger::UserStart).unwrap();
+        assert_eq!(picked.task_id, "caveman-1");
+    }
+
+    /// The pump must prepare and bind only — never run worker inference, execute
+    /// tools, submit for review, or produce reviewer/verifier verdicts. Guard at
+    /// the source level so a future edit that wires inference into Slice C fails.
+    #[test]
+    fn pump_does_not_run_inference_tools_reviewer_or_verifier() {
+        let source = production_source();
+        for forbidden in [
+            "stream_chat_completion",
+            "stream_subscription_responses",
+            "run_tool",
+            "collect_tool_calls",
+            "deterministic_verifier",
+            "apply_reviewer_verdict",
+            "submit_subagent_for_review",
+            "fail_subagent_for_review",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "Slice C executor must not reference {forbidden}"
+            );
+        }
+    }
+
+    /// The pump's phase gating must use the dynamic, plan-derived registry — never
+    /// the hardcoded `initial_phase_registry()` fallback.
+    /// Production source only — everything above the test boundary marker.
+    fn production_source() -> &'static str {
+        include_str!("task_executor.rs")
+            .split("// SLICE_C_TEST_BOUNDARY")
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn pump_does_not_use_hardcoded_initial_phase_registry() {
+        let source = production_source();
+        assert!(
+            !source.contains("initial_phase_registry"),
+            "Slice C executor must not call the hardcoded initial_phase_registry"
+        );
+    }
 }
