@@ -925,6 +925,26 @@ fn load_oauth_config(paths: &CodeDwellerPaths) -> CommandResult<OAuthConfigLoad>
     parse_oauth_config(BUNDLED_OAUTH_PROVIDERS, "bundled")
 }
 
+/// First-run bootstrap seeder for config/oauth-providers.json. Seeds the
+/// repo-bundled config (which carries the ChatGPT subscription provider) only
+/// when the file is missing — never overwrites an existing file, even if it is
+/// invalid (data-loss rule). Returns whether a new file was written.
+pub(crate) fn ensure_oauth_providers_file(paths: &CodeDwellerPaths) -> CommandResult<bool> {
+    let path = paths.config.join(OAUTH_CONFIG_FILE);
+    if path.exists() {
+        return Ok(false);
+    }
+    // Validate the bundled config before writing it.
+    parse_oauth_config(BUNDLED_OAUTH_PROVIDERS, "bundled")?;
+    fs::create_dir_all(&paths.config).map_err(|error| {
+        CommandError::FrontierProviderFailed(format!("create oauth config dir: {error}"))
+    })?;
+    fs::write(&path, BUNDLED_OAUTH_PROVIDERS).map_err(|error| {
+        CommandError::FrontierProviderFailed(format!("seed oauth-providers.json: {error}"))
+    })?;
+    Ok(true)
+}
+
 fn ensure_oauth_config_cache(paths: &CodeDwellerPaths) -> CommandResult<()> {
     fs::create_dir_all(&paths.config).map_err(|error| {
         CommandError::FrontierProviderFailed(format!("create oauth config cache dir: {error}"))

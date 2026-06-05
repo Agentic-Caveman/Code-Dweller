@@ -18,7 +18,7 @@
 use crate::{
     boot,
     commands::{CommandError, CommandResult},
-    knowledge,
+    frontier, hints, knowledge,
     paths::CodeDwellerPaths,
     soul_defaults,
 };
@@ -39,6 +39,8 @@ pub struct BootstrapSummary {
     pub app_version: String,
     pub seeded_preferences: bool,
     pub seeded_feature_flags: bool,
+    pub seeded_oauth_providers: bool,
+    pub seeded_hints: bool,
     pub seeded_model_profiles: bool,
     pub seeded_boot: bool,
     pub seeded_caveman: bool,
@@ -81,6 +83,8 @@ fn seed_default_files(
 
     let seeded_preferences = seed_preferences(&app_version, paths)?;
     let seeded_feature_flags = seed_feature_flags(paths)?;
+    let seeded_oauth_providers = frontier::ensure_oauth_providers_file(paths)?;
+    let seeded_hints = hints::ensure_hints_file(paths)?;
     let seeded_model_profiles = seed_model_profiles(paths)?;
     let (seeded_boot, seeded_caveman) = boot::seed_boot_prompts(paths)?;
     // Upgrade any exact probe-placeholder worker prompts left by the old
@@ -98,6 +102,8 @@ fn seed_default_files(
         app_version,
         seeded_preferences,
         seeded_feature_flags,
+        seeded_oauth_providers,
+        seeded_hints,
         seeded_model_profiles,
         seeded_boot,
         seeded_caveman,
@@ -146,7 +152,12 @@ fn read_preference_string(paths: &CodeDwellerPaths, key: &str, fallback: &str) -
     fs::read(paths.config.join("app.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| value.get(key).and_then(|v| v.as_str()).map(ToString::to_string))
+        .and_then(|value| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+        })
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| fallback.to_string())
 }
@@ -375,7 +386,9 @@ fn atomic_write_if_missing(path: &Path, bytes: &[u8]) -> CommandResult<bool> {
     let stamp = Local::now().format("%Y%m%d%H%M%S%6f").to_string();
     let temp = path.with_extension(format!(
         "{}.bootstrap-tmp-{stamp}",
-        path.extension().and_then(|ext| ext.to_str()).unwrap_or("seed")
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("seed")
     ));
     {
         let mut file = File::create(&temp).map_err(|error| {
@@ -410,7 +423,9 @@ fn atomic_overwrite(path: &Path, bytes: &[u8]) -> CommandResult<()> {
     let stamp = Local::now().format("%Y%m%d%H%M%S%6f").to_string();
     let temp = path.with_extension(format!(
         "{}.migrate-tmp-{stamp}",
-        path.extension().and_then(|ext| ext.to_str()).unwrap_or("seed")
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("seed")
     ));
     {
         let mut file = File::create(&temp).map_err(|error| {
@@ -444,8 +459,7 @@ mod tests {
         let base = std::env::temp_dir().join(unique);
         let data_root = base.join("data");
         let source_root = base.join("src");
-        let paths =
-            CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root);
+        let paths = CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root);
         (base, paths)
     }
 
@@ -742,12 +756,76 @@ mod tests {
 
         // An already-present identity node also stops seeding (existing data root).
         fs::write(
-            paths.knowledge.join("nodes").join("fact-user-identity.json"),
+            paths
+                .knowledge
+                .join("nodes")
+                .join("fact-user-identity.json"),
             "{}",
         )
         .unwrap();
         assert!(!knowledge::identity_seed_pending(&paths));
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn seeds_oauth_providers_from_bundled_config() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+
+        assert!(frontier::ensure_oauth_providers_file(&paths).unwrap());
+        let oauth: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.config.join("oauth-providers.json")).unwrap())
+                .unwrap();
+        // Bundled config carries the chatgpt provider (not Electron's empty set).
+        assert!(oauth["providers"]["chatgpt"].is_object());
+
+        // Idempotent and never overwrites an existing file.
+        assert!(!frontier::ensure_oauth_providers_file(&paths).unwrap());
+        fs::write(paths.config.join("oauth-providers.json"), b"user edited").unwrap();
+        assert!(!frontier::ensure_oauth_providers_file(&paths).unwrap());
+        assert_eq!(
+            fs::read(paths.config.join("oauth-providers.json")).unwrap(),
+            b"user edited"
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn seeds_hints_and_migrates_electron_array() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+
+        // Fresh seed: canonical object schema.
+        assert!(hints::ensure_hints_file(&paths).unwrap());
+        let seeded: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.config.join("hints.json")).unwrap()).unwrap();
+        assert!(seeded["hints"].is_object());
+        assert_eq!(seeded["globalEnabled"], true);
+        // Idempotent: existing object file is left untouched.
+        assert!(!hints::ensure_hints_file(&paths).unwrap());
+
+        // Electron array file is migrated in place, preserving fired/enabled.
+        let (base2, paths2) = temp_paths();
+        ensure_app_directories(&paths2).unwrap();
+        let electron = serde_json::json!([
+            { "id": "viewport_intro", "trigger": "commandRan", "fired": true, "enabled": true },
+            { "id": "compact_hint", "trigger": "tokenCountHigh", "fired": false, "enabled": false }
+        ]);
+        fs::write(
+            paths2.config.join("hints.json"),
+            serde_json::to_vec_pretty(&electron).unwrap(),
+        )
+        .unwrap();
+        assert!(hints::ensure_hints_file(&paths2).unwrap());
+        let migrated: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths2.config.join("hints.json")).unwrap()).unwrap();
+        assert!(migrated["hints"].is_object());
+        assert_eq!(migrated["hints"]["viewport_intro"]["fired"], true);
+        assert_eq!(migrated["hints"]["compact_hint"]["enabled"], false);
+
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(base2);
     }
 }
