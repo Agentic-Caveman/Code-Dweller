@@ -227,25 +227,52 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
 
 import { useEffect } from "react";
 
+const FALLBACK_SIDECAR_STATUS: SidecarStatus = {
+  loaded: false,
+  modelId: "",
+  port: 0,
+  contextMax: 0,
+  healthReady: false,
+  args: [],
+  modelPath: "",
+  runtimeLane: "",
+  runtimeBinary: "",
+  recommendedParallel: 0,
+};
+
+let statusRefreshInFlight = false;
+
 export async function refreshActiveModelStatus(): Promise<SidecarStatus> {
-  const status = await getSidecarStatus();
-  const current = useModelControlStore.getState().state;
-  if (current) {
-    const prev = current.inferenceStatus;
-    const changed = !prev || 
-      prev.loaded !== status.loaded || 
-      prev.modelId !== status.modelId || 
-      prev.healthReady !== status.healthReady || 
-      prev.contextMax !== status.contextMax || 
-      prev.pid !== status.pid;
-    
-    if (changed) {
-      useModelControlStore.setState({
-        state: { ...current, inferenceStatus: status },
-      });
-    }
+  if (statusRefreshInFlight) {
+    return useModelControlStore.getState().state?.inferenceStatus ?? FALLBACK_SIDECAR_STATUS;
   }
-  return status;
+
+  statusRefreshInFlight = true;
+  try {
+    const status = await getSidecarStatus();
+    const current = useModelControlStore.getState().state;
+    if (current) {
+      const prev = current.inferenceStatus;
+      const changed = !prev ||
+        prev.loaded !== status.loaded ||
+        prev.modelId !== status.modelId ||
+        prev.healthReady !== status.healthReady ||
+        prev.contextMax !== status.contextMax ||
+        prev.pid !== status.pid;
+
+      if (changed) {
+        useModelControlStore.setState({
+          state: { ...current, inferenceStatus: status },
+        });
+      }
+    }
+    return status;
+  } catch (error) {
+    console.warn("[model-control] failed to refresh active model status", error);
+    return useModelControlStore.getState().state?.inferenceStatus ?? FALLBACK_SIDECAR_STATUS;
+  } finally {
+    statusRefreshInFlight = false;
+  }
 }
 
 let pollerInterval: number | null = null;

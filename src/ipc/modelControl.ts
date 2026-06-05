@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import type { ModelProfile, SidecarStatus } from "./sidecar";
 
 export const MODEL_CONTROL_COMMANDS = {

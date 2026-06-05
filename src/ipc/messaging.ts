@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import type { TaskStatus } from "./taskBoard";
 
 export const MESSAGING_COMMANDS = {

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useCallback } from "react";
 import {
   ttsGetState,
   ttsSetToggles,
@@ -30,6 +30,17 @@ function errorMessage(error: unknown) {
   return "TTS command failed.";
 }
 
+let refreshInFlight: Promise<TtsState> | null = null;
+
+function refreshTtsState(): Promise<TtsState> {
+  if (!refreshInFlight) {
+    refreshInFlight = ttsGetState().finally(() => {
+      refreshInFlight = null;
+    });
+  }
+  return refreshInFlight;
+}
+
 export function useTts() {
   const [state, setState] = useState<TtsState | null>(null);
   const [providers, setProviders] = useState<TtsProviderCard[]>([]);
@@ -42,7 +53,7 @@ export function useTts() {
 
   const refresh = useCallback(async () => {
     try {
-      const s = await ttsGetState();
+      const s = await refreshTtsState();
       setState(s);
       setProviders(s.providers);
       setError(null);
@@ -51,10 +62,6 @@ export function useTts() {
       return null;
     }
   }, []);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
 
   const setChatTts = useCallback(async (enabled: boolean) => {
     try {

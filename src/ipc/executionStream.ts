@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export const EXECUTION_EVENT_NAME = "execution-event";

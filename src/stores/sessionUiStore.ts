@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { instrumentSessionUiSet, instrumentSessionUiStoreSetState } from "../diagnostics/transitionInstrumentation";
 
 import { browserStateSnapshot, type BrowserViewportState } from "../ipc/browserController";
 
@@ -272,12 +273,14 @@ interface SessionUiStore {
   loadBrowser: () => Promise<BrowserViewportState>;
 }
 
-export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
+export const useSessionUiStore = instrumentSessionUiStoreSetState(create<SessionUiStore>((set, get) => {
+  const instrumentedSet = instrumentSessionUiSet<SessionUiStore>(set);
+  return {
   panels: createInitialPanels(),
   noThink: false,
   incognito: false,
   setPanelMode: (panelId, mode) =>
-    set((state) => ({
+    instrumentedSet((state) => ({
       panels: {
         ...state.panels,
         [panelId]: {
@@ -288,31 +291,31 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
       },
     })),
   setPanelBounds: (panelId, bounds, persisted) =>
-    set((state) => ({
+    instrumentedSet((state) => ({
       panels: {
         ...state.panels,
         [panelId]: { ...state.panels[panelId], bounds, persisted },
       },
     })),
   setPanelAlwaysOnTop: (panelId, alwaysOnTop) =>
-    set((state) => ({
+    instrumentedSet((state) => ({
       panels: {
         ...state.panels,
         [panelId]: { ...state.panels[panelId], alwaysOnTop },
       },
     })),
-  toggleNoThink: () => set((state) => ({ noThink: !state.noThink })),
-  toggleIncognito: () => set((state) => ({ incognito: !state.incognito })),
+  toggleNoThink: () => instrumentedSet((state) => ({ noThink: !state.noThink })),
+  toggleIncognito: () => instrumentedSet((state) => ({ incognito: !state.incognito })),
 
   browserState: null,
   browserLoaded: false,
   browserLoading: false,
   browserError: null,
   loadBrowser: async () => {
-    set({ browserLoading: true, browserError: null });
+    instrumentedSet({ browserLoading: true, browserError: null });
     try {
       const snapshot = await browserStateSnapshot();
-      set({ browserState: snapshot, browserLoaded: true, browserLoading: false, browserError: null });
+      instrumentedSet({ browserState: snapshot, browserLoaded: true, browserLoading: false, browserError: null });
       if (!browserExecutionUnlisten) {
         browserExecutionUnlisten = await listenExecutionEvents((event) => {
           if (isBrowserEvent(event)) void get().loadBrowser().catch(() => undefined);
@@ -321,7 +324,7 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : "browser controller unavailable";
-      set({ browserLoading: false, browserError: message });
+      instrumentedSet({ browserLoading: false, browserError: message });
       throw error;
     }
   },
@@ -334,40 +337,40 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
   consoleError: null,
   consoleOutputVersion: 0,
   loadConsole: async () => {
-    set({ consoleLoading: true, consoleError: null });
+    instrumentedSet({ consoleLoading: true, consoleError: null });
     try {
       const [snapshot, preferences] = await Promise.all([consoleStateSnapshot(), consoleGetPreferences()]);
-      set({ consoleSnapshot: snapshot, consolePreferences: preferences, consoleLoaded: true, consoleLoading: false, consoleError: null });
+      instrumentedSet({ consoleSnapshot: snapshot, consolePreferences: preferences, consoleLoaded: true, consoleLoading: false, consoleError: null });
       await ensureConsoleSubscriptions(get().loadConsole, () => undefined);
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : "console unavailable";
-      set({ consoleLoading: false, consoleError: message });
+      instrumentedSet({ consoleLoading: false, consoleError: message });
       throw error;
     }
   },
   startConsole: async (shell) => {
-    set({ consoleLoading: true, consoleError: null });
+    instrumentedSet({ consoleLoading: true, consoleError: null });
     try {
       const snapshot = await consoleStart({ shell, cols: 100, rows: 28 });
-      set({ consoleSnapshot: snapshot, consoleLoaded: true, consoleLoading: false, consoleError: null });
+      instrumentedSet({ consoleSnapshot: snapshot, consoleLoaded: true, consoleLoading: false, consoleError: null });
       await ensureConsoleSubscriptions(get().loadConsole, () => undefined);
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : "console start failed";
-      set({ consoleLoading: false, consoleError: message });
+      instrumentedSet({ consoleLoading: false, consoleError: message });
       throw error;
     }
   },
   stopConsole: async () => {
     const snapshot = await consoleStop();
-    set({ consoleSnapshot: snapshot });
+    instrumentedSet({ consoleSnapshot: snapshot });
     return snapshot;
   },
   writeConsole: (data) => consoleWrite({ data }),
   submitConsole: async (command) => {
     const record = await consoleSubmitCommand({ command });
-    set((state) => {
+    instrumentedSet((state) => {
       if (!state.consoleSnapshot) return state;
       return {
         consoleSnapshot: {
@@ -381,7 +384,7 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
   resizeConsole: (cols, rows) => consoleResize({ cols, rows }),
   setConsolePreferences: async (preferences) => {
     const nextPreferences = await consoleSetPreferences(preferences);
-    set({ consolePreferences: nextPreferences });
+    instrumentedSet({ consolePreferences: nextPreferences });
     return nextPreferences;
   },
 
@@ -406,7 +409,7 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
   },
 
   hydrateHints: (snapshot) => {
-    set({
+    instrumentedSet({
       hintsGlobalEnabled: snapshot.globalEnabled,
       hintRecords: normalizeRecords(snapshot),
       hintsInitialized: true,
@@ -417,7 +420,7 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
   triggerHint: async (hintId, source = "surface") => {
     if (!get().hintsInitialized) {
       await get().initializeHints().catch((error: unknown) => {
-        set({ hintLastError: errorText(error) });
+        instrumentedSet({ hintLastError: errorText(error) });
       });
     }
     const state = get();
@@ -425,7 +428,7 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
     if (!state.hintsGlobalEnabled || !record.enabled || record.fired || state.activeHint) return false;
     const definition = state.hintDefinitions[hintId];
     const snapshot = await hintsMarkFired(hintId, source);
-    set({
+    instrumentedSet({
       hintsGlobalEnabled: snapshot.globalEnabled,
       hintRecords: normalizeRecords(snapshot),
       activeHint: { ...definition, triggeredAt: Date.now(), source },
@@ -445,14 +448,14 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
   dismissActiveHint: async () => {
     const active = get().activeHint;
     if (!active) return;
-    set({ activeHint: null });
+    instrumentedSet({ activeHint: null });
     const snapshot = await hintsDismiss(active.id);
     get().hydrateHints(snapshot);
   },
 
   disableAllHints: async () => {
     const snapshot = await hintsDisableAll();
-    set({ activeHint: null });
+    instrumentedSet({ activeHint: null });
     get().hydrateHints(snapshot);
   },
 
@@ -463,18 +466,19 @@ export const useSessionUiStore = create<SessionUiStore>((set, get) => ({
 
   resetAllHints: async () => {
     const snapshot = await hintsResetAll();
-    set({ activeHint: null, hintTriggeredIds: [] });
+    instrumentedSet({ activeHint: null, hintTriggeredIds: [] });
     get().hydrateHints(snapshot);
   },
 
   showMeAround: async (source) => {
     const snapshot = await hintsResetAll();
-    set({ activeHint: null, hintTriggeredIds: [], lastShowMeAroundSource: source });
+    instrumentedSet({ activeHint: null, hintTriggeredIds: [], lastShowMeAroundSource: source });
     get().hydrateHints(snapshot);
   },
 
-  toggleHelpMode: () => set((state) => ({ helpMode: !state.helpMode })),
-  setHelpMode: (enabled) => set({ helpMode: enabled }),
+  toggleHelpMode: () => instrumentedSet((state) => ({ helpMode: !state.helpMode })),
+  setHelpMode: (enabled) => instrumentedSet({ helpMode: enabled }),
+  };
 }));
 
 

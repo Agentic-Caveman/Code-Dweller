@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const INCOGNITO_COMMANDS = {
   attemptKnowledgeWrite: "incognito_attempt_knowledge_write",

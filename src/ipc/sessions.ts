@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import type { ChatTimelineMessage } from "../stores/chatHistoryStore";
 import type { InteractionMode } from "../stores/chatHistoryStore";
 

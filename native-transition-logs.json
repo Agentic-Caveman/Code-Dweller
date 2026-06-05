@@ -1,0 +1,1633 @@
+{
+  "reason": "completed-sequence",
+  "events": [
+    {
+      "atMs": 24,
+      "kind": "runner",
+      "text": "attached:http://localhost:1420/"
+    },
+    {
+      "atMs": 32,
+      "kind": "runner",
+      "text": "click:Cave Drawings"
+    },
+    {
+      "atMs": 45,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 45,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\",\"durationMs\":1}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 55,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":1,\"elapsedMs\":10,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 57,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":1,\"elapsedMs\":12,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 58,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":23,\"command\":\"sidecar_get_status\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 58,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":1,\"elapsedMs\":13,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 58,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":24,\"command\":\"model_control_get_state\",\"elapsedMs\":14}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 59,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":1,\"elapsedMs\":14,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 59,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":1,\"elapsedMs\":15,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":1,\"elapsedMs\":15,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":1,\"elapsedMs\":15,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":1,\"elapsedMs\":15,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":1,\"elapsedMs\":15,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":25,\"command\":\"model_control_get_state\",\"elapsedMs\":15}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":1,\"elapsedMs\":16,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":1,\"elapsedMs\":16,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 62,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\",\"elapsedMs\":18}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 65,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":23,\"command\":\"sidecar_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":24,\"command\":\"model_control_get_state\",\"durationMs\":179}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":26,\"command\":\"load_model_profile\",\"elapsedMs\":192}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":25,\"command\":\"model_control_get_state\",\"durationMs\":177}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":27,\"command\":\"load_model_profile\",\"elapsedMs\":193}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 240,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":26,\"command\":\"load_model_profile\",\"durationMs\":3}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 263,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":27,\"command\":\"load_model_profile\",\"durationMs\":26}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 558,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":513,\"sinceLastMs\":513,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 1054,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":1009,\"sinceLastMs\":496,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 1556,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":1511,\"sinceLastMs\":502,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 2052,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":2008,\"sinceLastMs\":496,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 2556,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":2511,\"sinceLastMs\":504,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3060,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":3015,\"sinceLastMs\":504,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3075,
+      "kind": "runner",
+      "text": "click:Chat"
+    },
+    {
+      "atMs": 3081,
+      "kind": "console",
+      "text": "[transition-diag] transition end {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\",\"reason\":\"superseded\",\"elapsedMs\":3037,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3081,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3082,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\",\"durationMs\":0}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3090,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":2,\"elapsedMs\":8,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3090,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":2,\"elapsedMs\":8,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3090,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":2,\"elapsedMs\":8,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3091,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":28,\"command\":\"list_sessions\",\"elapsedMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3091,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":29,\"command\":\"inference_get_status\",\"elapsedMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3092,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":30,\"command\":\"sidecar_get_status\",\"elapsedMs\":10}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3093,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":31,\"command\":\"tts_get_state\",\"elapsedMs\":11}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3093,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":2,\"elapsedMs\":12,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":2,\"elapsedMs\":12,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":2,\"elapsedMs\":12,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":2,\"elapsedMs\":13,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":32,\"command\":\"list_sessions\",\"elapsedMs\":13}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3095,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":33,\"command\":\"inference_get_status\",\"elapsedMs\":13}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3096,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":34,\"command\":\"tts_get_state\",\"elapsedMs\":14}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3096,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":2,\"elapsedMs\":14,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3096,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":2,\"elapsedMs\":14,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3098,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\",\"elapsedMs\":16}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3100,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":28,\"command\":\"list_sessions\",\"durationMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3100,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":29,\"command\":\"inference_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3100,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":30,\"command\":\"sidecar_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3589,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":507,\"sinceLastMs\":507,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":496},{\"command\":\"list_sessions\",\"durationMs\":495},{\"command\":\"inference_get_status\",\"durationMs\":494},{\"command\":\"tts_get_state\",\"durationMs\":494}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 4091,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":1009,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":998},{\"command\":\"list_sessions\",\"durationMs\":997},{\"command\":\"inference_get_status\",\"durationMs\":996},{\"command\":\"tts_get_state\",\"durationMs\":996}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 4594,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":1512,\"sinceLastMs\":503,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1501},{\"command\":\"list_sessions\",\"durationMs\":1499},{\"command\":\"inference_get_status\",\"durationMs\":1499},{\"command\":\"tts_get_state\",\"durationMs\":1498}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 5082,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":2000,\"sinceLastMs\":488,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1989},{\"command\":\"list_sessions\",\"durationMs\":1987},{\"command\":\"inference_get_status\",\"durationMs\":1987},{\"command\":\"tts_get_state\",\"durationMs\":1986}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 5588,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":2506,\"sinceLastMs\":506,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":2495},{\"command\":\"list_sessions\",\"durationMs\":2493},{\"command\":\"inference_get_status\",\"durationMs\":2493},{\"command\":\"tts_get_state\",\"durationMs\":2492}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 6093,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":3011,\"sinceLastMs\":505,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":3000},{\"command\":\"list_sessions\",\"durationMs\":2998},{\"command\":\"inference_get_status\",\"durationMs\":2998},{\"command\":\"tts_get_state\",\"durationMs\":2997}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 6592,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":3510,\"sinceLastMs\":499,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":3499},{\"command\":\"list_sessions\",\"durationMs\":3497},{\"command\":\"inference_get_status\",\"durationMs\":3497},{\"command\":\"tts_get_state\",\"durationMs\":3496}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7094,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":4012,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4001},{\"command\":\"list_sessions\",\"durationMs\":4000},{\"command\":\"inference_get_status\",\"durationMs\":3999},{\"command\":\"tts_get_state\",\"durationMs\":3999}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7109,
+      "kind": "runner",
+      "text": "click:Model Control Center"
+    },
+    {
+      "atMs": 7109,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":35,\"command\":\"sidecar_get_status\",\"elapsedMs\":4028}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7116,
+      "kind": "console",
+      "text": "[transition-diag] transition end {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\",\"reason\":\"superseded\",\"elapsedMs\":4035,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4024},{\"command\":\"list_sessions\",\"durationMs\":4022},{\"command\":\"inference_get_status\",\"durationMs\":4022},{\"command\":\"tts_get_state\",\"durationMs\":4021},{\"command\":\"sidecar_get_status\",\"durationMs\":8}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7117,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":3,\"from\":\"chat\",\"to\":\"models\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7117,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":3,\"from\":\"chat\",\"to\":\"models\",\"durationMs\":0}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7132,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":3,\"elapsedMs\":16,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7132,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":3,\"elapsedMs\":16,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":3,\"elapsedMs\":17,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":3,\"invokeId\":36,\"command\":\"model_control_get_state\",\"elapsedMs\":18}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":3,\"elapsedMs\":18,\"details\":{\"view\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":3,\"elapsedMs\":18,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":3,\"elapsedMs\":18,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":3,\"elapsedMs\":18,\"details\":{\"view\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":3,\"elapsedMs\":18,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":3,\"elapsedMs\":19,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":3,\"invokeId\":37,\"command\":\"model_control_get_state\",\"elapsedMs\":19}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7136,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":3,\"elapsedMs\":19,\"details\":{\"view\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7136,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":3,\"elapsedMs\":19,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7149,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":3,\"from\":\"chat\",\"to\":\"models\",\"elapsedMs\":32}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7609,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":31,\"command\":\"tts_get_state\",\"durationMs\":4517}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7610,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":32,\"command\":\"list_sessions\",\"durationMs\":4515}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7610,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":33,\"command\":\"inference_get_status\",\"durationMs\":4515}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7610,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":34,\"command\":\"tts_get_state\",\"durationMs\":4514}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7617,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":35,\"command\":\"sidecar_get_status\",\"durationMs\":507}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7617,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":500,\"sinceLastMs\":500,\"activeInvokes\":[{\"command\":\"model_control_get_state\",\"durationMs\":483},{\"command\":\"model_control_get_state\",\"durationMs\":481}],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7617,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":3,\"invokeId\":36,\"command\":\"model_control_get_state\",\"durationMs\":483}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7630,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":3,\"invokeId\":37,\"command\":\"model_control_get_state\",\"durationMs\":494}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 8117,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":1000,\"sinceLastMs\":500,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 8619,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":1502,\"sinceLastMs\":502,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 9119,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":2002,\"sinceLastMs\":500,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 9622,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":2505,\"sinceLastMs\":503,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10126,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":3009,\"sinceLastMs\":504,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10157,
+      "kind": "runner",
+      "text": "click:Chat"
+    },
+    {
+      "atMs": 10163,
+      "kind": "console",
+      "text": "[transition-diag] transition end {\"id\":3,\"from\":\"chat\",\"to\":\"models\",\"reason\":\"superseded\",\"elapsedMs\":3046,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10163,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":4,\"from\":\"models\",\"to\":\"chat\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10163,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":4,\"from\":\"models\",\"to\":\"chat\",\"durationMs\":0}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10170,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":4,\"elapsedMs\":7,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10170,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":4,\"elapsedMs\":7,\"details\":{\"view\":\"models\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10170,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":4,\"elapsedMs\":7,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10171,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":38,\"command\":\"list_sessions\",\"elapsedMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10171,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":39,\"command\":\"inference_get_status\",\"elapsedMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10173,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":40,\"command\":\"sidecar_get_status\",\"elapsedMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":41,\"command\":\"tts_get_state\",\"elapsedMs\":10}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":42,\"command\":\"list_sessions\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10175,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":43,\"command\":\"inference_get_status\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10175,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":44,\"command\":\"tts_get_state\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10176,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":4,\"elapsedMs\":13,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10176,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":4,\"elapsedMs\":13,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10177,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":4,\"from\":\"models\",\"to\":\"chat\",\"elapsedMs\":15}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10179,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":38,\"command\":\"list_sessions\",\"durationMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10179,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":39,\"command\":\"inference_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10179,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":40,\"command\":\"sidecar_get_status\",\"durationMs\":7}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10672,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":509,\"sinceLastMs\":509,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":499},{\"command\":\"list_sessions\",\"durationMs\":497},{\"command\":\"inference_get_status\",\"durationMs\":497},{\"command\":\"tts_get_state\",\"durationMs\":497}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 11174,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":1011,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1001},{\"command\":\"list_sessions\",\"durationMs\":1000},{\"command\":\"inference_get_status\",\"durationMs\":999},{\"command\":\"tts_get_state\",\"durationMs\":999}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 11676,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":1513,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1503},{\"command\":\"list_sessions\",\"durationMs\":1501},{\"command\":\"inference_get_status\",\"durationMs\":1501},{\"command\":\"tts_get_state\",\"durationMs\":1500}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 12166,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":2003,\"sinceLastMs\":491,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1993},{\"command\":\"list_sessions\",\"durationMs\":1992},{\"command\":\"inference_get_status\",\"durationMs\":1991},{\"command\":\"tts_get_state\",\"durationMs\":1991}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 12433,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":42,\"command\":\"list_sessions\",\"durationMs\":2259}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 12670,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":2507,\"sinceLastMs\":504,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":2497},{\"command\":\"inference_get_status\",\"durationMs\":2495},{\"command\":\"tts_get_state\",\"durationMs\":2494}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 13172,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":3009,\"sinceLastMs\":503,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":2999},{\"command\":\"inference_get_status\",\"durationMs\":2998},{\"command\":\"tts_get_state\",\"durationMs\":2997}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 13675,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":3513,\"sinceLastMs\":503,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":3503},{\"command\":\"inference_get_status\",\"durationMs\":3501},{\"command\":\"tts_get_state\",\"durationMs\":3500}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14176,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":4013,\"sinceLastMs\":500,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4003},{\"command\":\"inference_get_status\",\"durationMs\":4001},{\"command\":\"tts_get_state\",\"durationMs\":4000}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14176,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":45,\"command\":\"sidecar_get_status\",\"elapsedMs\":4013}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14674,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":4511,\"sinceLastMs\":498,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4501},{\"command\":\"inference_get_status\",\"durationMs\":4499},{\"command\":\"tts_get_state\",\"durationMs\":4498},{\"command\":\"sidecar_get_status\",\"durationMs\":498}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14689,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":41,\"command\":\"tts_get_state\",\"durationMs\":4516}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14689,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":43,\"command\":\"inference_get_status\",\"durationMs\":4515}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14689,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":44,\"command\":\"tts_get_state\",\"durationMs\":4514}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14692,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":45,\"command\":\"sidecar_get_status\",\"durationMs\":517}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 15165,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":5002,\"sinceLastMs\":491,\"activeInvokes\":[],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 15663,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":5500,\"sinceLastMs\":499,\"activeInvokes\":[],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 16166,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":6003,\"sinceLastMs\":503,\"activeInvokes\":[],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 16182,
+      "kind": "runner",
+      "text": "finalize:completed-sequence"
+    }
+  ],
+  "logs": [
+    {
+      "atMs": 45,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 45,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\",\"durationMs\":1}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 55,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":1,\"elapsedMs\":10,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 57,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":1,\"elapsedMs\":12,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 58,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":23,\"command\":\"sidecar_get_status\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 58,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":1,\"elapsedMs\":13,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 58,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":24,\"command\":\"model_control_get_state\",\"elapsedMs\":14}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 59,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":1,\"elapsedMs\":14,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 59,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":1,\"elapsedMs\":15,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":1,\"elapsedMs\":15,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":1,\"elapsedMs\":15,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":1,\"elapsedMs\":15,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":1,\"elapsedMs\":15,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":25,\"command\":\"model_control_get_state\",\"elapsedMs\":15}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":1,\"elapsedMs\":16,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 60,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":1,\"elapsedMs\":16,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 62,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\",\"elapsedMs\":18}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 65,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":23,\"command\":\"sidecar_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":24,\"command\":\"model_control_get_state\",\"durationMs\":179}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":26,\"command\":\"load_model_profile\",\"elapsedMs\":192}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":25,\"command\":\"model_control_get_state\",\"durationMs\":177}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 237,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":1,\"invokeId\":27,\"command\":\"load_model_profile\",\"elapsedMs\":193}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 240,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":26,\"command\":\"load_model_profile\",\"durationMs\":3}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 263,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":1,\"invokeId\":27,\"command\":\"load_model_profile\",\"durationMs\":26}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 558,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":513,\"sinceLastMs\":513,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 1054,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":1009,\"sinceLastMs\":496,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 1556,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":1511,\"sinceLastMs\":502,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 2052,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":2008,\"sinceLastMs\":496,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 2556,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":2511,\"sinceLastMs\":504,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3060,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":1,\"elapsedMs\":3015,\"sinceLastMs\":504,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3081,
+      "kind": "console",
+      "text": "[transition-diag] transition end {\"id\":1,\"from\":\"chat\",\"to\":\"drawings\",\"reason\":\"superseded\",\"elapsedMs\":3037,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3081,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3082,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\",\"durationMs\":0}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3090,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":2,\"elapsedMs\":8,\"details\":{\"activeView\":\"drawings\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3090,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":2,\"elapsedMs\":8,\"details\":{\"view\":\"drawings\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3090,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":2,\"elapsedMs\":8,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3091,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":28,\"command\":\"list_sessions\",\"elapsedMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3091,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":29,\"command\":\"inference_get_status\",\"elapsedMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3092,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":30,\"command\":\"sidecar_get_status\",\"elapsedMs\":10}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3093,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":31,\"command\":\"tts_get_state\",\"elapsedMs\":11}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3093,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":2,\"elapsedMs\":12,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":2,\"elapsedMs\":12,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":2,\"elapsedMs\":12,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":2,\"elapsedMs\":13,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3094,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":32,\"command\":\"list_sessions\",\"elapsedMs\":13}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3095,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":33,\"command\":\"inference_get_status\",\"elapsedMs\":13}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3096,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":34,\"command\":\"tts_get_state\",\"elapsedMs\":14}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3096,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":2,\"elapsedMs\":14,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3096,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":2,\"elapsedMs\":14,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3098,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\",\"elapsedMs\":16}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3100,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":28,\"command\":\"list_sessions\",\"durationMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3100,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":29,\"command\":\"inference_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3100,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":30,\"command\":\"sidecar_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 3589,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":507,\"sinceLastMs\":507,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":496},{\"command\":\"list_sessions\",\"durationMs\":495},{\"command\":\"inference_get_status\",\"durationMs\":494},{\"command\":\"tts_get_state\",\"durationMs\":494}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 4091,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":1009,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":998},{\"command\":\"list_sessions\",\"durationMs\":997},{\"command\":\"inference_get_status\",\"durationMs\":996},{\"command\":\"tts_get_state\",\"durationMs\":996}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 4594,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":1512,\"sinceLastMs\":503,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1501},{\"command\":\"list_sessions\",\"durationMs\":1499},{\"command\":\"inference_get_status\",\"durationMs\":1499},{\"command\":\"tts_get_state\",\"durationMs\":1498}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 5082,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":2000,\"sinceLastMs\":488,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1989},{\"command\":\"list_sessions\",\"durationMs\":1987},{\"command\":\"inference_get_status\",\"durationMs\":1987},{\"command\":\"tts_get_state\",\"durationMs\":1986}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 5588,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":2506,\"sinceLastMs\":506,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":2495},{\"command\":\"list_sessions\",\"durationMs\":2493},{\"command\":\"inference_get_status\",\"durationMs\":2493},{\"command\":\"tts_get_state\",\"durationMs\":2492}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 6093,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":3011,\"sinceLastMs\":505,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":3000},{\"command\":\"list_sessions\",\"durationMs\":2998},{\"command\":\"inference_get_status\",\"durationMs\":2998},{\"command\":\"tts_get_state\",\"durationMs\":2997}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 6592,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":3510,\"sinceLastMs\":499,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":3499},{\"command\":\"list_sessions\",\"durationMs\":3497},{\"command\":\"inference_get_status\",\"durationMs\":3497},{\"command\":\"tts_get_state\",\"durationMs\":3496}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7094,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":2,\"elapsedMs\":4012,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4001},{\"command\":\"list_sessions\",\"durationMs\":4000},{\"command\":\"inference_get_status\",\"durationMs\":3999},{\"command\":\"tts_get_state\",\"durationMs\":3999}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7109,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":2,\"invokeId\":35,\"command\":\"sidecar_get_status\",\"elapsedMs\":4028}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7116,
+      "kind": "console",
+      "text": "[transition-diag] transition end {\"id\":2,\"from\":\"drawings\",\"to\":\"chat\",\"reason\":\"superseded\",\"elapsedMs\":4035,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4024},{\"command\":\"list_sessions\",\"durationMs\":4022},{\"command\":\"inference_get_status\",\"durationMs\":4022},{\"command\":\"tts_get_state\",\"durationMs\":4021},{\"command\":\"sidecar_get_status\",\"durationMs\":8}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7117,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":3,\"from\":\"chat\",\"to\":\"models\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7117,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":3,\"from\":\"chat\",\"to\":\"models\",\"durationMs\":0}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7132,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":3,\"elapsedMs\":16,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7132,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":3,\"elapsedMs\":16,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":3,\"elapsedMs\":17,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":3,\"invokeId\":36,\"command\":\"model_control_get_state\",\"elapsedMs\":18}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":3,\"elapsedMs\":18,\"details\":{\"view\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":3,\"elapsedMs\":18,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":3,\"elapsedMs\":18,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":3,\"elapsedMs\":18,\"details\":{\"view\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":3,\"elapsedMs\":18,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] mount ModelControlCenter {\"id\":3,\"elapsedMs\":19,\"mountedComponents\":[\"ModelControlCenter\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7135,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":3,\"invokeId\":37,\"command\":\"model_control_get_state\",\"elapsedMs\":19}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7136,
+      "kind": "console",
+      "text": "[transition-diag] mount ViewContent {\"id\":3,\"elapsedMs\":19,\"details\":{\"view\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7136,
+      "kind": "console",
+      "text": "[transition-diag] mount Frame {\"id\":3,\"elapsedMs\":19,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7149,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":3,\"from\":\"chat\",\"to\":\"models\",\"elapsedMs\":32}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7609,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":31,\"command\":\"tts_get_state\",\"durationMs\":4517}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7610,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":32,\"command\":\"list_sessions\",\"durationMs\":4515}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7610,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":33,\"command\":\"inference_get_status\",\"durationMs\":4515}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7610,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":34,\"command\":\"tts_get_state\",\"durationMs\":4514}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7617,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":2,\"invokeId\":35,\"command\":\"sidecar_get_status\",\"durationMs\":507}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7617,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":500,\"sinceLastMs\":500,\"activeInvokes\":[{\"command\":\"model_control_get_state\",\"durationMs\":483},{\"command\":\"model_control_get_state\",\"durationMs\":481}],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7617,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":3,\"invokeId\":36,\"command\":\"model_control_get_state\",\"durationMs\":483}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 7630,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":3,\"invokeId\":37,\"command\":\"model_control_get_state\",\"durationMs\":494}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 8117,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":1000,\"sinceLastMs\":500,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 8619,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":1502,\"sinceLastMs\":502,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 9119,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":2002,\"sinceLastMs\":500,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 9622,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":2505,\"sinceLastMs\":503,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10126,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":3,\"elapsedMs\":3009,\"sinceLastMs\":504,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10163,
+      "kind": "console",
+      "text": "[transition-diag] transition end {\"id\":3,\"from\":\"chat\",\"to\":\"models\",\"reason\":\"superseded\",\"elapsedMs\":3046,\"activeInvokes\":[],\"mountedComponents\":[\"ModelControlCenter\",\"ViewContent\",\"Frame\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10163,
+      "kind": "console",
+      "text": "[transition-diag] transition start {\"id\":4,\"from\":\"models\",\"to\":\"chat\"}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10163,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView returned {\"id\":4,\"from\":\"models\",\"to\":\"chat\",\"durationMs\":0}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10170,
+      "kind": "console",
+      "text": "[transition-diag] unmount Frame {\"id\":4,\"elapsedMs\":7,\"details\":{\"activeView\":\"models\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10170,
+      "kind": "console",
+      "text": "[transition-diag] unmount ViewContent {\"id\":4,\"elapsedMs\":7,\"details\":{\"view\":\"models\"},\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10170,
+      "kind": "console",
+      "text": "[transition-diag] unmount ModelControlCenter {\"id\":4,\"elapsedMs\":7,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10171,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":38,\"command\":\"list_sessions\",\"elapsedMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10171,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":39,\"command\":\"inference_get_status\",\"elapsedMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10173,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":40,\"command\":\"sidecar_get_status\",\"elapsedMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":41,\"command\":\"tts_get_state\",\"elapsedMs\":10}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] unmount ChatSurface {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] unmount PanelDockLayer {\"id\":4,\"elapsedMs\":11,\"mountedComponents\":[]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10174,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":42,\"command\":\"list_sessions\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10175,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":43,\"command\":\"inference_get_status\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10175,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":44,\"command\":\"tts_get_state\",\"elapsedMs\":12}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10176,
+      "kind": "console",
+      "text": "[transition-diag] mount PanelDockLayer {\"id\":4,\"elapsedMs\":13,\"mountedComponents\":[\"PanelDockLayer\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10176,
+      "kind": "console",
+      "text": "[transition-diag] mount ChatSurface {\"id\":4,\"elapsedMs\":13,\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10177,
+      "kind": "console",
+      "text": "[transition-diag] setActiveView next paint {\"id\":4,\"from\":\"models\",\"to\":\"chat\",\"elapsedMs\":15}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10179,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":38,\"command\":\"list_sessions\",\"durationMs\":9}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10179,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":39,\"command\":\"inference_get_status\",\"durationMs\":8}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10179,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":40,\"command\":\"sidecar_get_status\",\"durationMs\":7}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 10672,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":509,\"sinceLastMs\":509,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":499},{\"command\":\"list_sessions\",\"durationMs\":497},{\"command\":\"inference_get_status\",\"durationMs\":497},{\"command\":\"tts_get_state\",\"durationMs\":497}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 11174,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":1011,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1001},{\"command\":\"list_sessions\",\"durationMs\":1000},{\"command\":\"inference_get_status\",\"durationMs\":999},{\"command\":\"tts_get_state\",\"durationMs\":999}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 11676,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":1513,\"sinceLastMs\":502,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1503},{\"command\":\"list_sessions\",\"durationMs\":1501},{\"command\":\"inference_get_status\",\"durationMs\":1501},{\"command\":\"tts_get_state\",\"durationMs\":1500}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 12166,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":2003,\"sinceLastMs\":491,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":1993},{\"command\":\"list_sessions\",\"durationMs\":1992},{\"command\":\"inference_get_status\",\"durationMs\":1991},{\"command\":\"tts_get_state\",\"durationMs\":1991}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 12433,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":42,\"command\":\"list_sessions\",\"durationMs\":2259}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 12670,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":2507,\"sinceLastMs\":504,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":2497},{\"command\":\"inference_get_status\",\"durationMs\":2495},{\"command\":\"tts_get_state\",\"durationMs\":2494}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 13172,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":3009,\"sinceLastMs\":503,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":2999},{\"command\":\"inference_get_status\",\"durationMs\":2998},{\"command\":\"tts_get_state\",\"durationMs\":2997}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 13675,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":3513,\"sinceLastMs\":503,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":3503},{\"command\":\"inference_get_status\",\"durationMs\":3501},{\"command\":\"tts_get_state\",\"durationMs\":3500}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14176,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":4013,\"sinceLastMs\":500,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4003},{\"command\":\"inference_get_status\",\"durationMs\":4001},{\"command\":\"tts_get_state\",\"durationMs\":4000}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14176,
+      "kind": "console",
+      "text": "[transition-diag] invoke start {\"id\":4,\"invokeId\":45,\"command\":\"sidecar_get_status\",\"elapsedMs\":4013}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14674,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":4511,\"sinceLastMs\":498,\"activeInvokes\":[{\"command\":\"tts_get_state\",\"durationMs\":4501},{\"command\":\"inference_get_status\",\"durationMs\":4499},{\"command\":\"tts_get_state\",\"durationMs\":4498},{\"command\":\"sidecar_get_status\",\"durationMs\":498}],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14689,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":41,\"command\":\"tts_get_state\",\"durationMs\":4516}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14689,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":43,\"command\":\"inference_get_status\",\"durationMs\":4515}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14689,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":44,\"command\":\"tts_get_state\",\"durationMs\":4514}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 14692,
+      "kind": "console",
+      "text": "[transition-diag] invoke end {\"id\":4,\"invokeId\":45,\"command\":\"sidecar_get_status\",\"durationMs\":517}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 15165,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":5002,\"sinceLastMs\":491,\"activeInvokes\":[],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 15663,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":5500,\"sinceLastMs\":499,\"activeInvokes\":[],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    },
+    {
+      "atMs": 16166,
+      "kind": "console",
+      "text": "[transition-diag] heartbeat {\"id\":4,\"elapsedMs\":6003,\"sinceLastMs\":503,\"activeInvokes\":[],\"mountedComponents\":[\"PanelDockLayer\",\"ChatSurface\"]}",
+      "consoleType": "log"
+    }
+  ]
+}

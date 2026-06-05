@@ -22,6 +22,7 @@ import { BrowserViewportPanel } from "./BrowserViewportPanel";
 import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useCodeModeStore } from "../stores/codeModeStore";
 import type { PendingDiff } from "../ipc/codeMode";
+import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 
 type ViewportTabId = "live_diff" | "status" | "code" | "terminal" | "browser" | "reasoning";
 type ObservationRecord = Record<string, unknown>;
@@ -156,6 +157,7 @@ export function AgentViewportPanel({
     children: ReactNode;
   }) => ReactElement;
 }) {
+  useTransitionLifecycle("AgentViewportPanel", { mode });
   const initialTaskId = useMemo(() => new URLSearchParams(window.location.search).get("taskId") ?? "", []);
   const isCodeMode = useChatHistoryStore((state) => state.interactionMode) === "code";
   const [selectedTaskId, setSelectedTaskId] = useState(initialTaskId);

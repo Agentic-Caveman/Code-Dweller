@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const SUBSCRIPTION_COMMANDS = {
   getStatus: "subscription_get_status",

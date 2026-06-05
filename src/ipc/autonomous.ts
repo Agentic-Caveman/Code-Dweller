@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import { useSessionUiStore } from "../stores/sessionUiStore";
 
 export const AUTONOMOUS_COMMANDS = {
