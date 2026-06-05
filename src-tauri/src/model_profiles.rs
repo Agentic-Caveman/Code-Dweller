@@ -296,23 +296,6 @@ fn snapshot_manifest_trigger(paths: &CodeDwellerPaths, snapshot_id: &str) -> Opt
         })
 }
 
-fn find_probe_model_id(paths: &CodeDwellerPaths) -> CommandResult<String> {
-    let mut candidates = Vec::new();
-    collect_gguf_candidates(&paths.models, &mut candidates)?;
-    candidates.sort_by_key(|(_, size)| *size);
-    let (path, _) = candidates
-        .into_iter()
-        .find(|(path, _)| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| !name.to_ascii_lowercase().contains("mmproj"))
-        })
-        .ok_or_else(|| {
-            CommandError::ModelProfileProbeFailed("no non-mmproj GGUF model found".to_string())
-        })?;
-    relative_model_id(paths, &path)
-}
-
 fn find_mmproj_for_model(paths: &CodeDwellerPaths, model_id: &str) -> Option<String> {
     let model_path = paths.models.join(model_id);
     let dir = model_path.parent()?;

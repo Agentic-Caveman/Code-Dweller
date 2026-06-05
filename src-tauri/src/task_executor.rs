@@ -4,19 +4,17 @@ use crate::{
     execution_stream::ExecutionEventType,
     paths::CodeDwellerPaths,
     task_board::{
-        clear_bindings, dissolve_binding_inner, emit_task_event, fail_task_inner, held_binding,
-        issue_binding_inner, normalize_agent, read_tasks, submit_for_review_inner, write_tasks,
+        clear_bindings, dissolve_binding_inner, emit_task_event, held_binding,
+        issue_binding_inner, normalize_agent, read_tasks,
         ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
     },
 };
-use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, fs, sync::Mutex};
 use tauri::{AppHandle, State};
 
 const CAVEMAN_AGENT_ID: &str = "CAVEMAN";
-const T20B_PREFIX: &str = "t20b-probe-";
 
 #[derive(Default)]
 pub struct TaskExecutorState {
@@ -96,17 +94,6 @@ pub struct TaskExecutorWakeRequest {
     pub inference_busy: Option<bool>,
     #[serde(default)]
     pub task_id_scope: Option<Vec<String>>,
-    #[serde(default)]
-    pub allow_probe_tasks: Option<bool>,
-    #[serde(default)]
-    pub probe_outcome: Option<TaskExecutorProbeOutcome>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskExecutorProbeOutcome {
-    Review,
-    Failed,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -222,9 +209,6 @@ fn run_wake_decision(
         let scoped_ids = scope.iter().map(String::as_str).collect::<HashSet<_>>();
         tasks.retain(|task| scoped_ids.contains(task.task_id.as_str()));
     }
-    if !request.allow_probe_tasks.unwrap_or(false) {
-        tasks.retain(|task| !is_verification_probe_task(task));
-    }
     let Some(task) = next_eligible_task(&tasks, request.trigger) else {
         emit_task_event(
             app,
@@ -264,44 +248,7 @@ fn run_wake_decision(
         json!({ "taskId": task.task_id, "agentId": CAVEMAN_AGENT_ID, "trigger": request.trigger.as_str() }),
     )?;
 
-    let mut binding_released = false;
-    match request.probe_outcome {
-        Some(TaskExecutorProbeOutcome::Review) => {
-            let _ = submit_for_review_inner(
-                app,
-                paths,
-                board_state,
-                CAVEMAN_AGENT_ID,
-                &task.task_id,
-                "T-20b probe submitted for user review",
-            )?;
-            binding_released = true;
-            emit_queue_wake(
-                app,
-                paths,
-                QueueWakeTrigger::TaskRunFinished,
-                "task run finished",
-            )?;
-        }
-        Some(TaskExecutorProbeOutcome::Failed) => {
-            let _ = fail_task_inner(
-                app,
-                paths,
-                board_state,
-                CAVEMAN_AGENT_ID,
-                &task.task_id,
-                "T-20b probe failure",
-            )?;
-            binding_released = true;
-            emit_queue_wake(
-                app,
-                paths,
-                QueueWakeTrigger::TaskRunFinished,
-                "task run finished",
-            )?;
-        }
-        None => {}
-    }
+    let binding_released = false;
 
     Ok(TaskExecutorDecision {
         started: true,
@@ -315,13 +262,6 @@ fn run_wake_decision(
         binding_acquired: true,
         binding_released,
     })
-}
-
-fn is_verification_probe_task(task: &TaskBoardTask) -> bool {
-    task.source == "executor-probe"
-        || task.task_id.starts_with("t12-probe-")
-        || task.task_id.starts_with("t12b-probe-")
-        || task.task_id.starts_with(T20B_PREFIX)
 }
 
 fn next_eligible_task(tasks: &[TaskBoardTask], trigger: QueueWakeTrigger) -> Option<TaskBoardTask> {
@@ -384,43 +324,6 @@ fn build_task_messages(
     ])
 }
 
-fn probe_task(
-    task_id: String,
-    description: &str,
-    assigned_agent: Option<&str>,
-    activation_policy: ActivationPolicy,
-    intake_status: TaskIntakeStatus,
-) -> TaskBoardTask {
-    TaskBoardTask {
-        id: task_id.clone(),
-        task_id,
-        description: description.to_string(),
-        status: TaskStatus::Queued,
-        created: now(),
-        source: "executor-probe".to_string(),
-        locked_at: None,
-        assigned_agent: assigned_agent.map(ToString::to_string),
-        priority: Some("normal".to_string()),
-        error: None,
-        task_type: None,
-        intake_status: Some(intake_status),
-        activation_policy: Some(activation_policy),
-        completion_criteria: Some(
-            "Transition through the task executor and leave verifiable state.".to_string(),
-        ),
-        context_injections: vec![
-            "T-20b context injection proves task-local context enters the prompt.".to_string(),
-        ],
-        has_unread_activity: None,
-        agent_summary: None,
-        reviewer_notes: None,
-        rejection_history: Vec::new(),
-        phase_registry: None,
-        agentic: None,
-        state_history: Vec::new(),
-    }
-}
-
 fn clear_executor_runtime(state: &TaskExecutorState) {
     let mut runtime = state.runtime.lock().unwrap();
     runtime.queue_decision_in_progress = false;
@@ -473,14 +376,6 @@ fn emit_queue_blocked(
     )
 }
 
-fn remove_probe_task(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<()> {
-    let tasks = read_tasks(paths)?
-        .into_iter()
-        .filter(|task| task.task_id != task_id)
-        .collect::<Vec<_>>();
-    write_tasks(paths, &tasks)
-}
-
 fn task_by_id(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<Option<TaskBoardTask>> {
     Ok(read_tasks(paths)?
         .into_iter()
@@ -504,8 +399,4 @@ fn task_has_transition(task: &TaskBoardTask, from: TaskStatus, to: TaskStatus) -
                 })
             })
         })
-}
-
-fn now() -> String {
-    Local::now().to_rfc3339()
 }
