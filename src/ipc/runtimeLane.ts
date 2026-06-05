@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import type { RuntimeLane, RuntimeLaneState } from "./modelControl";
 
 export const RUNTIME_LANE_COMMANDS = {

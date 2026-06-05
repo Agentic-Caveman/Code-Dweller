@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import { getBootContext, type BootContext } from "./boot";
 
 export const CHAT_COMMANDS = {

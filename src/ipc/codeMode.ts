@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const CODE_MODE_COMMANDS = {
   setWorkspaceRoot: "set_workspace_root",

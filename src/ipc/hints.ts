@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const HINT_COMMANDS = {
   getState: "hints_get_state",

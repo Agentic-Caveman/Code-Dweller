@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 import type { InteractionMode } from "../stores/chatHistoryStore";
 
 export const INTERACTION_MODE_COMMANDS = {

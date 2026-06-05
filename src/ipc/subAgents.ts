@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const SUB_AGENT_COMMANDS = {
   snapshot: "sub_agent_snapshot",

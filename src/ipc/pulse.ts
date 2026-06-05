@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const PULSE_COMMANDS = {
   snapshot: "pulse_snapshot",

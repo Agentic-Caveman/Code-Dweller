@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const TASK_BOARD_COMMANDS = {
   snapshot: "task_board_snapshot",

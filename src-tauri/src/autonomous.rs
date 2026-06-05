@@ -553,14 +553,6 @@ impl AutonomousState {
             .collect())
     }
 
-    fn validate_real_chain(&self, paths: &CodeDwellerPaths) -> CommandResult<bool> {
-        let lines = read_chained_lines(&action_log_path(paths))?;
-        let committed = read_chain_head().map_err(|error| {
-            CommandError::AutonomousFailed(format!("read action-log head: {error}"))
-        })?;
-        Ok(validate_lines_against_head(&lines, committed.as_ref()).valid)
-    }
-
     fn raise_tamper(
         &self,
         app: Option<&AppHandle>,

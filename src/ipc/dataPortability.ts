@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const DATA_PORTABILITY_COMMANDS = {
   exportData: "data_portability_export",

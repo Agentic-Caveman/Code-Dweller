@@ -10,6 +10,7 @@ import { useModelControlStore } from "../stores/modelControlStore";
 import { useMessagingStore } from "../stores/messagingStore";
 import { useSubscription } from "../hooks/useSubscription";
 import { useTts } from "../hooks/useTts";
+import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
@@ -37,10 +38,7 @@ const toneRgb: Record<Tone, string> = {
 const toneAlpha = (tone: Tone, alpha: number) => `rgba(${toneRgb[tone]}, ${alpha})`;
 
 export function ModelControlCenter() {
-  useEffect(() => {
-    console.log("[ROUTE] Mount ModelControlCenter");
-    return () => console.log("[ROUTE] Unmount ModelControlCenter");
-  }, []);
+  useTransitionLifecycle("ModelControlCenter");
   const [activeTab, setActiveTab] = useState<ModelControlTab>("Local");
   const refresh = useModelControlStore((state) => state.refresh);
   const error = useModelControlStore((state) => state.error);

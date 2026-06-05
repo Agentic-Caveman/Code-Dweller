@@ -101,6 +101,7 @@ import {
 
 import { usePermissionStore } from "./stores/permissionStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
+import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
 
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
@@ -220,7 +221,10 @@ function getDetachedPanelRoute(): PanelId | null {
 
 function useStoredView(): [ViewId, (view: ViewId) => void] {
   const [activeView, setActiveView] = useState<ViewId>("chat");
-  return [activeView, setActiveView];
+  const measuredSetActiveView = (view: ViewId) => {
+    measureSetActiveView(activeView, view, () => setActiveView(view));
+  };
+  return [activeView, measuredSetActiveView];
 }
 
 function useConsoleShortcut(panelRoute: PanelId | null) {
@@ -257,6 +261,7 @@ function Frame({
   setActiveView: (view: ViewId) => void;
   children: ReactNode;
 }) {
+  useTransitionLifecycle("Frame", { activeView });
   return (
     <div className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]">
       <Ambient />
@@ -419,6 +424,7 @@ function ViewContent({
   view: ViewId;
   setActiveView: (view: ViewId) => void;
 }) {
+  useTransitionLifecycle("ViewContent", { view });
   return (
     <>
       <div className={view === "models" ? "contents" : "hidden"}>
@@ -508,6 +514,7 @@ function GlassPanel({ children, className }: { children: ReactNode; className?: 
 }
 
 function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
+  useTransitionLifecycle("ChatSurface");
   const [showContextDetails, setShowContextDetails] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
   const sessionTitle = useChatHistoryStore((state) => state.sessionTitle);
@@ -612,6 +619,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
 }
 
 function PanelDockLayer() {
+  useTransitionLifecycle("PanelDockLayer");
   const panels = useSessionUiStore((state) => state.panels);
   let rightOffset = 0;
 
@@ -730,6 +738,7 @@ function PanelChrome({
 }
 
 function CodeFilesDrawer() {
+  useTransitionLifecycle("CodeFilesDrawer");
   const sessionWorkspaceRoot = useChatHistoryStore((state) => state.workspaceRoot);
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const tree = useCodeModeStore((state) => state.tree);
@@ -1459,6 +1468,7 @@ function TaskBoardDrawer({
   mode: "docked" | "detached";
   rightOffset?: number;
 }) {
+  useTransitionLifecycle("TaskBoardDrawer", { mode });
   const tasks = useTaskBoardStore((state) => state.tasks);
   const bindings = useTaskBoardStore((state) => state.bindings);
   const loading = useTaskBoardStore((state) => state.loading);
@@ -2327,8 +2337,9 @@ function ChatBubble({
   const incognito = useChatHistoryStore((state) => state.incognito);
   const toggleIncognito = useChatHistoryStore((state) => state.toggleIncognito);
   const receiveSmartPaste = useChatHistoryStore((state) => state.receiveSmartPaste);
-  const transcribeVoice = useTts().transcribe;
-  const lastTranscription = useTts().lastTranscription;
+  const tts = useTts();
+  const transcribeVoice = tts.transcribe;
+  const lastTranscription = tts.lastTranscription;
   const [voiceBusy, setVoiceBusy] = useState(false);
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const noThink = useSessionUiStore((state) => state.noThink);
@@ -4098,17 +4109,20 @@ function SettingsBody() {
 }
 
 function TtsSettingsCard() {
-  const state = useTts().state;
-  const lastVoiceCheck = useTts().lastVoiceCheck;
-  const lastPreview = useTts().lastPreview;
-  const refresh = useTts().refresh;
-  const setChatTts = useTts().setChatTts;
-  const setSystemVoice = useTts().setSystemVoice;
-  const selectEngine = useTts().selectEngine;
-  const runVoiceCheck = useTts().runVoiceCheck;
-  const preview = useTts().preview;
-  const saveVoice = useTts().saveVoice;
-  const speak = useTts().speak;
+  const tts = useTts();
+  const {
+    state,
+    lastVoiceCheck,
+    lastPreview,
+    refresh,
+    setChatTts,
+    setSystemVoice,
+    selectEngine,
+    runVoiceCheck,
+    preview,
+    saveVoice,
+    speak,
+  } = tts;
 
   useEffect(() => {
     void refresh().catch(() => undefined);

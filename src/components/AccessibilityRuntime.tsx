@@ -151,7 +151,24 @@ export function AccessibilityRuntime() {
       }, 400);
     };
 
-    scan();
+    let idleCallback: number | null = null;
+    let timeoutCallback: number | null = null;
+    const runDeferredScan = () => {
+      idleCallback = null;
+      timeoutCallback = null;
+      console.time("[accessibility] deferred initial scan");
+      console.log("[accessibility] deferred initial scan started");
+      scan();
+      console.timeEnd("[accessibility] deferred initial scan");
+    };
+    console.log("[accessibility] deferred initial scan scheduled");
+    const requestIdle = window.requestIdleCallback as ((callback: IdleRequestCallback) => number) | undefined;
+    const cancelIdle = window.cancelIdleCallback as ((handle: number) => void) | undefined;
+    if (requestIdle) {
+      idleCallback = requestIdle(runDeferredScan);
+    } else {
+      timeoutCallback = window.setTimeout(runDeferredScan, 50);
+    }
     const observer = new MutationObserver(scheduleScan);
     observer.observe(document.body, { childList: true, subtree: true });
     // TEMPORARY: disabled for CPU profiling
@@ -159,6 +176,8 @@ export function AccessibilityRuntime() {
     return () => {
       observer.disconnect();
       // window.clearInterval(interval);
+      if (idleCallback !== null) cancelIdle?.(idleCallback);
+      if (timeoutCallback !== null) window.clearTimeout(timeoutCallback);
       if (pending !== null) window.clearTimeout(pending);
     };
   }, []);

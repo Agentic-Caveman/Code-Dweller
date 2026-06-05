@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const TASK_EXECUTOR_COMMANDS = {
   wake: "task_executor_wake",
