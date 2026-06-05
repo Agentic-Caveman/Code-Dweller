@@ -547,7 +547,9 @@ mod tests {
 
         let boot_md = fs::read_to_string(paths.boot.join("BOOT.md")).unwrap();
         assert!(boot_md.contains("# Code Dweller — Agent Boot File"));
-        assert!(boot_md.contains("Task Board binding rule"));
+        assert!(boot_md.contains("## How to write a skill"));
+        // The Task Board binding rule was removed from the seeded BOOT.md.
+        assert!(!boot_md.contains("Task Board binding rule"));
 
         let caveman = fs::read_to_string(paths.boot.join("CAVEMAN.md")).unwrap();
         assert!(caveman.contains("# Session Context"));

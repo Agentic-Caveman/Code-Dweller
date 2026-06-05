@@ -554,14 +554,6 @@ Create a markdown file in `<<SKILL_TEMPLATE>>`:
 ## Confidence score
 ## Version history
 ```
-
-- **Task Board binding rule** — Tasks are the unit of work. The binding registry is the execution
-  boundary: one agent holds exactly one binding at a time, one task has exactly one binding at a
-  time, and no agent acts outside its bound task. A binding dissolves when the agent submits work
-  for review, or when the task fails or is cancelled.
-
-  Do not work queued tasks while bound to another task. Sub-agent delegation is future work and must
-  use the same binding/task lifecycle when it lands.
 "#;
     template
         .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
