@@ -828,4 +828,165 @@ mod tests {
         let _ = fs::remove_dir_all(base);
         let _ = fs::remove_dir_all(base2);
     }
+
+    /// Run every file seeder a real first run would, except the identity-node
+    /// write (which needs a live AppHandle for the pre-write snapshot). Returns
+    /// `true` only if at least one seeder reported it wrote something.
+    fn seed_all_files_except_identity_nodes(paths: &CodeDwellerPaths) -> bool {
+        let mut wrote = false;
+        wrote |= seed_preferences("1.2.3", paths).unwrap();
+        wrote |= seed_feature_flags(paths).unwrap();
+        wrote |= frontier::ensure_oauth_providers_file(paths).unwrap();
+        wrote |= hints::ensure_hints_file(paths).unwrap();
+        wrote |= seed_model_profiles(paths).unwrap();
+        let (b, c) = boot::seed_boot_prompts(paths).unwrap();
+        wrote |= b || c;
+        wrote |= !migrate_probe_placeholder_prompts(paths).unwrap().is_empty();
+        wrote |= !seed_cavemen_prompts(paths).unwrap().is_empty();
+        let souls = soul_defaults::ensure_seeded(paths).unwrap();
+        wrote |= souls.seeded_browser_stub
+            || !souls.seeded_manifests.is_empty()
+            || !souls.backfilled_manifests.is_empty()
+            || !souls.orphan_manifests.is_empty();
+        wrote |= seed_agentic_planning_skill(paths).unwrap();
+        let registry_existed = paths.knowledge.join("registry.json").is_file();
+        let index_existed = paths.knowledge.join("index.json").is_file();
+        knowledge::ensure_knowledge_files(paths).unwrap();
+        wrote |= !registry_existed || !index_existed;
+        wrote
+    }
+
+    /// Final validation: a brand-new app-data root produces the complete
+    /// structure described in BOOTSTRAP_PARITY_PLAN.md §6, and a second pass
+    /// changes nothing (whole-tree idempotency).
+    #[test]
+    fn fresh_root_matches_plan_structure_and_is_idempotent() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+        assert!(seed_all_files_except_identity_nodes(&paths));
+
+        // Directories (Electron parity; the_cave under project root).
+        for dir in [
+            &paths.models,
+            &paths.sessions,
+            &paths.memory,
+            &paths.skills,
+            &paths.skills.join("generated"),
+            &paths.skills.join("sandbox"),
+            &paths.snapshots,
+            &paths.logs,
+            &paths.config,
+            &paths.souls, // config/souls
+            &paths.boot,
+            &paths.cavemen,
+            &paths.cache,
+            &paths.cache.join("logos"),
+            &paths.tasks,
+            &paths.tasks.join("archive"),
+            &paths.tasks.join("observations"),
+            &paths.knowledge,
+            &paths.knowledge.join("nodes"),
+            &paths.pulse,
+            &paths.the_cave,
+        ] {
+            assert!(dir.is_dir(), "missing directory: {}", dir.display());
+        }
+        assert!(paths.the_cave.starts_with(&paths.source_root));
+        assert!(!paths.data_root.join("the_cave").exists());
+        assert!(!paths.data_root.join("souls").exists());
+
+        // Config files.
+        for file in [
+            "app.json",
+            "hints.json",
+            "feature-flags.json",
+            "oauth-providers.json",
+            "model-profiles.json",
+        ] {
+            assert!(paths.config.join(file).is_file(), "missing config/{file}");
+        }
+        // Boot prompts.
+        assert!(paths.boot.join("BOOT.md").is_file());
+        assert!(paths.boot.join("CAVEMAN.md").is_file());
+        // Worker prompts + BROWSER stub.
+        for prompt in [
+            "GENERALIST.md",
+            "CODING.md",
+            "RESEARCH.md",
+            "TASK_BOARD_AGENT.md",
+            "WRITER.md",
+            "REVIEWER.md",
+            "BROWSER.md",
+        ] {
+            assert!(
+                paths.cavemen.join(prompt).is_file(),
+                "missing cavemen/{prompt}"
+            );
+        }
+        // Soul manifests, each pointing at an existing prompt body.
+        for id in [
+            "GENERALIST",
+            "CODING",
+            "RESEARCH",
+            "TASK_BOARD_AGENT",
+            "WRITER",
+            "REVIEWER",
+            "BROWSER",
+        ] {
+            let manifest = paths.souls.join(format!("{id}.json"));
+            assert!(manifest.is_file(), "missing config/souls/{id}.json");
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            let prompt_file = value["promptFile"].as_str().unwrap();
+            assert!(paths.cavemen.join(prompt_file).is_file());
+        }
+        // Skill + knowledge skeleton.
+        assert!(paths.skills.join("agentic-planning-skill.md").is_file());
+        assert!(paths.knowledge.join("registry.json").is_file());
+        assert!(paths.knowledge.join("index.json").is_file());
+
+        // Content spot-checks.
+        let profiles: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.config.join("model-profiles.json")).unwrap())
+                .unwrap();
+        assert!(profiles.as_object().unwrap().is_empty());
+        let oauth: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.config.join("oauth-providers.json")).unwrap())
+                .unwrap();
+        assert!(oauth["providers"]["chatgpt"].is_object());
+        // Identity nodes would seed at real startup (no marker yet on a fresh root).
+        assert!(knowledge::identity_seed_pending(&paths));
+
+        // Whole-tree idempotency: snapshot every file, re-run, compare.
+        let before = snapshot_tree(&paths.data_root);
+        assert!(
+            !seed_all_files_except_identity_nodes(&paths),
+            "second pass reported a write on an already-seeded root"
+        );
+        let after = snapshot_tree(&paths.data_root);
+        assert_eq!(before, after, "second bootstrap pass changed the data root");
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// Map of relative path -> file bytes for every file under `root`, excluding
+    /// the rolling boot-event log which legitimately changes between runs.
+    fn snapshot_tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(rel) = path.strip_prefix(root) {
+                    out.insert(rel.to_string_lossy().to_string(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
 }
