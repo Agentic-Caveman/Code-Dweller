@@ -664,7 +664,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> CommandResult<()> {
     }
     let temp = path.with_extension(format!(
         "{}.soul-tmp-{}",
-        path.extension().and_then(|ext| ext.to_str()).unwrap_or("json"),
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("json"),
         std::process::id()
     ));
     {

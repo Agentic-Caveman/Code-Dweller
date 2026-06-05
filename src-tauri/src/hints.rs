@@ -293,7 +293,7 @@ fn read_hints(paths: &CodeDwellerPaths) -> CommandResult<HintsFile> {
     let mut file = if path.is_file() {
         let raw = fs::read_to_string(&path)
             .map_err(|error| CommandError::ToolFailed(format!("read hints: {error}")))?;
-        serde_json::from_str::<HintsFile>(&raw)
+        parse_hints_document(&raw)
             .map_err(|error| CommandError::ToolFailed(format!("parse hints: {error}")))?
     } else {
         default_hints_file()
@@ -302,6 +302,79 @@ fn read_hints(paths: &CodeDwellerPaths) -> CommandResult<HintsFile> {
         ensure_hint(&mut file, hint_id);
     }
     Ok(file)
+}
+
+/// Electron's legacy `config/hints.json` array record. Only the fields needed to
+/// preserve state during migration are read.
+#[derive(Debug, Deserialize)]
+struct ElectronHintRecord {
+    id: String,
+    #[serde(default)]
+    fired: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Parse a hints document, accepting both the canonical Tauri object schema and
+/// Electron's legacy array schema. The array form is normalized into the object
+/// form, preserving each hint's `fired`/`enabled` state.
+fn parse_hints_document(raw: &str) -> Result<HintsFile, serde_json::Error> {
+    if let Ok(file) = serde_json::from_str::<HintsFile>(raw) {
+        return Ok(file);
+    }
+    let records = serde_json::from_str::<Vec<ElectronHintRecord>>(raw)?;
+    let mut hints = BTreeMap::new();
+    for record in records {
+        hints.insert(
+            record.id,
+            HintRecord {
+                enabled: record.enabled,
+                fired: record.fired,
+                fired_at: None,
+                dismissed_at: None,
+            },
+        );
+    }
+    Ok(HintsFile {
+        version: 1,
+        global_enabled: true,
+        hints,
+        updated_at: now(),
+    })
+}
+
+/// First-run bootstrap seeder for config/hints.json. Creates the canonical
+/// object-schema file if missing. If the file is an Electron-format array, it is
+/// migrated in place to the object schema (preserving fired/enabled state). An
+/// existing object file or an unrecognized/invalid file is left untouched.
+/// Returns whether the file was written.
+pub(crate) fn ensure_hints_file(paths: &CodeDwellerPaths) -> CommandResult<bool> {
+    let path = hints_path(paths);
+    if !path.is_file() {
+        let mut file = default_hints_file();
+        write_hints(paths, &mut file)?;
+        return Ok(true);
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|error| CommandError::ToolFailed(format!("read hints: {error}")))?;
+    if serde_json::from_str::<HintsFile>(&raw).is_ok() {
+        return Ok(false); // already canonical object schema
+    }
+    // Object parse failed above, so a successful parse here is the Electron
+    // array form being normalized to the object schema.
+    if let Ok(mut migrated) = parse_hints_document(&raw) {
+        for hint_id in HINT_IDS {
+            ensure_hint(&mut migrated, hint_id);
+        }
+        write_hints(paths, &mut migrated)?;
+        return Ok(true);
+    }
+    // Unrecognized or invalid JSON: never overwrite (data-loss rule).
+    Ok(false)
 }
 
 fn write_hints(paths: &CodeDwellerPaths, file: &mut HintsFile) -> CommandResult<bool> {
