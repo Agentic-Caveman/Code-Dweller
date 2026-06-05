@@ -5,6 +5,8 @@ use crate::{
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
+    agentic_types::{ToolCoverageResult, ToolSkip},
+    agentic_evidence::{sanitize_content, sanitize_json_value},
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -66,6 +68,8 @@ const TOOL_NAMES: &[&str] = &[
     "debug_drive",
     "debug_detach",
     "echo_test",
+    "search_large_file",
+    "read_large_file_range",
 ];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -286,6 +290,24 @@ pub async fn tools_execute_call(
     .await
 }
 
+#[tauri::command]
+pub async fn search_large_file(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    args: BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    search_large_file_inner(&app, paths.inner(), &args, &ToolExecutionMetadata::default()).await
+}
+
+#[tauri::command]
+pub async fn read_large_file_range(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    args: BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    read_large_file_range_inner(&app, paths.inner(), &args, &ToolExecutionMetadata::default()).await
+}
+
 pub(crate) async fn execute_call(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -339,9 +361,23 @@ pub(crate) async fn execute_call(
     };
 
     let (ok, output, error) = match result {
-        Ok(output) => (true, Some(output), None),
-        Err(error) => (false, None, Some(error)),
+        Ok(output_val) => (true, Some(sanitize_tool_output(output_val)), None),
+        Err(error_msg) => (false, None, Some(sanitize_tool_error(&error_msg))),
     };
+
+    if let Some(task_id) = &metadata.task_id {
+        let obs = build_tool_observation(
+            &tool_name,
+            &tool_call_id,
+            &call.arguments,
+            ok,
+            output.clone(),
+            error.clone(),
+            &timestamp,
+        );
+        let _ = crate::task_board::append_observation(paths, task_id, &obs);
+    }
+
     emit_execution_event(
         app,
         paths,
@@ -353,6 +389,7 @@ pub(crate) async fn execute_call(
                 "ok": ok,
                 "timestamp": timestamp,
                 "contentRole": "tool",
+                "taskId": metadata.task_id,
             }),
         },
     )?;
@@ -378,13 +415,15 @@ async fn run_tool(
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
     match tool_name {
-        "read_file" => read_file(args),
-        "read_file_range" => read_file_range(args),
-        "read_around_match" => read_around_match(args),
+        "read_file" => read_file(app, paths, args, metadata),
+        "read_file_range" => read_file_range(app, paths, args, metadata),
+        "read_around_match" => read_around_match(app, paths, args, metadata),
         "write_file" => write_file(paths, args, false),
         "write_file_chunked" => write_file(paths, args, true),
         "list_directory" => list_directory(args),
-        "search_files" => search_files(args),
+        "search_files" => search_files(app, paths, args, metadata),
+        "search_large_file" => search_large_file_inner(app, paths, args, metadata).await,
+        "read_large_file_range" => read_large_file_range_inner(app, paths, args, metadata).await,
         "read_json" => read_json(args),
         "run_command" => run_command(app, paths, args).await,
         "knowledge_search" => {
@@ -908,39 +947,309 @@ async fn run_command(
     }))
 }
 
-fn read_file(args: &BTreeMap<String, Value>) -> Result<Value, String> {
-    let path = resolve_path(&string_arg(args, "path")?)?;
-    let metadata = fs::metadata(&path).map_err(|error| format!("read metadata: {error}"))?;
-    if metadata.len() > MAX_READ_BYTES {
-        return Err("file too large for read_file".to_string());
+fn build_tool_coverage_result(
+    ok: bool,
+    complete: bool,
+    coverage: Option<Value>,
+    skips: Vec<ToolSkip>,
+    diagnostic: Option<&str>,
+) -> ToolCoverageResult {
+    ToolCoverageResult {
+        ok,
+        complete,
+        coverage,
+        skips,
+        diagnostic: diagnostic.map(ToString::to_string),
     }
-    let content = fs::read_to_string(&path).map_err(|error| format!("read file: {error}"))?;
-    Ok(
-        json!({ "path": path, "content": content, "originalContentBytes": metadata.len(), "originalContentChars": content.chars().count() }),
-    )
 }
 
-fn read_file_range(args: &BTreeMap<String, Value>) -> Result<Value, String> {
+fn build_tool_coverage_incomplete_payload(
+    task_id: Option<&str>,
+    agent_id: Option<&str>,
+    tool_name: &str,
+    skips: &[ToolSkip],
+    truncated_capped: bool,
+) -> Value {
+    let representative_reasons = skips
+        .iter()
+        .take(3)
+        .map(|skip| skip.reason.clone())
+        .collect::<Vec<_>>();
+    let actionable_next_tool = skips
+        .iter()
+        .find_map(|skip| skip.actionable_next_tool.clone());
+
+    json!({
+        "taskId": task_id,
+        "agentId": agent_id,
+        "toolName": tool_name,
+        "skippedCount": skips.len(),
+        "truncatedCapped": truncated_capped,
+        "representativeReasons": representative_reasons,
+        "actionableNextTool": actionable_next_tool,
+    })
+}
+
+fn sanitize_tool_output(mut output: Value) -> Value {
+    sanitize_json_value(&mut output);
+    output
+}
+
+fn sanitize_tool_error(error: &str) -> String {
+    sanitize_content(error)
+}
+
+fn sanitized_tool_arguments(arguments: &BTreeMap<String, Value>) -> Value {
+    let mut value = serde_json::to_value(arguments).unwrap_or_else(|_| json!({}));
+    sanitize_json_value(&mut value);
+    value
+}
+
+fn build_tool_observation(
+    tool_name: &str,
+    tool_call_id: &str,
+    arguments: &BTreeMap<String, Value>,
+    ok: bool,
+    output: Option<Value>,
+    error: Option<String>,
+    timestamp: &str,
+) -> Value {
+    json!({
+        "type": "tool_executed",
+        "toolName": tool_name,
+        "toolCallId": tool_call_id,
+        "arguments": sanitized_tool_arguments(arguments),
+        "ok": ok,
+        "output": output,
+        "error": error,
+        "timestamp": timestamp,
+    })
+}
+
+fn emit_incomplete_coverage<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+    tool_name: &str,
+    coverage: &ToolCoverageResult,
+    truncated_capped: bool,
+) {
+    if metadata.task_id.is_none() || coverage.complete {
+        return;
+    }
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolCoverageIncomplete,
+            payload: build_tool_coverage_incomplete_payload(
+                metadata.task_id.as_deref(),
+                metadata.agent_id.as_deref(),
+                tool_name,
+                &coverage.skips,
+                truncated_capped,
+            ),
+        },
+    );
+}
+
+fn result_coverage(result: &Value) -> Option<ToolCoverageResult> {
+    result
+        .get("coverage")
+        .and_then(|coverage| serde_json::from_value::<ToolCoverageResult>(coverage.clone()).ok())
+}
+
+fn read_file_result(
+    _paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    _metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let path = resolve_path(&string_arg(args, "path")?)?;
+    let metadata_fs = fs::metadata(&path).map_err(|error| format!("read metadata: {error}"))?;
+
+    let is_binary = is_binary_file(&path).unwrap_or(false);
+    if is_binary {
+        let skip = ToolSkip {
+            path: path.to_string_lossy().to_string(),
+            reason: "Binary file".to_string(),
+            size_bytes: Some(metadata_fs.len()),
+            limit_bytes: None,
+            actionable_next_tool: None,
+            suggested_args: None,
+        };
+        let coverage = build_tool_coverage_result(
+            false,
+            false,
+            None,
+            vec![skip],
+            Some("Binary file read attempted"),
+        );
+
+        return Ok(json!({
+            "path": path,
+            "content": "",
+            "originalContentBytes": metadata_fs.len(),
+            "originalContentChars": 0,
+            "coverage": coverage,
+        }));
+    }
+
+    if metadata_fs.len() > MAX_READ_BYTES {
+        let skip = ToolSkip {
+            path: path.to_string_lossy().to_string(),
+            reason: "File too large for read_file".to_string(),
+            size_bytes: Some(metadata_fs.len()),
+            limit_bytes: Some(MAX_READ_BYTES),
+            actionable_next_tool: Some("read_large_file_range".to_string()),
+            suggested_args: Some(json!({
+                "path": path.to_string_lossy().to_string(),
+                "startLine": 1,
+                "endLine": 100,
+            })),
+        };
+        let coverage = build_tool_coverage_result(
+            false,
+            false,
+            None,
+            vec![skip],
+            Some("File size exceeds limit for read_file"),
+        );
+
+        return Ok(json!({
+            "path": path,
+            "content": "",
+            "originalContentBytes": metadata_fs.len(),
+            "originalContentChars": 0,
+            "coverage": coverage,
+        }));
+    }
+
+    let content = fs::read_to_string(&path).map_err(|error| format!("read file: {error}"))?;
+    let coverage = build_tool_coverage_result(true, true, None, Vec::new(), None);
+    Ok(json!({
+        "path": path,
+        "content": content,
+        "originalContentBytes": metadata_fs.len(),
+        "originalContentChars": content.chars().count(),
+        "coverage": coverage,
+    }))
+}
+
+fn read_file<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let result = read_file_result(paths, args, metadata)?;
+    if let Some(coverage) = result_coverage(&result) {
+        emit_incomplete_coverage(app, paths, metadata, "read_file", &coverage, false);
+    }
+    Ok(result)
+}
+
+fn read_file_range_result(
+    _paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    _metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let start = number_arg(args, "startLine")?.max(1.0) as usize;
     let end = number_arg(args, "endLine")?.max(start as f64) as usize;
-    let lines = fs::read_to_string(&path)
-        .map_err(|error| format!("read file: {error}"))?
-        .lines()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
+
+    let metadata_fs = fs::metadata(&path).map_err(|error| format!("read metadata: {error}"))?;
+    let is_binary = is_binary_file(&path).unwrap_or(false);
+    if is_binary {
+        let skip = ToolSkip {
+            path: path.to_string_lossy().to_string(),
+            reason: "Binary file".to_string(),
+            size_bytes: Some(metadata_fs.len()),
+            limit_bytes: None,
+            actionable_next_tool: None,
+            suggested_args: None,
+        };
+        let coverage = build_tool_coverage_result(
+            false,
+            false,
+            None,
+            vec![skip],
+            Some("Binary file read attempted"),
+        );
+
+        return Ok(json!({
+            "path": path,
+            "startLine": start,
+            "endLine": end,
+            "content": "",
+            "totalLines": 0,
+            "coverage": coverage,
+        }));
+    }
+
+    let file_content = fs::read_to_string(&path).map_err(|error| format!("read file: {error}"))?;
+    let lines = file_content.lines().map(ToString::to_string).collect::<Vec<_>>();
+    let requested_len = end - start + 1;
+    let limit_hit = requested_len > MAX_RANGE_LINES;
     let selected = lines
         .iter()
         .skip(start - 1)
-        .take((end - start + 1).min(MAX_RANGE_LINES))
+        .take(requested_len.min(MAX_RANGE_LINES))
         .cloned()
         .collect::<Vec<_>>();
-    Ok(
-        json!({ "path": path, "startLine": start, "endLine": end, "content": selected.join("\n"), "totalLines": lines.len() }),
-    )
+
+    let complete = !limit_hit;
+    let coverage = build_tool_coverage_result(
+        true,
+        complete,
+        None,
+        if limit_hit {
+            vec![ToolSkip {
+                path: path.to_string_lossy().to_string(),
+                reason: format!("Requested range ({} lines) exceeds MAX_RANGE_LINES ({})", requested_len, MAX_RANGE_LINES),
+                size_bytes: Some(metadata_fs.len()),
+                limit_bytes: Some(MAX_RANGE_LINES as u64),
+                actionable_next_tool: Some("read_large_file_range".to_string()),
+                suggested_args: Some(json!({
+                    "path": path.to_string_lossy().to_string(),
+                    "startLine": start + MAX_RANGE_LINES,
+                    "endLine": end,
+                })),
+            }]
+        } else {
+            Vec::new()
+        },
+        None,
+    );
+
+    Ok(json!({
+        "path": path,
+        "startLine": start,
+        "endLine": end,
+        "content": selected.join("\n"),
+        "totalLines": lines.len(),
+        "coverage": coverage,
+    }))
 }
 
-fn read_around_match(args: &BTreeMap<String, Value>) -> Result<Value, String> {
+fn read_file_range<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let result = read_file_range_result(paths, args, metadata)?;
+    if let Some(coverage) = result_coverage(&result) {
+        emit_incomplete_coverage(app, paths, metadata, "read_file_range", &coverage, true);
+    }
+    Ok(result)
+}
+
+fn read_around_match(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
     let line = number_arg(args, "line")? as usize;
     let before = args.get("before").and_then(Value::as_f64).unwrap_or(30.0) as usize;
     let after = args.get("after").and_then(Value::as_f64).unwrap_or(60.0) as usize;
@@ -949,7 +1258,7 @@ fn read_around_match(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     let mut next = args.clone();
     next.insert("startLine".to_string(), json!(start));
     next.insert("endLine".to_string(), json!(end));
-    read_file_range(&next)
+    read_file_range(app, paths, &next, metadata)
 }
 
 fn write_file(
@@ -987,12 +1296,552 @@ fn list_directory(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     Ok(json!({ "path": path, "entries": entries }))
 }
 
-fn search_files(args: &BTreeMap<String, Value>) -> Result<Value, String> {
+fn search_files_result(
+    _paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    _metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
     let root = resolve_path(&string_arg(args, "path")?)?;
     let keyword = string_arg(args, "keyword")?;
     let mut matches = Vec::new();
-    search_dir(&root, &keyword, &mut matches)?;
-    Ok(json!({ "path": root, "keyword": keyword, "matches": matches }))
+    let mut scanned_files = 0;
+    let mut skipped_files = 0;
+    let mut skipped_large_files = 0;
+    let mut skipped_binary_files = 0;
+    let mut skipped_unreadable_files = 0;
+    let mut skips = Vec::new();
+    let mut limit_hit = false;
+
+    search_dir_coverage(
+        &root,
+        &keyword,
+        &mut matches,
+        &mut scanned_files,
+        &mut skipped_files,
+        &mut skipped_large_files,
+        &mut skipped_binary_files,
+        &mut skipped_unreadable_files,
+        &mut skips,
+        &mut limit_hit,
+    )?;
+
+    let complete = !limit_hit && skipped_files == 0;
+    let coverage = build_tool_coverage_result(
+        true,
+        complete,
+        Some(json!({
+            "scannedFiles": scanned_files,
+            "skippedFiles": skipped_files,
+            "skippedLargeFiles": skipped_large_files,
+            "skippedBinaryFiles": skipped_binary_files,
+            "skippedUnreadableFiles": skipped_unreadable_files,
+            "truncatedResult": limit_hit,
+        })),
+        skips,
+        None,
+    );
+
+    Ok(json!({
+        "path": root,
+        "keyword": keyword,
+        "matches": matches,
+        "coverage": coverage,
+    }))
+}
+
+fn search_files<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let result = search_files_result(paths, args, metadata)?;
+    if let Some(coverage) = result_coverage(&result) {
+        emit_incomplete_coverage(app, paths, metadata, "search_files", &coverage, true);
+    }
+    Ok(result)
+}
+
+fn is_binary_file(path: &Path) -> Result<bool, std::io::Error> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0; 1024];
+    let n = file.read(&mut buffer)?;
+    Ok(buffer[..n].contains(&0))
+}
+
+fn search_dir_coverage(
+    root: &Path,
+    keyword: &str,
+    matches: &mut Vec<Value>,
+    scanned_files: &mut u32,
+    skipped_files: &mut u32,
+    skipped_large_files: &mut u32,
+    skipped_binary_files: &mut u32,
+    skipped_unreadable_files: &mut u32,
+    skips: &mut Vec<ToolSkip>,
+    limit_hit: &mut bool,
+) -> Result<(), String> {
+    if matches.len() >= 100 {
+        *limit_hit = true;
+        return Ok(());
+    }
+    let entries = match fs::read_dir(root) {
+        Ok(e) => e,
+        Err(err) => {
+            *skipped_files += 1;
+            *skipped_unreadable_files += 1;
+            skips.push(ToolSkip {
+                path: root.to_string_lossy().to_string(),
+                reason: format!("Unreadable directory: {err}"),
+                size_bytes: None,
+                limit_bytes: None,
+                actionable_next_tool: None,
+                suggested_args: None,
+            });
+            return Ok(());
+        }
+    };
+    for entry in entries.filter_map(Result::ok) {
+        if matches.len() >= 100 {
+            *limit_hit = true;
+            return Ok(());
+        }
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => {
+                *skipped_files += 1;
+                *skipped_unreadable_files += 1;
+                skips.push(ToolSkip {
+                    path: path.to_string_lossy().to_string(),
+                    reason: "Failed to determine file type".to_string(),
+                    size_bytes: None,
+                    limit_bytes: None,
+                    actionable_next_tool: None,
+                    suggested_args: None,
+                });
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !["node_modules", ".git", "dist", "target"].contains(&name.as_str()) {
+                let _ = search_dir_coverage(
+                    &path,
+                    keyword,
+                    matches,
+                    scanned_files,
+                    skipped_files,
+                    skipped_large_files,
+                    skipped_binary_files,
+                    skipped_unreadable_files,
+                    skips,
+                    limit_hit,
+                );
+            }
+            continue;
+        }
+
+        let metadata = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                *skipped_files += 1;
+                *skipped_unreadable_files += 1;
+                skips.push(ToolSkip {
+                    path: path.to_string_lossy().to_string(),
+                    reason: format!("Metadata unreadable: {err}"),
+                    size_bytes: None,
+                    limit_bytes: None,
+                    actionable_next_tool: None,
+                    suggested_args: None,
+                });
+                continue;
+            }
+        };
+
+        let size = metadata.len();
+        if size > MAX_READ_BYTES {
+            *skipped_files += 1;
+            *skipped_large_files += 1;
+            skips.push(ToolSkip {
+                path: path.to_string_lossy().to_string(),
+                reason: "File is too large for regular search_files".to_string(),
+                size_bytes: Some(size),
+                limit_bytes: Some(MAX_READ_BYTES),
+                actionable_next_tool: Some("search_large_file".to_string()),
+                suggested_args: Some(json!({
+                    "path": path.to_string_lossy().to_string(),
+                    "keyword": keyword,
+                })),
+            });
+            continue;
+        }
+
+        match is_binary_file(&path) {
+            Ok(true) => {
+                *skipped_files += 1;
+                *skipped_binary_files += 1;
+                skips.push(ToolSkip {
+                    path: path.to_string_lossy().to_string(),
+                    reason: "Binary file".to_string(),
+                    size_bytes: Some(size),
+                    limit_bytes: None,
+                    actionable_next_tool: None,
+                    suggested_args: None,
+                });
+                continue;
+            }
+            Err(err) => {
+                *skipped_files += 1;
+                *skipped_unreadable_files += 1;
+                skips.push(ToolSkip {
+                    path: path.to_string_lossy().to_string(),
+                    reason: format!("Unsniffable/Unreadable: {err}"),
+                    size_bytes: Some(size),
+                    limit_bytes: None,
+                    actionable_next_tool: None,
+                    suggested_args: None,
+                });
+                continue;
+            }
+            _ => {}
+        }
+
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                *scanned_files += 1;
+                for (index, line) in content.lines().enumerate() {
+                    if line.contains(keyword) {
+                        matches.push(json!({
+                            "path": path.to_string_lossy().to_string(),
+                            "line": index + 1,
+                            "preview": line.chars().take(240).collect::<String>(),
+                        }));
+                        if matches.len() >= 100 {
+                            *limit_hit = true;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                *skipped_files += 1;
+                *skipped_unreadable_files += 1;
+                skips.push(ToolSkip {
+                    path: path.to_string_lossy().to_string(),
+                    reason: format!("Read failed: {err}"),
+                    size_bytes: Some(size),
+                    limit_bytes: None,
+                    actionable_next_tool: None,
+                    suggested_args: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn search_large_file_result(
+    _paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    _metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let path = resolve_path(&string_arg(args, "path")?)?;
+
+    let is_binary = is_binary_file(&path).map_err(|e| format!("failed to sniff file: {e}"))?;
+    if is_binary {
+        let skip = ToolSkip {
+            path: path.to_string_lossy().to_string(),
+            reason: "Binary file".to_string(),
+            size_bytes: fs::metadata(&path).ok().map(|m| m.len()),
+            limit_bytes: None,
+            actionable_next_tool: None,
+            suggested_args: None,
+        };
+        let coverage =
+            build_tool_coverage_result(false, false, None, vec![skip], Some("Binary file rejected"));
+        return Ok(json!({
+            "path": path,
+            "keyword": "",
+            "matches": Vec::<Value>::new(),
+            "coverage": coverage,
+        }));
+    }
+
+    let keyword = string_arg(args, "keyword")?;
+    let context_lines = args.get("contextLines").and_then(Value::as_f64).unwrap_or(0.0).max(0.0).min(10.0) as usize;
+    let max_matches = args.get("maxMatches").and_then(Value::as_f64).unwrap_or(100.0).max(1.0).min(500.0) as usize;
+
+    let file = fs::File::open(&path).map_err(|e| format!("failed to open file: {e}"))?;
+    let reader = std::io::BufReader::new(file);
+    use std::io::BufRead;
+
+    let mut matches = Vec::new();
+    let mut lines = Vec::new();
+    let mut match_indices = Vec::new();
+
+    for (index, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("failed to read line {}: {e}", index + 1))?;
+        lines.push(line.clone());
+        if line.contains(&keyword) {
+            match_indices.push(index);
+            if match_indices.len() >= max_matches {
+                break;
+            }
+        }
+    }
+
+    let limit_hit = match_indices.len() >= max_matches;
+    let mut total_chars = 0;
+    let max_chars = 50_000;
+
+    for &match_idx in &match_indices {
+        let line_content = &lines[match_idx];
+        let line_num = match_idx + 1;
+
+        let start_context = match_idx.saturating_sub(context_lines);
+        let end_context = (match_idx + context_lines).min(lines.len() - 1);
+
+        let context_before: Vec<String> = lines[start_context..match_idx].to_vec();
+        let context_after: Vec<String> = lines[match_idx + 1..=end_context].to_vec();
+
+        let preview = line_content.chars().take(240).collect::<String>();
+        let match_val = json!({
+            "line": line_num,
+            "preview": preview,
+            "contextBefore": context_before,
+            "contextAfter": context_after,
+        });
+
+        let serialized = match_val.to_string();
+        if total_chars + serialized.len() > max_chars {
+            break;
+        }
+        total_chars += serialized.len();
+        matches.push(match_val);
+    }
+
+    let complete = !limit_hit;
+    let coverage = build_tool_coverage_result(
+        true,
+        complete,
+        Some(json!({
+            "totalMatchesFound": match_indices.len(),
+            "matchesReturned": matches.len(),
+            "limitHit": limit_hit,
+        })),
+        if !complete {
+            vec![ToolSkip {
+                path: path.to_string_lossy().to_string(),
+                reason: "Search truncated/capped due to limits".to_string(),
+                size_bytes: fs::metadata(&path).ok().map(|m| m.len()),
+                limit_bytes: None,
+                actionable_next_tool: Some("search_large_file".to_string()),
+                suggested_args: Some(json!({
+                    "path": path.to_string_lossy().to_string(),
+                    "keyword": keyword,
+                    "maxMatches": max_matches * 2,
+                })),
+            }]
+        } else {
+            Vec::new()
+        },
+        None,
+    );
+
+    Ok(json!({
+        "path": path,
+        "keyword": keyword,
+        "matches": matches,
+        "coverage": coverage,
+    }))
+}
+
+async fn search_large_file_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let result = search_large_file_result(paths, args, metadata).await?;
+    if let Some(coverage) = result_coverage(&result) {
+        emit_incomplete_coverage(app, paths, metadata, "search_large_file", &coverage, true);
+    }
+    Ok(result)
+}
+
+async fn read_large_file_range_result(
+    _paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    _metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let path = resolve_path(&string_arg(args, "path")?)?;
+
+    let is_binary = is_binary_file(&path).unwrap_or(false);
+    if is_binary {
+        let skip = ToolSkip {
+            path: path.to_string_lossy().to_string(),
+            reason: "Binary file".to_string(),
+            size_bytes: fs::metadata(&path).ok().map(|m| m.len()),
+            limit_bytes: None,
+            actionable_next_tool: None,
+            suggested_args: None,
+        };
+        let coverage =
+            build_tool_coverage_result(false, false, None, vec![skip], Some("Binary file rejected"));
+        return Ok(json!({
+            "path": path,
+            "content": "",
+            "coverage": coverage,
+        }));
+    }
+
+    let file = fs::File::open(&path).map_err(|e| format!("failed to open file: {e}"))?;
+
+    let has_bytes = args.contains_key("startByte");
+    if has_bytes {
+        let start_byte = args.get("startByte").and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as u64;
+        let mut end_byte = args.get("endByte").and_then(Value::as_f64).unwrap_or((start_byte + 1024) as f64).max(start_byte as f64) as u64;
+
+        let max_bytes = 100_000;
+        let mut limit_hit = false;
+        if end_byte - start_byte > max_bytes {
+            end_byte = start_byte + max_bytes;
+            limit_hit = true;
+        }
+
+        use std::io::Seek;
+        use std::io::Read;
+        let mut file = file;
+        file.seek(std::io::SeekFrom::Start(start_byte)).map_err(|e| format!("seek failed: {e}"))?;
+        let len_to_read = (end_byte - start_byte) as usize;
+        let mut buffer = vec![0; len_to_read];
+        let n = file.read(&mut buffer).map_err(|e| format!("read failed: {e}"))?;
+        buffer.truncate(n);
+
+        let content = String::from_utf8_lossy(&buffer).to_string();
+        let complete = !limit_hit && (n == len_to_read);
+
+        let coverage = build_tool_coverage_result(
+            true,
+            complete,
+            Some(json!({
+                "startByte": start_byte,
+                "endByte": start_byte + n as u64,
+                "bytesRead": n,
+            })),
+            if !complete {
+                vec![ToolSkip {
+                    path: path.to_string_lossy().to_string(),
+                    reason: "Byte range capped/truncated".to_string(),
+                    size_bytes: fs::metadata(&path).ok().map(|m| m.len()),
+                    limit_bytes: Some(max_bytes),
+                    actionable_next_tool: Some("read_large_file_range".to_string()),
+                    suggested_args: Some(json!({
+                        "path": path.to_string_lossy().to_string(),
+                        "startByte": start_byte + n as u64,
+                        "endByte": start_byte + n as u64 + max_bytes,
+                    })),
+                }]
+            } else {
+                Vec::new()
+            },
+            None,
+        );
+
+        return Ok(json!({
+            "path": path,
+            "startByte": start_byte,
+            "endByte": start_byte + n as u64,
+            "content": content,
+            "coverage": coverage,
+        }));
+    }
+
+    let start_line = args.get("startLine").and_then(Value::as_f64).unwrap_or(1.0).max(1.0) as usize;
+    let mut end_line = args.get("endLine").and_then(Value::as_f64).unwrap_or((start_line + 99) as f64).max(start_line as f64) as usize;
+
+    let max_lines = 1000;
+    let mut limit_hit = false;
+    if end_line - start_line + 1 > max_lines {
+        end_line = start_line + max_lines - 1;
+        limit_hit = true;
+    }
+
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(file);
+    let mut selected_lines = Vec::new();
+    let mut line_count = 0;
+
+    for (index, line_res) in reader.lines().enumerate() {
+        let line_num = index + 1;
+        if line_num >= start_line && line_num <= end_line {
+            let line = line_res.map_err(|e| format!("failed to read line {}: {e}", line_num))?;
+            selected_lines.push(line);
+        }
+        line_count = line_num;
+        if line_num > end_line {
+            break;
+        }
+    }
+
+    let complete = !limit_hit;
+    let coverage = build_tool_coverage_result(
+        true,
+        complete,
+        Some(json!({
+            "startLine": start_line,
+            "endLine": start_line + selected_lines.len() - 1,
+            "linesRead": selected_lines.len(),
+            "totalLinesEstimated": line_count,
+        })),
+        if !complete {
+            vec![ToolSkip {
+                path: path.to_string_lossy().to_string(),
+                reason: "Line range capped/truncated".to_string(),
+                size_bytes: fs::metadata(&path).ok().map(|m| m.len()),
+                limit_bytes: Some(max_lines as u64),
+                actionable_next_tool: Some("read_large_file_range".to_string()),
+                suggested_args: Some(json!({
+                    "path": path.to_string_lossy().to_string(),
+                    "startLine": start_line + selected_lines.len(),
+                    "endLine": end_line + max_lines,
+                })),
+            }]
+        } else {
+            Vec::new()
+        },
+        None,
+    );
+
+    Ok(json!({
+        "path": path,
+        "startLine": start_line,
+        "endLine": start_line + selected_lines.len() - 1,
+        "content": selected_lines.join("\n"),
+        "coverage": coverage,
+    }))
+}
+
+async fn read_large_file_range_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let result = read_large_file_range_result(paths, args, metadata).await?;
+    if let Some(coverage) = result_coverage(&result) {
+        emit_incomplete_coverage(
+            app,
+            paths,
+            metadata,
+            "read_large_file_range",
+            &coverage,
+            true,
+        );
+    }
+    Ok(result)
 }
 
 fn read_json(args: &BTreeMap<String, Value>) -> Result<Value, String> {
@@ -1084,6 +1933,29 @@ fn tool_definition(name: &str) -> ToolDefinition {
         "search_files" => (
             vec!["path", "keyword"],
             vec![("path", "string"), ("keyword", "string")],
+            "low",
+            false,
+        ),
+        "search_large_file" => (
+            vec!["path", "keyword"],
+            vec![
+                ("path", "string"),
+                ("keyword", "string"),
+                ("contextLines", "number"),
+                ("maxMatches", "number"),
+            ],
+            "low",
+            false,
+        ),
+        "read_large_file_range" => (
+            vec!["path"],
+            vec![
+                ("path", "string"),
+                ("startLine", "number"),
+                ("endLine", "number"),
+                ("startByte", "number"),
+                ("endByte", "number"),
+            ],
             "low",
             false,
         ),
@@ -1391,7 +2263,7 @@ pub(crate) fn emit_tool_transport_diagnostic(
 fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> String {
     match tool_name {
         "read_file" | "read_file_range" | "read_around_match" | "list_directory"
-        | "search_files" | "read_json" => "action:read-file".to_string(),
+        | "search_files" | "read_json" | "search_large_file" | "read_large_file_range" => "action:read-file".to_string(),
         "write_file" | "write_file_chunked" => "action:write-file".to_string(),
         "knowledge_write" => "action:write-file".to_string(),
         "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
@@ -1696,5 +2568,227 @@ mod tests {
         assert!(ensure_not_soul_write(&paths, &paths.boot.join("BOOT.md")).is_err());
         assert!(ensure_not_soul_write(&paths, &paths.cavemen.join("CODING.md")).is_err());
         assert!(ensure_not_soul_write(&paths, &paths.tasks.join("task.json")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_search_large_file() {
+        let root = std::env::temp_dir().join(format!("cd-large-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        paths.ensure_directories().unwrap();
+
+        let file_path = root.join("large.txt");
+        let mut content = String::new();
+        for i in 1..=105 {
+            content.push_str(&format!("Line {} keyword\n", i));
+        }
+        fs::write(&file_path, &content).unwrap();
+
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!(file_path.to_string_lossy()));
+        args.insert("keyword".to_string(), json!("keyword"));
+        args.insert("maxMatches".to_string(), json!(10.0));
+
+        let metadata = ToolExecutionMetadata {
+            task_id: Some("task-1".to_string()),
+            agent_id: Some("CODING".to_string()),
+            ..ToolExecutionMetadata::default()
+        };
+
+        let result = search_large_file_result(
+            &paths,
+            &args,
+            &metadata
+        ).await.unwrap();
+
+        let matches = result.get("matches").unwrap().as_array().unwrap();
+        assert_eq!(matches.len(), 10);
+        let coverage = result.get("coverage").unwrap();
+        assert_eq!(coverage.get("complete").unwrap().as_bool().unwrap(), false);
+    }
+
+    #[tokio::test]
+    async fn test_read_large_file_range() {
+        let root = std::env::temp_dir().join(format!("cd-large-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        paths.ensure_directories().unwrap();
+
+        let file_path = root.join("large.txt");
+        fs::write(&file_path, "0123456789abcdefghijklmnopqrstuvwxyz").unwrap();
+
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!(file_path.to_string_lossy()));
+        args.insert("startByte".to_string(), json!(10.0));
+        args.insert("endByte".to_string(), json!(15.0));
+
+        let metadata = ToolExecutionMetadata::default();
+        let result = read_large_file_range_result(&paths, &args, &metadata).await.unwrap();
+        let content = result.get("content").unwrap().as_str().unwrap();
+        assert_eq!(content, "abcde");
+        let coverage = result.get("coverage").unwrap();
+        assert_eq!(coverage.get("complete").unwrap().as_bool().unwrap(), true);
+
+        let bin_path = root.join("bin.dat");
+        fs::write(&bin_path, vec![0, 1, 2, 3, 255, 254, 0, 1]).unwrap();
+
+        let mut args_bin = BTreeMap::new();
+        args_bin.insert("path".to_string(), json!(bin_path.to_string_lossy()));
+
+        let result_bin = read_large_file_range_result(&paths, &args_bin, &metadata).await.unwrap();
+        let coverage_bin = result_bin.get("coverage").unwrap();
+        assert_eq!(coverage_bin.get("complete").unwrap().as_bool().unwrap(), false);
+        let skips = coverage_bin.get("skips").unwrap().as_array().unwrap();
+        assert_eq!(skips.len(), 1);
+        assert!(skips[0].get("reason").unwrap().as_str().unwrap().contains("Binary"));
+    }
+
+    #[test]
+    fn test_tool_coverage_incomplete_payload_builder() {
+        let skips = vec![ToolSkip {
+            path: "large.txt".to_string(),
+            reason: "File too large for search_files".to_string(),
+            size_bytes: Some(1_000_001),
+            limit_bytes: Some(MAX_READ_BYTES),
+            actionable_next_tool: Some("search_large_file".to_string()),
+            suggested_args: Some(json!({"path": "large.txt", "keyword": "needle"})),
+        }];
+        let payload = build_tool_coverage_incomplete_payload(
+            Some("task-1"),
+            Some("CODING"),
+            "search_files",
+            &skips,
+            true,
+        );
+
+        assert_eq!(payload.get("taskId").and_then(Value::as_str), Some("task-1"));
+        assert_eq!(payload.get("agentId").and_then(Value::as_str), Some("CODING"));
+        assert_eq!(payload.get("toolName").and_then(Value::as_str), Some("search_files"));
+        assert_eq!(payload.get("skippedCount").and_then(Value::as_u64), Some(1));
+        assert_eq!(payload.get("truncatedCapped").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            payload
+                .get("representativeReasons")
+                .and_then(Value::as_array)
+                .and_then(|reasons| reasons.first())
+                .and_then(Value::as_str),
+            Some("File too large for search_files")
+        );
+        assert_eq!(
+            payload.get("actionableNextTool").and_then(Value::as_str),
+            Some("search_large_file")
+        );
+    }
+
+    #[test]
+    fn test_tool_observation_sanitizes_arguments_before_persistence() {
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!("config.env"));
+        args.insert("content".to_string(), json!("api_key=secret-123"));
+        args.insert("password".to_string(), json!("secret-password"));
+
+        let obs = build_tool_observation(
+            "write_file",
+            "call-1",
+            &args,
+            true,
+            Some(sanitize_tool_output(json!({"stdout": "bearer_token: token-123"}))),
+            None,
+            "2026-06-05T00:00:00Z",
+        );
+        let serialized = obs.to_string();
+
+        assert!(serialized.contains("[REDACTED_SECRET]"));
+        assert!(!serialized.contains("secret-123"));
+        assert!(!serialized.contains("secret-password"));
+        assert!(!serialized.contains("token-123"));
+    }
+
+    #[test]
+    fn test_search_files_coverage() {
+        let root = std::env::temp_dir().join(format!("cd-search-cov-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        paths.ensure_directories().unwrap();
+
+        let small_file = root.join("small.txt");
+        fs::write(&small_file, "hello keyword world").unwrap();
+
+        let large_file = root.join("large.txt");
+        let mut large_data = vec![b'a'; 1_000_001];
+        large_data[0..7].copy_from_slice(b"keyword");
+        fs::write(&large_file, large_data).unwrap();
+
+        let bin_file = root.join("bin.dat");
+        fs::write(&bin_file, vec![0, 1, 2, 3, 0, 4]).unwrap();
+
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!(root.to_string_lossy()));
+        args.insert("keyword".to_string(), json!("keyword"));
+
+        let metadata = ToolExecutionMetadata::default();
+        let result = search_files_result(&paths, &args, &metadata).unwrap();
+
+        let coverage_val = result.get("coverage").unwrap();
+        let coverage: ToolCoverageResult = serde_json::from_value(coverage_val.clone()).unwrap();
+
+        assert_eq!(coverage.complete, false);
+        let skips = &coverage.skips;
+        assert!(skips.iter().any(|s| s.reason.contains("too large") || s.reason.contains("large")));
+        assert!(skips.iter().any(|s| s.reason.contains("Binary")));
+
+        let cov_info = coverage.coverage.unwrap();
+        assert_eq!(cov_info.get("skippedLargeFiles").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(cov_info.get("skippedBinaryFiles").unwrap().as_i64().unwrap(), 1);
+
+        fs::remove_file(&large_file).unwrap();
+        fs::remove_file(&bin_file).unwrap();
+
+        let result_ok = search_files_result(&paths, &args, &metadata).unwrap();
+        let coverage_ok_val = result_ok.get("coverage").unwrap();
+        let coverage_ok: ToolCoverageResult = serde_json::from_value(coverage_ok_val.clone()).unwrap();
+        assert_eq!(coverage_ok.complete, true);
+        assert!(coverage_ok.skips.is_empty());
+    }
+
+    #[test]
+    fn test_read_file_coverage() {
+        let root = std::env::temp_dir().join(format!("cd-read-cov-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        paths.ensure_directories().unwrap();
+
+        let file_path = root.join("small.txt");
+        fs::write(&file_path, "hello world").unwrap();
+
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!(file_path.to_string_lossy()));
+
+        let metadata = ToolExecutionMetadata::default();
+        let result = read_file_result(&paths, &args, &metadata).unwrap();
+        let coverage_val = result.get("coverage").unwrap();
+        let coverage: ToolCoverageResult = serde_json::from_value(coverage_val.clone()).unwrap();
+        assert_eq!(coverage.complete, true);
+
+        let bin_path = root.join("bin.dat");
+        fs::write(&bin_path, vec![0, 1, 2, 3]).unwrap();
+
+        let mut args_bin = BTreeMap::new();
+        args_bin.insert("path".to_string(), json!(bin_path.to_string_lossy()));
+
+        let result_bin = read_file_result(&paths, &args_bin, &metadata).unwrap();
+        let coverage_bin_val = result_bin.get("coverage").unwrap();
+        let coverage_bin: ToolCoverageResult = serde_json::from_value(coverage_bin_val.clone()).unwrap();
+        assert_eq!(coverage_bin.complete, false);
+        assert_eq!(coverage_bin.ok, false);
+        assert_eq!(coverage_bin.skips.len(), 1);
+        assert_eq!(coverage_bin.skips[0].reason, "Binary file");
+
+        let missing_path = root.join("missing.txt");
+        let mut args_missing = BTreeMap::new();
+        args_missing.insert("path".to_string(), json!(missing_path.to_string_lossy()));
+
+        let err = read_file_result(&paths, &args_missing, &metadata).unwrap_err();
+        assert!(err.contains("read metadata") || err.contains("os error"));
     }
 }
