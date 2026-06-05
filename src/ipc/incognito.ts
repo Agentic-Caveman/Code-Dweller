@@ -9,17 +9,6 @@ export interface KnowledgeWriteResult {
   path: string;
 }
 
-export interface IncognitoTaskCompletionResult {
-  taskId: string;
-  activePath: string;
-  archivePath: string;
-  activeExistsAfterCompletion: boolean;
-  archivedAfterCompletion: boolean;
-  permanentlyDeleted: boolean;
-}
-
-
-
 export async function incognitoAttemptKnowledgeWrite(
   fact: string,
   incognito: boolean,

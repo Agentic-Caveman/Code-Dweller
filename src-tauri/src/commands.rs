@@ -1,14 +1,8 @@
-use crate::{
-    boot,
-    execution_stream::{
-        current_daily_log_path, emit_execution_event, emit_renderer_event, ExecutionEvent,
-    },
-    paths::CodeDwellerPaths,
-};
+use crate::{boot, paths::CodeDwellerPaths};
 use chrono::Local;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{fs, io};
-use tauri::{AppHandle, State};
+use tauri::State;
 
 pub type CommandResult<T> = Result<T, CommandError>;
 
@@ -108,52 +102,6 @@ pub struct PanelRuntimePaths {
     panel_store_path: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PanelProbeSummary {
-    chunk: String,
-    data_root: String,
-    panel_store_path: String,
-    dock_first_header: bool,
-    no_think_in_composer: bool,
-    incognito_in_composer: bool,
-    anchored_task_board: bool,
-    detached_always_on_top: bool,
-    position_persisted: bool,
-    panels: serde_json::Value,
-    timestamp: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ErrorBurstResult {
-    chunk: &'static str,
-    data_root: String,
-    codes: Vec<String>,
-    execution_log_matches: usize,
-    errors_log_matches: usize,
-    errors_log_non_error_events: usize,
-    events: Vec<ExecutionEvent>,
-    timestamp: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ErrorToastProbeSummary {
-    chunk: String,
-    data_root: String,
-    codes: Vec<String>,
-    execution_log_matches: usize,
-    errors_log_matches: usize,
-    errors_log_non_error_events: usize,
-    stack_rendered: bool,
-    manual_dismissed: bool,
-    auto_dismissed: bool,
-    independent_dismiss: bool,
-    event_system: String,
-    timestamp: String,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CavemanPrompt {
@@ -162,98 +110,6 @@ pub struct CavemanPrompt {
     data_root: String,
     exists: bool,
     timestamp: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatProbeSummary {
-    chunk: String,
-    data_root: String,
-    loaded_model_streamed: bool,
-    conversation_history_maintained: bool,
-    stop_cancels_partial: bool,
-    no_model_handled_gracefully: bool,
-    caveman_injected: bool,
-    zero_window_bridge_calls: bool,
-    typed_commands_only: bool,
-    first_response_length: usize,
-    second_payload_message_count: usize,
-    stopped_response_length: usize,
-    no_model_message: String,
-    timestamp: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatCompletionProbeSummary {
-    chunk: String,
-    data_root: String,
-    copy_edit_regenerate_work: bool,
-    copy_worked: bool,
-    edit_worked: bool,
-    regenerate_worked: bool,
-    incognito_toggle_works: bool,
-    system_message_injected: bool,
-    memory_blocking_active: bool,
-    session_title_appeared_immediately: bool,
-    title_inference_calls: usize,
-    session_title: String,
-    right_click_paste_same_sink: bool,
-    ctrl_v_paste_triggered: bool,
-    right_click_paste_triggered: bool,
-    smart_paste_sink_hits: usize,
-    zero_window_bridge_calls: bool,
-    typed_commands_only: bool,
-    timestamp: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SmartPasteProbeSummary {
-    chunk: String,
-    data_root: Option<String>,
-    large_paste_triggers_modal: bool,
-    paste_as_is_raw_input: bool,
-    attach_card_input_area: bool,
-    input_clean_after_attach: bool,
-    sent_card_collapsed_timeline: bool,
-    card_expands_full_text: bool,
-    dismiss_removes_without_sending: bool,
-    multiple_cards_attach: bool,
-    code_paste_bypasses_card: bool,
-    summarize_requires_loaded_model_error: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    summary_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    summary_attachment_created: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    no_loaded_model: Option<bool>,
-    filename_generated_correctly: bool,
-    zero_window_bridge_calls: bool,
-    typed_commands_only: bool,
-    timestamp: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SmartPasteRagProbeSummary {
-    chunk: String,
-    data_root: Option<String>,
-    rag_path_activates: bool,
-    embedding_sidecar_runs_alongside_inference: bool,
-    embedding_args_include_embedding_flag: bool,
-    retrieval_top_n_correct: bool,
-    card_shows_chunk_count: bool,
-    code_paste_bypasses_rag: bool,
-    no_embedding_model_fallback_full_injection: bool,
-    under_threshold_full_injection: bool,
-    retrieved_chunk_count: usize,
-    top_retrieved_labels: Vec<String>,
-    fallback_payload_contains_full_text: bool,
-    rag_payload_omits_full_text: bool,
-    zero_window_bridge_calls: bool,
-    typed_commands_only: bool,
-    timestamp: Option<String>,
 }
 
 /// Tauri invoke template for V3 commands:
@@ -268,25 +124,6 @@ pub fn ping(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Pong> {
 }
 
 #[tauri::command]
-pub fn ping_fail_for_verification(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Pong> {
-    write_verification_state(&paths, "pong", Some("PING_FAILED"))?;
-    Err(CommandError::PingFailed(
-        "Intentional typed ping failure for IPC verification.".to_string(),
-    ))
-}
-
-#[tauri::command]
-pub fn execution_emit_renderer_event(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    event: ExecutionEvent,
-) -> CommandResult<ExecutionEvent> {
-    emit_renderer_event(&app, &paths, &event)?;
-    Ok(event)
-}
-
-
-#[tauri::command]
 pub fn panel_get_runtime_paths(paths: State<'_, CodeDwellerPaths>) -> PanelRuntimePaths {
     PanelRuntimePaths {
         data_root: paths.data_root.to_string_lossy().to_string(),
@@ -296,26 +133,6 @@ pub fn panel_get_runtime_paths(paths: State<'_, CodeDwellerPaths>) -> PanelRunti
             .to_string_lossy()
             .to_string(),
     }
-}
-
-#[tauri::command]
-pub fn panel_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: PanelProbeSummary,
-) -> CommandResult<()> {
-    let target = paths.cache.join("panel-verification-state.json");
-    fs::write(target, serde_json::to_vec_pretty(&summary)?)
-        .map_err(|error| CommandError::PanelStateWriteFailed(error.to_string()))
-}
-
-#[tauri::command]
-pub fn error_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: ErrorToastProbeSummary,
-) -> CommandResult<()> {
-    let target = paths.cache.join("error-verification-state.json");
-    fs::write(target, serde_json::to_vec_pretty(&summary)?)
-        .map_err(|error| CommandError::ErrorProbeFailed(error.to_string()))
 }
 
 #[tauri::command]
@@ -329,92 +146,6 @@ pub fn chat_read_caveman(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Ca
         data_root: context.data_root,
         timestamp: context.timestamp,
     })
-}
-
-#[tauri::command]
-pub fn chat_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: ChatProbeSummary,
-) -> CommandResult<()> {
-    let target = paths.cache.join("chat-verification-state.json");
-    fs::write(target, serde_json::to_vec_pretty(&summary)?)
-        .map_err(|error| CommandError::ChatProbeFailed(error.to_string()))
-}
-
-#[tauri::command]
-pub fn chat_record_completion_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: ChatCompletionProbeSummary,
-) -> CommandResult<()> {
-    let target = paths.cache.join("chat-completion-verification-state.json");
-    fs::write(target, serde_json::to_vec_pretty(&summary)?)
-        .map_err(|error| CommandError::ChatCompletionProbeFailed(error.to_string()))
-}
-
-#[tauri::command]
-pub fn interaction_mode_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: serde_json::Value,
-) -> CommandResult<serde_json::Value> {
-    let mut next = summary;
-    if let Some(object) = next.as_object_mut() {
-        object.insert(
-            "dataRoot".to_string(),
-            serde_json::Value::String(paths.data_root.to_string_lossy().to_string()),
-        );
-        object.insert(
-            "timestamp".to_string(),
-            serde_json::Value::String(Local::now().to_rfc3339()),
-        );
-    }
-    let target = paths.cache.join("interaction-mode-verification-state.json");
-    fs::write(
-        target,
-        serde_json::to_vec_pretty(&next)
-            .map_err(|error| CommandError::ChatProbeFailed(error.to_string()))?,
-    )
-    .map_err(|error| CommandError::ChatProbeFailed(error.to_string()))?;
-    Ok(next)
-}
-
-#[tauri::command]
-pub fn smart_paste_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: SmartPasteProbeSummary,
-) -> CommandResult<SmartPasteProbeSummary> {
-    let next = SmartPasteProbeSummary {
-        data_root: Some(paths.data_root.to_string_lossy().to_string()),
-        timestamp: Some(Local::now().to_rfc3339()),
-        ..summary
-    };
-    let target = paths.cache.join("smart-paste-verification-state.json");
-    fs::write(
-        target,
-        serde_json::to_vec_pretty(&next)
-            .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?,
-    )
-    .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?;
-    Ok(next)
-}
-
-#[tauri::command]
-pub fn smart_paste_rag_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: SmartPasteRagProbeSummary,
-) -> CommandResult<SmartPasteRagProbeSummary> {
-    let next = SmartPasteRagProbeSummary {
-        data_root: Some(paths.data_root.to_string_lossy().to_string()),
-        timestamp: Some(Local::now().to_rfc3339()),
-        ..summary
-    };
-    let target = paths.cache.join("smart-paste-rag-verification-state.json");
-    fs::write(
-        target,
-        serde_json::to_vec_pretty(&next)
-            .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?,
-    )
-    .map_err(|error| CommandError::SmartPasteProbeFailed(error.to_string()))?;
-    Ok(next)
 }
 
 fn write_verification_state(
@@ -440,32 +171,4 @@ impl From<serde_json::Error> for CommandError {
     fn from(error: serde_json::Error) -> Self {
         Self::VerificationWriteFailed(error.to_string())
     }
-}
-
-fn count_code_matches(path: &std::path::Path, codes: &[String]) -> CommandResult<usize> {
-    let body = fs::read_to_string(path)
-        .map_err(|error| CommandError::ErrorProbeFailed(format!("{}: {error}", path.display())))?;
-    Ok(codes
-        .iter()
-        .map(|code| body.matches(&format!("\"code\":\"{code}\"")).count())
-        .sum())
-}
-
-fn count_non_error_lines(path: &std::path::Path) -> CommandResult<usize> {
-    let body = fs::read_to_string(path)
-        .map_err(|error| CommandError::ErrorProbeFailed(format!("{}: {error}", path.display())))?;
-    Ok(body
-        .lines()
-        .filter(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("type")
-                        .and_then(|event_type| event_type.as_str())
-                        .map(str::to_owned)
-                })
-                .is_some_and(|event_type| event_type != "errorOccurred")
-        })
-        .count())
 }

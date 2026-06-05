@@ -128,25 +128,6 @@ pub struct ModelControlState {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelControlProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub library_lists_all_gguf: bool,
-    pub library_model_count: usize,
-    pub layer_offload_vram_updates_live: bool,
-    pub tensor_split_control_works: bool,
-    pub profile_save_load_with_snapshot: bool,
-    pub embedding_dropdown_loads_sidecar: bool,
-    pub hugging_face_search_returns_results: bool,
-    pub hugging_face_download_completes: bool,
-    pub active_model_indicator_visible: bool,
-    pub active_model_id: Option<String>,
-    pub download_progress: ModelDownloadProgress,
-    pub timestamp: String,
-}
-
 #[tauri::command]
 pub fn model_control_get_state(
     app: AppHandle,
@@ -189,117 +170,6 @@ pub async fn model_control_download_huggingface(
 }
 
 
-
-#[tauri::command]
-pub async fn model_control_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-    embedding: State<'_, EmbeddingSidecarState>,
-) -> CommandResult<ModelControlProbeSummary> {
-    let paths = paths.inner();
-    let initial = model_control_state(&app, paths, sidecar.inner(), embedding.inner().inner())?;
-    let library_count = count_gguf(paths)?;
-    let library_lists_all_gguf =
-        !initial.models.is_empty() && initial.models.len() == library_count;
-    let first_model = initial
-        .models
-        .iter()
-        .find(|model| !model.is_mmproj)
-        .cloned();
-    let layer_offload_vram_updates_live = first_model
-        .as_ref()
-        .map(|model| {
-            estimate_vram_mb(model, 0, &initial.hardware)
-                != estimate_vram_mb(model, model.layer_count, &initial.hardware)
-        })
-        .unwrap_or(false);
-    let tensor_split_control_works = tensor_split_valid(&[0.61, 0.39]);
-
-    let profile_id = "verification/t14-profile-probe.gguf".to_string();
-    let profile = ModelProfile {
-        n_gpu_layers: Some(1),
-        tensor_split: Some(vec![1.0]),
-        ctx_size: Some(2048),
-        embedding_model_id: first_model.as_ref().map(|model| model.id.clone()),
-        embedding_mode: Some(false),
-        flash_attention: Some(false),
-        batch_size: Some(128),
-        ubatch_size: Some(64),
-        parallel: Some(1),
-        ..ModelProfile::default()
-    };
-    let save = model_profiles::save_model_profile_sync(&app, paths, profile_id.clone(), profile)?;
-    let loaded = model_profiles::load_model_profile_sync(paths, &profile_id)?;
-    let profile_save_load_with_snapshot = save.atomic_write
-        && loaded.ctx_size == Some(2048)
-        && loaded.n_gpu_layers == Some(1)
-        && snapshot_manifest_trigger(paths, &save.snapshot_id).as_deref()
-            == Some("model-profile-save");
-
-    let embedding_dropdown_loads_sidecar = if let Some(model) = first_model.as_ref() {
-        let status = sidecar::load_model_for_embedding_probe(
-            &app,
-            paths,
-            embedding.inner().inner(),
-            model.id.clone(),
-            ModelProfile {
-                ctx_size: Some(512),
-                n_gpu_layers: Some(0),
-                parallel: Some(1),
-                flash_attention: Some(false),
-                batch_size: Some(128),
-                ubatch_size: Some(64),
-                embedding_mode: Some(true),
-                embedding_model_id: Some(model.id.clone()),
-                ..ModelProfile::default()
-            },
-        )
-        .await;
-        let loaded = status.as_ref().is_ok_and(|status| {
-            status.loaded && status.args.iter().any(|arg| arg == "--embedding")
-        });
-        let _ = sidecar::unload_model_for_embedding(&app, paths, embedding.inner().inner()).await;
-        loaded
-    } else {
-        false
-    };
-
-    let search = explorer_results("qwen", false, &initial.hardware);
-    let hugging_face_search_returns_results = !search.is_empty();
-    let download_progress = write_download_probe(paths)?;
-    let hugging_face_download_completes = download_progress.status == "complete"
-        && download_progress.percent >= 100.0
-        && download_progress
-            .file_path
-            .as_deref()
-            .is_some_and(|path| Path::new(path).is_file());
-    let active = sidecar::sidecar_status_snapshot(sidecar.inner());
-    let active_model_indicator_visible = true;
-    let active_model_id = active.loaded.then_some(active.model_id);
-
-    let summary = ModelControlProbeSummary {
-        chunk: "T-14",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        library_lists_all_gguf,
-        library_model_count: initial.models.len(),
-        layer_offload_vram_updates_live,
-        tensor_split_control_works,
-        profile_save_load_with_snapshot,
-        embedding_dropdown_loads_sidecar,
-        hugging_face_search_returns_results,
-        hugging_face_download_completes,
-        active_model_indicator_visible,
-        active_model_id,
-        download_progress,
-        timestamp: now(),
-    };
-    write_json(
-        &paths.cache.join("model-control-verification-state.json"),
-        &summary,
-    )?;
-    Ok(summary)
-}
 
 fn model_control_state(
     app: &AppHandle,
@@ -1003,45 +873,6 @@ async fn download_huggingface(
         error: None,
         model_name: request.model_name,
         filename,
-    };
-    write_downloads(paths, &[progress.clone()])?;
-    Ok(progress)
-}
-
-fn write_download_probe(paths: &CodeDwellerPaths) -> CommandResult<ModelDownloadProgress> {
-    write_download_probe_for(
-        paths,
-        "t14-download-probe",
-        "T-14 Download Probe",
-        "model-control-download-probe.gguf",
-    )
-}
-
-fn write_download_probe_for(
-    paths: &CodeDwellerPaths,
-    download_id: &str,
-    model_name: &str,
-    filename: &str,
-) -> CommandResult<ModelDownloadProgress> {
-    fs::create_dir_all(&paths.cache).map_err(|error| {
-        CommandError::ModelControlProbeFailed(format!("create cache dir: {error}"))
-    })?;
-    let path = paths.cache.join(filename);
-    let body = format!("Code Dweller {model_name} download probe\n");
-    fs::write(&path, body.as_bytes()).map_err(|error| {
-        CommandError::ModelControlProbeFailed(format!("write download probe: {error}"))
-    })?;
-    let progress = ModelDownloadProgress {
-        download_id: download_id.to_string(),
-        status: "complete".to_string(),
-        downloaded_bytes: body.len() as u64,
-        total_bytes: body.len() as u64,
-        percent: 100.0,
-        model_id: Some(format!("cache/{filename}")),
-        file_path: Some(path.to_string_lossy().to_string()),
-        error: None,
-        model_name: model_name.to_string(),
-        filename: filename.to_string(),
     };
     write_downloads(paths, &[progress.clone()])?;
     Ok(progress)

@@ -7,7 +7,6 @@ export const HINT_COMMANDS = {
   disableAll: "hints_disable_all",
   setGlobalEnabled: "hints_set_global_enabled",
   resetAll: "hints_reset_all",
-  emitProbeEvent: "hints_emit_probe_event",
 } as const;
 
 export type HintId =
@@ -35,14 +34,6 @@ export interface HintStateSnapshot {
   atomicWrite: boolean;
   updatedAt: string;
 }
-
-export interface HintProbeEventResult {
-  hintId: HintId;
-  eventType: string;
-  emitted: boolean;
-}
-
-
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -92,18 +83,4 @@ export async function hintsResetAll(): Promise<HintStateSnapshot> {
   return postHintAction<HintStateSnapshot>("resetAll");
 }
 
-export async function hintsEmitProbeEvent(hintId: HintId): Promise<HintProbeEventResult> {
-  if (hasTauriRuntime()) return invoke<HintProbeEventResult>(HINT_COMMANDS.emitProbeEvent, { hintId });
-  const event =
-    hintId === "model_loaded"
-      ? { type: "modelLoaded", modelId: "hint-probe-model.gguf" }
-      : hintId === "task_completed"
-        ? { type: "taskCompleted", taskId: "hint-probe-task", status: "pending_user_review" }
-        : hintId === "context_compact"
-          ? { type: "tokenCount", current: 700, max: 1000, context_size: 700, frontier_cost_usd: 0 }
-          : null;
-  if (!event) throw new Error(`No probe event for ${hintId}`);
-  window.dispatchEvent(new CustomEvent("codedweller:hint-probe-event", { detail: event }));
-  return { hintId, eventType: String(event.type), emitted: true };
-}
 

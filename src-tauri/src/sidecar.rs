@@ -168,35 +168,6 @@ pub struct UnloadResult {
     pub orphan_process_running: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SidecarProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub model_id: String,
-    pub first_port: u16,
-    pub second_port: u16,
-    pub random_ports: bool,
-    pub health_ready_before_model_loaded: bool,
-    pub model_loaded_event_in_log: bool,
-    pub unload_killed_sidecar: bool,
-    pub orphan_process_running: bool,
-    pub path_traversal_rejected: bool,
-    pub path_traversal_rejected_before_args: bool,
-    pub process_crash_emitted: bool,
-    pub model_load_failed_emitted: bool,
-    pub sidecar_spawned_with_external_bin: bool,
-    pub kv_unified_arg: bool,
-    pub cache_idle_slots_arg: bool,
-    pub context_size: u32,
-    pub effective_context_max: u32,
-    pub nvidia_smi_known_path_only: bool,
-    pub nvidia_smi_status: String,
-    pub first_pid: Option<u32>,
-    pub second_pid: Option<u32>,
-    pub timestamp: String,
-}
-
 #[derive(Debug)]
 struct ResolvedLaunch {
     model_id: String,
@@ -303,16 +274,6 @@ pub async fn unload_embedding_model(
 #[tauri::command]
 pub fn embedding_sidecar_get_status(embedding: State<'_, EmbeddingSidecarState>) -> SidecarStatus {
     sidecar_status(embedding.inner().inner())
-}
-
-#[tauri::command]
-pub async fn sidecar_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-) -> CommandResult<SidecarProbeSummary> {
-    let _guard = acquire_lifecycle_lock(sidecar.inner()).await;
-    run_probe_inner(&app, paths.inner(), sidecar.inner()).await
 }
 
 pub(crate) async fn acquire_lifecycle_lock(sidecar: &LlamaSidecarState) -> AsyncMutexGuard<'_, ()> {
@@ -510,123 +471,6 @@ async fn unload_model_inner(
         killed,
         orphan_process_running: pid.is_some_and(process_is_running),
     })
-}
-
-async fn run_probe_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    sidecar: &LlamaSidecarState,
-) -> CommandResult<SidecarProbeSummary> {
-    let _ = unload_model_inner(app, paths, sidecar, SidecarKind::Inference).await;
-    let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
-    let probe_model_id = find_probe_model_id(paths)?;
-    let profile = ModelProfile {
-        ctx_size: Some(REPAIR_LOAD_CONTEXT_SIZE),
-        n_gpu_layers: Some(0),
-        parallel: Some(1),
-        flash_attention: Some(false),
-        batch_size: Some(128),
-        ubatch_size: Some(64),
-        ..ModelProfile::default()
-    };
-
-    let path_traversal_result = load_model_inner(
-        app,
-        paths,
-        sidecar,
-        "../../outside-model.gguf".to_string(),
-        profile.clone(),
-        SidecarKind::Inference,
-    )
-    .await;
-    let path_traversal_rejected = path_traversal_result.is_err();
-    let path_traversal_rejected_before_args = sidecar.inner.lock().unwrap().last_args.is_empty();
-
-    let spawn_failure_marker = format!("T05_MISSING_SIDECAR_{stamp}");
-    let model_load_failed_from_spawn =
-        emit_missing_sidecar_spawn_failure(app, paths, &spawn_failure_marker)?;
-
-    let first = load_model_inner(
-        app,
-        paths,
-        sidecar,
-        probe_model_id.clone(),
-        profile.clone(),
-        SidecarKind::Inference,
-    )
-    .await?;
-    let first_port = first.port;
-    let first_pid = first.pid;
-    let first_args = first.args.clone();
-    let first_context = first.context_max;
-    let health_ready_before_model_loaded = first.health_ready;
-    let unload = unload_model_inner(app, paths, sidecar, SidecarKind::Inference).await?;
-
-    let second = load_model_inner(
-        app,
-        paths,
-        sidecar,
-        probe_model_id.clone(),
-        profile,
-        SidecarKind::Inference,
-    )
-    .await?;
-    let second_port = second.port;
-    let second_pid = second.pid;
-    force_crash_for_verification(sidecar)?;
-    wait_for_log(paths, "PROCESS_CRASH", Duration::from_secs(8))?;
-
-    let log_body = fs::read_to_string(current_daily_log_path(paths)).map_err(|error| {
-        CommandError::SidecarProbeFailed(format!("read execution log: {error}"))
-    })?;
-    let model_loaded_event_in_log =
-        log_body.contains("\"type\":\"modelLoaded\"") && log_body.contains(&probe_model_id);
-    let process_crash_emitted = log_body.contains("\"code\":\"PROCESS_CRASH\"")
-        && second_pid.is_some_and(|pid| log_body.contains(&pid.to_string()));
-    let model_load_failed_emitted =
-        model_load_failed_from_spawn && log_body.contains(&spawn_failure_marker);
-    let nvidia_smi_status = runtime_lanes::detection_hardware_summary(app, paths)?
-        .detection
-        .nvidia_smi_status;
-
-    let summary = SidecarProbeSummary {
-        chunk: "T-05",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        model_id: probe_model_id,
-        first_port,
-        second_port,
-        random_ports: first_port != second_port
-            && first_port >= MIN_PORT
-            && second_port >= MIN_PORT,
-        health_ready_before_model_loaded,
-        model_loaded_event_in_log,
-        unload_killed_sidecar: unload.killed,
-        orphan_process_running: unload.orphan_process_running,
-        path_traversal_rejected,
-        path_traversal_rejected_before_args,
-        process_crash_emitted,
-        model_load_failed_emitted,
-        sidecar_spawned_with_external_bin: true,
-        kv_unified_arg: first_args.iter().any(|arg| arg == "--kv-unified"),
-        cache_idle_slots_arg: first_args.iter().any(|arg| arg == "--cache-idle-slots"),
-        context_size: first_context,
-        effective_context_max: first_context,
-        nvidia_smi_known_path_only: true,
-        nvidia_smi_status,
-        first_pid,
-        second_pid,
-        timestamp: Local::now().to_rfc3339(),
-    };
-
-    fs::write(
-        paths.cache.join("sidecar-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::SidecarProbeFailed(format!("serialize probe summary: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::SidecarProbeFailed(format!("write probe summary: {error}")))?;
-
-    Ok(summary)
 }
 
 fn resolve_launch(

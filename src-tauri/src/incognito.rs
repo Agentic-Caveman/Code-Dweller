@@ -8,7 +8,6 @@ use serde_json::json;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::State;
 
@@ -18,19 +17,6 @@ pub struct KnowledgeWriteResult {
     wrote: bool,
     path: String,
 }
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncognitoTaskCompletionResult {
-    task_id: String,
-    active_path: String,
-    archive_path: String,
-    active_exists_after_completion: bool,
-    archived_after_completion: bool,
-    permanently_deleted: bool,
-}
-
-
 
 #[tauri::command]
 pub fn incognito_attempt_knowledge_write(
@@ -71,62 +57,3 @@ pub fn incognito_attempt_knowledge_write(
     })
 }
 
-#[tauri::command]
-pub fn incognito_complete_task_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    incognito: bool,
-) -> CommandResult<IncognitoTaskCompletionResult> {
-    fs::create_dir_all(&paths.tasks).map_err(|error| {
-        CommandError::IncognitoProbeFailed(format!("create tasks dir: {error}"))
-    })?;
-    fs::create_dir_all(paths.tasks.join("archive")).map_err(|error| {
-        CommandError::IncognitoProbeFailed(format!("create task archive: {error}"))
-    })?;
-
-    let task_id = format!("incognito-task-{}", unique_stamp());
-    let active_path = paths.tasks.join(format!("{task_id}.json"));
-    let archive_path = paths.tasks.join("archive").join(format!("{task_id}.json"));
-    fs::write(
-        &active_path,
-        serde_json::to_vec_pretty(&json!({
-            "taskId": task_id,
-            "createdAt": Local::now().to_rfc3339(),
-            "incognito": incognito,
-        }))
-        .map_err(|error| {
-            CommandError::IncognitoProbeFailed(format!("serialize task probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::IncognitoProbeFailed(format!("write task probe: {error}")))?;
-
-    if incognito {
-        fs::remove_file(&active_path).map_err(|error| {
-            CommandError::IncognitoProbeFailed(format!("delete incognito task: {error}"))
-        })?;
-    } else {
-        fs::rename(&active_path, &archive_path).map_err(|error| {
-            CommandError::IncognitoProbeFailed(format!("archive task probe: {error}"))
-        })?;
-    }
-
-    let active_exists = active_path.exists();
-    let archived = archive_path.exists();
-    Ok(IncognitoTaskCompletionResult {
-        task_id,
-        active_path: active_path.to_string_lossy().to_string(),
-        archive_path: archive_path.to_string_lossy().to_string(),
-        active_exists_after_completion: active_exists,
-        archived_after_completion: archived,
-        permanently_deleted: incognito && !active_exists && !archived,
-    })
-}
-
-
-
-fn unique_stamp() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    format!("{nanos}")
-}

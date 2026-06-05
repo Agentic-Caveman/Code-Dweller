@@ -210,18 +210,6 @@ where
         })?
 }
 
-async fn run_probe_blocking<F, T>(task: F) -> CommandResult<T>
-where
-    F: FnOnce() -> CommandResult<T> + Send + 'static,
-    T: Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(task)
-        .await
-        .map_err(|error| {
-            CommandError::DataPortabilityProbeFailed(format!("data portability probe failed: {error}"))
-        })?
-}
-
 fn export_data_sync(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
