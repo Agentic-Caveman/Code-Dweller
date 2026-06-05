@@ -557,6 +557,13 @@ mod tests {
         assert!(caveman.contains("## Where to find things"));
         assert!(caveman.contains("The cave:"));
         assert!(caveman.contains("Project source root:"));
+        // Task artifact rule renders projected paths (cave + source root), no token leak.
+        assert!(caveman.contains("write and edit task output files only inside"));
+        assert!(caveman.contains("not loose in the project source root"));
+        assert!(
+            !caveman.contains("<<"),
+            "unreplaced path token left in CAVEMAN.md"
+        );
 
         // Re-running must not change the seeded prompts (path repair is stable).
         let before = fs::read(paths.boot.join("CAVEMAN.md")).unwrap();
