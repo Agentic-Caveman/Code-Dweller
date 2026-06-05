@@ -283,6 +283,14 @@ pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResul
     Ok(render_identity(&caveman_content, &identity))
 }
 
+/// Seed `boot/BOOT.md` and `boot/CAVEMAN.md` if missing, and path-repair the
+/// generated section of an existing CAVEMAN.md. Used by first-run bootstrap.
+/// Never overwrites an existing prompt body.
+pub(crate) fn seed_boot_prompts(paths: &CodeDwellerPaths) -> CommandResult<(bool, bool)> {
+    let result = ensure_boot_files(paths)?;
+    Ok((result.seeded_boot, result.seeded_caveman))
+}
+
 fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> {
     fs::create_dir_all(&paths.boot)
         .map_err(|error| CommandError::BootFailed(format!("create boot dir: {error}")))?;
@@ -458,79 +466,85 @@ fn repair_generated_caveman_paths(content: &str, paths: &BootPromptPaths) -> Opt
     (next != content).then_some(next)
 }
 
-fn build_boot_md(paths: &BootPromptPaths) -> String {
+// ---------------------------------------------------------------------------
+// BOOT.md / CAVEMAN.md content — ported verbatim from Electron
+// (electron/modules/bootFiles.ts: buildBootMd / buildCavemanMd). Path sections
+// are adapted to Tauri's resolved paths. Built via token replacement instead of
+// format! so the embedded JSON braces and `{{agentName}}` / `{{userName}}`
+// identity placeholders survive untouched. (owner decision 2026-06-04: port
+// exactly, no redesign or simplification.)
+// ---------------------------------------------------------------------------
+
+fn nodes_glob(paths: &BootPromptPaths) -> String {
     format!(
-        r#"# Code Dweller - Agent Boot File
-*Loaded once on first launch only. Never loads again after boot procedure completes.*
-
-## Boot procedure
-1. Read this file.
-2. Check user preferences for `agentName` and `userName`.
-3. If both exist, write them into `CAVEMAN.md` by replacing `{{{{agentName}}}}` and `{{{{userName}}}}`.
-4. If either is missing, ask the user what they would like to call you and what they would like you to call them.
-5. Write two initial fact nodes to the knowledge graph with `knowledge_write`: agent name and user name.
-6. BOOT.md is now retired. Read CAVEMAN.md and continue from there.
-
-## How to write memory nodes
-Memory lives in `{knowledge}`.
-- Index: `{knowledge_index}`
-- Nodes: `{knowledge_nodes}{sep}[nodeId].json`
-- Registry: `{knowledge_registry}`
-
-Search before writing. A new node is only valid when search returns nothing relevant for that content.
-"#,
-        knowledge = trail(&paths.knowledge),
-        knowledge_index = display_path(&paths.knowledge_index),
-        knowledge_nodes = display_path(&paths.knowledge_nodes),
-        knowledge_registry = display_path(&paths.knowledge_registry),
-        sep = std::path::MAIN_SEPARATOR,
+        "{}{}[nodeId].json",
+        display_path(&paths.knowledge_nodes),
+        std::path::MAIN_SEPARATOR
     )
 }
 
-fn build_caveman_md(paths: &BootPromptPaths) -> String {
-    format!(
-        r#"# Session Context
+fn build_boot_md(paths: &BootPromptPaths) -> String {
+    let template = r#"# Code Dweller — Agent Boot File
+*Loaded once on first launch only. Never loads again after boot procedure completes.*
 
-## Who I am
-I am {{{{agentName}}}}, the primary agent running inside Code Dweller.
+## Boot procedure
+1. Read this file
+2. Check user preferences for `agentName` and `userName`
+3. If both exist: write them into `CAVEMAN.md` replacing `{{agentName}}` and `{{userName}}`
+4. If either is missing: begin the first conversation — ask the user what they'd like to call
+   you and what they'd like you to call them. Listen, respond naturally. The user sets the pace.
+   By the end of the first conversation both names are set and written into `CAVEMAN.md`.
+5. Write two initial fact nodes to the knowledge graph with knowledge_write: agent name and user name
+6. BOOT.md is now retired — it never loads again. Read CAVEMAN.md and continue from there.
 
-## Who I'm talking to
-I am talking to {{{{userName}}}}.
+## How to write memory nodes
 
-{where_section}
+Memory lives in `<<KNOWLEDGE>>`.
+- Index: `<<KNOWLEDGE_INDEX>>` — lightweight map of all nodes
+- Nodes: `<<KNOWLEDGE_NODES_GLOB>>` — one file per node
+- Registry: `<<KNOWLEDGE_REGISTRY>>` — node and edge type definitions
 
-## Tools available
-- **search_files** - Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
-- **read_around_match** - Use after search_files when you have a relevant line number and need surrounding implementation context.
-- **read_file_range** - Use when you know the exact line range, or when read_around_match did not capture enough context.
-- **read_file** - Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file.
-- **read_json** - Read and parse JSON files with dot-notation path queries.
-- **write_file** - Write UTF-8 text to guarded paths.
-- **write_file_chunked** - Write large UTF-8 text artifacts in start/append/finish chunks.
-- **run_command** - Run shell commands via PowerShell/CMD.
-- **list_directory** - List files and folders in a directory.
-- **watch_file** - Monitor a file for changes and return new content since last check.
-- **watch_directory** - Monitor a directory for new or modified files since last check.
-- **run_process_check** - Check if a process is running by name.
-- **http_request** - HTTP GET or POST to localhost endpoints only.
-- **knowledge_search** - Search persistent memory for related nodes. Mandatory before `knowledge_write`.
-- **knowledge_query** - Retrieve ranked memory summaries.
-- **knowledge_write** - Create or append a memory node. Never use `write_file` for memory.
-- **knowledge_get_registry** - Read registered node types, edge types, and node shape.
-- **Generated tools** - Any tool in `skills/generated/` marked stable is available.
+**Before writing any node, search first.**
+A new node is only valid when search returns nothing relevant for that content.
 
-## Memory
-Knowledge graph lives at `{knowledge}`.
-- Index: `{knowledge_index}`
-- Nodes: `{knowledge_nodes}{sep}[nodeId].json`
-- Registry: `{knowledge_registry}` - read this before writing any node.
+**Node file shape:**
+```json
+{
+  "nodeId": "type-short-description",
+  "type": "fact | decision | pattern | skill | playbook | contact | project | hypothesis | source | question",
+  "title": "Short title",
+  "summary": "1-2 sentences — what this node contains",
+  "content": "Full content — 50 to 300 lines maximum. Split into part1/part2 if exceeded.",
+  "confidence": 0.3,
+  "accessCount": 0,
+  "bookmarked": false,
+  "createdAt": "ISO timestamp",
+  "updatedAt": "ISO timestamp",
+  "edges": [
+    { "type": "supports | contradicts | depends_on | derived_from | related_to | part_of | preceded_by | followed_by | authored | tagged", "targetNodeId": "..." }
+  ]
+}
+```
 
-Read: `knowledge_query(context?, type?)` returns relevant summaries from the index.
-Write: `knowledge_write(nodeId, type, title, summary, content)` writes validated graph nodes.
-Search before write: `knowledge_search(query)` must run before creating or appending memory.
+**Index entry shape:**
+```json
+{
+  "nodeId": "type-short-description",
+  "type": "fact",
+  "title": "Short title",
+  "summary": "1-2 sentences",
+  "bookmarked": false,
+  "updatedAt": "ISO timestamp",
+  "relatedTo": ["nodeId-1", "nodeId-2"]
+}
+```
 
-**How to write a skill:**
-Create a markdown file in `{skill_template}`:
+Never use write_file directly on graph files — write through the `knowledge_write` tool, which
+handles snapshot before write, structure validation, atomic node write, and the index update for
+you. Run `knowledge_search` first: a write is rejected unless a related search ran first.
+
+## How to write a skill
+Create a markdown file in `<<SKILL_TEMPLATE>>`:
 ```
 # Skill: [name]
 ## Trigger conditions
@@ -541,60 +555,142 @@ Create a markdown file in `{skill_template}`:
 ## Version history
 ```
 
+- **Task Board binding rule** — Tasks are the unit of work. The binding registry is the execution
+  boundary: one agent holds exactly one binding at a time, one task has exactly one binding at a
+  time, and no agent acts outside its bound task. A binding dissolves when the agent submits work
+  for review, or when the task fails or is cancelled.
+
+  Do not work queued tasks while bound to another task. Sub-agent delegation is future work and must
+  use the same binding/task lifecycle when it lands.
+"#;
+    template
+        .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
+        .replace("<<KNOWLEDGE_NODES_GLOB>>", &nodes_glob(paths))
+        .replace(
+            "<<KNOWLEDGE_REGISTRY>>",
+            &display_path(&paths.knowledge_registry),
+        )
+        .replace("<<KNOWLEDGE>>", &trail(&paths.knowledge))
+        .replace("<<SKILL_TEMPLATE>>", &display_path(&paths.skill_template))
+}
+
+fn build_caveman_md(paths: &BootPromptPaths) -> String {
+    let template = r#"# Session Context
+## Who I am
+I am {{agentName}}, the primary agent running inside Code Dweller.
+
+## Who I'm talking to
+I am talking to {{userName}}.
+
+<<WHERE_SECTION>>
+## Tools available
+- **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
+- **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
+- **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
+- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
+- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
+- **read_large_file_range** — Read a line range from a file too large for read_file/read_file_range (`file_too_large`), streaming the window without loading the whole file.
+- **read_json** — Read and parse a JSON file. Use dot-notation path queries for manifests, config, package metadata, and structured artifacts.
+- **write_file** — Write UTF-8 text to guarded paths
+- **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
+- **run_command** — Run shell commands via PowerShell/CMD
+- **list_directory** — List files and folders in a directory
+- **watch_file** — Monitor a file for changes and return new content since last check
+- **watch_directory** — Monitor a directory for new or modified files since last check
+- **run_process_check** — Check if a process is running by name, returns PID if found
+- **http_request** — HTTP GET or POST to localhost endpoints only
+- **tavily_search** — Query the live web through the MCC Tavily integration. Use it for current or source-backed research after the user has connected a Tavily API key.
+- **knowledge_search** — Search persistent memory for related nodes. Mandatory before knowledge_write; a write is rejected unless a related search ran first.
+- **knowledge_query** — Retrieve ranked memory summaries by type and/or free-text context (read-only; does not satisfy search-before-write).
+- **knowledge_write** — Create or append a memory node (atomic, validated, snapshotted). Never use write_file for memory.
+- **knowledge_get_registry** — Read the registered node types, edge types, and node shape before writing an unfamiliar type.
+- **Generated tools** — Any tool in `skills/generated/` marked stable is available
+
+## Memory
+Knowledge graph lives at `<<KNOWLEDGE>>`.
+- Index: `<<KNOWLEDGE_INDEX>>`
+- Nodes: `<<KNOWLEDGE_NODES_GLOB>>`
+- Registry: `<<KNOWLEDGE_REGISTRY>>` — read this before writing any node. It contains node types, edge types, and the required node file shape.
+
+Read: `knowledge_query(context?, type?)` — returns relevant summaries from the index. Fetch full node files only for what you need.
+Write: `knowledge_write(nodeId, type, title, summary, content)` — read the registry first (knowledge_get_registry), then write. Never use write_file directly on graph files.
+Search before write: `knowledge_search(query)` — a new node is only valid when search returns nothing relevant. If search returns a relevant existing node: add to it (reuse its nodeId), create an edge, or split it. A write is rejected unless a related search ran first.
+
+**How to write a skill:**
+Create a markdown file in `<<SKILL_TEMPLATE>>`:
+```
+# Skill: [name]
+## Trigger conditions
+## Procedure
+## Tool sequence
+## Known edge cases
+## Confidence score
+## Version history
+```
+If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
+
 ## Orientation rule
 Read this file, orient, then proceed. Do not dump this file's contents into the conversation.
-If I need more context about the user or past work, I check memory - but only if I need it.
-"#,
-        where_section = build_where_to_find_things(paths),
-        knowledge = trail(&paths.knowledge),
-        knowledge_index = display_path(&paths.knowledge_index),
-        knowledge_nodes = display_path(&paths.knowledge_nodes),
-        knowledge_registry = display_path(&paths.knowledge_registry),
-        skill_template = display_path(&paths.skill_template),
-        sep = std::path::MAIN_SEPARATOR,
-    )
+If I need more context about the user or past work, I check memory — but only if I need it.
+"#;
+    template
+        .replace("<<WHERE_SECTION>>", &build_where_to_find_things(paths))
+        .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
+        .replace("<<KNOWLEDGE_NODES_GLOB>>", &nodes_glob(paths))
+        .replace(
+            "<<KNOWLEDGE_REGISTRY>>",
+            &display_path(&paths.knowledge_registry),
+        )
+        .replace("<<KNOWLEDGE>>", &trail(&paths.knowledge))
+        .replace("<<SKILL_TEMPLATE>>", &display_path(&paths.skill_template))
 }
 
 fn build_where_to_find_things(paths: &BootPromptPaths) -> String {
-    format!(
-        r#"## Where to find things
-- Skills: `{skills}` - reusable task playbooks (writes are permission-guarded)
-- Generated tools: `{generated_tools}` - tools you have built
-- Sandboxed tools: `{sandboxed_tools}` - isolated execution space
-- Memory: `{knowledge}` - persistent knowledge graph (use the knowledge_* tools, never write_file)
-  - Index: `{knowledge_index}`
-  - Nodes: `{knowledge_nodes}{sep}[nodeId].json`
-  - Registry: `{knowledge_registry}`
-- Sessions: `{sessions}[session-id]{sep}` - system-managed conversation state, not a working directory
-- Snapshots: `{snapshots}` - system-managed, not agent-browsable. UI only.
-- Config: `{config}` - app settings, system and UI managed
-- Soul manifests: `{souls}` - worker soul manifests, read-only. write_file is hard-blocked here.
-- Worker prompt files: `{cavemen}` - read-only. write_file is hard-blocked here.
-- This soul file: `{boot}` - read-only. write_file is hard-blocked here.
-- Project source root: `{source_root}` - default root for reading and searching Code Dweller source code during code diagnostics.
-- The cave: `{the_cave}` - writable artifact workspace for generated task files, scratch files, test outputs, reports, and deliverables.
+    let sessions_glob = format!(
+        "{}[session-id]{}",
+        trail(&paths.sessions),
+        std::path::MAIN_SEPARATOR
+    );
+    let template = r#"## Where to find things
+- Skills: `<<SKILLS>>` — reusable task playbooks (writes are permission-guarded)
+- Generated tools: `<<GENERATED_TOOLS>>` — tools you have built
+- Sandboxed tools: `<<SANDBOXED_TOOLS>>` — isolated execution space
+- Memory: `<<KNOWLEDGE>>` — persistent knowledge graph (use the knowledge_* tools, never write_file)
+  - Index: `<<KNOWLEDGE_INDEX>>`
+  - Nodes: `<<KNOWLEDGE_NODES_GLOB>>`
+  - Registry: `<<KNOWLEDGE_REGISTRY>>`
+- Sessions: `<<SESSIONS_GLOB>>` — system-managed conversation state, not a working directory
+- Snapshots: `<<SNAPSHOTS>>` — system-managed, not agent-browsable. UI only.
+- Config: `<<CONFIG>>` — app settings, system and UI managed
+- Soul manifests: `<<SOULS>>` — worker soul manifests, read-only. write_file is hard-blocked here.
+- Worker prompt files: `<<CAVEMEN>>` — read-only. write_file is hard-blocked here.
+- This soul file: `<<BOOT>>` — read-only. write_file is hard-blocked here.
+- Project source root: `<<SOURCE_ROOT>>` — default root for reading and searching Code Dweller source code during code diagnostics.
+- The cave: `<<THE_CAVE>>` — writable artifact workspace for generated task files, scratch files, test outputs, reports, and deliverables.
 
 Code diagnostics rule: for source code questions, search and read the project source root unless the user explicitly asks to inspect artifacts in the cave.
 
-Task artifact rule: create and edit task output files only under `{the_cave}`. Do not use legacy app-data cave paths, the repository root, or app-data folders for task outputs.
-"#,
-        skills = trail(&paths.skills),
-        generated_tools = trail(&paths.generated_tools),
-        sandboxed_tools = trail(&paths.sandboxed_tools),
-        knowledge = trail(&paths.knowledge),
-        knowledge_index = display_path(&paths.knowledge_index),
-        knowledge_nodes = display_path(&paths.knowledge_nodes),
-        knowledge_registry = display_path(&paths.knowledge_registry),
-        sessions = trail(&paths.sessions),
-        snapshots = trail(&paths.snapshots),
-        config = trail(&paths.config),
-        souls = trail(&paths.souls),
-        cavemen = trail(&paths.cavemen),
-        boot = trail(&paths.boot),
-        source_root = trail(&paths.source_root),
-        the_cave = trail(&paths.the_cave),
-        sep = std::path::MAIN_SEPARATOR,
-    )
+Task artifact rule: create and edit task output files only under `<<THE_CAVE>>`. Do not use legacy app-data cave paths, the repository root, or app-data folders for task outputs.
+"#;
+    template
+        .replace("<<SKILLS>>", &trail(&paths.skills))
+        .replace("<<GENERATED_TOOLS>>", &trail(&paths.generated_tools))
+        .replace("<<SANDBOXED_TOOLS>>", &trail(&paths.sandboxed_tools))
+        .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
+        .replace("<<KNOWLEDGE_NODES_GLOB>>", &nodes_glob(paths))
+        .replace(
+            "<<KNOWLEDGE_REGISTRY>>",
+            &display_path(&paths.knowledge_registry),
+        )
+        .replace("<<KNOWLEDGE>>", &trail(&paths.knowledge))
+        .replace("<<SESSIONS_GLOB>>", &sessions_glob)
+        .replace("<<SNAPSHOTS>>", &trail(&paths.snapshots))
+        .replace("<<CONFIG>>", &trail(&paths.config))
+        .replace("<<SOULS>>", &trail(&paths.souls))
+        .replace("<<CAVEMEN>>", &trail(&paths.cavemen))
+        .replace("<<BOOT>>", &trail(&paths.boot))
+        .replace("<<SOURCE_ROOT>>", &trail(&paths.source_root))
+        .replace("<<THE_CAVE>>", &trail(&paths.the_cave))
 }
 
 fn display_path(path: &Path) -> String {

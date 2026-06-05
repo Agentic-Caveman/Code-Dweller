@@ -1467,6 +1467,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SlashProbeFailed(message)
         | CommandError::BootFailed(message)
         | CommandError::BootProbeFailed(message)
+        | CommandError::BootstrapFailed(message)
         | CommandError::KnowledgeFailed(message)
         | CommandError::KnowledgeProbeFailed(message)
         | CommandError::PulseFailed(message)
