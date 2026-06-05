@@ -662,7 +662,7 @@ fn build_where_to_find_things(paths: &BootPromptPaths) -> String {
 
 Code diagnostics rule: for source code questions, search and read the project source root unless the user explicitly asks to inspect artifacts in the cave.
 
-Task artifact rule: create and edit task output files only under `<<THE_CAVE>>`. Do not use legacy app-data cave paths, the repository root, or app-data folders for task outputs.
+Task artifact rule: write and edit task output files only inside `<<THE_CAVE>>`. Do not write them anywhere else — not loose in the project source root (`<<SOURCE_ROOT>>`), not in legacy or app-data cave paths, and not in other app-data folders.
 "#;
     template
         .replace("<<SKILLS>>", &trail(&paths.skills))
