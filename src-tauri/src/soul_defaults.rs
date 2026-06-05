@@ -23,6 +23,21 @@ use std::{
     path::Path,
 };
 
+/// The set of valid worker souls a plan task may be assigned to. CAVEMAN and
+/// REVIEWER are deliberately absent — they are not worker souls. This is the
+/// single source of truth for `INVALID_SOUL` validation.
+///
+/// TEMPORARY: until the soul registry exposes an "enabled worker souls" query
+/// (manifests on disk with `enabled: true`, minus CAVEMAN/REVIEWER/intake/stub
+/// souls), this narrow allowlist stands in. It lives behind this one helper so
+/// the registry can replace it in one place. Keep it the only hardcoded copy.
+pub(crate) fn worker_soul_allowlist() -> Vec<String> {
+    ["RESEARCH", "CODING", "WRITER", "GENERALIST"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// Default worker-soul markdown prompt bodies, keyed by file name. Ported
 /// verbatim from Electron's `DEFAULT_CAVEMEN_FILES`. CAVEMAN/BROWSER are not
 /// here: CAVEMAN lives in boot/, BROWSER's stub is seeded by the soul registry.

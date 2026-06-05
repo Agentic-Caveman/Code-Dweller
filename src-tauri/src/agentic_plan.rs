@@ -1,0 +1,583 @@
+//! Agentic plan envelope parsing and semantic validation (Slice B).
+//!
+//! CAVEMAN produces a `PlanEnvelope` that names intent and relationships but
+//! never supplies trusted resolved paths. After schema parsing succeeds, the
+//! six semantic checks from `CodeDweller_PlanValidator_Spec.md` run on a
+//! normalized working copy. Validation failures are structured `ValidationError`
+//! values carrying a stable `code` — never freeform prose. On failure the
+//! intake path creates a single non-executable `needs_planning_review` parent
+//! (see `task_board::intake_validated_plan`); no repair prompt is fired and no
+//! synthesized fallback work is created here.
+
+use crate::agentic_types::CompletionCriteria;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+// ---------------------------------------------------------------------------
+// PlanEnvelope wire types
+// ---------------------------------------------------------------------------
+
+/// The full plan CAVEMAN emits. Serde-compatible with the `PlanEnvelope` wire
+/// shape in `AgenticFlow_Integrated_Spec_v2.md`.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEnvelope {
+    #[serde(default)]
+    pub user_request: String,
+    #[serde(default)]
+    pub intent_summary: String,
+    #[serde(default)]
+    pub parent_completion_criteria: CompletionCriteria,
+    #[serde(default)]
+    pub phases: Vec<PhasePlan>,
+    #[serde(default)]
+    pub expected_deliverables: Vec<DeliverableSpec>,
+    #[serde(default)]
+    pub user_facing_start_summary: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PhasePlan {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub depends_on: Option<String>,
+    #[serde(default)]
+    pub completion_criteria: CompletionCriteria,
+    #[serde(default)]
+    pub tasks: Vec<TaskPlan>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPlan {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub soul: String,
+    #[serde(default)]
+    pub completion_criteria: CompletionCriteria,
+    #[serde(default)]
+    pub source_inputs: Vec<SourceInputName>,
+    #[serde(default)]
+    pub output_root: Option<OutputRootName>,
+    #[serde(default)]
+    pub dependency_inputs: Vec<DependencyInputName>,
+    #[serde(default)]
+    pub expected_deliverables: Vec<DeliverableSpec>,
+    #[serde(default)]
+    pub evidence_requirements: Vec<EvidenceRequirement>,
+}
+
+/// A read-from location named by CAVEMAN. The system resolves it against disk
+/// truth at intake (see `path_resolution`); the model never supplies a trusted
+/// resolved path.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceInputName {
+    Path { named: String },
+    Search { scope: String },
+}
+
+/// The write-to destination named by CAVEMAN.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputRootName {
+    pub named: String,
+}
+
+/// A prior task's artifact this task depends on. A relationship at plan time;
+/// resolved from accepted reality only after the producer completes.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyInputName {
+    pub from_phase: String,
+    pub deliverable: String,
+}
+
+/// What a task is expected to produce. `path` is absent for non-file
+/// deliverables such as an `observed_schema`.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableSpec {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// A declared evidence requirement carried into intake as an `EvidenceCheck`.
+/// Fields are lenient so a partially-specified requirement still parses.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceRequirement {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default, rename = "type")]
+    pub requirement_type: Option<String>,
+    #[serde(default)]
+    pub checks: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Validation result types
+// ---------------------------------------------------------------------------
+
+/// A structured semantic-validation failure. The `code` tag is stable and is
+/// what tests and the `planSurface` payload assert against — never the prose.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "code", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ValidationError {
+    #[serde(rename_all = "camelCase")]
+    DanglingDependency { phase_id: String, depends_on: String },
+    #[serde(rename_all = "camelCase")]
+    MissingCompletionCriteria {
+        phase_id: String,
+        task_description: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    InvalidSoul {
+        phase_id: String,
+        task_description: String,
+        soul: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CircularDependency { cycle: Vec<String> },
+    #[serde(rename_all = "camelCase")]
+    DuplicatePhaseId { phase_id: String },
+    #[serde(rename_all = "camelCase")]
+    EmptyNonDependentPhase { phase_id: String },
+}
+
+impl ValidationError {
+    /// Stable error code string. Mirrors the serde tag; used for the
+    /// `validationCodes[]` payload and test assertions.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ValidationError::DanglingDependency { .. } => "DANGLING_DEPENDENCY",
+            ValidationError::MissingCompletionCriteria { .. } => "MISSING_COMPLETION_CRITERIA",
+            ValidationError::InvalidSoul { .. } => "INVALID_SOUL",
+            ValidationError::CircularDependency { .. } => "CIRCULAR_DEPENDENCY",
+            ValidationError::DuplicatePhaseId { .. } => "DUPLICATE_PHASE_ID",
+            ValidationError::EmptyNonDependentPhase { .. } => "EMPTY_NON_DEPENDENT_PHASE",
+        }
+    }
+}
+
+/// Result of `validate_plan`. `{ valid: true }` or `{ valid: false, errors }`,
+/// matching the spec's discriminated union.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidationResult {
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ValidationError>,
+}
+
+impl ValidationResult {
+    pub fn valid() -> Self {
+        Self {
+            valid: true,
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn invalid(errors: Vec<ValidationError>) -> Self {
+        Self {
+            valid: false,
+            errors,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Convenience for the `validationCodes[]` payload.
+    pub fn codes(&self) -> Vec<String> {
+        self.errors.iter().map(|e| e.code().to_string()).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalization + validation
+// ---------------------------------------------------------------------------
+
+/// A phase reduced to the fields validation operates on, with IDs and
+/// `dependsOn` whitespace-trimmed. The working copy never mutates the authored
+/// plan (storage keeps the original — Resolution: graph normalization §).
+struct NormalizedPhase {
+    id: String,
+    depends_on: Option<String>,
+    has_tasks: bool,
+}
+
+fn normalize_phase(phase: &PhasePlan) -> NormalizedPhase {
+    let depends_on = phase
+        .depends_on
+        .as_ref()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty());
+    NormalizedPhase {
+        id: phase.id.trim().to_string(),
+        depends_on,
+        has_tasks: !phase.tasks.is_empty(),
+    }
+}
+
+/// A task's completion criteria is considered present when its `summary` is a
+/// non-empty string after trimming. Schema parsing already guarantees the
+/// object exists; this catches the empty/absent prose case.
+fn has_completion_criteria(criteria: &CompletionCriteria) -> bool {
+    !criteria.summary.trim().is_empty()
+}
+
+/// Run the six semantic checks on a normalized working copy and return a
+/// structured result. `registered_souls` is the set of valid worker souls
+/// (uppercased); CAVEMAN/REVIEWER and unknown souls are rejected by their
+/// absence from this set. See `soul_defaults::worker_soul_allowlist`.
+pub fn validate_plan(plan: &PlanEnvelope, registered_souls: &[String]) -> ValidationResult {
+    let mut errors: Vec<ValidationError> = Vec::new();
+
+    let normalized: Vec<NormalizedPhase> = plan.phases.iter().map(normalize_phase).collect();
+
+    // Check 5 — Duplicate phase IDs.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut phase_ids: HashSet<String> = HashSet::new();
+    for phase in &normalized {
+        phase_ids.insert(phase.id.clone());
+        if !seen.insert(phase.id.as_str()) {
+            errors.push(ValidationError::DuplicatePhaseId {
+                phase_id: phase.id.clone(),
+            });
+        }
+    }
+
+    // Check 1 — Dangling dependsOn references.
+    for phase in &normalized {
+        if let Some(dep) = &phase.depends_on {
+            if !phase_ids.contains(dep) {
+                errors.push(ValidationError::DanglingDependency {
+                    phase_id: phase.id.clone(),
+                    depends_on: dep.clone(),
+                });
+            }
+        }
+    }
+
+    // Check 6 — Empty tasks on a non-dependent phase.
+    for phase in &normalized {
+        if phase.depends_on.is_none() && !phase.has_tasks {
+            errors.push(ValidationError::EmptyNonDependentPhase {
+                phase_id: phase.id.clone(),
+            });
+        }
+    }
+
+    // Checks 2 & 3 — completion criteria + soul, per task.
+    let allowed: HashSet<String> = registered_souls
+        .iter()
+        .map(|s| s.trim().to_uppercase())
+        .collect();
+    for (phase, raw) in normalized.iter().zip(plan.phases.iter()) {
+        for task in &raw.tasks {
+            if !has_completion_criteria(&task.completion_criteria) {
+                errors.push(ValidationError::MissingCompletionCriteria {
+                    phase_id: phase.id.clone(),
+                    task_description: task.description.clone(),
+                });
+            }
+            let soul = task.soul.trim().to_uppercase();
+            if !allowed.contains(&soul) {
+                errors.push(ValidationError::InvalidSoul {
+                    phase_id: phase.id.clone(),
+                    task_description: task.description.clone(),
+                    soul: task.soul.trim().to_string(),
+                });
+            }
+        }
+    }
+
+    // Check 4 — Circular dependencies (each phase has at most one out-edge).
+    for cycle in detect_cycles(&normalized, &phase_ids) {
+        errors.push(ValidationError::CircularDependency { cycle });
+    }
+
+    if errors.is_empty() {
+        ValidationResult::valid()
+    } else {
+        ValidationResult::invalid(errors)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Color {
+    White,
+    Gray,
+    Black,
+}
+
+/// Detect dependency cycles in the single-out-edge phase graph. Returns one
+/// path per distinct cycle (including direct self-dependencies). Dangling edges
+/// are ignored here — Check 1 reports them.
+fn detect_cycles(phases: &[NormalizedPhase], phase_ids: &HashSet<String>) -> Vec<Vec<String>> {
+    let edges: HashMap<&str, &str> = phases
+        .iter()
+        .filter_map(|p| {
+            p.depends_on
+                .as_deref()
+                .filter(|dep| phase_ids.contains(*dep))
+                .map(|dep| (p.id.as_str(), dep))
+        })
+        .collect();
+
+    let mut colors: HashMap<&str, Color> = phases
+        .iter()
+        .map(|p| (p.id.as_str(), Color::White))
+        .collect();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+
+    for phase in phases {
+        let start = phase.id.as_str();
+        if colors.get(start) != Some(&Color::White) {
+            continue;
+        }
+        // Iterative walk of the single-edge chain from `start`.
+        let mut stack: Vec<&str> = Vec::new();
+        let mut node = start;
+        loop {
+            match colors.get(node) {
+                Some(Color::Gray) => {
+                    // Back edge — extract the cycle from where `node` first
+                    // entered the current chain.
+                    if let Some(pos) = stack.iter().position(|n| *n == node) {
+                        cycles.push(stack[pos..].iter().map(|n| n.to_string()).collect());
+                    }
+                    break;
+                }
+                Some(Color::Black) | None => break,
+                Some(Color::White) => {
+                    colors.insert(node, Color::Gray);
+                    stack.push(node);
+                    match edges.get(node) {
+                        Some(next) => node = next,
+                        None => break,
+                    }
+                }
+            }
+        }
+        for n in stack {
+            colors.insert(n, Color::Black);
+        }
+    }
+
+    cycles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agentic_types::CompletionCriteria;
+
+    fn souls() -> Vec<String> {
+        crate::soul_defaults::worker_soul_allowlist()
+    }
+
+    fn criteria(summary: &str) -> CompletionCriteria {
+        CompletionCriteria {
+            summary: summary.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn task(desc: &str, soul: &str, summary: &str) -> TaskPlan {
+        TaskPlan {
+            description: desc.to_string(),
+            soul: soul.to_string(),
+            completion_criteria: criteria(summary),
+            ..Default::default()
+        }
+    }
+
+    fn phase(id: &str, depends_on: Option<&str>, tasks: Vec<TaskPlan>) -> PhasePlan {
+        PhasePlan {
+            id: id.to_string(),
+            description: format!("desc {id}"),
+            depends_on: depends_on.map(str::to_string),
+            completion_criteria: criteria("phase criteria"),
+            tasks,
+        }
+    }
+
+    fn valid_plan() -> PlanEnvelope {
+        PlanEnvelope {
+            phases: vec![
+                phase(
+                    "phase_build",
+                    None,
+                    vec![task("Build the artifact", "CODING", "Builds a thing")],
+                ),
+                phase(
+                    "phase_write",
+                    Some("phase_build"),
+                    vec![task("Write the handoff", "WRITER", "Writes a thing")],
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn codes(result: &ValidationResult) -> Vec<String> {
+        result.codes()
+    }
+
+    #[test]
+    fn valid_multi_phase_plan_passes() {
+        let result = validate_plan(&valid_plan(), &souls());
+        assert!(result.is_valid(), "expected valid, got {:?}", result.errors);
+    }
+
+    #[test]
+    fn dangling_dependency_fails() {
+        let mut plan = valid_plan();
+        plan.phases[1].depends_on = Some("phase_missing".to_string());
+        let result = validate_plan(&plan, &souls());
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"DANGLING_DEPENDENCY".to_string()));
+    }
+
+    #[test]
+    fn missing_completion_criteria_fails() {
+        let mut plan = valid_plan();
+        plan.phases[0].tasks[0].completion_criteria = CompletionCriteria::default();
+        let result = validate_plan(&plan, &souls());
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"MISSING_COMPLETION_CRITERIA".to_string()));
+    }
+
+    #[test]
+    fn invalid_soul_fails() {
+        let mut plan = valid_plan();
+        plan.phases[0].tasks[0].soul = "WIZARD".to_string();
+        let result = validate_plan(&plan, &souls());
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"INVALID_SOUL".to_string()));
+    }
+
+    #[test]
+    fn caveman_and_reviewer_are_invalid_worker_souls() {
+        for bad in ["CAVEMAN", "REVIEWER"] {
+            let mut plan = valid_plan();
+            plan.phases[0].tasks[0].soul = bad.to_string();
+            let result = validate_plan(&plan, &souls());
+            assert!(!result.is_valid(), "{bad} must be rejected");
+            let has_invalid_soul = result
+                .errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::InvalidSoul { soul, .. } if soul == bad));
+            assert!(has_invalid_soul, "{bad} must produce INVALID_SOUL");
+        }
+    }
+
+    #[test]
+    fn circular_dependency_fails() {
+        let plan = PlanEnvelope {
+            phases: vec![
+                phase(
+                    "phase_a",
+                    Some("phase_b"),
+                    vec![task("a", "CODING", "does a")],
+                ),
+                phase(
+                    "phase_b",
+                    Some("phase_a"),
+                    vec![task("b", "CODING", "does b")],
+                ),
+            ],
+            ..Default::default()
+        };
+        let result = validate_plan(&plan, &souls());
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"CIRCULAR_DEPENDENCY".to_string()));
+    }
+
+    #[test]
+    fn self_dependency_is_circular() {
+        let plan = PlanEnvelope {
+            phases: vec![phase(
+                "phase_a",
+                Some("phase_a"),
+                vec![task("a", "CODING", "does a")],
+            )],
+            ..Default::default()
+        };
+        let result = validate_plan(&plan, &souls());
+        assert!(codes(&result).contains(&"CIRCULAR_DEPENDENCY".to_string()));
+    }
+
+    #[test]
+    fn duplicate_phase_ids_fail() {
+        let plan = PlanEnvelope {
+            phases: vec![
+                phase("phase_dup", None, vec![task("a", "CODING", "does a")]),
+                phase(
+                    "phase_dup",
+                    Some("phase_dup"),
+                    vec![task("b", "WRITER", "does b")],
+                ),
+            ],
+            ..Default::default()
+        };
+        let result = validate_plan(&plan, &souls());
+        assert!(codes(&result).contains(&"DUPLICATE_PHASE_ID".to_string()));
+    }
+
+    #[test]
+    fn empty_non_dependent_phase_fails() {
+        let plan = PlanEnvelope {
+            phases: vec![phase("phase_empty", None, vec![])],
+            ..Default::default()
+        };
+        let result = validate_plan(&plan, &souls());
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"EMPTY_NON_DEPENDENT_PHASE".to_string()));
+    }
+
+    #[test]
+    fn dependent_empty_phase_is_valid() {
+        // A phase with a dependency and no tasks yet is a dynamic phase waiting
+        // to be populated — not an error.
+        let plan = PlanEnvelope {
+            phases: vec![
+                phase(
+                    "phase_build",
+                    None,
+                    vec![task("Build", "CODING", "builds")],
+                ),
+                phase("phase_final_judgment", Some("phase_build"), vec![]),
+            ],
+            ..Default::default()
+        };
+        let result = validate_plan(&plan, &souls());
+        assert!(result.is_valid(), "got {:?}", result.errors);
+    }
+
+    #[test]
+    fn whitespace_normalization_prevents_false_dangling_dependency() {
+        let mut plan = valid_plan();
+        plan.phases[0].id = "phase_build ".to_string();
+        plan.phases[1].depends_on = Some(" phase_build".to_string());
+        let result = validate_plan(&plan, &souls());
+        assert!(
+            result.is_valid(),
+            "trimmed ids must match: {:?}",
+            result.errors
+        );
+    }
+}

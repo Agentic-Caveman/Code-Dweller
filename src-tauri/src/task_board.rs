@@ -1,13 +1,31 @@
 use crate::{
-    agentic_types::{AgenticTaskMetadata, BlockerType, PhaseRegistry, ReviewRetryState},
+    agentic_plan::{
+        validate_plan, DeliverableSpec, EvidenceRequirement, PhasePlan, PlanEnvelope, TaskPlan,
+        ValidationResult,
+    },
+    agentic_types::{
+        AgenticTaskMetadata, BlockerType, DependencyContract, EvidenceCheck, EvidenceSeverity,
+        ExpectedDeliverable, ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState,
+        ResolvedOutputRoot, ResolvedSourceInput, ResolvedTaskInputs, ReviewRetryState,
+    },
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
+    path_resolution::{
+        resolve_dependency_input, resolve_output_root, resolve_source_input, PathResolutionError,
+    },
     paths::CodeDwellerPaths,
+    soul_defaults::worker_soul_allowlist,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, fs, sync::Mutex};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tauri::{AppHandle, State};
 
 #[derive(Default)]
@@ -706,12 +724,711 @@ pub fn task_board_remove_task(
 
 
 
+// ---------------------------------------------------------------------------
+// Agentic plan intake (Slice B)
+// ---------------------------------------------------------------------------
+
+/// Outcome of consuming a `PlanEnvelope` into durable task-board records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntakeOutcome {
+    /// A valid plan was materialized into a parent + dynamic phases + subtasks.
+    Created {
+        parent_task_id: String,
+        phase_ids: Vec<String>,
+        subtask_ids: Vec<String>,
+    },
+    /// Semantic validation failed. A single non-executable
+    /// `needs_planning_review` parent (zero subtasks) was written. No repair
+    /// prompt fired, no synthesized fallback work created.
+    NeedsPlanningReview {
+        parent_task_id: String,
+        validation_codes: Vec<String>,
+    },
+    /// The plan was valid but a source/output path could not be resolved
+    /// against disk truth. No executable work is written — no worker hunts a
+    /// fabricated path.
+    Blocked { code: String, reason: String },
+}
+
+/// Approved write/read roots for path resolution. The project-root `the_cave`
+/// artifact workspace and the source root. Reused by the resolver to keep
+/// model-authored paths inside trusted boundaries.
+pub(crate) fn approved_roots(paths: &CodeDwellerPaths) -> Vec<PathBuf> {
+    vec![paths.the_cave.clone(), paths.source_root.clone()]
+}
+
+fn sha256_hex(value: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Checksum of the authored plan, recorded as `originalPlanChecksum` on the
+/// `planSurface` validation_error payload and the needs-review parent so the
+/// user can see exactly which plan did not execute.
+fn plan_checksum(envelope: &PlanEnvelope) -> String {
+    match serde_json::to_vec(envelope) {
+        Ok(bytes) => sha256_hex(&bytes),
+        Err(_) => String::new(),
+    }
+}
+
+fn new_task_id() -> String {
+    // Monotonic within a process; stamp + uuid keeps subtasks unique even when
+    // created in the same millisecond during one intake pass.
+    let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    format!("task-{stamp}-{}", &suffix[..8])
+}
+
+/// Build a `TaskBoardTask` with all non-agentic fields defaulted. Callers fill
+/// the agentic metadata / type / criteria they need.
+fn blank_task(id: String, description: String, status: TaskStatus, source: &str) -> TaskBoardTask {
+    TaskBoardTask {
+        id: id.clone(),
+        task_id: id,
+        description,
+        status,
+        created: now(),
+        source: source.to_string(),
+        locked_at: None,
+        assigned_agent: None,
+        priority: None,
+        error: None,
+        task_type: None,
+        intake_status: None,
+        activation_policy: None,
+        completion_criteria: None,
+        context_injections: Vec::new(),
+        has_unread_activity: None,
+        agent_summary: None,
+        reviewer_notes: None,
+        rejection_history: Vec::new(),
+        phase_registry: None,
+        agentic: None,
+        state_history: Vec::new(),
+        waiting_for_prerequisite: None,
+        last_evidence_fingerprint: None,
+        blocker_type: None,
+        review_retry: None,
+    }
+}
+
+fn deliverable_kind(kind: &str) -> ExpectedDeliverableKind {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "directory" | "dir" | "folder" => ExpectedDeliverableKind::Directory,
+        "observed_schema" | "inline" | "inline_summary" | "summary" => {
+            ExpectedDeliverableKind::InlineSummary
+        }
+        _ => ExpectedDeliverableKind::File,
+    }
+}
+
+fn map_deliverable(spec: &DeliverableSpec) -> ExpectedDeliverable {
+    ExpectedDeliverable {
+        id: spec.id.clone(),
+        kind: deliverable_kind(&spec.kind),
+        path: spec.path.clone().unwrap_or_default(),
+        description: format!("Expected deliverable {}", spec.id),
+    }
+}
+
+fn evidence_severity(severity: Option<&str>) -> EvidenceSeverity {
+    match severity.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("soft_finding") => EvidenceSeverity::SoftFinding,
+        Some("review_note") => EvidenceSeverity::ReviewNote,
+        // Hard blocker is the safe default: missing evidence stops review.
+        _ => EvidenceSeverity::HardBlocker,
+    }
+}
+
+fn map_evidence_check(req: &EvidenceRequirement) -> EvidenceCheck {
+    EvidenceCheck {
+        id: req.id.clone(),
+        description: req
+            .checks
+            .clone()
+            .or_else(|| req.requirement_type.clone())
+            .unwrap_or_default(),
+        severity: evidence_severity(req.severity.as_deref()),
+        satisfied: false,
+    }
+}
+
+/// Directory a single deliverable lands in by default when the planner left
+/// `outputRoot` null: the directory of the first resolved source input
+/// (Resolution 3).
+fn default_output_dir(sources: &[ResolvedSourceInput]) -> Option<PathBuf> {
+    let first = sources.first()?;
+    let path = PathBuf::from(&first.path);
+    if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent().map(Path::to_path_buf)
+    }
+}
+
+/// Resolve a single task plan's inputs into a `ResolvedTaskInputs`. Any source
+/// or output failure aborts intake (returned as a `PathResolutionError`) before
+/// any executable work is written.
+fn resolve_task_inputs(
+    task: &TaskPlan,
+    roots: &[PathBuf],
+) -> Result<ResolvedTaskInputs, PathResolutionError> {
+    let mut source_inputs = Vec::new();
+    for input in &task.source_inputs {
+        source_inputs.push(resolve_source_input(input, roots)?);
+    }
+    let default_dir = default_output_dir(&source_inputs);
+    let output_root: ResolvedOutputRoot =
+        resolve_output_root(task.output_root.as_ref(), default_dir.as_deref(), roots)?;
+    let dependency_inputs = task
+        .dependency_inputs
+        .iter()
+        .map(resolve_dependency_input)
+        .collect();
+    Ok(ResolvedTaskInputs {
+        source_inputs,
+        output_root,
+        dependency_inputs,
+    })
+}
+
+fn dependency_contracts(task: &TaskPlan) -> Vec<DependencyContract> {
+    task.dependency_inputs
+        .iter()
+        .map(|dep| DependencyContract {
+            from_phase: dep.from_phase.clone(),
+            deliverable: dep.deliverable.clone(),
+            required: true,
+            resolved_path: None,
+        })
+        .collect()
+}
+
+/// Build one durable subtask record from a plan task. Returns the task and its
+/// resolved inputs already validated by the caller.
+fn build_subtask(
+    parent_task_id: &str,
+    phase_id: &str,
+    task: &TaskPlan,
+    resolved: ResolvedTaskInputs,
+) -> TaskBoardTask {
+    let mut record = blank_task(
+        new_task_id(),
+        task.description.trim().to_string(),
+        TaskStatus::Queued,
+        "agentic-intake",
+    );
+    record.task_type = Some("agentic_subtask".to_string());
+    record.intake_status = Some(TaskIntakeStatus::Complete);
+    record.activation_policy = Some(ActivationPolicy::ResumeWhenFree);
+    let summary = task.completion_criteria.summary.trim();
+    if !summary.is_empty() {
+        record.completion_criteria = Some(summary.to_string());
+    }
+    let metadata = AgenticTaskMetadata {
+        parent_task_id: Some(parent_task_id.to_string()),
+        phase_id: Some(phase_id.to_string()),
+        soul_id: Some(task.soul.trim().to_uppercase()),
+        executable: Some(true),
+        resolved_inputs: Some(resolved),
+        dependency_contracts: dependency_contracts(task),
+        expected_deliverables: task.expected_deliverables.iter().map(map_deliverable).collect(),
+        evidence_checks: task.evidence_requirements.iter().map(map_evidence_check).collect(),
+        ..AgenticTaskMetadata::default()
+    };
+    record.agentic = Some(metadata);
+    record
+}
+
+/// Build the dynamic phase registry from plan phases — plan-derived IDs,
+/// single-string `dependsOn`, empty dependent phases allowed. A phase with no
+/// dependency starts `Active`; a dependent phase starts `Waiting`. This is the
+/// real intake path; `initial_phase_registry()` is never called here.
+fn build_phase_registry(phases: &[PhasePlan], phase_subtasks: &HashMap<String, Vec<String>>) -> PhaseRegistry {
+    let mut registry: PhaseRegistry = BTreeMap::new();
+    for phase in phases {
+        let id = phase.id.trim().to_string();
+        let depends_on = phase
+            .depends_on
+            .as_ref()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        let state = if depends_on.is_none() {
+            PhaseState::Active
+        } else {
+            PhaseState::Waiting
+        };
+        registry.insert(
+            id.clone(),
+            PhaseRecord {
+                id: id.clone(),
+                description: phase.description.clone(),
+                depends_on,
+                tasks: phase_subtasks.get(&id).cloned().unwrap_or_default(),
+                state,
+            },
+        );
+    }
+    registry
+}
+
+/// Build the non-executable `needs_planning_review` parent for a semantically
+/// invalid plan. Zero subtasks. Carries the validation codes and original plan
+/// checksum so the user can see why intake did not execute.
+fn needs_review_parent(envelope: &PlanEnvelope, result: &ValidationResult) -> TaskBoardTask {
+    let codes = result.codes();
+    let mut parent = blank_task(
+        new_task_id(),
+        if envelope.intent_summary.trim().is_empty() {
+            envelope.user_request.trim().to_string()
+        } else {
+            envelope.intent_summary.trim().to_string()
+        },
+        TaskStatus::NeedsPlanningReview,
+        "agentic-intake",
+    );
+    parent.task_type = Some("agentic_parent".to_string());
+    parent.intake_status = Some(TaskIntakeStatus::Failed);
+    parent.error = Some(format!("plan validation failed: {}", codes.join(", ")));
+    parent.reviewer_notes = Some(format!(
+        "needs_planning_review — validation codes: {}",
+        codes.join(", ")
+    ));
+    let mut metadata = AgenticTaskMetadata {
+        executable: Some(false),
+        blocked_reason: Some(format!("validation_error: {}", codes.join(", "))),
+        ..AgenticTaskMetadata::default()
+    };
+    metadata.expected_deliverables = envelope.expected_deliverables.iter().map(map_deliverable).collect();
+    parent.agentic = Some(metadata);
+    parent
+}
+
+/// Consume a `PlanEnvelope` into durable task-board records. Pure persistence
+/// logic with no event emission, so it is directly unit-testable; the emitting
+/// wrapper (`intake_agentic_plan`) layers `planSurface`/`Intake*` events on top.
+pub(crate) fn intake_validated_plan(
+    paths: &CodeDwellerPaths,
+    envelope: &PlanEnvelope,
+) -> CommandResult<IntakeOutcome> {
+    let souls = worker_soul_allowlist();
+    let validation = validate_plan(envelope, &souls);
+
+    // Validation failure → one non-executable needs_planning_review parent.
+    if !validation.is_valid() {
+        let parent = needs_review_parent(envelope, &validation);
+        let parent_id = parent.task_id.clone();
+        let mut tasks = read_tasks(paths)?;
+        tasks.push(parent);
+        write_tasks(paths, &tasks)?;
+        return Ok(IntakeOutcome::NeedsPlanningReview {
+            parent_task_id: parent_id,
+            validation_codes: validation.codes(),
+        });
+    }
+
+    let roots = approved_roots(paths);
+    let parent_id = new_task_id();
+
+    // Build all subtasks in memory first. A path-resolution failure aborts the
+    // whole intake before any record is written — no fake executable work.
+    let mut subtasks: Vec<TaskBoardTask> = Vec::new();
+    let mut phase_subtasks: HashMap<String, Vec<String>> = HashMap::new();
+    for phase in &envelope.phases {
+        let phase_id = phase.id.trim().to_string();
+        for task in &phase.tasks {
+            let resolved = match resolve_task_inputs(task, &roots) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    return Ok(IntakeOutcome::Blocked {
+                        code: err.code().to_string(),
+                        reason: err.message(),
+                    });
+                }
+            };
+            let subtask = build_subtask(&parent_id, &phase_id, task, resolved);
+            phase_subtasks
+                .entry(phase_id.clone())
+                .or_default()
+                .push(subtask.task_id.clone());
+            subtasks.push(subtask);
+        }
+    }
+
+    let registry = build_phase_registry(&envelope.phases, &phase_subtasks);
+    let phase_ids: Vec<String> = registry.keys().cloned().collect();
+    let subtask_ids: Vec<String> = subtasks.iter().map(|t| t.task_id.clone()).collect();
+
+    // Parent task.
+    let mut parent = blank_task(
+        parent_id.clone(),
+        if envelope.intent_summary.trim().is_empty() {
+            envelope.user_request.trim().to_string()
+        } else {
+            envelope.intent_summary.trim().to_string()
+        },
+        TaskStatus::Queued,
+        "agentic-intake",
+    );
+    parent.task_type = Some("agentic_parent".to_string());
+    parent.intake_status = Some(TaskIntakeStatus::Complete);
+    parent.activation_policy = Some(ActivationPolicy::ResumeWhenFree);
+    let parent_summary = envelope.parent_completion_criteria.summary.trim();
+    if !parent_summary.is_empty() {
+        parent.completion_criteria = Some(parent_summary.to_string());
+    }
+    parent.phase_registry = Some(registry);
+    parent.agentic = Some(AgenticTaskMetadata {
+        executable: Some(false),
+        expected_deliverables: envelope.expected_deliverables.iter().map(map_deliverable).collect(),
+        ..AgenticTaskMetadata::default()
+    });
+
+    let mut tasks = read_tasks(paths)?;
+    tasks.push(parent);
+    tasks.extend(subtasks);
+    write_tasks(paths, &tasks)?;
+
+    Ok(IntakeOutcome::Created {
+        parent_task_id: parent_id,
+        phase_ids,
+        subtask_ids,
+    })
+}
+
+/// Emitting wrapper around `intake_validated_plan`. Layers the execution-stream
+/// events (`IntakeStarted`, `planSurface` validation_error, `IntakeCompleted`/
+/// `IntakeFailed`) on top of the pure persistence logic. Backend-driven; called
+/// from the planning path in a later slice.
+#[allow(dead_code)]
+pub(crate) fn intake_agentic_plan(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    envelope: &PlanEnvelope,
+) -> CommandResult<IntakeOutcome> {
+    let checksum = plan_checksum(envelope);
+    emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::IntakeStarted,
+        json!({ "originalPlanChecksum": checksum }),
+    )?;
+
+    let outcome = intake_validated_plan(paths, envelope)?;
+
+    match &outcome {
+        IntakeOutcome::Created {
+            parent_task_id,
+            phase_ids,
+            subtask_ids,
+        } => {
+            emit_task_event(
+                app,
+                paths,
+                ExecutionEventType::IntakeCompleted,
+                json!({
+                    "parentTaskId": parent_task_id,
+                    "phaseIds": phase_ids,
+                    "subtaskIds": subtask_ids,
+                }),
+            )?;
+        }
+        IntakeOutcome::NeedsPlanningReview {
+            parent_task_id,
+            validation_codes,
+        } => {
+            emit_task_event(
+                app,
+                paths,
+                ExecutionEventType::PlanSurface,
+                json!({
+                    "kind": "validation_error",
+                    "parentTaskId": parent_task_id,
+                    "validationCodes": validation_codes,
+                    "originalPlanChecksum": checksum,
+                }),
+            )?;
+            emit_task_event(
+                app,
+                paths,
+                ExecutionEventType::IntakeFailed,
+                json!({
+                    "parentTaskId": parent_task_id,
+                    "reason": "needs_planning_review",
+                    "validationCodes": validation_codes,
+                }),
+            )?;
+        }
+        IntakeOutcome::Blocked { code, reason } => {
+            emit_task_event(
+                app,
+                paths,
+                ExecutionEventType::IntakeFailed,
+                json!({
+                    "reason": code,
+                    "message": reason,
+                    "originalPlanChecksum": checksum,
+                }),
+            )?;
+        }
+    }
+
+    emit_board_updated(app, paths)?;
+    Ok(outcome)
+}
+
 fn archive_reflected_false(path: &str) -> bool {
     fs::read_to_string(path)
         .ok()
         .and_then(|body| serde_json::from_str::<Value>(&body).ok())
         .and_then(|value| value.get("reflected").and_then(Value::as_bool))
         == Some(false)
+}
+
+#[cfg(test)]
+mod intake_tests {
+    use super::*;
+    use crate::agentic_plan::{
+        DeliverableSpec, OutputRootName, PhasePlan, PlanEnvelope, SourceInputName, TaskPlan,
+    };
+    use crate::agentic_types::CompletionCriteria;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn temp_paths() -> (PathBuf, CodeDwellerPaths) {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = format!(
+            "cd-intake-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let data_root = base.join("data");
+        let source_root = base.join("src");
+        let paths = CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root);
+        fs::create_dir_all(&paths.tasks).unwrap();
+        fs::create_dir_all(&paths.the_cave).unwrap();
+        (base, paths)
+    }
+
+    fn criteria(summary: &str) -> CompletionCriteria {
+        CompletionCriteria {
+            summary: summary.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn task(desc: &str, soul: &str) -> TaskPlan {
+        TaskPlan {
+            description: desc.to_string(),
+            soul: soul.to_string(),
+            completion_criteria: criteria("does the thing"),
+            ..Default::default()
+        }
+    }
+
+    fn phase(id: &str, depends_on: Option<&str>, tasks: Vec<TaskPlan>) -> PhasePlan {
+        PhasePlan {
+            id: id.to_string(),
+            description: format!("desc {id}"),
+            depends_on: depends_on.map(str::to_string),
+            completion_criteria: criteria("phase criteria"),
+            tasks,
+        }
+    }
+
+    fn valid_envelope() -> PlanEnvelope {
+        PlanEnvelope {
+            user_request: "build a thing".to_string(),
+            intent_summary: "Build the thing for the user".to_string(),
+            parent_completion_criteria: criteria("Deliver the thing"),
+            phases: vec![
+                phase("phase_discover", None, vec![task("Discover schema", "RESEARCH")]),
+                phase(
+                    "phase_build",
+                    Some("phase_discover"),
+                    vec![task("Build report", "CODING")],
+                ),
+            ],
+            expected_deliverables: vec![DeliverableSpec {
+                id: "report".to_string(),
+                kind: "html".to_string(),
+                path: Some("report.html".to_string()),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn valid_plan_creates_one_parent_task() {
+        let (base, paths) = temp_paths();
+        let outcome = intake_validated_plan(&paths, &valid_envelope()).unwrap();
+        let parent_id = match outcome {
+            IntakeOutcome::Created { parent_task_id, .. } => parent_task_id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let tasks = read_tasks(&paths).unwrap();
+        let parents: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.task_type.as_deref() == Some("agentic_parent"))
+            .collect();
+        assert_eq!(parents.len(), 1, "exactly one parent");
+        assert_eq!(parents[0].task_id, parent_id);
+        assert_eq!(parents[0].status, TaskStatus::Queued);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn valid_plan_creates_dynamic_phase_registry_from_plan_phase_ids() {
+        let (base, paths) = temp_paths();
+        intake_validated_plan(&paths, &valid_envelope()).unwrap();
+        let tasks = read_tasks(&paths).unwrap();
+        let parent = tasks
+            .iter()
+            .find(|t| t.task_type.as_deref() == Some("agentic_parent"))
+            .unwrap();
+        let registry = parent.phase_registry.as_ref().expect("phase registry");
+        let mut ids: Vec<_> = registry.keys().cloned().collect();
+        ids.sort();
+        assert_eq!(ids, vec!["phase_build".to_string(), "phase_discover".to_string()]);
+        // The independent phase is Active; the dependent one Waiting.
+        assert_eq!(registry["phase_discover"].state, PhaseState::Active);
+        assert_eq!(registry["phase_build"].state, PhaseState::Waiting);
+        assert_eq!(
+            registry["phase_build"].depends_on.as_deref(),
+            Some("phase_discover")
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn hardcoded_initial_phase_registry_is_not_used() {
+        let (base, paths) = temp_paths();
+        intake_validated_plan(&paths, &valid_envelope()).unwrap();
+        let tasks = read_tasks(&paths).unwrap();
+        let parent = tasks
+            .iter()
+            .find(|t| t.task_type.as_deref() == Some("agentic_parent"))
+            .unwrap();
+        let registry = parent.phase_registry.as_ref().unwrap();
+        // The hardcoded fallback registry uses these exact ids — the dynamic
+        // intake path must not produce them.
+        for hardcoded in ["phase_write", "phase_final_judgment"] {
+            assert!(
+                !registry.contains_key(hardcoded),
+                "intake must not use hardcoded phase {hardcoded}"
+            );
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn valid_plan_creates_subtasks_under_correct_parent_and_phase() {
+        let (base, paths) = temp_paths();
+        let outcome = intake_validated_plan(&paths, &valid_envelope()).unwrap();
+        let parent_id = match outcome {
+            IntakeOutcome::Created { parent_task_id, .. } => parent_task_id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let tasks = read_tasks(&paths).unwrap();
+        let subtasks: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .collect();
+        assert_eq!(subtasks.len(), 2);
+        for sub in &subtasks {
+            let meta = sub.agentic.as_ref().expect("agentic metadata");
+            assert_eq!(meta.parent_task_id.as_deref(), Some(parent_id.as_str()));
+            assert!(meta.phase_id.is_some());
+            assert_eq!(meta.executable, Some(true));
+            assert!(meta.soul_id.is_some());
+            assert_eq!(sub.status, TaskStatus::Queued);
+        }
+        // Each subtask id is registered under its phase.
+        let parent = tasks.iter().find(|t| t.task_id == parent_id).unwrap();
+        let registry = parent.phase_registry.as_ref().unwrap();
+        let discover_task = subtasks
+            .iter()
+            .find(|t| t.agentic.as_ref().unwrap().phase_id.as_deref() == Some("phase_discover"))
+            .unwrap();
+        assert!(registry["phase_discover"]
+            .tasks
+            .contains(&discover_task.task_id));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn invalid_plan_produces_needs_planning_review_and_no_executable_subtasks() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        // Dangling dependency — semantically invalid.
+        envelope.phases[1].depends_on = Some("phase_missing".to_string());
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        let codes = match outcome {
+            IntakeOutcome::NeedsPlanningReview {
+                validation_codes, ..
+            } => validation_codes,
+            other => panic!("expected NeedsPlanningReview, got {other:?}"),
+        };
+        assert!(codes.contains(&"DANGLING_DEPENDENCY".to_string()));
+
+        let tasks = read_tasks(&paths).unwrap();
+        // Exactly one parent in needs_planning_review, zero subtasks.
+        let parents: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::NeedsPlanningReview)
+            .collect();
+        assert_eq!(parents.len(), 1);
+        let subtasks = tasks
+            .iter()
+            .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .count();
+        assert_eq!(subtasks, 0, "no executable subtasks for an invalid plan");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn source_input_missing_does_not_spawn_executable_work() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        // Point a source input at a non-existent path inside an approved root.
+        let missing = paths.the_cave.join("does_not_exist.json");
+        envelope.phases[0].tasks[0].source_inputs = vec![SourceInputName::Path {
+            named: missing.to_string_lossy().to_string(),
+        }];
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        match outcome {
+            IntakeOutcome::Blocked { code, .. } => {
+                assert_eq!(code, "source_input_missing");
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        // Nothing written — no fake executable work.
+        let tasks = read_tasks(&paths).unwrap();
+        assert!(tasks.is_empty(), "no records written when a source is missing");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn output_root_parent_exists_allows_non_existing_child() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        // A not-yet-created child of the_cave (which exists) is a valid output
+        // root — validated by parent-exists, not self-existence (Resolution 8).
+        let child = paths.the_cave.join("brand_revamp");
+        envelope.phases[1].tasks[0].output_root = Some(OutputRootName {
+            named: child.to_string_lossy().to_string(),
+        });
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        assert!(matches!(outcome, IntakeOutcome::Created { .. }));
+        assert!(!child.exists(), "child output root not created at intake");
+        let _ = fs::remove_dir_all(base);
+    }
 }
 
 #[cfg(test)]
