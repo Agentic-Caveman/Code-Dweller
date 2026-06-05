@@ -1,3 +1,4 @@
+mod agentic_plan;
 mod agentic_types;
 mod autonomous;
 mod boot;
@@ -18,6 +19,7 @@ mod knowledge;
 mod messaging;
 mod model_control;
 mod model_profiles;
+mod path_resolution;
 mod paths;
 mod permissions;
 mod pulse;
