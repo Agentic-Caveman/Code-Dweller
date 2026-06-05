@@ -43,6 +43,7 @@ pub struct BootstrapSummary {
     pub seeded_caveman: bool,
     pub seeded_cavemen: Vec<String>,
     pub seeded_agentic_planning_skill: bool,
+    pub souls: soul_defaults::SoulSeedResult,
     pub timestamp: String,
 }
 
@@ -72,7 +73,13 @@ fn seed_default_files(
     let seeded_feature_flags = seed_feature_flags(paths)?;
     let seeded_model_profiles = seed_model_profiles(paths)?;
     let (seeded_boot, seeded_caveman) = boot::seed_boot_prompts(paths)?;
+    // Upgrade any exact probe-placeholder worker prompts left by the old
+    // sub-agent probe to the real defaults before seeding fills the rest.
+    let _migrated = migrate_probe_placeholder_prompts(paths)?;
     let seeded_cavemen = seed_cavemen_prompts(paths)?;
+    // Soul manifests come after the worker prompts so the default markdown
+    // exists; the orphan-manifest pass then skips ids that already have one.
+    let souls = soul_defaults::ensure_seeded(paths)?;
     let seeded_agentic_planning_skill = seed_agentic_planning_skill(paths)?;
 
     Ok(BootstrapSummary {
@@ -88,6 +95,7 @@ fn seed_default_files(
             .map(|path| path.to_string_lossy().to_string())
             .collect(),
         seeded_agentic_planning_skill,
+        souls,
         timestamp: Local::now().to_rfc3339(),
     })
 }
@@ -164,6 +172,63 @@ fn seed_cavemen_prompts(paths: &CodeDwellerPaths) -> CommandResult<Vec<PathBuf>>
         }
     }
     Ok(seeded)
+}
+
+/// Seed the real worker-soul prompts and manifests on demand. Used by the
+/// sub-agent probe in place of the old `ensure_probe_souls()` placeholder
+/// seeder, so probes never write placeholder prompts into the real app-data root.
+pub(crate) fn ensure_worker_souls(paths: &CodeDwellerPaths) -> CommandResult<()> {
+    migrate_probe_placeholder_prompts(paths)?;
+    seed_cavemen_prompts(paths)?;
+    soul_defaults::ensure_seeded(paths)?;
+    Ok(())
+}
+
+// Exact prompt bodies the old `sub_agents::ensure_probe_souls()` used to write.
+// They are the ONLY bodies eligible for automatic replacement by the real
+// defaults — any other content is treated as user-authored and preserved.
+const PROBE_PLACEHOLDER_PROMPTS: &[(&str, &str)] = &[
+    (
+        "RESEARCH.md",
+        "# RESEARCH.md\n\nRead approved inputs and return concise findings only.\n",
+    ),
+    (
+        "CODING.md",
+        "# CODING.md\n\nProduce code or artifacts inside the resolved output root only.\n",
+    ),
+    (
+        "WRITER.md",
+        "# WRITER.md\n\nWrite handoffs from accepted dependency artifacts only.\n",
+    ),
+    (
+        "REVIEWER.md",
+        "# REVIEWER.md\n\nRead artifacts and emit accept/reject verdict JSON. Never repair output.\n",
+    ),
+];
+
+/// Replace any exact probe-placeholder worker prompt with its real default.
+/// Only bodies that byte-match a known placeholder are replaced; user-modified
+/// prompts are left untouched (BOOTSTRAP_PARITY_PLAN.md §6).
+fn migrate_probe_placeholder_prompts(paths: &CodeDwellerPaths) -> CommandResult<Vec<String>> {
+    let mut migrated = Vec::new();
+    for (file_name, placeholder) in PROBE_PLACEHOLDER_PROMPTS {
+        let path = paths.cavemen.join(file_name);
+        let Ok(existing) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if existing != *placeholder {
+            continue;
+        }
+        let Some((_, real_body)) = soul_defaults::DEFAULT_CAVEMEN_FILES
+            .iter()
+            .find(|(name, _)| name == file_name)
+        else {
+            continue;
+        };
+        atomic_overwrite(&path, real_body.as_bytes())?;
+        migrated.push((*file_name).to_string());
+    }
+    Ok(migrated)
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +348,36 @@ fn atomic_write_if_missing(path: &Path, bytes: &[u8]) -> CommandResult<bool> {
     Ok(true)
 }
 
+/// Atomic write that replaces the destination. Reserved for explicit migrations
+/// (e.g. replacing an exact probe placeholder), never a blind overwrite.
+fn atomic_overwrite(path: &Path, bytes: &[u8]) -> CommandResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::BootstrapFailed(format!("create {}: {error}", parent.display()))
+        })?;
+    }
+    let stamp = Local::now().format("%Y%m%d%H%M%S%6f").to_string();
+    let temp = path.with_extension(format!(
+        "{}.migrate-tmp-{stamp}",
+        path.extension().and_then(|ext| ext.to_str()).unwrap_or("seed")
+    ));
+    {
+        let mut file = File::create(&temp).map_err(|error| {
+            CommandError::BootstrapFailed(format!("write temp {}: {error}", temp.display()))
+        })?;
+        file.write_all(bytes).map_err(|error| {
+            CommandError::BootstrapFailed(format!("write temp {}: {error}", temp.display()))
+        })?;
+        file.sync_all().map_err(|error| {
+            CommandError::BootstrapFailed(format!("sync temp {}: {error}", temp.display()))
+        })?;
+    }
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        CommandError::BootstrapFailed(format!("commit {}: {error}", path.display()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +495,147 @@ mod tests {
         let before = fs::read(paths.boot.join("CAVEMAN.md")).unwrap();
         boot::seed_boot_prompts(&paths).unwrap();
         assert_eq!(fs::read(paths.boot.join("CAVEMAN.md")).unwrap(), before);
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn soul_registry_seeds_all_default_manifests() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+        seed_cavemen_prompts(&paths).unwrap();
+
+        let result = soul_defaults::ensure_seeded(&paths).unwrap();
+        assert!(result.seeded_browser_stub);
+        for id in [
+            "GENERALIST",
+            "RESEARCH",
+            "CODING",
+            "WRITER",
+            "TASK_BOARD_AGENT",
+            "REVIEWER",
+            "BROWSER",
+        ] {
+            let manifest = paths.souls.join(format!("{id}.json"));
+            assert!(manifest.is_file(), "missing manifest for {id}");
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            // The manifest's promptFile must point at an existing prompt body.
+            let prompt_file = value["promptFile"].as_str().unwrap();
+            assert!(paths.cavemen.join(prompt_file).is_file());
+        }
+        // BROWSER ships disabled.
+        let browser: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.souls.join("BROWSER.json")).unwrap()).unwrap();
+        assert_eq!(browser["enabled"], false);
+        assert!(paths.cavemen.join("BROWSER.md").is_file());
+
+        // Idempotent: a second pass seeds nothing new.
+        let second = soul_defaults::ensure_seeded(&paths).unwrap();
+        assert!(second.seeded_manifests.is_empty());
+        assert!(second.orphan_manifests.is_empty());
+        assert!(!second.seeded_browser_stub);
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn soul_registry_backfills_tools_without_clobbering_user_manifest() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+        seed_cavemen_prompts(&paths).unwrap();
+
+        // A user-edited GENERALIST manifest: custom displayName, a user-added
+        // tool, and a missing default tool.
+        let custom = serde_json::json!({
+            "id": "GENERALIST",
+            "displayName": "My Generalist",
+            "promptFile": "GENERALIST.md",
+            "description": "edited",
+            "tags": ["custom"],
+            "tools": ["read_file", "my_custom_tool"],
+            "memoryAccess": true,
+            "enabled": true,
+        });
+        fs::write(
+            paths.souls.join("GENERALIST.json"),
+            serde_json::to_vec_pretty(&custom).unwrap(),
+        )
+        .unwrap();
+
+        soul_defaults::ensure_seeded(&paths).unwrap();
+
+        let merged: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.souls.join("GENERALIST.json")).unwrap())
+                .unwrap();
+        // User fields preserved.
+        assert_eq!(merged["displayName"], "My Generalist");
+        assert_eq!(merged["memoryAccess"], true);
+        let tools: Vec<String> = merged["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap().to_string())
+            .collect();
+        // User tool kept, missing default tools added.
+        assert!(tools.contains(&"my_custom_tool".to_string()));
+        assert!(tools.contains(&"run_command".to_string()));
+        assert!(tools.contains(&"write_file_chunked".to_string()));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn soul_registry_generates_orphan_manifest() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+        fs::write(paths.cavemen.join("CUSTOM.md"), b"# CUSTOM soul body").unwrap();
+
+        let result = soul_defaults::ensure_seeded(&paths).unwrap();
+        assert!(result.orphan_manifests.contains(&"CUSTOM".to_string()));
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.souls.join("CUSTOM.json")).unwrap()).unwrap();
+        assert_eq!(manifest["id"], "CUSTOM");
+        assert_eq!(manifest["promptFile"], "CUSTOM.md");
+        assert_eq!(manifest["enabled"], true);
+
+        // CAVEMAN.md (if present in cavemen) must never get a worker manifest.
+        fs::write(paths.cavemen.join("CAVEMAN.md"), b"# main agent").unwrap();
+        soul_defaults::ensure_seeded(&paths).unwrap();
+        assert!(!paths.souls.join("CAVEMAN.json").exists());
+
+        // Idempotent: existing orphan manifest is never overwritten.
+        let before = fs::read(paths.souls.join("CUSTOM.json")).unwrap();
+        soul_defaults::ensure_seeded(&paths).unwrap();
+        assert_eq!(fs::read(paths.souls.join("CUSTOM.json")).unwrap(), before);
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn migrates_exact_probe_placeholder_only() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+
+        // Exact old-probe placeholder is upgraded to the real default.
+        fs::write(
+            paths.cavemen.join("RESEARCH.md"),
+            "# RESEARCH.md\n\nRead approved inputs and return concise findings only.\n",
+        )
+        .unwrap();
+        // A user-modified prompt is preserved.
+        fs::write(paths.cavemen.join("CODING.md"), b"# my own coding soul").unwrap();
+
+        let migrated = migrate_probe_placeholder_prompts(&paths).unwrap();
+        assert_eq!(migrated, vec!["RESEARCH.md".to_string()]);
+
+        let research = fs::read_to_string(paths.cavemen.join("RESEARCH.md")).unwrap();
+        assert!(research.contains("# RESEARCH.md — Lead Research Assistant"));
+        assert_eq!(
+            fs::read_to_string(paths.cavemen.join("CODING.md")).unwrap(),
+            "# my own coding soul"
+        );
 
         let _ = fs::remove_dir_all(base);
     }

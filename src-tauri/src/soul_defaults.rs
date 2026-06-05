@@ -12,6 +12,17 @@
 // manifest for any orphan cavemen/*.md that has no manifest.
 // ---------------------------------------------------------------------------
 
+use crate::{
+    commands::{CommandError, CommandResult},
+    paths::CodeDwellerPaths,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
+
 /// Default worker-soul markdown prompt bodies, keyed by file name. Ported
 /// verbatim from Electron's `DEFAULT_CAVEMEN_FILES`. CAVEMAN/BROWSER are not
 /// here: CAVEMAN lives in boot/, BROWSER's stub is seeded by the soul registry.
@@ -336,3 +347,340 @@ You are an independent review lane. You do not execute, repair, rewrite, or fini
 }
 
 Use `decision: "accept"` only when the real artifacts and evidence satisfy the completion criteria. Use `scope: null` and `blockerType: null` for accept verdicts."##;
+
+// ---------------------------------------------------------------------------
+// Soul manifests (config/souls/*.json)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoulManifest {
+    pub id: String,
+    pub display_name: String,
+    pub prompt_file: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub tools: Vec<String>,
+    pub memory_access: bool,
+    pub enabled: bool,
+}
+
+/// Default worker-soul manifests. Ported verbatim from Electron's
+/// `DEFAULT_SOUL_MANIFESTS`. BROWSER is a disabled stub until browser
+/// automation lands. CAVEMAN is intentionally absent (it is the main agent).
+fn default_soul_manifests() -> Vec<SoulManifest> {
+    let soul = |id: &str,
+                display_name: &str,
+                prompt_file: &str,
+                description: &str,
+                tags: &[&str],
+                tools: &[&str],
+                enabled: bool| SoulManifest {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        prompt_file: prompt_file.to_string(),
+        description: description.to_string(),
+        tags: tags.iter().map(ToString::to_string).collect(),
+        tools: tools.iter().map(ToString::to_string).collect(),
+        memory_access: false,
+        enabled,
+    };
+    vec![
+        soul(
+            "GENERALIST",
+            "Generalist",
+            "GENERALIST.md",
+            "Fallback execution worker. Handles general grunt work only when no specialist soul is a clean fit.",
+            &["generalist", "fallback", "execution"],
+            &[
+                "search_files", "read_around_match", "read_file_range", "search_large_file",
+                "read_large_file_range", "read_file", "read_json", "write_file",
+                "write_file_chunked", "run_command", "list_directory",
+            ],
+            true,
+        ),
+        soul(
+            "RESEARCH",
+            "Research",
+            "RESEARCH.md",
+            "Research analyst. Gathers, cross-references, and synthesizes information.",
+            &["research", "analysis", "synthesis"],
+            &[
+                "search_files", "read_around_match", "read_file_range", "search_large_file",
+                "read_large_file_range", "read_file", "read_json", "list_directory",
+                "write_file", "write_file_chunked", "tavily_search",
+            ],
+            true,
+        ),
+        soul(
+            "CODING",
+            "Coding",
+            "CODING.md",
+            "Software engineer. Reads, writes, debugs, and refactors code.",
+            &["code", "engineering", "debugging"],
+            &[
+                "search_files", "read_around_match", "read_file_range", "search_large_file",
+                "read_large_file_range", "read_file", "read_json", "write_file",
+                "write_file_chunked", "run_command", "list_directory",
+            ],
+            true,
+        ),
+        soul(
+            "WRITER",
+            "Writer",
+            "WRITER.md",
+            "Writer. Turns briefs and findings into finished written artifacts.",
+            &["writing", "content"],
+            &[
+                "search_files", "search_large_file", "read_around_match", "read_file_range",
+                "read_large_file_range", "read_file", "read_json", "list_directory",
+                "write_file", "write_file_chunked",
+            ],
+            true,
+        ),
+        soul(
+            "TASK_BOARD_AGENT",
+            "Task Board Agent",
+            "TASK_BOARD_AGENT.md",
+            "Intake triage. Proposes completion criteria and a soul for tasks added directly to the board.",
+            &["intake", "triage", "structural"],
+            &[],
+            true,
+        ),
+        soul(
+            "REVIEWER",
+            "Reviewer",
+            "REVIEWER.md",
+            "Independent artifact reviewer. Inspects real evidence and returns accept/reject verdict JSON.",
+            &["review", "verification", "evidence"],
+            &[
+                "search_files", "read_around_match", "read_file_range", "search_large_file",
+                "read_large_file_range", "read_file", "read_json", "run_command", "list_directory",
+            ],
+            true,
+        ),
+        soul(
+            "BROWSER",
+            "Browser",
+            "BROWSER.md",
+            "Browser automation soul. Stub — non-functional until Chunk 24.",
+            &["browser", "automation"],
+            &[],
+            false,
+        ),
+    ]
+}
+
+pub(crate) const BROWSER_STUB_MARKDOWN: &str = r##"# BROWSER.md — Browser Agent (stub)
+
+## Status
+Non-functional stub. Browser automation lands in Chunk 24. This soul is
+disabled in the registry (`enabled: false`) and is not available for
+delegation. The file exists so the registry and the soul configuration UI
+have something to point at before Chunk 24.
+
+## Identity & Role
+A browser automation specialist. When implemented, it will navigate pages,
+extract content, and drive web flows on behalf of a task. Until then it does
+nothing.
+"##;
+
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoulSeedResult {
+    pub seeded_browser_stub: bool,
+    pub seeded_manifests: Vec<String>,
+    pub backfilled_manifests: Vec<String>,
+    pub orphan_manifests: Vec<String>,
+}
+
+/// Seed missing default manifests and the BROWSER stub markdown, additively
+/// backfill missing default tools into existing default manifests, and create a
+/// generic manifest for any orphan cavemen/*.md that has no manifest. Idempotent
+/// — never overwrites an existing manifest body or prompt (owner decision
+/// 2026-06-04). Mirrors Electron `soulRegistry.ensureSeeded()`.
+pub(crate) fn ensure_seeded(paths: &CodeDwellerPaths) -> CommandResult<SoulSeedResult> {
+    let souls_dir = &paths.souls;
+    fs::create_dir_all(souls_dir)
+        .map_err(|error| soul_err(format!("create souls dir: {error}")))?;
+
+    let mut result = SoulSeedResult::default();
+
+    // BROWSER markdown stub (other default markdown souls are seeded from
+    // DEFAULT_CAVEMEN_FILES during bootstrap).
+    let browser_md = paths.cavemen.join("BROWSER.md");
+    if !browser_md.exists() {
+        atomic_write(&browser_md, BROWSER_STUB_MARKDOWN.as_bytes())?;
+        result.seeded_browser_stub = true;
+    }
+
+    // Seed the known default manifests if missing; otherwise additively backfill
+    // any default tools the persisted copy lacks (never removing user tools).
+    for manifest in default_soul_manifests() {
+        let path = manifest_path(souls_dir, &manifest.id);
+        if !path.exists() {
+            write_manifest(&path, &manifest)?;
+            result.seeded_manifests.push(manifest.id.clone());
+            continue;
+        }
+        let Some(existing) = read_manifest(&path, &manifest.id) else {
+            continue;
+        };
+        let missing_tools: Vec<String> = manifest
+            .tools
+            .iter()
+            .filter(|tool| !existing.tools.contains(tool))
+            .cloned()
+            .collect();
+        if !missing_tools.is_empty() {
+            let mut merged = existing;
+            merged.tools.extend(missing_tools);
+            write_manifest(&path, &merged)?;
+            result.backfilled_manifests.push(manifest.id);
+        }
+    }
+
+    // Generic manifests for orphan cavemen/*.md (user-created souls or markdown
+    // that predates the registry). Deterministic and idempotent.
+    for file_name in list_cavemen_markdown(&paths.cavemen) {
+        let id = file_name.trim_end_matches(".md").to_string();
+        if id == "CAVEMAN" {
+            continue;
+        }
+        let path = manifest_path(souls_dir, &id);
+        if path.exists() {
+            continue;
+        }
+        let manifest = SoulManifest {
+            id: id.clone(),
+            display_name: id.clone(),
+            prompt_file: file_name,
+            description: String::new(),
+            tags: Vec::new(),
+            tools: Vec::new(),
+            memory_access: false,
+            enabled: true,
+        };
+        write_manifest(&path, &manifest)?;
+        result.orphan_manifests.push(id);
+    }
+
+    Ok(result)
+}
+
+fn manifest_path(souls_dir: &Path, id: &str) -> std::path::PathBuf {
+    souls_dir.join(format!("{id}.json"))
+}
+
+/// Lenient manifest reader matching Electron's `validateManifest`: coerces a
+/// parsed object into a manifest, filling defaults for missing/invalid fields.
+fn read_manifest(path: &Path, fallback_id: &str) -> Option<SoulManifest> {
+    let raw = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let object = value.as_object()?;
+    let id = object
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id)
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let string_array = |key: &str| -> Vec<String> {
+        object
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let display_name = object
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let prompt_file = object
+        .get("promptFile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{id}.md"));
+    Some(SoulManifest {
+        id,
+        display_name,
+        prompt_file,
+        description: object
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        tags: string_array("tags"),
+        tools: string_array("tools"),
+        memory_access: object
+            .get("memoryAccess")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        enabled: object
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    })
+}
+
+fn list_cavemen_markdown(cavemen_dir: &Path) -> Vec<String> {
+    let mut names = match fs::read_dir(cavemen_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.to_ascii_lowercase().ends_with(".md"))
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    // Deterministic order so orphan manifest generation is reproducible.
+    names.sort();
+    names
+}
+
+fn write_manifest(path: &Path, manifest: &SoulManifest) -> CommandResult<()> {
+    let bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|error| soul_err(format!("serialize manifest {}: {error}", manifest.id)))?;
+    atomic_write(path, &bytes)
+}
+
+/// Atomic write that replaces the destination. Used for new manifests, additive
+/// backfills, and the BROWSER stub. Callers guarantee they only write when the
+/// change is intended (never a wholesale overwrite of a user manifest body).
+fn atomic_write(path: &Path, bytes: &[u8]) -> CommandResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| soul_err(format!("create {}: {error}", parent.display())))?;
+    }
+    let temp = path.with_extension(format!(
+        "{}.soul-tmp-{}",
+        path.extension().and_then(|ext| ext.to_str()).unwrap_or("json"),
+        std::process::id()
+    ));
+    {
+        let mut file = File::create(&temp)
+            .map_err(|error| soul_err(format!("write temp {}: {error}", temp.display())))?;
+        file.write_all(bytes)
+            .map_err(|error| soul_err(format!("write temp {}: {error}", temp.display())))?;
+        file.sync_all()
+            .map_err(|error| soul_err(format!("sync temp {}: {error}", temp.display())))?;
+    }
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        soul_err(format!("commit {}: {error}", path.display()))
+    })
+}
+
+fn soul_err(message: String) -> CommandError {
+    CommandError::BootstrapFailed(message)
+}
