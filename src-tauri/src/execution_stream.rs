@@ -295,29 +295,7 @@ pub enum ExecutionEventType {
     VisionStateChanged,
 }
 
-impl ExecutionEventType {
-    pub fn is_renderer_emit_allowed(self) -> bool {
-        matches!(
-            self,
-            Self::CompactAttemptDiagnosed
-                | Self::CompactBoundedTailPolicyDecision
-                | Self::CompactCheckpointFallbackInstalled
-                | Self::CompactCheckpointFilesWritten
-                | Self::CompactCheckpointInstalled
-                | Self::CompactCheckpointStarted
-                | Self::CompactCheckpointValidationFailed
-                | Self::CompactContinuationAppended
-                | Self::CompactContinuationDuplicateTrimmed
-                | Self::CompactContinuationFailed
-                | Self::CompactContinuationStarted
-                | Self::CompactFired
-                | Self::CompactQualityFailed
-                | Self::CompactQualityRejected
-                | Self::FrontierCost
-                | Self::TokenCount
-        )
-    }
-}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEvent {
@@ -345,19 +323,7 @@ pub fn emit_execution_event(
     Ok(())
 }
 
-pub fn emit_renderer_event(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    event: &ExecutionEvent,
-) -> CommandResult<()> {
-    if !event.event_type.is_renderer_emit_allowed() {
-        return Err(CommandError::RendererEventRejected(format!(
-            "{:?}",
-            event.event_type
-        )));
-    }
-    emit_execution_event(app, paths, event)
-}
+
 
 
 
