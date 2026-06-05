@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -174,6 +175,35 @@ pub struct DeliverableRecord {
 pub enum ReviewerDecision {
     Accept,
     Reject,
+    AcceptPartial,
+    Abandon,
+}
+
+/// Classification of why a reviewer could not accept a deliverable. Routes the
+/// failure lane in later slices; carried on verdicts and persisted task records.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerType {
+    QualityDefect,
+    MissingInput,
+    ToolLimitation,
+    DependencyMissing,
+    ScopeMismatch,
+}
+
+/// A request, emitted by the reviewer/failure lane, to insert an upstream
+/// prerequisite task before the blocked task can proceed. Schema only in
+/// Slice A; the parking/resume machinery lands in a later slice.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrerequisiteTaskRequest {
+    pub blocked_task_id: String,
+    pub reason: String,
+    #[serde(default)]
+    pub required_evidence: Vec<String>,
+    pub prerequisite_title: String,
+    #[serde(default)]
+    pub success_criteria: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -191,6 +221,12 @@ pub struct ReviewerVerdict {
     pub change_only: Vec<String>,
     #[serde(default)]
     pub forbidden: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_type: Option<BlockerType>,
+    #[serde(default)]
+    pub missing_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_prerequisite: Option<PrerequisiteTaskRequest>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -269,4 +305,105 @@ impl Default for AgenticTaskMetadata {
             scoped_tools: Vec::new(),
         }
     }
+}
+
+/// One acceptance-rubric line: a criterion and the condition under which it
+/// passes. Consumed by the reviewer lane in a later slice.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceRubricItem {
+    #[serde(default)]
+    pub criterion: String,
+    #[serde(default)]
+    pub pass_condition: String,
+}
+
+/// Structured completion criteria normalized (mechanically, traceably) from the
+/// authored prose `completion_criteria: Option<String>` at intake. The prose
+/// field remains the authored source of truth (Resolution 5); this is derived.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionCriteria {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub must_have: Vec<String>,
+    #[serde(default)]
+    pub must_not_have: Vec<String>,
+    #[serde(default)]
+    pub quality_bar: Vec<String>,
+    #[serde(default)]
+    pub acceptance_rubric: Vec<AcceptanceRubricItem>,
+}
+
+/// Per-attempt evidence fingerprint. Slice A is schema only — no hashing
+/// behavior yet; later slices populate `hash` and compare across attempts to
+/// guard against no-new-evidence retries.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceFingerprint {
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub components: Vec<String>,
+}
+
+/// A file/path a retrieval tool could not fully cover, with an actionable
+/// follow-up. Consumed by the coverage/evidence work in a later slice.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSkip {
+    pub path: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actionable_next_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_args: Option<Value>,
+}
+
+/// Honest coverage semantics for a retrieval tool result. `complete:false` plus
+/// `skips` signal that absence is not proof. Schema only in Slice A.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCoverageResult {
+    pub ok: bool,
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Value>,
+    #[serde(default)]
+    pub skips: Vec<ToolSkip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+/// Classification of an inference/review call failure. Routes retry vs. terminal
+/// handling in the reviewer lane (later slice).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceFailureClass {
+    LocalModelUnavailable,
+    ProviderTransportFailure,
+    RateLimit,
+    AuthenticationFailure,
+    PermanentConfigurationError,
+    Unknown,
+}
+
+/// Persisted retry state for a review that hit a recoverable inference failure.
+/// Ensures no task strands in review without a future wake source (later slice).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewRetryState {
+    #[serde(default)]
+    pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<InferenceFailureClass>,
 }

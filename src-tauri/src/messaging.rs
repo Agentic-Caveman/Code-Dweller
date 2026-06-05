@@ -880,6 +880,10 @@ fn create_bridge_task(
         phase_registry: None,
         agentic: None,
         state_history: Vec::new(),
+        waiting_for_prerequisite: None,
+        last_evidence_fingerprint: None,
+        blocker_type: None,
+        review_retry: None,
     };
     tasks.push(task.clone());
     task_board::write_tasks(paths, &tasks)?;

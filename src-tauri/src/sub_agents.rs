@@ -52,7 +52,7 @@ pub struct SubAgentSnapshot {
     pub parent_task_id: Option<String>,
     pub plan_summary: Option<String>,
     pub timestamp: String,
-}
+}
 
 #[derive(Debug)]
 enum SpawnOutcome {
@@ -85,7 +85,7 @@ pub fn sub_agent_snapshot(paths: State<'_, CodeDwellerPaths>) -> CommandResult<S
         plan_summary: None,
         timestamp: now(),
     })
-}
+}
 
 
 
@@ -550,6 +550,8 @@ fn apply_reviewer_verdict_inner(
         decision: match verdict.decision {
             ReviewerDecision::Accept => "accept",
             ReviewerDecision::Reject => "reject",
+            ReviewerDecision::AcceptPartial => "accept_partial",
+            ReviewerDecision::Abandon => "abandon",
         }
         .to_string(),
         summary: verdict.summary.clone(),
@@ -638,6 +640,15 @@ fn apply_reviewer_verdict_inner(
             emit_board_updated(app, paths)?;
             Ok(next)
         }
+        // Slice A schema extension: these decisions are not wired until Slice F.
+        // Route conservatively as unsupported (no transition, no persistence)
+        // rather than reusing Accept/Reject behavior.
+        ReviewerDecision::AcceptPartial => Err(CommandError::SubAgentFailed(format!(
+            "reviewer decision 'accept_partial' is not yet wired (Slice F): {task_id}"
+        ))),
+        ReviewerDecision::Abandon => Err(CommandError::SubAgentFailed(format!(
+            "reviewer decision 'abandon' is not yet wired (Slice F): {task_id}"
+        ))),
     }
 }
 
@@ -659,6 +670,9 @@ fn apply_reviewer_failure_decision(
             preserve: vec!["partial evidence".to_string()],
             change_only: vec!["failed scope".to_string()],
             forbidden: vec!["unrelated phase work".to_string()],
+            blocker_type: None,
+            missing_evidence: Vec::new(),
+            required_prerequisite: None,
         },
     )?;
     emit_agentic_event(

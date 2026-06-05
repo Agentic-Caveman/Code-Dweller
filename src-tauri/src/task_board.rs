@@ -1,5 +1,5 @@
 use crate::{
-    agentic_types::{AgenticTaskMetadata, PhaseRegistry},
+    agentic_types::{AgenticTaskMetadata, BlockerType, PhaseRegistry, ReviewRetryState},
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
@@ -108,6 +108,21 @@ pub struct TaskBoardTask {
     pub agentic: Option<AgenticTaskMetadata>,
     #[serde(default)]
     pub state_history: Vec<TaskStateTransition>,
+    /// Set when this task is parked behind an inserted prerequisite task. The
+    /// executor refuses to spawn a parked task. Schema only in Slice A.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_prerequisite: Option<String>,
+    /// Fingerprint of the most recent attempt's evidence, used to detect
+    /// no-new-evidence retries in a later slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_evidence_fingerprint: Option<String>,
+    /// Classification of the current blocker, set by the reviewer/failure lane
+    /// in a later slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_type: Option<BlockerType>,
+    /// Persisted review-retry state for recoverable inference failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_retry: Option<ReviewRetryState>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -342,6 +357,10 @@ pub fn task_board_create_task(
         phase_registry: None,
         agentic: None,
         state_history: Vec::new(),
+        waiting_for_prerequisite: None,
+        last_evidence_fingerprint: None,
+        blocker_type: None,
+        review_retry: None,
     };
     tasks.push(task.clone());
     write_tasks(&paths, &tasks)?;
@@ -693,6 +712,73 @@ fn archive_reflected_false(path: &str) -> bool {
         .and_then(|body| serde_json::from_str::<Value>(&body).ok())
         .and_then(|value| value.get("reflected").and_then(Value::as_bool))
         == Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal pre-Slice-A task record: the fields old `tasks.json` files
+    /// always carried, and none of the agentic/Slice-A additions. Proves old
+    /// records still deserialize with no migration.
+    const LEGACY_TASK_JSON: &str = r#"{
+        "id": "task-legacy-1",
+        "taskId": "task-legacy-1",
+        "description": "an old task",
+        "status": "queued",
+        "created": "2026-01-01T00:00:00+00:00",
+        "source": "user-direct",
+        "lockedAt": null,
+        "assignedAgent": null,
+        "priority": null,
+        "error": null
+    }"#;
+
+    #[test]
+    fn legacy_task_json_deserializes_without_new_fields() {
+        let task: TaskBoardTask =
+            serde_json::from_str(LEGACY_TASK_JSON).expect("legacy task must deserialize");
+
+        // Existing required fields round-trip.
+        assert_eq!(task.id, "task-legacy-1");
+        assert_eq!(task.task_id, "task-legacy-1");
+        assert_eq!(task.description, "an old task");
+        assert_eq!(task.status, TaskStatus::Queued);
+        assert_eq!(task.source, "user-direct");
+        assert!(task.locked_at.is_none());
+
+        // Missing new Slice-A fields default to None / empty.
+        assert!(task.waiting_for_prerequisite.is_none());
+        assert!(task.last_evidence_fingerprint.is_none());
+        assert!(task.blocker_type.is_none());
+        assert!(task.review_retry.is_none());
+
+        // Missing pre-existing optional/defaulted agentic fields still default.
+        assert!(task.agentic.is_none());
+        assert!(task.phase_registry.is_none());
+        assert!(task.completion_criteria.is_none());
+        assert!(task.state_history.is_empty());
+    }
+
+    #[test]
+    fn legacy_task_survives_round_trip_without_migration() {
+        let task: TaskBoardTask =
+            serde_json::from_str(LEGACY_TASK_JSON).expect("legacy task must deserialize");
+        // Re-serialize (as the lazy migration would on next write) and re-read.
+        let reserialized = serde_json::to_string(&task).expect("serialize");
+        let again: TaskBoardTask =
+            serde_json::from_str(&reserialized).expect("round-trip must deserialize");
+
+        assert_eq!(again.task_id, "task-legacy-1");
+        assert_eq!(again.status, TaskStatus::Queued);
+        assert!(again.waiting_for_prerequisite.is_none());
+        assert!(again.review_retry.is_none());
+
+        // skip_serializing_if keeps absent new fields out of the written JSON,
+        // so old records are not rewritten with noise.
+        assert!(!reserialized.contains("waitingForPrerequisite"));
+        assert!(!reserialized.contains("reviewRetry"));
+    }
 }
 
 
