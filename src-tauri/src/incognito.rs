@@ -30,24 +30,7 @@ pub struct IncognitoTaskCompletionResult {
     permanently_deleted: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncognitoProbeSummary {
-    chunk: String,
-    data_root: Option<String>,
-    no_session_file_written: bool,
-    knowledge_write_blocked: bool,
-    renderer_memory_blocked: bool,
-    rust_memory_rejected: bool,
-    task_deleted_not_archived: bool,
-    visual_indicator_rendered: bool,
-    system_message_injected: bool,
-    session_files_before: usize,
-    session_files_after: usize,
-    zero_window_bridge_calls: bool,
-    typed_commands_only: bool,
-    timestamp: Option<String>,
-}
+
 
 #[tauri::command]
 pub fn incognito_attempt_knowledge_write(
@@ -138,26 +121,7 @@ pub fn incognito_complete_task_probe(
     })
 }
 
-#[tauri::command]
-pub fn incognito_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: IncognitoProbeSummary,
-) -> CommandResult<IncognitoProbeSummary> {
-    let next = IncognitoProbeSummary {
-        data_root: Some(paths.data_root.to_string_lossy().to_string()),
-        timestamp: Some(Local::now().to_rfc3339()),
-        ..summary
-    };
-    let target = paths.cache.join("incognito-verification-state.json");
-    fs::write(
-        target,
-        serde_json::to_vec_pretty(&next).map_err(|error| {
-            CommandError::IncognitoProbeFailed(format!("serialize probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::IncognitoProbeFailed(format!("write probe: {error}")))?;
-    Ok(next)
-}
+
 
 fn unique_stamp() -> String {
     let nanos = SystemTime::now()

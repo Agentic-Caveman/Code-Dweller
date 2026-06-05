@@ -327,14 +327,7 @@ pub struct ExecutionEvent {
     pub payload: Value,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RendererProbeSummary {
-    pub allowed_event_received: bool,
-    pub error_event_received: bool,
-    pub rejected_type: String,
-    pub rejected_code: String,
-}
+
 
 pub fn emit_execution_event(
     app: &AppHandle,
@@ -366,53 +359,7 @@ pub fn emit_renderer_event(
     emit_execution_event(app, paths, event)
 }
 
-pub fn test_error_event() -> ExecutionEvent {
-    test_error_event_with(
-        "T02_TEST_ERROR",
-        "T-02 execution stream test error",
-        "execution-stream",
-        "test stack",
-    )
-}
 
-pub fn test_error_event_with(
-    code: impl Into<String>,
-    message: impl Into<String>,
-    module: impl Into<String>,
-    stack: impl Into<String>,
-) -> ExecutionEvent {
-    ExecutionEvent {
-        event_type: ExecutionEventType::ErrorOccurred,
-        payload: json!({
-            "module": module.into(),
-            "code": code.into(),
-            "message": message.into(),
-            "stack": stack.into()
-        }),
-    }
-}
-
-pub fn write_renderer_probe_summary(
-    paths: &CodeDwellerPaths,
-    summary: RendererProbeSummary,
-) -> CommandResult<()> {
-    let body = json!({
-        "chunk": "T-02",
-        "eventName": EXECUTION_EVENT_NAME,
-        "allowedEventReceived": summary.allowed_event_received,
-        "errorEventReceived": summary.error_event_received,
-        "rejectedType": summary.rejected_type,
-        "rejectedCode": summary.rejected_code,
-        "dataRoot": paths.data_root,
-        "timestamp": Local::now().to_rfc3339()
-    });
-    fs::write(
-        paths.cache.join("execution-stream-verification-state.json"),
-        serde_json::to_vec_pretty(&body)?,
-    )
-    .map_err(|error| CommandError::VerificationWriteFailed(error.to_string()))?;
-    Ok(())
-}
 
 pub fn current_daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths

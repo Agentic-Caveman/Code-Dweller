@@ -4,9 +4,7 @@ export const PERMISSION_COMMANDS = {
   getState: "permission_get_state",
   request: "permission_request",
   respond: "permission_respond",
-  revokeStanding: "permission_revoke_standing",
-  runProbe: "permission_run_probe",
-  getPreApproval: "autonomous_get_pre_approval",
+  revokeStanding: "permission_revoke_standing",  getPreApproval: "autonomous_get_pre_approval",
   setPreApproval: "autonomous_set_pre_approval",
 } as const;
 
@@ -71,36 +69,12 @@ export interface PreApprovalState {
   preApproved: string[];
 }
 
-export interface PermissionProbeSummary {
-  chunk: "T-15";
-  dataRoot: string;
-  brokerInitializesBeforeWindow: boolean;
-  oncePermissionNotPersisted: boolean;
-  sessionPermissionPersistsDuringSession: boolean;
-  sessionPermissionGoneOnRestart: boolean;
-  standingPermissionSurvivesRestart: boolean;
-  standingPermissionHmacVerified: boolean;
-  degradedModeAllowsOnceAndSession: boolean;
-  degradedModeDisablesStanding: boolean;
-  hmacKeyAbsentFromLogs: boolean;
-  hmacKeyAbsentFromRenderer: boolean;
-  runCommandSinglePermissionGate: boolean;
-  runCommandGateCount: number;
-  promptUiRendered: boolean;
-  preapprovalPanelUsesCommands: boolean;
-  securityState: PermissionSecurityState;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
-async function fetchDevJson<T>(path: string): Promise<T> {
-  const response = await fetch(path, { cache: "no-store" });
-  if (!response.ok) throw new Error(`Permission fallback unavailable: ${path}`);
-  return response.json() as Promise<T>;
-}
 
 export async function permissionGetState(): Promise<PermissionStateSnapshot> {
   try {
@@ -138,14 +112,6 @@ export async function permissionRevokeStanding(actionType: string): Promise<Perm
   }
 }
 
-export async function permissionRunProbe(): Promise<PermissionProbeSummary> {
-  try {
-    return await invoke<PermissionProbeSummary>(PERMISSION_COMMANDS.runProbe);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevJson<PermissionProbeSummary>("/__codedweller/permission-verification-state");
-  }
-}
 
 export async function autonomousGetPreApproval(): Promise<PreApprovalState> {
   try {

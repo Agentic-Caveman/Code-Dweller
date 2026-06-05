@@ -103,25 +103,7 @@ pub struct ModelDownloadRequest {
     pub size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HuggingFaceExplorerProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub live_search_returns_results: bool,
-    pub live_search_error: Option<String>,
-    pub search_result_count: usize,
-    pub gguf_file_resolved: bool,
-    pub gguf_resolve_error: Option<String>,
-    pub hardware_filter_applies: bool,
-    pub safe_repo_rejected: bool,
-    pub path_traversal_rejected: bool,
-    pub encoded_resolve_url: bool,
-    pub download_progress_persisted: bool,
-    pub download_progress_complete: bool,
-    pub browser_dom_confirmed: bool,
-    pub timestamp: String,
-}
+
 
 #[derive(Debug, Clone)]
 struct HuggingFaceGgufFile {
@@ -206,95 +188,7 @@ pub async fn model_control_download_huggingface(
     download_huggingface(paths.inner(), request).await
 }
 
-#[tauri::command]
-pub async fn model_control_run_huggingface_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<HuggingFaceExplorerProbeSummary> {
-    let paths = paths.inner();
-    let runtime = runtime_lanes::detection_hardware_summary(&app, paths)?;
-    let hardware = hardware_from_runtime(&runtime);
-    let live_search_result = search_huggingface_api("nomic embed", false, &hardware).await;
-    let live_search_error = live_search_result
-        .as_ref()
-        .err()
-        .map(|error| format!("{error:?}"));
-    let live_results = live_search_result.unwrap_or_default();
-    let search_results = if live_results.is_empty() {
-        explorer_results("nomic", false, &hardware)
-    } else {
-        live_results.clone()
-    };
 
-    let client = reqwest::Client::new();
-    let gguf_file_result =
-        get_huggingface_gguf_files(&client, "nomic-ai/nomic-embed-text-v1.5-GGUF").await;
-    let gguf_resolve_error = gguf_file_result
-        .as_ref()
-        .err()
-        .map(|error| format!("{error:?}"));
-    let gguf_files = gguf_file_result.unwrap_or_default();
-    let fake_hardware = ModelHardwareSummary {
-        gpus: vec![ModelGpuInfo {
-            index: 0,
-            name: "T-17 verification GPU".to_string(),
-            vram_total_mb: 8_192,
-            vram_used_mb: 0,
-            vram_free_mb: 8_192,
-        }],
-        total_vram_mb: 8_192,
-        nvidia_smi_status: "t17-probe".to_string(),
-        cuda_version: Some("12.2".to_string()),
-        ffmpeg_available: true,
-        ffmpeg_path: Some("fixture-ffmpeg".to_string()),
-        runtime_lane: "cuda-modern".to_string(),
-        recommended_parallel: 2,
-    };
-    let unfiltered = explorer_results("", false, &fake_hardware);
-    let filtered = explorer_results("", true, &fake_hardware);
-    let download_progress = write_download_probe_for(
-        paths,
-        "t17-download-probe",
-        "T-17 Download Probe",
-        "hf-explorer-download-probe.gguf",
-    )?;
-    let persisted_downloads = read_downloads(paths);
-    let summary = HuggingFaceExplorerProbeSummary {
-        chunk: "T-17",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        live_search_returns_results: live_results.iter().any(|result| result.source == "search"),
-        live_search_error,
-        search_result_count: search_results.len(),
-        gguf_file_resolved: gguf_files
-            .iter()
-            .any(|file| file.path.to_ascii_lowercase().ends_with(".gguf")),
-        gguf_resolve_error,
-        hardware_filter_applies: !unfiltered.is_empty()
-            && filtered.len() < unfiltered.len()
-            && filtered.iter().all(|model| model.fits_detected_vram),
-        safe_repo_rejected: safe_hf_repo("../bad").is_err()
-            && safe_hf_repo("https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF").is_err(),
-        path_traversal_rejected: safe_filename("../outside.gguf").is_err(),
-        encoded_resolve_url: hf_resolve_url("owner/repo", "folder/file name.gguf")
-            .is_ok_and(|url| url.ends_with("/folder/file%20name.gguf")),
-        download_progress_persisted: persisted_downloads
-            .iter()
-            .any(|download| download.download_id == download_progress.download_id),
-        download_progress_complete: download_progress.status == "complete"
-            && download_progress.percent >= 100.0
-            && download_progress
-                .file_path
-                .as_deref()
-                .is_some_and(|path| Path::new(path).is_file()),
-        browser_dom_confirmed: false,
-        timestamp: now(),
-    };
-    write_json(
-        &paths.cache.join("hf-explorer-verification-state.json"),
-        &summary,
-    )?;
-    Ok(summary)
-}
 
 #[tauri::command]
 pub async fn model_control_run_probe(

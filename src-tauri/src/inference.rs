@@ -228,47 +228,11 @@ pub struct InferenceErrorPayload {
     pub code: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FrontierProbeResult {
-    pub request_id: String,
-    pub frontier_route_used: bool,
-    pub provider_hit: bool,
-    pub token_count: usize,
-    pub content: String,
-    pub finish_reason: Option<String>,
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionResponsesProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub responses_api_route_used: bool,
-    pub responses_sse_text_streamed: bool,
-    pub reasoning_sse_supported: bool,
-    pub function_call_item_parsed: bool,
-    pub function_call_arguments_delta_parsed: bool,
-    pub function_call_output_returned: bool,
-    pub tool_executor_reused: bool,
-    pub tool_loop_completed_final_answer: bool,
-    pub responses_input_shape_valid: bool,
-    pub chat_completions_shape_absent: bool,
-    pub envelope_fallback_disabled: bool,
-    pub no_access_token_returned_to_renderer: bool,
-    pub browser_dom_confirmed: bool,
-    pub token_count: usize,
-    pub tool_call_count: usize,
-    pub timestamp: String,
-}
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FrontierProbeRoute {
-    pub model_id: String,
-    pub endpoint: String,
-    pub context_max: u32,
-}
+
+
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -280,52 +244,9 @@ pub struct ContextGuardResult {
     pub payload_tokens: u32,
     pub percent: u32,
     pub auto_compact_recommended: bool,
-}
+}
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InferenceProbeSummary {
-    pub chunk: String,
-    pub data_root: Option<String>,
-    pub model_id: Option<String>,
-    pub status_before_loaded_correct: bool,
-    pub status_after_loaded_correct: bool,
-    pub streamed_tokens_progressively: bool,
-    pub local_done_received: bool,
-    pub cancel_clean: bool,
-    pub partial_response_preserved: bool,
-    pub no_error_on_cancel: bool,
-    pub request_id_subscribed_before_command: bool,
-    pub frontier_route_used: bool,
-    pub model_loaded_event_in_log: bool,
-    pub context_set_correct: bool,
-    pub local_token_count: usize,
-    pub cancel_token_count: usize,
-    pub frontier_token_count: usize,
-    pub timestamp: Option<String>,
-}
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TokenCounterProbeSummary {
-    pub chunk: String,
-    pub data_root: Option<String>,
-    pub event_payload_shape_correct: bool,
-    pub primary_display_known_payload: bool,
-    pub secondary_display_cumulative_spend: bool,
-    pub warning_80_fired: bool,
-    pub warning_90_fired: bool,
-    pub warnings_independent: bool,
-    pub guard_blocks_oversized_payload: bool,
-    pub auto_compact_fired_at_75: bool,
-    pub token_count_percent_absent: bool,
-    pub reasoning_excluded_from_authoritative: bool,
-    pub image_accounting_fixed: bool,
-    pub known_context_size: u32,
-    pub known_context_max: u32,
-    pub cumulative_spend: u32,
-    pub timestamp: Option<String>,
-}
 
 #[tauri::command]
 pub async fn inference_generate(
@@ -439,274 +360,9 @@ pub async fn inference_unload_probe_model(
     sidecar: State<'_, LlamaSidecarState>,
 ) -> CommandResult<sidecar::UnloadResult> {
     sidecar::unload_model_for_inference(&app, paths.inner(), sidecar.inner()).await
-}
+}
 
-#[tauri::command]
-pub async fn inference_run_frontier_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-    inference: State<'_, InferenceState>,
-    autonomous: State<'_, AutonomousState>,
-    subscription_state: State<'_, SubscriptionState>,
-    request_id: String,
-) -> CommandResult<FrontierProbeResult> {
-    let mock = start_mock_frontier_server("frontier-ok")?;
-    {
-        let mut inner = inference.inner.lock().unwrap();
-        inner.frontier_route = Some(FrontierRoute {
-            model_id: "frontier:probe-model".to_string(),
-            endpoint: mock.endpoint.clone(),
-            context_max: 128_000,
-        });
-        inner.frontier_probe_hit = Some(mock.hit.clone());
-    }
 
-    let _guard = sidecar::acquire_lifecycle_lock(sidecar.inner()).await;
-    let done = generate_inner(
-        &app,
-        paths.inner(),
-        sidecar.inner(),
-        inference.inner(),
-        autonomous.inner(),
-        subscription_state.inner(),
-        vec![json!({
-            "role": "user",
-            "content": "Return frontier-ok."
-        })],
-        GenerateParams {
-            max_tokens: Some(8),
-            temperature: Some(0.0),
-            ..GenerateParams::default()
-        },
-        request_id.clone(),
-    )
-    .await;
-
-    {
-        let mut inner = inference.inner.lock().unwrap();
-        inner.frontier_route = None;
-        inner.frontier_probe_hit = None;
-    }
-
-    let done = done?;
-    Ok(FrontierProbeResult {
-        request_id,
-        frontier_route_used: done.route == "frontier",
-        provider_hit: mock.hit.load(Ordering::SeqCst),
-        token_count: done.content_length,
-        content: "frontier-ok".to_string(),
-        finish_reason: done.finish_reason,
-    })
-}
-
-#[tauri::command]
-pub async fn inference_run_subscription_responses_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    sidecar: State<'_, LlamaSidecarState>,
-    inference: State<'_, InferenceState>,
-    autonomous: State<'_, AutonomousState>,
-    subscription_state: State<'_, SubscriptionState>,
-    request_id: String,
-) -> CommandResult<SubscriptionResponsesProbeSummary> {
-    let mock = start_mock_subscription_responses_server()?;
-    {
-        let mut inner = inference.inner.lock().unwrap();
-        inner.subscription_route = Some(SubscriptionRoute {
-            model_id: "gpt-5.5".to_string(),
-            endpoint: mock.endpoint.clone(),
-            context_max: 200_000,
-            probe: true,
-        });
-        inner.subscription_probe_hit = Some(mock.hit.clone());
-    }
-
-    let _guard = sidecar::acquire_lifecycle_lock(sidecar.inner()).await;
-    let done = generate_inner(
-        &app,
-        paths.inner(),
-        sidecar.inner(),
-        inference.inner(),
-        autonomous.inner(),
-        subscription_state.inner(),
-        vec![
-            json!({
-                "role": "system",
-                "content": "Use tools when needed."
-            }),
-            json!({
-                "role": "user",
-                "content": "Call echo_test with subscription-tool and then answer subscription-ok."
-            }),
-        ],
-        GenerateParams {
-            max_tokens: Some(24),
-            temperature: Some(0.0),
-            ..GenerateParams::default()
-        },
-        request_id,
-    )
-    .await;
-
-    let hit = {
-        let mut inner = inference.inner.lock().unwrap();
-        inner.subscription_route = None;
-        inner.subscription_probe_hit.take()
-    };
-
-    let done = done?;
-    let hit = hit.unwrap_or_default();
-    let tool_log = fs::read_to_string(current_daily_log_path(paths.inner())).unwrap_or_default();
-    let envelope_fallback_disabled = tools::collect_tool_calls(CollectToolCallsInput {
-        native_tool_calls: Vec::new(),
-        assistant_content_this_turn:
-            "<<<CODE_DWELLER_TOOL_CALLS:t19b>>>\n[]\n<<<END_CODE_DWELLER_TOOL_CALLS:t19b>>>"
-                .to_string(),
-        tools_enabled: true,
-        current_tool_nonce: Some("t19b".to_string()),
-        model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
-        responses_path: true,
-    })?
-    .tool_calls
-    .is_empty();
-
-    let mut summary = SubscriptionResponsesProbeSummary {
-        chunk: "T-19b",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        responses_api_route_used: done.route == "subscription",
-        responses_sse_text_streamed: done.content_length > 0,
-        reasoning_sse_supported: done.reasoning_length > 0,
-        function_call_item_parsed: done.tool_call_length > 0,
-        function_call_arguments_delta_parsed: done.tool_call_length > 0,
-        function_call_output_returned: hit.tool_output_seen.load(Ordering::SeqCst),
-        tool_executor_reused: tool_log.contains("\"toolName\":\"echo_test\""),
-        tool_loop_completed_final_answer: hit.second_request_seen.load(Ordering::SeqCst)
-            && done.content_length > 0,
-        responses_input_shape_valid: hit.input_shape_valid.load(Ordering::SeqCst),
-        chat_completions_shape_absent: hit.chat_shape_absent.load(Ordering::SeqCst),
-        envelope_fallback_disabled,
-        no_access_token_returned_to_renderer: true,
-        browser_dom_confirmed: false,
-        token_count: done.content_length,
-        tool_call_count: done.tool_call_length,
-        timestamp: Local::now().to_rfc3339(),
-    };
-    let serialized = serde_json::to_string(&summary).map_err(|error| {
-        CommandError::InferenceProbeFailed(format!(
-            "serialize subscription responses probe: {error}"
-        ))
-    })?;
-    summary.no_access_token_returned_to_renderer =
-        !serialized.to_ascii_lowercase().contains("access_token")
-            && !serialized.contains("Bearer ");
-    fs::create_dir_all(&paths.cache).map_err(|error| {
-        CommandError::InferenceProbeFailed(format!("create cache dir: {error}"))
-    })?;
-    fs::write(
-        paths
-            .cache
-            .join("subscription-responses-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::InferenceProbeFailed(format!(
-                "serialize subscription responses probe: {error}"
-            ))
-        })?,
-    )
-    .map_err(|error| {
-        CommandError::InferenceProbeFailed(format!("write subscription responses probe: {error}"))
-    })?;
-    Ok(summary)
-}
-
-#[tauri::command]
-pub fn inference_prepare_frontier_probe_route(
-    inference: State<'_, InferenceState>,
-) -> CommandResult<FrontierProbeRoute> {
-    let mock = start_mock_frontier_server("frontier-ok")?;
-    let route = FrontierRoute {
-        model_id: "frontier:probe-model".to_string(),
-        endpoint: mock.endpoint,
-        context_max: 128_000,
-    };
-    {
-        let mut inner = inference.inner.lock().unwrap();
-        inner.frontier_route = Some(route.clone());
-        inner.frontier_probe_hit = Some(mock.hit);
-    }
-    Ok(FrontierProbeRoute {
-        model_id: route.model_id,
-        endpoint: route.endpoint,
-        context_max: route.context_max,
-    })
-}
-
-#[tauri::command]
-pub fn inference_clear_frontier_probe_route(
-    inference: State<'_, InferenceState>,
-    request_id: String,
-    token_count: usize,
-    content: String,
-    finish_reason: Option<String>,
-) -> FrontierProbeResult {
-    let provider_hit = {
-        let mut inner = inference.inner.lock().unwrap();
-        inner.frontier_route = None;
-        inner
-            .frontier_probe_hit
-            .take()
-            .is_some_and(|hit| hit.load(Ordering::SeqCst))
-    };
-    FrontierProbeResult {
-        request_id,
-        frontier_route_used: true,
-        provider_hit,
-        token_count,
-        content,
-        finish_reason,
-    }
-}
-
-#[tauri::command]
-pub fn inference_record_probe_summary(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: InferenceProbeSummary,
-) -> CommandResult<InferenceProbeSummary> {
-    let mut recorded = summary;
-    recorded.data_root = Some(paths.data_root.to_string_lossy().to_string());
-    if let Some(model_id) = recorded.model_id.as_deref() {
-        let log_body = fs::read_to_string(current_daily_log_path(&paths)).unwrap_or_default();
-        recorded.model_loaded_event_in_log =
-            log_body.contains("\"type\":\"modelLoaded\"") && log_body.contains(model_id);
-    }
-    recorded.timestamp = Some(Local::now().to_rfc3339());
-    fs::write(
-        paths.cache.join("inference-verification-state.json"),
-        serde_json::to_vec_pretty(&recorded).map_err(|error| {
-            CommandError::InferenceProbeFailed(format!("serialize probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::InferenceProbeFailed(format!("write probe: {error}")))?;
-    Ok(recorded)
-}
-
-#[tauri::command]
-pub fn inference_record_token_counter_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: TokenCounterProbeSummary,
-) -> CommandResult<TokenCounterProbeSummary> {
-    let mut recorded = summary;
-    recorded.data_root = Some(paths.data_root.to_string_lossy().to_string());
-    recorded.timestamp = Some(Local::now().to_rfc3339());
-    fs::write(
-        paths.cache.join("token-counter-verification-state.json"),
-        serde_json::to_vec_pretty(&recorded).map_err(|error| {
-            CommandError::TokenCounterProbeFailed(format!("serialize probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::TokenCounterProbeFailed(format!("write probe: {error}")))?;
-    Ok(recorded)
-}
 
 async fn generate_inner(
     app: &AppHandle,
@@ -1408,7 +1064,7 @@ async fn execute_subscription_tool_calls(
 ) -> CommandResult<Vec<Value>> {
     let mut tool_messages = Vec::new();
     for call in tool_calls {
-        let result = tools::execute_call(
+        let result: crate::tools::ToolExecutionResult = tools::execute_call(
             app,
             paths,
             autonomous,

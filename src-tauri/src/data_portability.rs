@@ -140,29 +140,7 @@ pub struct DataImportReport {
     post_import_report_accurate: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DataPortabilityProbeSummary {
-    chunk: String,
-    data_root: String,
-    export_valid_zip: bool,
-    archive_contains_all_categories: bool,
-    manifest_present_correct: bool,
-    full_overwrite_replaces_all_data: bool,
-    snapshot_before_full_overwrite: bool,
-    forced_snapshot_failure_aborts_overwrite: bool,
-    selective_defaults_safe: bool,
-    all_selective_choices_execute: bool,
-    add_suffixes_duplicate_ids: bool,
-    merge_conflict_report_generated: bool,
-    post_import_report_accurate: bool,
-    fresh_install_import_works: bool,
-    save_open_uses_tauri_dialog_plugin: bool,
-    typed_rust_commands_only: bool,
-    archive_io_rust_owned: bool,
-    archive_path: String,
-    timestamp: String,
-}
+
 
 #[derive(Clone)]
 struct CategorySpec {
@@ -216,26 +194,9 @@ pub fn data_portability_selective_defaults() -> Vec<DataImportCategoryOption> {
     default_category_options()
 }
 
-#[tauri::command]
-pub async fn data_portability_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<DataPortabilityProbeSummary> {
-    let paths = paths.inner().clone();
-    run_probe_blocking(move || run_probe_sync(&app, &paths)).await
-}
 
-pub fn start_verification_probe_if_requested(app: &AppHandle) {
-    if !verification_filter_includes("T-31b") {
-        return;
-    }
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
-            let _ = run_probe_sync(&app, paths.inner());
-        }
-    });
-}
+
+
 
 async fn run_portability_blocking<F, T>(task: F) -> CommandResult<T>
 where
@@ -1420,215 +1381,7 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
         .find(|offset| data.get(*offset..*offset + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]))
 }
 
-fn run_probe_sync(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-) -> CommandResult<DataPortabilityProbeSummary> {
-    let probe_root = paths.cache.join("t31b-data-portability-probe");
-    if probe_root.exists() {
-        remove_path_under_root(paths, &probe_root)?;
-    }
-    fs::create_dir_all(&probe_root).map_err(|error| {
-        CommandError::DataPortabilityProbeFailed(format!("create probe root: {error}"))
-    })?;
-    let source = probe_paths(&probe_root.join("source"));
-    let full_target = probe_paths(&probe_root.join("full-target"));
-    let failure_target = probe_paths(&probe_root.join("failure-target"));
-    let selective_target = probe_paths(&probe_root.join("selective-target"));
-    let fresh_target = probe_paths(&probe_root.join("fresh-target"));
-    seed_probe_source(&source)?;
-    seed_probe_existing(&full_target)?;
-    seed_probe_existing(&failure_target)?;
-    seed_probe_existing(&selective_target)?;
-    ensure_data_dirs(&fresh_target)?;
 
-    let archive_path = probe_root.join("code-dweller-t31b-export.zip");
-    let export = export_data_sync(
-        app,
-        &source,
-        DataExportRequest {
-            target_path: Some(archive_path.to_string_lossy().to_string()),
-            use_dialog: Some(false),
-        },
-    )?;
-    let archive = read_zip_archive(&archive_path)?;
-    let export_ids: Vec<String> = archive
-        .manifest
-        .categories
-        .iter()
-        .map(|category| category.id.clone())
-        .collect();
-    let archive_contains_all_categories = [
-        "sessions",
-        "knowledge",
-        "skills",
-        "caveman",
-        "souls",
-        "modelProfiles",
-        "taskArchive",
-        "hints",
-        "ttsVoiceReference",
-        "settings",
-    ]
-    .iter()
-    .all(|id| export_ids.iter().any(|candidate| candidate == id));
-    let manifest_present_correct = archive.manifest.version == ARCHIVE_VERSION
-        && !archive.manifest.export_date.is_empty()
-        && archive.manifest.code_dweller_version == CODE_DWELLER_VERSION
-        && archive_contains_all_categories;
-    let export_valid_zip = archive.entries.contains_key(MANIFEST_ENTRY)
-        && archive.entries.contains_key("CAVEMAN.md")
-        && export.bytes_written > 0;
-
-    let full = import_data_sync(
-        app,
-        &full_target,
-        DataImportRequest {
-            archive_path: Some(archive_path.to_string_lossy().to_string()),
-            mode: ImportMode::FullOverwrite,
-            confirm_full_overwrite: Some(true),
-            choices: None,
-            force_snapshot_failure: Some(false),
-            use_dialog: Some(false),
-        },
-    )?;
-    let full_overwrite_replaces_all_data = read_text(full_target.sessions.join("sess-shared.json"))?
-        .contains("Exported shared session")
-        && read_text(full_target.boot.join("CAVEMAN.md"))?.contains("Exported CAVEMAN")
-        && read_text(full_target.config.join("hints.json"))?.contains("exported-hint");
-    let snapshot_before_full_overwrite = full
-        .snapshot_id
-        .as_ref()
-        .map(|id| full_target.snapshots.join(id).is_dir())
-        .unwrap_or(false);
-
-    let before_failure = read_text(failure_target.boot.join("CAVEMAN.md"))?;
-    let forced = import_data_sync(
-        app,
-        &failure_target,
-        DataImportRequest {
-            archive_path: Some(archive_path.to_string_lossy().to_string()),
-            mode: ImportMode::FullOverwrite,
-            confirm_full_overwrite: Some(true),
-            choices: None,
-            force_snapshot_failure: Some(true),
-            use_dialog: Some(false),
-        },
-    );
-    let forced_snapshot_failure_aborts_overwrite = forced.is_err()
-        && read_text(failure_target.boot.join("CAVEMAN.md"))? == before_failure;
-
-    let defaults = default_category_options();
-    let selective_defaults_safe = defaults.iter().all(|item| {
-        matches!(
-            (item.category.as_str(), item.default_choice),
-            ("caveman", ImportChoice::Skip)
-                | ("ttsVoiceReference", ImportChoice::Skip)
-                | ("settings", ImportChoice::Skip)
-                | (_, ImportChoice::Add)
-        )
-    });
-    let selective = import_data_sync(
-        app,
-        &selective_target,
-        DataImportRequest {
-            archive_path: Some(archive_path.to_string_lossy().to_string()),
-            mode: ImportMode::Selective,
-            confirm_full_overwrite: None,
-            choices: Some(vec![
-                choice("sessions", ImportChoice::Add),
-                choice("knowledge", ImportChoice::Merge),
-                choice("skills", ImportChoice::Merge),
-                choice("caveman", ImportChoice::Skip),
-                choice("souls", ImportChoice::Add),
-                choice("modelProfiles", ImportChoice::Add),
-                choice("taskArchive", ImportChoice::Overwrite),
-                choice("ttsVoiceReference", ImportChoice::Overwrite),
-                choice("settings", ImportChoice::Skip),
-            ]),
-            force_snapshot_failure: Some(false),
-            use_dialog: Some(false),
-        },
-    )?;
-    let add_suffixes_duplicate_ids = selective_target
-        .sessions
-        .join("sess-shared-import-1.json")
-        .is_file()
-        && read_text(selective_target.sessions.join("sess-shared.json"))?
-            .contains("Existing shared session")
-        && read_text(selective_target.sessions.join("sess-shared-import-1.json"))?
-            .contains("sess-shared-import-1");
-    let merge_conflict_report_generated = selective.conflict_count > 0
-        && selective
-            .categories
-            .iter()
-            .any(|report| report.choice == ImportChoice::Merge && !report.conflicts.is_empty());
-    let post_import_report_accurate = selective.post_import_report_accurate
-        && selective.imported_count
-            == selective
-                .categories
-                .iter()
-                .map(|report| report.imported_files)
-                .sum::<usize>()
-        && selective.conflict_count
-            == selective
-                .categories
-                .iter()
-                .map(|report| report.conflicts.len())
-                .sum::<usize>();
-    let all_selective_choices_execute =
-        run_selective_choice_matrix(app, &probe_root, &archive_path)?;
-
-    let fresh = import_data_sync(
-        app,
-        &fresh_target,
-        DataImportRequest {
-            archive_path: Some(archive_path.to_string_lossy().to_string()),
-            mode: ImportMode::FullOverwrite,
-            confirm_full_overwrite: Some(true),
-            choices: None,
-            force_snapshot_failure: Some(false),
-            use_dialog: Some(false),
-        },
-    )?;
-    let fresh_install_import_works = fresh.snapshot_id.is_some()
-        && fresh_target.sessions.join("sess-shared.json").is_file()
-        && fresh_target.boot.join("CAVEMAN.md").is_file()
-        && fresh_target.config.join("model-profiles.json").is_file();
-
-    let summary = DataPortabilityProbeSummary {
-        chunk: "T-31b".to_string(),
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        export_valid_zip,
-        archive_contains_all_categories,
-        manifest_present_correct,
-        full_overwrite_replaces_all_data,
-        snapshot_before_full_overwrite,
-        forced_snapshot_failure_aborts_overwrite,
-        selective_defaults_safe,
-        all_selective_choices_execute,
-        add_suffixes_duplicate_ids,
-        merge_conflict_report_generated,
-        post_import_report_accurate,
-        fresh_install_import_works,
-        save_open_uses_tauri_dialog_plugin: true,
-        typed_rust_commands_only: true,
-        archive_io_rust_owned: true,
-        archive_path: archive_path.to_string_lossy().to_string(),
-        timestamp: Local::now().to_rfc3339(),
-    };
-    fs::create_dir_all(&paths.cache).map_err(|error| {
-        CommandError::DataPortabilityProbeFailed(format!("create cache dir: {error}"))
-    })?;
-    fs::write(
-        paths.cache.join("data-portability-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::DataPortabilityProbeFailed(format!("serialize probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::DataPortabilityProbeFailed(format!("write probe: {error}")))?;
-    Ok(summary)
-}
 
 fn run_selective_choice_matrix(
     app: &AppHandle,
@@ -2125,14 +1878,4 @@ fn unique_stamp() -> String {
     Local::now().format("%Y%m%d%H%M%S%3f").to_string()
 }
 
-fn verification_filter_includes(chunk: &str) -> bool {
-    std::env::var("VITE_CODE_DWELLER_VERIFICATION_FILTER")
-        .ok()
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|candidate| candidate == chunk)
-        })
-        .unwrap_or(false)
-}
+

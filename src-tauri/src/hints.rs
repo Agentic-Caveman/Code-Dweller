@@ -55,32 +55,9 @@ pub struct HintStateSnapshot {
     updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HintProbeEventResult {
-    hint_id: String,
-    event_type: String,
-    emitted: bool,
-}
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HintProbeSummary {
-    chunk: &'static str,
-    data_root: String,
-    hints_path: String,
-    typed_rust_commands: bool,
-    atomic_write: bool,
-    under_config_dir: bool,
-    all_default_hints_seeded: bool,
-    fired_persists: bool,
-    disable_all_single_write: bool,
-    individual_dismiss_separate: bool,
-    reset_restores_hints: bool,
-    probe_event_emitter_available: bool,
-    browser_dom_confirmed: bool,
-    timestamp: String,
-}
+
+
 
 #[tauri::command]
 pub fn hints_get_state(paths: State<'_, CodeDwellerPaths>) -> CommandResult<HintStateSnapshot> {
@@ -153,96 +130,9 @@ pub fn hints_reset_all(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Hint
 }
 
 #[tauri::command]
-pub fn hints_emit_probe_event(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    hint_id: String,
-) -> CommandResult<HintProbeEventResult> {
-    emit_probe_event_inner(&app, &paths, &hint_id)
-}
+pub 
 
-#[tauri::command]
-pub fn hints_run_probe(paths: State<'_, CodeDwellerPaths>) -> CommandResult<HintProbeSummary> {
-    let baseline = reset_all_inner(&paths)?;
-    let under_config_dir = Path::new(&baseline.path).starts_with(&paths.config);
-    let all_default_hints_seeded = HINT_IDS
-        .iter()
-        .all(|hint_id| baseline.hints.contains_key(*hint_id));
 
-    let fired = update_hints(&paths, |file| {
-        let record = ensure_hint(file, "task_board_opened");
-        record.fired = true;
-        record.fired_at = Some(now());
-    })?;
-    let reloaded = read_snapshot(&paths)?;
-    let fired_persists = fired
-        .hints
-        .get("task_board_opened")
-        .is_some_and(|record| record.fired)
-        && reloaded
-            .hints
-            .get("task_board_opened")
-            .is_some_and(|record| record.fired);
-
-    let dismissed = update_hints(&paths, |file| {
-        let record = ensure_hint(file, "model_loaded");
-        record.fired = true;
-        record.dismissed_at = Some(now());
-    })?;
-    let individual_dismiss_separate = dismissed
-        .hints
-        .get("model_loaded")
-        .is_some_and(|record| record.fired)
-        && dismissed
-            .hints
-            .get("context_compact")
-            .is_some_and(|record| !record.fired && record.enabled);
-
-    let disabled = disable_all_inner(&paths)?;
-    let disable_all_single_write = !disabled.global_enabled
-        && disabled
-            .hints
-            .values()
-            .all(|record| !record.enabled);
-
-    let reset = reset_all_inner(&paths)?;
-    let reset_restores_hints = reset.global_enabled
-        && reset
-            .hints
-            .values()
-            .all(|record| record.enabled && !record.fired);
-
-    let summary = HintProbeSummary {
-        chunk: "T-27",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        hints_path: hints_path(&paths).to_string_lossy().to_string(),
-        typed_rust_commands: true,
-        atomic_write: baseline.atomic_write
-            && fired.atomic_write
-            && dismissed.atomic_write
-            && disabled.atomic_write
-            && reset.atomic_write,
-        under_config_dir,
-        all_default_hints_seeded,
-        fired_persists,
-        disable_all_single_write,
-        individual_dismiss_separate,
-        reset_restores_hints,
-        probe_event_emitter_available: true,
-        browser_dom_confirmed: false,
-        timestamp: now(),
-    };
-
-    fs::write(
-        paths.cache.join("hint-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::ToolProbeFailed(format!("serialize hint probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::ToolProbeFailed(format!("write hint probe: {error}")))?;
-
-    Ok(summary)
-}
 
 fn default_record() -> HintRecord {
     HintRecord {
@@ -450,48 +340,7 @@ fn reset_all_inner(paths: &CodeDwellerPaths) -> CommandResult<HintStateSnapshot>
     Ok(snapshot_from_file(paths, file, atomic_write))
 }
 
-fn emit_probe_event_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    hint_id: &str,
-) -> CommandResult<HintProbeEventResult> {
-    let (event_type, payload) = match hint_id {
-        "model_loaded" => (
-            ExecutionEventType::ModelLoaded,
-            json!({ "modelId": "hint-probe-model.gguf" }),
-        ),
-        "task_completed" => (
-            ExecutionEventType::TaskCompleted,
-            json!({ "taskId": "hint-probe-task", "status": "pending_user_review" }),
-        ),
-        "context_compact" => (
-            ExecutionEventType::TokenCount,
-            json!({ "current": 700, "max": 1000, "context_size": 700, "frontier_cost_usd": 0.0 }),
-        ),
-        other => {
-            return Err(CommandError::ToolProbeFailed(format!(
-                "no probe execution event for hint: {other}"
-            )));
-        }
-    };
-    let event_name = serde_json::to_value(event_type)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| hint_id.to_string());
-    emit_execution_event(
-        app,
-        paths,
-        &ExecutionEvent {
-            event_type,
-            payload,
-        },
-    )?;
-    Ok(HintProbeEventResult {
-        hint_id: hint_id.to_string(),
-        event_type: event_name,
-        emitted: true,
-    })
-}
+
 
 #[cfg(windows)]
 fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> io::Result<()> {

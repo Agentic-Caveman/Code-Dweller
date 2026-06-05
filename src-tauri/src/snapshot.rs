@@ -74,28 +74,7 @@ pub struct SnapshotRestoreResult {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub create_id: String,
-    pub create_trigger: String,
-    pub manifest_has_fields: bool,
-    pub correct_dir_structure: bool,
-    pub models_excluded: bool,
-    pub restore_created_pre_snapshot: bool,
-    pub restore_aborted_on_pre_snapshot_failure: bool,
-    pub state_preserved_after_abort: bool,
-    pub list_sorted_newest_first: bool,
-    pub snapshot_created_event_in_log: bool,
-    pub snapshot_failed_event_emitted: bool,
-    pub snapshot_failed_not_panic: bool,
-    pub write_permission_error_code: String,
-    pub included_dirs: Vec<&'static str>,
-    pub excluded_dirs: Vec<&'static str>,
-    pub timestamp: String,
-}
+
 
 #[derive(Clone)]
 struct RestoreOptions {
@@ -130,14 +109,7 @@ pub async fn snapshot_list(
     run_snapshot_blocking(move || list_snapshots_sync(&paths)).await
 }
 
-#[tauri::command]
-pub async fn snapshot_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<SnapshotProbeSummary> {
-    let paths = paths.inner().clone();
-    run_snapshot_blocking(move || run_probe_sync(&app, &paths)).await
-}
+
 
 pub fn create_snapshot_sync(
     app: &AppHandle,
@@ -332,183 +304,7 @@ fn list_snapshots_sync(paths: &CodeDwellerPaths) -> CommandResult<Vec<SnapshotMe
     Ok(snapshots)
 }
 
-fn run_probe_sync(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-) -> CommandResult<SnapshotProbeSummary> {
-    let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
-    let probe_file = paths.config.join("t04-snapshot-probe.txt");
-    let model_probe_file = paths
-        .models
-        .join(format!("t04-model-exclusion-{stamp}.txt"));
-    let initial_value = format!("before-restore-{stamp}");
-    let mutated_value = format!("after-restore-{stamp}");
-    let abort_value = format!("abort-before-mutation-{stamp}");
 
-    fs::create_dir_all(&paths.config).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("create probe config dir: {error}"))
-    })?;
-    fs::create_dir_all(&paths.models).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("create probe models dir: {error}"))
-    })?;
-    fs::write(&probe_file, &initial_value)
-        .map_err(|error| CommandError::SnapshotProbeFailed(format!("write probe file: {error}")))?;
-    fs::write(&model_probe_file, format!("excluded-model-{stamp}")).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("write model exclusion probe: {error}"))
-    })?;
-
-    let created = create_snapshot_sync(app, paths, "model-profile-save")?;
-    std::thread::sleep(Duration::from_millis(8));
-    let newest = create_snapshot_sync(app, paths, "pre-soul-write")?;
-
-    let snapshot_dir = paths.snapshots.join(&created.id);
-    let manifest = read_manifest(&snapshot_dir.join("snapshot.json"))?;
-    let manifest_has_fields = manifest.id == created.id
-        && !manifest.timestamp.trim().is_empty()
-        && manifest.trigger == "model-profile-save"
-        && manifest.size > 0;
-    let correct_dir_structure = SNAPSHOT_DIRS
-        .iter()
-        .all(|dir| snapshot_dir.join(dir).is_dir());
-    let models_excluded = !snapshot_dir.join("models").exists()
-        && !snapshot_dir
-            .join("models")
-            .join(model_probe_file.file_name().unwrap_or_default())
-            .exists();
-
-    fs::write(&probe_file, &mutated_value).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("mutate probe file: {error}"))
-    })?;
-    let restore = restore_snapshot_sync(app, paths, &created.id)?;
-    let restored_value = fs::read_to_string(&probe_file).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("read restored probe file: {error}"))
-    })?;
-    let pre_restore_probe_value = fs::read_to_string(
-        paths
-            .snapshots
-            .join(&restore.pre_restore_snapshot_id)
-            .join("config")
-            .join("t04-snapshot-probe.txt"),
-    )
-    .map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("read pre-restore snapshot probe: {error}"))
-    })?;
-    let restore_created_pre_snapshot = restore.restored
-        && restored_value == initial_value
-        && pre_restore_probe_value == mutated_value;
-
-    fs::write(&probe_file, &abort_value).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("write abort probe file: {error}"))
-    })?;
-    let blocked_pre_restore_id = format!("__t04_pre_restore_blocker_{stamp}");
-    let blocker_path = paths.snapshots.join(&blocked_pre_restore_id);
-    fs::write(
-        &blocker_path,
-        "blocks pre-restore snapshot directory creation",
-    )
-    .map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("write pre-restore blocker: {error}"))
-    })?;
-    let abort_result = restore_snapshot_with_options_sync(
-        app,
-        paths,
-        &newest.id,
-        RestoreOptions {
-            pre_restore_id_override: Some(blocked_pre_restore_id.clone()),
-        },
-    );
-    let state_after_abort = fs::read_to_string(&probe_file).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("read abort probe file: {error}"))
-    })?;
-    let _ = fs::remove_file(&blocker_path);
-    let restore_aborted_on_pre_snapshot_failure = abort_result.is_err();
-    let state_preserved_after_abort = state_after_abort == abort_value;
-
-    let permission_probe_id = format!("__t04_permission_denied_{stamp}");
-    let permission_probe_dir = paths.snapshots.join(&permission_probe_id);
-    fs::create_dir_all(&permission_probe_dir).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("create permission probe dir: {error}"))
-    })?;
-    let permission_manifest = permission_probe_dir.join("snapshot.json");
-    fs::write(&permission_manifest, "read-only manifest").map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("create permission probe manifest: {error}"))
-    })?;
-    set_readonly(&permission_manifest, true)?;
-    let permission_result = write_snapshot_payload(
-        app,
-        paths,
-        &permission_probe_dir,
-        &permission_probe_id,
-        "model-profile-save",
-        Local::now().to_rfc3339(),
-    );
-    let write_permission_error_code = match permission_result {
-        Ok(_) => String::new(),
-        Err(error) => {
-            let message = command_error_message(&error);
-            let _ = snapshot_failed::<()>(
-                app,
-                paths,
-                format!("Snapshot create failed: {message}"),
-                format!(
-                    "snapshot_id={permission_probe_id}; path={}; error={error:?}",
-                    permission_manifest.display()
-                ),
-            );
-            "SNAPSHOT_FAILED".to_string()
-        }
-    };
-    let _ = set_readonly(&permission_manifest, false);
-    let _ = fs::remove_dir_all(&permission_probe_dir);
-
-    let listed = list_snapshots_sync(paths)?;
-    let list_sorted_newest_first = listed
-        .windows(2)
-        .all(|pair| pair[0].timestamp >= pair[1].timestamp)
-        && index_of_snapshot(&listed, &newest.id) < index_of_snapshot(&listed, &created.id);
-
-    let log_body = fs::read_to_string(current_daily_log_path(paths)).map_err(|error| {
-        CommandError::SnapshotProbeFailed(format!("read execution log: {error}"))
-    })?;
-    let snapshot_created_event_in_log = log_body.contains("\"type\":\"snapshotCreated\"")
-        && log_body.contains(&format!("\"snapshotId\":\"{}\"", created.id));
-    let snapshot_failed_event_emitted = log_body.contains("\"code\":\"SNAPSHOT_FAILED\"")
-        && (log_body.contains(&blocked_pre_restore_id) || log_body.contains(&permission_probe_id));
-    let snapshot_failed_not_panic = snapshot_failed_event_emitted
-        && restore_aborted_on_pre_snapshot_failure
-        && !write_permission_error_code.is_empty();
-
-    let summary = SnapshotProbeSummary {
-        chunk: "T-04",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        create_id: created.id,
-        create_trigger: created.trigger,
-        manifest_has_fields,
-        correct_dir_structure,
-        models_excluded,
-        restore_created_pre_snapshot,
-        restore_aborted_on_pre_snapshot_failure,
-        state_preserved_after_abort,
-        list_sorted_newest_first,
-        snapshot_created_event_in_log,
-        snapshot_failed_event_emitted,
-        snapshot_failed_not_panic,
-        write_permission_error_code,
-        included_dirs: SNAPSHOT_DIRS.to_vec(),
-        excluded_dirs: EXCLUDED_DIRS.to_vec(),
-        timestamp: Local::now().to_rfc3339(),
-    };
-
-    fs::write(
-        paths.cache.join("snapshot-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::SnapshotProbeFailed(format!("serialize probe summary: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::SnapshotProbeFailed(format!("write probe summary: {error}")))?;
-
-    Ok(summary)
-}
 
 fn write_snapshot_payload(
     _app: &AppHandle,

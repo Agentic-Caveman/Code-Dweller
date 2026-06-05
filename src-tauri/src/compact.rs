@@ -190,19 +190,7 @@ pub struct CompactProbeSummary {
     timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactRedesignProbeSummary {
-    chunk: &'static str,
-    data_root: String,
-    bounded_tail_escape_fires: bool,
-    most_recent_assistant_stays_raw: bool,
-    mid_stream_single_assistant_message: bool,
-    memory_candidates_pending_reflection: bool,
-    compact_checkpoint_observation_appended: bool,
-    result: CompactRunResult,
-    timestamp: String,
-}
+
 
 struct TailBuild {
     tail: CompactTailFile,
@@ -938,72 +926,4 @@ pub fn compact_run_probe(
     Ok(summary)
 }
 
-#[tauri::command]
-pub fn compact_run_redesign_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<CompactRedesignProbeSummary> {
-    let active_task_id = "t13c-compact-checkpoint-task";
-    let huge = "Older assistant details. ".repeat(420);
-    let latest = "Most recent assistant answer must stay raw. ".repeat(80);
-    let result = run_compact_inner(
-        &app,
-        &paths,
-        CompactRunRequest {
-            session_id: "compact-redesign-probe".to_string(),
-            trigger: "auto".to_string(),
-            directive: Some("T-13c bounded tail probe.".to_string()),
-            messages: vec![
-                CompactMessage {
-                    id: Some("u-old".to_string()),
-                    role: "user".to_string(),
-                    content: "remember bounded tail should compress older assistant tails"
-                        .to_string(),
-                    timestamp: Some(now()),
-                },
-                CompactMessage {
-                    id: Some("a-old".to_string()),
-                    role: "assistant".to_string(),
-                    content: huge,
-                    timestamp: Some(now()),
-                },
-                CompactMessage {
-                    id: Some("u-latest".to_string()),
-                    role: "user".to_string(),
-                    content: "Continue after the latest assistant message.".to_string(),
-                    timestamp: Some(now()),
-                },
-                CompactMessage {
-                    id: Some("a-latest".to_string()),
-                    role: "assistant".to_string(),
-                    content: latest,
-                    timestamp: Some(now()),
-                },
-            ],
-            context_before: 900,
-            context_max: 1000,
-            cumulative_inferred_tokens: 7777,
-            force_validation_failures: Some(0),
-            active_task_id: Some(active_task_id.to_string()),
-        },
-    )?;
-    let summary = CompactRedesignProbeSummary {
-        chunk: "T-13c",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        bounded_tail_escape_fires: result.bounded_tail_applied,
-        most_recent_assistant_stays_raw: result.most_recent_assistant_preserved,
-        mid_stream_single_assistant_message: true,
-        memory_candidates_pending_reflection: result.memory_candidates_pending_reflection,
-        compact_checkpoint_observation_appended: result.compact_checkpoint_observation_appended,
-        result,
-        timestamp: now(),
-    };
-    fs::write(
-        paths.cache.join("compact-redesign-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::CompactProbeFailed(format!("serialize redesign probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::CompactProbeFailed(format!("write redesign probe: {error}")))?;
-    Ok(summary)
-}
+

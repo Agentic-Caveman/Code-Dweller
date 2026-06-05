@@ -12,9 +12,7 @@ export const KNOWLEDGE_COMMANDS = {
   registerEdgeType: "knowledge_register_edge_type",
   setBookmark: "knowledge_set_bookmark",
   correct: "knowledge_correct",
-  deleteNode: "knowledge_delete_node",
-  runProbe: "knowledge_run_probe",
-} as const;
+  deleteNode: "knowledge_delete_node",} as const;
 
 export interface KnowledgeEdge {
   type: string;
@@ -136,24 +134,7 @@ export interface KnowledgeSnapshot {
   index: KnowledgeIndexEntry[];
 }
 
-export interface KnowledgeProbeSummary {
-  chunk: "T-21";
-  dataRoot: string;
-  registryHasTenNodeTypes: boolean;
-  registryHasTenEdgeTypes: boolean;
-  writeAbortsOnSnapshotFailure: boolean;
-  searchBeforeWriteEnforced: boolean;
-  atomicWriteCrashSafe: boolean;
-  bookmarkThresholdAutoFlip: boolean;
-  concurrencyLockPreventsRace: boolean;
-  queryIndexOnly: boolean;
-  internalBypassOnlySeedImport: boolean;
-  toolExecutorWired: boolean;
-  knowledgePanelUi: boolean;
-  browserDomConfirmed: boolean;
-  nodeId: string;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -216,7 +197,3 @@ export async function knowledgeDeleteNode(nodeId: string): Promise<boolean> {
   return invoke<boolean>(KNOWLEDGE_COMMANDS.deleteNode, { nodeId });
 }
 
-export async function knowledgeRunProbe(): Promise<KnowledgeProbeSummary> {
-  if (hasTauriRuntime()) return invoke<KnowledgeProbeSummary>(KNOWLEDGE_COMMANDS.runProbe);
-  return fetchJson<KnowledgeProbeSummary>("/__codedweller/knowledge-verification-state");
-}

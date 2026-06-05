@@ -7,16 +7,12 @@ import {
   taskBoardIssueBinding,
   taskBoardRejectTask,
   taskBoardRemoveTask,
-  taskBoardRunPatchProbe,
-  taskBoardRunProbe,
   taskBoardSetStatus,
   taskBoardSnapshot,
   taskBoardVerifyTask,
   type BindingSnapshot,
   type CreateTaskRequest,
   type TaskArchiveResult,
-  type TaskBoardPatchProbeSummary,
-  type TaskBoardProbeSummary,
   type TaskBoardTask,
   type TaskStatus,
 } from "../ipc/taskBoard";
@@ -38,8 +34,7 @@ function browserTask(taskId: string, description: string, status: TaskStatus, pr
     created: "2026-06-03T07:30:00.000Z",
     source: "browser-design-fixture",
     priority,
-    stateHistory: [],
-  };
+    stateHistory: [] };
 }
 
 const TASK_BOARD_EVENTS = new Set([
@@ -78,8 +73,6 @@ interface TaskBoardStore {
   rejectTask: (taskId: string, reason: string) => Promise<TaskBoardTask>;
   issueBinding: (agentId: string, taskId: string) => Promise<BindingSnapshot>;
   removeTask: (taskId: string) => Promise<TaskArchiveResult>;
-  runProbe: () => Promise<TaskBoardProbeSummary>;
-  runPatchProbe: () => Promise<TaskBoardPatchProbeSummary>;
 }
 
 function errorText(error: unknown): string {
@@ -117,8 +110,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
         tasks: state.tasks.length > 0 ? state.tasks : BROWSER_TASKS,
         bindings: { byAgent: { CAVEMAN: "T-01" } },
         loading: false,
-        lastError: null,
-      }));
+        lastError: null }));
       return;
     }
     set({ loading: true });
@@ -128,8 +120,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
         tasks: snapshot.tasks,
         bindings: snapshot.bindings,
         loading: false,
-        lastError: null,
-      });
+        lastError: null });
     } catch (error) {
       set({ loading: false, lastError: errorText(error) });
     }
@@ -145,8 +136,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
         subAgentParentTaskId: snapshot.parentTaskId ?? null,
         subAgentPlanSummary: snapshot.planSummary ?? null,
         subAgentLoaded: true,
-        loading: false,
-      });
+        loading: false });
       return snapshot;
     } catch (error) {
       set({ loading: false, lastError: errorText(error) });
@@ -162,8 +152,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
       const observations = await taskBoardGetObservations(taskId);
       set((state) => ({
         observationsByTask: { ...state.observationsByTask, [taskId]: observations },
-        lastError: null,
-      }));
+        lastError: null }));
       return observations;
     } catch (error) {
       set({ lastError: errorText(error) });
@@ -205,21 +194,6 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
     const result = await taskBoardRemoveTask(taskId);
     await get().loadSnapshot();
     return result;
-  },
-
-  runProbe: async () => {
-    const summary = await taskBoardRunProbe();
-    await get().loadSnapshot();
-    return summary;
-  },
-
-  runPatchProbe: async () => {
-    const summary = await taskBoardRunPatchProbe();
-    await get().loadSnapshot();
-    set((state) => ({
-      observationsByTask: { ...state.observationsByTask, ...summary.probeObservations },
-    }));
-    return summary;
   },
 }));
 

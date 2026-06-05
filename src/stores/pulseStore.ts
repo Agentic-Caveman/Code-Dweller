@@ -12,8 +12,7 @@ import {
   type PulseCreateInput,
   type PulseMutationResult,
   type PulseRun,
-  type PulseUpdateInput,
-} from "../ipc/pulse";
+  type PulseUpdateInput } from "../ipc/pulse";
 
 const PULSE_EVENTS = new Set([
   "pulseScheduled",
@@ -77,8 +76,7 @@ export const usePulseStore = create<PulseStore>((set, get) => ({
         behaviors: snapshot.behaviors,
         loaded: true,
         loading: false,
-        lastError: null,
-      });
+        lastError: null });
     } catch (error) {
       set({ loading: false, lastError: errorText(error) });
     }
@@ -112,8 +110,7 @@ export const usePulseStore = create<PulseStore>((set, get) => ({
     const result = await pulseRunNow(pulseId);
     await get().loadSnapshot();
     return result;
-  },
-}));
+  } }));
 
 export function ensurePulseSubscription() {
   if (subscribedUnlisten) return;

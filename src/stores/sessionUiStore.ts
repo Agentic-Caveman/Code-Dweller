@@ -13,8 +13,7 @@ import {
   hintsSetGlobalEnabled,
   type HintId,
   type HintRecord,
-  type HintStateSnapshot,
-} from "../ipc/hints";
+  type HintStateSnapshot } from "../ipc/hints";
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
@@ -31,8 +30,7 @@ import {
   type ConsoleCommandRecord,
   type ConsolePreferences,
   type ConsoleShell,
-  type ConsoleStateSnapshot,
-} from "../ipc/console";
+  type ConsoleStateSnapshot } from "../ipc/console";
 import { PANEL_CONFIG, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
 
 interface ConsoleOutputEvent {
@@ -70,9 +68,7 @@ async function ensureConsoleSubscriptions(load: () => Promise<ConsoleStateSnapsh
           consoleOutputVersion: state.consoleOutputVersion + 1,
           consoleSnapshot: {
             ...state.consoleSnapshot,
-            output: `${state.consoleSnapshot.output}${event.payload.chunk}`,
-          },
-        };
+            output: `${state.consoleSnapshot.output}${event.payload.chunk}` } };
       });
       bumpOutputVersion();
     });
@@ -103,58 +99,48 @@ const HINT_DEFINITIONS: Record<HintId, HintDefinition> = {
     id: "task_board_opened",
     title: "Add tasks where the board already lives",
     body: "Start with the input here; the board will keep the work tied to live execution state.",
-    targetSelector: "[data-task-add-input]",
-  },
+    targetSelector: "[data-task-add-input]" },
   model_loaded: {
     id: "model_loaded",
     title: "Tune offload after loading",
     body: "This slider is where you trade speed, VRAM, and stability after a local model is ready.",
-    targetSelector: "[data-layer-offload-slider], [data-offload-slider]",
-  },
+    targetSelector: "[data-layer-offload-slider], [data-offload-slider]" },
   task_completed: {
     id: "task_completed",
     title: "Review before it disappears",
     body: "Completed work pauses here so you can inspect activity, accept the result, or send it back.",
-    targetSelector: "[data-task-status='pending_user_review'], [data-task-activity-modal], [data-task-activity-button]",
-  },
+    targetSelector: "[data-task-status='pending_user_review'], [data-task-activity-modal], [data-task-activity-button]" },
   context_compact: {
     id: "context_compact",
     title: "Compact before the window gets tight",
     body: "When context grows, compaction preserves the useful trail and keeps the next request grounded.",
-    targetSelector: "[data-compact-behavior-target], [data-token-counter='composer']",
-  },
+    targetSelector: "[data-compact-behavior-target], [data-token-counter='composer']" },
   frontier_connected: {
     id: "frontier_connected",
     title: "Frontier models join the same switcher",
     body: "Connected providers show up here alongside local routing, so model choice stays in one place.",
-    targetSelector: "[data-model-switcher], [data-model-control-tab='Frontier']",
-  },
+    targetSelector: "[data-model-switcher], [data-model-control-tab='Frontier']" },
   autonomous_enabled: {
     id: "autonomous_enabled",
     title: "Autonomous is powerful, FAFO is louder",
     body: "Autonomous mode can act without the usual rhythm. Keep the hard-boundary prompts in mind.",
-    targetSelector: "[data-autonomous-mode-target], [data-autonomous-preapproval-panel]",
-  },
+    targetSelector: "[data-autonomous-mode-target], [data-autonomous-preapproval-panel]" },
   incognito_enabled: {
     id: "incognito_enabled",
     title: "Private sessions stay private",
     body: "Incognito blocks durable memory writes and keeps the session from becoming long-term context.",
-    targetSelector: "[data-composer-toggle='incognito']",
-  },
+    targetSelector: "[data-composer-toggle='incognito']" },
   session_deleted: {
     id: "session_deleted",
     title: "Deleted sessions go through trash",
     body: "Session deletion is staged for recovery first; permanent cleanup belongs to the trash flow.",
-    targetSelector: "[data-session-delete], [data-session-delete-all]",
-  },
-};
+    targetSelector: "[data-session-delete], [data-session-delete-all]" } };
 
 const DEFAULT_RECORD: HintRecord = {
   enabled: true,
   fired: false,
   firedAt: null,
-  dismissedAt: null,
-};
+  dismissedAt: null };
 
 
 function hasTauriRuntime() {
@@ -195,27 +181,22 @@ const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
     mode: "closed",
     bounds: PANEL_CONFIG.viewport.defaultBounds,
     alwaysOnTop: false,
-    persisted: false,
-  },
+    persisted: false },
   taskBoard: {
     mode: "closed",
     bounds: PANEL_CONFIG.taskBoard.defaultBounds,
     alwaysOnTop: false,
-    persisted: false,
-  },
+    persisted: false },
   taskDetails: {
     mode: "closed",
     bounds: PANEL_CONFIG.taskDetails.defaultBounds,
     alwaysOnTop: false,
-    persisted: false,
-  },
+    persisted: false },
   console: {
     mode: "closed",
     bounds: PANEL_CONFIG.console.defaultBounds,
     alwaysOnTop: false,
-    persisted: false,
-  },
-});
+    persisted: false } });
 
 interface SessionUiStore {
   panels: Record<PanelId, PanelRuntimeState>;
@@ -286,24 +267,17 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
         [panelId]: {
           ...state.panels[panelId],
           mode,
-          alwaysOnTop: mode === "detached" ? state.panels[panelId].alwaysOnTop : false,
-        },
-      },
-    })),
+          alwaysOnTop: mode === "detached" ? state.panels[panelId].alwaysOnTop : false } } })),
   setPanelBounds: (panelId, bounds, persisted) =>
     instrumentedSet((state) => ({
       panels: {
         ...state.panels,
-        [panelId]: { ...state.panels[panelId], bounds, persisted },
-      },
-    })),
+        [panelId]: { ...state.panels[panelId], bounds, persisted } } })),
   setPanelAlwaysOnTop: (panelId, alwaysOnTop) =>
     instrumentedSet((state) => ({
       panels: {
         ...state.panels,
-        [panelId]: { ...state.panels[panelId], alwaysOnTop },
-      },
-    })),
+        [panelId]: { ...state.panels[panelId], alwaysOnTop } } })),
   toggleNoThink: () => instrumentedSet((state) => ({ noThink: !state.noThink })),
   toggleIncognito: () => instrumentedSet((state) => ({ incognito: !state.incognito })),
 
@@ -375,9 +349,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       return {
         consoleSnapshot: {
           ...state.consoleSnapshot,
-          commands: [...state.consoleSnapshot.commands, record],
-        },
-      };
+          commands: [...state.consoleSnapshot.commands, record] } };
     });
     return record;
   },
@@ -413,8 +385,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       hintsGlobalEnabled: snapshot.globalEnabled,
       hintRecords: normalizeRecords(snapshot),
       hintsInitialized: true,
-      hintLastError: null,
-    });
+      hintLastError: null });
   },
 
   triggerHint: async (hintId, source = "surface") => {
@@ -433,8 +404,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       hintRecords: normalizeRecords(snapshot),
       activeHint: { ...definition, triggeredAt: Date.now(), source },
       hintTriggeredIds: [...state.hintTriggeredIds, hintId],
-      hintLastError: null,
-    });
+      hintLastError: null });
     return true;
   },
 
@@ -477,8 +447,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   },
 
   toggleHelpMode: () => instrumentedSet((state) => ({ helpMode: !state.helpMode })),
-  setHelpMode: (enabled) => instrumentedSet({ helpMode: enabled }),
-  };
+  setHelpMode: (enabled) => instrumentedSet({ helpMode: enabled }) };
 }));
 
 

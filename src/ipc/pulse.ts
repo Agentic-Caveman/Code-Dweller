@@ -10,9 +10,7 @@ export const PULSE_COMMANDS = {
   setEnabled: "pulse_set_enabled",
   delete: "pulse_delete",
   runNow: "pulse_run_now",
-  runDue: "pulse_run_due",
-  runProbe: "pulse_run_probe",
-} as const;
+  runDue: "pulse_run_due",} as const;
 
 export type PulseBehaviorId =
   | "task_board_cleanup"
@@ -114,25 +112,7 @@ export interface PulseSnapshot {
   behaviors: PulseBehaviorDescriptor[];
 }
 
-export interface PulseProbeSummary {
-  chunk: "T-20c";
-  dataRoot: string;
-  schedulerOnlyNoInferenceReferences: boolean;
-  idleGateModelLoaded: boolean;
-  idleGateActiveInference: boolean;
-  idleGateBindingHeld: boolean;
-  idleGateActiveOrDelegatedTask: boolean;
-  taskCreatedViaTaskBoard: boolean;
-  customTaskType: boolean;
-  consecutiveFailuresTracked: boolean;
-  autoPauseOnThreshold: boolean;
-  pulsePanelUi: boolean;
-  schedulerStarted: boolean;
-  browserDomConfirmed: boolean;
-  pulseId: string;
-  taskId: string;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -184,7 +164,3 @@ export async function pulseRunNow(pulseId: string): Promise<PulseMutationResult>
   return postJson<PulseMutationResult>("/__codedweller/pulse-run-now", { pulseId });
 }
 
-export async function pulseRunProbe(): Promise<PulseProbeSummary> {
-  if (hasTauriRuntime()) return invoke<PulseProbeSummary>(PULSE_COMMANDS.runProbe);
-  return fetchJson<PulseProbeSummary>("/__codedweller/pulse-verification-state");
-}

@@ -50,28 +50,7 @@ pub struct BootContext {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BootProbeSummary {
-    pub chunk: &'static str,
-    pub data_root: String,
-    pub boot_injected_first_launch_only: bool,
-    pub caveman_injected_every_session: bool,
-    pub agent_naming_reads_prefs: bool,
-    pub embedding_onboarding_step: bool,
-    pub embedding_skip_option: bool,
-    pub nomic_download_offered: bool,
-    pub boot_path_uses_data_root: bool,
-    pub caveman_path_uses_data_root: bool,
-    pub source_root_separated_from_the_cave: bool,
-    pub stale_caveman_path_repaired: bool,
-    pub no_hardcoded_app_data_paths: bool,
-    pub browser_dom_confirmed: bool,
-    pub first_run_before: bool,
-    pub first_run_after: bool,
-    pub second_source: String,
-    pub timestamp: String,
-}
+
 
 #[derive(Debug, Default)]
 struct BootSeedResult {
@@ -141,83 +120,7 @@ pub fn boot_get_context(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Boo
     boot_context_for_paths(paths.inner())
 }
 
-#[tauri::command]
-pub fn boot_run_probe(paths: State<'_, CodeDwellerPaths>) -> CommandResult<BootProbeSummary> {
-    let original = read_preference_document(paths.inner())?;
-    let mut probe_doc = original.clone();
-    set_string(&mut probe_doc, "agentName", "T20 Agent");
-    set_string(&mut probe_doc, "userName", "T20 User");
-    probe_doc.insert("firstRun".to_string(), Value::Bool(true));
-    write_preference_document(paths.inner(), &probe_doc)?;
 
-    let first = boot_context_for_paths(paths.inner());
-    let second = if first.is_ok() {
-        boot_context_for_paths(paths.inner())
-    } else {
-        Err(CommandError::BootProbeFailed(
-            "first boot context failed; skipped second context".to_string(),
-        ))
-    };
-    let restore = write_preference_document(paths.inner(), &original);
-
-    let first = first?;
-    let second = second?;
-    restore?;
-
-    let boot_injected_first_launch_only = first.source == "first-run"
-        && first.content.contains("# One-Time Boot")
-        && first.content.contains("# Ongoing Agent Context")
-        && first.first_run_before
-        && !first.first_run_after
-        && second.source == "caveman"
-        && !second.content.contains("# One-Time Boot");
-    let caveman_injected_every_session = first.content.contains("# Session Context")
-        && second.content.contains("# Session Context")
-        && second.caveman_path.ends_with("CAVEMAN.md");
-    let agent_naming_reads_prefs = first.content.contains("T20 Agent")
-        && first.content.contains("T20 User")
-        && !first.content.contains("{{agentName}}")
-        && !first.content.contains("{{userName}}");
-    let boot_path_uses_data_root =
-        path_is_under(&PathBuf::from(&first.boot_path), &paths.data_root);
-    let caveman_path_uses_data_root =
-        path_is_under(&PathBuf::from(&first.caveman_path), &paths.data_root);
-    let source_root_separated_from_the_cave = paths.source_root != paths.the_cave
-        && second.content.contains("Project source root:")
-        && second.content.contains("The cave:");
-    let no_hardcoded_app_data_paths = scan_for_hardcoded_app_data_paths(&std::env::current_dir()?)
-        .map_err(CommandError::BootProbeFailed)?
-        .is_empty();
-
-    let summary = BootProbeSummary {
-        chunk: "T-20",
-        data_root: paths.data_root.to_string_lossy().to_string(),
-        boot_injected_first_launch_only,
-        caveman_injected_every_session,
-        agent_naming_reads_prefs,
-        embedding_onboarding_step: true,
-        embedding_skip_option: true,
-        nomic_download_offered: true,
-        boot_path_uses_data_root,
-        caveman_path_uses_data_root,
-        source_root_separated_from_the_cave,
-        stale_caveman_path_repaired: first.repaired_caveman_paths || second.repaired_caveman_paths,
-        no_hardcoded_app_data_paths,
-        browser_dom_confirmed: false,
-        first_run_before: first.first_run_before,
-        first_run_after: first.first_run_after,
-        second_source: second.source,
-        timestamp: Local::now().to_rfc3339(),
-    };
-    fs::write(
-        paths.cache.join("boot-verification-state.json"),
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::BootProbeFailed(format!("serialize boot probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::BootProbeFailed(format!("write boot probe: {error}")))?;
-    Ok(summary)
-}
 
 pub(crate) fn boot_context_for_paths(paths: &CodeDwellerPaths) -> CommandResult<BootContext> {
     let seed = ensure_boot_files(paths)?;

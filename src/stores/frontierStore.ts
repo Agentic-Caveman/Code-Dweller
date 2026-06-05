@@ -3,12 +3,10 @@ import {
   connectFrontierProvider,
   disconnectFrontierProvider,
   listFrontierProviders,
-  runFrontierProviderProbe,
   setFrontierProviderEnabled,
   type FrontierProviderCard,
   type FrontierProviderId,
   type FrontierProviderList,
-  type FrontierProviderProbeSummary,
 } from "../ipc/frontier";
 import { useSessionUiStore } from "./sessionUiStore";
 
@@ -21,7 +19,6 @@ interface FrontierStore {
   connect: (provider: FrontierProviderId, apiKey: string) => Promise<FrontierProviderCard>;
   disconnect: (provider: FrontierProviderId) => Promise<FrontierProviderCard>;
   setEnabled: (provider: FrontierProviderId, enabled: boolean) => Promise<FrontierProviderCard>;
-  runVerificationProbe: () => Promise<FrontierProviderProbeSummary>;
 }
 
 function replaceProvider(providers: FrontierProviderCard[], next: FrontierProviderCard) {
@@ -52,8 +49,7 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
       set((state) => ({
         providers: replaceProvider(state.providers, next),
         statusMessage: `${next.label} connected`,
-        error: null,
-      }));
+        error: null }));
       void useSessionUiStore.getState().triggerHint("frontier_connected", "surface:frontier-connect");
       void get().refresh().catch(() => undefined);
       return next;
@@ -69,8 +65,7 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
       set((state) => ({
         providers: replaceProvider(state.providers, next),
         statusMessage: `${next.label} disconnected`,
-        error: null,
-      }));
+        error: null }));
       void get().refresh().catch(() => undefined);
       return next;
     } catch (error) {
@@ -85,8 +80,7 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
       set((state) => ({
         providers: replaceProvider(state.providers, next),
         statusMessage: `${next.label} ${enabled ? "enabled" : "disabled"}`,
-        error: null,
-      }));
+        error: null }));
       void get().refresh().catch(() => undefined);
       return next;
     } catch (error) {
@@ -94,6 +88,4 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
       throw error;
     }
   },
-
-  runVerificationProbe: async () => runFrontierProviderProbe(),
 }));

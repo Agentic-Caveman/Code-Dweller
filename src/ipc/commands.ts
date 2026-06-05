@@ -4,7 +4,6 @@ export const COMMANDS = {
   ping: "ping",
   pingFailForVerification: "ping_fail_for_verification",
   panelGetRuntimePaths: "panel_get_runtime_paths",
-  panelRecordProbe: "panel_record_probe",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
@@ -20,19 +19,7 @@ export interface PanelRuntimePaths {
   panelStorePath: string;
 }
 
-export interface PanelProbeSummary {
-  chunk: "T-02b";
-  dataRoot: string;
-  panelStorePath: string;
-  dockFirstHeader: boolean;
-  noThinkInComposer: boolean;
-  incognitoInComposer: boolean;
-  anchoredTaskBoard: boolean;
-  detachedAlwaysOnTop: boolean;
-  positionPersisted: boolean;
-  panels: unknown;
-  timestamp: string;
-}
+
 
 /**
  * V3 invoke pattern:
@@ -50,8 +37,4 @@ export async function pingFailForVerification(): Promise<never> {
 
 export async function panelGetRuntimePaths(): Promise<PanelRuntimePaths> {
   return invoke<PanelRuntimePaths>(COMMANDS.panelGetRuntimePaths);
-}
-
-export async function panelRecordProbe(summary: PanelProbeSummary): Promise<void> {
-  return invoke<void>(COMMANDS.panelRecordProbe, { summary });
 }

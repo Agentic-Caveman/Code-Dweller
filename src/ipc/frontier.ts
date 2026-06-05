@@ -5,7 +5,6 @@ export const FRONTIER_COMMANDS = {
   connectProvider: "frontier_connect_provider",
   disconnectProvider: "frontier_disconnect_provider",
   setProviderEnabled: "frontier_set_provider_enabled",
-  runProbe: "frontier_run_probe",
 } as const;
 
 export type FrontierProviderId = "openai" | "chatgpt" | "anthropic" | "google" | "openrouter";
@@ -55,27 +54,7 @@ export interface FrontierConnectRequest {
   apiKey: string;
 }
 
-export interface FrontierProviderProbeSummary {
-  chunk: "T-18";
-  dataRoot: string;
-  providerCardsSeparate: boolean;
-  cardCount: number;
-  apiKeyProviderCount: number;
-  subscriptionCardPresent: boolean;
-  featureFlagsPerCard: boolean;
-  apiKeyProvidersUseKeyring: boolean;
-  keyringRoundTripFailures: string[];
-  workerKeyringRoundTrip: boolean;
-  namespaceEnforced: boolean;
-  apiKeysNeverWrittenToDisk: boolean;
-  apiKeysNeverReturnedToRenderer: boolean;
-  oauthConfigLoaded: boolean;
-  bundledOauthFallbackLoaded: boolean;
-  probeCredentialsCleanedUp: boolean;
-  browserDomConfirmed: boolean;
-  oauthConfigSource: string;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -132,14 +111,5 @@ export async function setFrontierProviderEnabled(provider: FrontierProviderId, e
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ provider, enabled }),
     });
-  }
-}
-
-export async function runFrontierProviderProbe(): Promise<FrontierProviderProbeSummary> {
-  try {
-    return await invoke<FrontierProviderProbeSummary>(FRONTIER_COMMANDS.runProbe);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevFrontierJson<FrontierProviderProbeSummary>("/__codedweller/frontier-verification-state");
   }
 }

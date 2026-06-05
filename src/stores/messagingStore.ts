@@ -7,14 +7,12 @@ import {
   messagingGetState,
   messagingReceiveMessage,
   messagingReviewTask,
-  messagingRunProbe,
   messagingSendMessage,
   messagingSendProactiveNotification,
   messagingUpdateAllowlist,
   type MessagingBridgeCard,
   type MessagingBridgeId,
   type MessagingMessageResult,
-  type MessagingProbeSummary,
   type MessagingReviewDecision,
   type MessagingSendResult,
   type MessagingState,
@@ -39,7 +37,6 @@ interface MessagingStore {
   checkTaskStatus: (bridge: MessagingBridgeId, account: string, taskId: string) => Promise<MessagingTaskResult>;
   reviewTask: (bridge: MessagingBridgeId, account: string, taskId: string, decision: MessagingReviewDecision, reason?: string) => Promise<MessagingTaskResult>;
   sendProactive: (text: string) => Promise<void>;
-  runVerificationProbe: () => Promise<MessagingProbeSummary>;
 }
 
 function replaceBridge(bridges: MessagingBridgeCard[], next: MessagingBridgeCard) {
@@ -73,8 +70,7 @@ export const useMessagingStore = create<MessagingStore>((set, get) => ({
       set((state) => ({
         bridges: replaceBridge(state.bridges, next),
         statusMessage: `${next.label} connected`,
-        error: null,
-      }));
+        error: null }));
       void get().refresh().catch(() => undefined);
       return next;
     } catch (error) {
@@ -89,8 +85,7 @@ export const useMessagingStore = create<MessagingStore>((set, get) => ({
       set((state) => ({
         bridges: replaceBridge(state.bridges, next),
         statusMessage: `${next.label} disconnected`,
-        error: null,
-      }));
+        error: null }));
       void get().refresh().catch(() => undefined);
       return next;
     } catch (error) {
@@ -106,8 +101,7 @@ export const useMessagingStore = create<MessagingStore>((set, get) => ({
     set((state) => ({
       bridges: replaceBridge(state.bridges, next),
       statusMessage: `${next.label} allowlist updated`,
-      error: null,
-    }));
+      error: null }));
     void get().refresh().catch(() => undefined);
     return next;
   },
@@ -151,6 +145,4 @@ export const useMessagingStore = create<MessagingStore>((set, get) => ({
     set({ statusMessage: "Proactive notification sent", error: null });
     void get().refresh().catch(() => undefined);
   },
-
-  runVerificationProbe: async () => messagingRunProbe(),
 }));

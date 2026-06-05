@@ -15,10 +15,7 @@ export const SESSION_COMMANDS = {
   emptyTrash: "empty_session_trash",
   getTrashSettings: "get_session_trash_settings",
   setTrashSettings: "set_session_trash_settings",
-  runTrashAutoPurge: "run_session_trash_auto_purge",
-  recordProbe: "session_record_probe",
-  runTrashProbe: "session_trash_run_probe",
-} as const;
+  runTrashAutoPurge: "run_session_trash_auto_purge",} as const;
 
 export interface SessionData {
   sessionId: string;
@@ -118,45 +115,9 @@ export interface AutoPurgeSessionTrashResult {
   snapshotId?: string | null;
 }
 
-export interface SessionProbeSummary {
-  chunk: "T-09";
-  dataRoot?: string | null;
-  createdSessionFile: boolean;
-  persistsAcrossRestart: boolean;
-  sessionListRendersWithTimestamps: boolean;
-  loadRestoresFullHistory: boolean;
-  deleteWorksWithConfirmation: boolean;
-  deleteAllWorksWithConfirmation: boolean;
-  tokenCounterRebasedOnSwitch: boolean;
-  titleStoredWithSession: boolean;
-  flatJsonFiles: boolean;
-  zeroWindowBridgeCalls: boolean;
-  typedCommandsOnly: boolean;
-  sessionId: string;
-  messageCount: number;
-  timestamp?: string | null;
-}
 
-export interface SessionTrashProbeSummary {
-  chunk: "T-31a";
-  dataRoot?: string | null;
-  trashViewListsAll: boolean;
-  metadataCorrect: boolean;
-  restoreMovesBackToActive: boolean;
-  permanentDeleteRemovesFile: boolean;
-  permanentDeleteNotRecoverable: boolean;
-  emptyTrashClearsAfterConfirmation: boolean;
-  autoPurgeSettingSaves: boolean;
-  autoPurgeExecutes7: boolean;
-  autoPurgeExecutes30: boolean;
-  autoPurgeExecutes90: boolean;
-  snapshotBeforePermanentDelete: boolean;
-  forcedSnapshotFailureAbortsDelete: boolean;
-  typedRustCommandsOnly: boolean;
-  rendererFsAccessAbsent: boolean;
-  trashCountBeforeEmpty: number;
-  timestamp?: string | null;
-}
+
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -298,17 +259,3 @@ export async function runSessionTrashAutoPurge(): Promise<AutoPurgeSessionTrashR
   }
 }
 
-export async function runSessionTrashProbe(): Promise<SessionTrashProbeSummary> {
-  try {
-    return await invoke<SessionTrashProbeSummary>(SESSION_COMMANDS.runTrashProbe);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevSessionJson<SessionTrashProbeSummary>("/__codedweller/session-trash/verification");
-  }
-}
-
-export async function recordSessionProbeSummary(
-  summary: SessionProbeSummary,
-): Promise<SessionProbeSummary> {
-  return invoke<SessionProbeSummary>(SESSION_COMMANDS.recordProbe, { summary });
-}

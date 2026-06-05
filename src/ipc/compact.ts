@@ -2,8 +2,6 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const COMPACT_COMMANDS = {
   run: "compact_run",
-  runProbe: "compact_run_probe",
-  runRedesignProbe: "compact_run_redesign_probe",
 } as const;
 
 export interface CompactRunMessage {
@@ -55,44 +53,10 @@ export interface CompactRunResult {
   timestamp: string;
 }
 
-export interface CompactProbeSummary {
-  chunk: "T-13";
-  dataRoot: string;
-  autoCompactFiresAt75: boolean;
-  manualCompactWorks: boolean;
-  allCheckpointFilesWritten: boolean;
-  validationPassesClean: boolean;
-  retryFiresOnValidationFailure: boolean;
-  fallbackInstallsOnSecondFailure: boolean;
-  continuationInjectionVerified: boolean;
-  compactResultIsSystemNotice: boolean;
-  cumulativeInferredTokensPreserved: boolean;
-  clean: CompactRunResult;
-  retry: CompactRunResult;
-  fallback: CompactRunResult;
-  timestamp: string;
-}
 
-export interface CompactRedesignProbeSummary {
-  chunk: "T-13c";
-  dataRoot: string;
-  boundedTailEscapeFires: boolean;
-  mostRecentAssistantStaysRaw: boolean;
-  midStreamSingleAssistantMessage: boolean;
-  memoryCandidatesPendingReflection: boolean;
-  compactCheckpointObservationAppended: boolean;
-  result: CompactRunResult;
-  timestamp: string;
-}
+
+
 
 export function compactRun(request: CompactRunRequest): Promise<CompactRunResult> {
   return invoke<CompactRunResult>(COMPACT_COMMANDS.run, { request });
-}
-
-export function compactRunProbe(): Promise<CompactProbeSummary> {
-  return invoke<CompactProbeSummary>(COMPACT_COMMANDS.runProbe);
-}
-
-export function compactRunRedesignProbe(): Promise<CompactRedesignProbeSummary> {
-  return invoke<CompactRedesignProbeSummary>(COMPACT_COMMANDS.runRedesignProbe);
 }

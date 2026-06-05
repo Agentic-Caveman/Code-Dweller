@@ -3,9 +3,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 export const DATA_PORTABILITY_COMMANDS = {
   exportData: "data_portability_export",
   importData: "data_portability_import",
-  selectiveDefaults: "data_portability_selective_defaults",
-  runProbe: "data_portability_run_probe",
-} as const;
+  selectiveDefaults: "data_portability_selective_defaults",} as const;
 
 export type ImportChoice = "overwrite" | "merge" | "add" | "skip";
 export type ImportMode = "fullOverwrite" | "selective";
@@ -87,27 +85,7 @@ export interface DataImportReport {
   postImportReportAccurate: boolean;
 }
 
-export interface DataPortabilityProbeSummary {
-  chunk: "T-31b";
-  dataRoot: string;
-  exportValidZip: boolean;
-  archiveContainsAllCategories: boolean;
-  manifestPresentCorrect: boolean;
-  fullOverwriteReplacesAllData: boolean;
-  snapshotBeforeFullOverwrite: boolean;
-  forcedSnapshotFailureAbortsOverwrite: boolean;
-  selectiveDefaultsSafe: boolean;
-  allSelectiveChoicesExecute: boolean;
-  addSuffixesDuplicateIds: boolean;
-  mergeConflictReportGenerated: boolean;
-  postImportReportAccurate: boolean;
-  freshInstallImportWorks: boolean;
-  saveOpenUsesTauriDialogPlugin: boolean;
-  typedRustCommandsOnly: boolean;
-  archiveIoRustOwned: boolean;
-  archivePath: string;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -159,11 +137,3 @@ export async function dataPortabilityImport(request: DataImportRequest): Promise
   }
 }
 
-export async function dataPortabilityRunProbe(): Promise<DataPortabilityProbeSummary> {
-  try {
-    return await invoke<DataPortabilityProbeSummary>(DATA_PORTABILITY_COMMANDS.runProbe);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevPortabilityJson<DataPortabilityProbeSummary>("/__codedweller/data-portability/verification");
-  }
-}

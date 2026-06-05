@@ -172,49 +172,9 @@ pub struct AutoPurgeSessionTrashResult {
     snapshot_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionProbeSummary {
-    chunk: String,
-    data_root: Option<String>,
-    created_session_file: bool,
-    persists_across_restart: bool,
-    session_list_renders_with_timestamps: bool,
-    load_restores_full_history: bool,
-    delete_works_with_confirmation: bool,
-    delete_all_works_with_confirmation: bool,
-    token_counter_rebased_on_switch: bool,
-    title_stored_with_session: bool,
-    flat_json_files: bool,
-    zero_window_bridge_calls: bool,
-    typed_commands_only: bool,
-    session_id: String,
-    message_count: usize,
-    timestamp: Option<String>,
-}
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionTrashProbeSummary {
-    chunk: String,
-    data_root: Option<String>,
-    trash_view_lists_all: bool,
-    metadata_correct: bool,
-    restore_moves_back_to_active: bool,
-    permanent_delete_removes_file: bool,
-    permanent_delete_not_recoverable: bool,
-    empty_trash_clears_after_confirmation: bool,
-    auto_purge_setting_saves: bool,
-    auto_purge_executes_7: bool,
-    auto_purge_executes_30: bool,
-    auto_purge_executes_90: bool,
-    snapshot_before_permanent_delete: bool,
-    forced_snapshot_failure_aborts_delete: bool,
-    typed_rust_commands_only: bool,
-    renderer_fs_access_absent: bool,
-    trash_count_before_empty: usize,
-    timestamp: Option<String>,
-}
+
+
 
 #[tauri::command]
 pub fn create_session(paths: State<'_, CodeDwellerPaths>) -> CommandResult<SessionData> {
@@ -424,45 +384,9 @@ pub fn run_session_trash_auto_purge(
     run_session_trash_auto_purge_sync(&app, &paths)
 }
 
-#[tauri::command]
-pub fn session_record_probe(
-    paths: State<'_, CodeDwellerPaths>,
-    summary: SessionProbeSummary,
-) -> CommandResult<SessionProbeSummary> {
-    let next = SessionProbeSummary {
-        data_root: Some(paths.data_root.to_string_lossy().to_string()),
-        timestamp: Some(Local::now().to_rfc3339()),
-        ..summary
-    };
-    let target = paths.cache.join("session-verification-state.json");
-    fs::write(
-        target,
-        serde_json::to_vec_pretty(&next).map_err(|error| {
-            CommandError::SessionProbeFailed(format!("serialize probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::SessionProbeFailed(format!("write probe: {error}")))?;
-    Ok(next)
-}
 
-#[tauri::command]
-pub fn session_trash_run_probe(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<SessionTrashProbeSummary> {
-    let summary = run_session_trash_probe_sync(&app, &paths)?;
-    let target = paths.cache.join("session-trash-verification-state.json");
-    fs::create_dir_all(&paths.cache)
-        .map_err(|error| CommandError::SessionProbeFailed(format!("create probe cache: {error}")))?;
-    fs::write(
-        target,
-        serde_json::to_vec_pretty(&summary).map_err(|error| {
-            CommandError::SessionProbeFailed(format!("serialize trash probe: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::SessionProbeFailed(format!("write trash probe: {error}")))?;
-    Ok(summary)
-}
+
+
 
 fn generate_session_id() -> String {
     let nanos = SystemTime::now()
@@ -1027,101 +951,7 @@ fn set_probe_deleted_at(path: &Path, session_id: &str, age_days: i64) -> Command
     Ok(deleted_at)
 }
 
-fn run_session_trash_probe_sync(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-) -> CommandResult<SessionTrashProbeSummary> {
-    let stamp = unique_stamp();
-    let (list_a_id, _list_a_path, list_a) =
-        make_probe_trash(paths, &format!("T-31a probe list A {stamp}"))?;
-    let (list_b_id, _list_b_path, list_b) =
-        make_probe_trash(paths, &format!("T-31a probe list B {stamp}"))?;
-    let listed = list_trashed_session_metadata(paths)?;
-    let list_a_meta = listed.iter().find(|item| item.trash_id == list_a_id);
-    let list_b_meta = listed.iter().find(|item| item.trash_id == list_b_id);
-    let trash_view_lists_all = list_a_meta.is_some() && list_b_meta.is_some();
-    let metadata_correct = list_a_meta
-        .map(|item| {
-            item.title == list_a.title
-                && item.session_id == list_a.session_id
-                && item.deleted_at.contains('T')
-                && item.size_bytes > 0
-                && !item.approximate_size.is_empty()
-        })
-        .unwrap_or(false)
-        && list_b_meta
-            .map(|item| item.title == list_b.title && item.message_count == 2)
-            .unwrap_or(false);
 
-    let restore = restore_trashed_session_sync(paths, &list_a_id)?;
-    let restored_path = session_path(paths, &restore.session_id)?;
-    let restore_moves_back_to_active = restore.restored
-        && restored_path.is_file()
-        && !trash_path(paths, &list_a_id)?.exists();
-
-    let permanent = permanently_delete_trashed_session_sync(app, paths, &list_b_id, false)?;
-    let permanent_path = trash_path(paths, &list_b_id)?;
-    let permanent_delete_removes_file = permanent.deleted && !permanent_path.exists();
-    let permanent_delete_not_recoverable = restore_trashed_session_sync(paths, &list_b_id).is_err();
-    let snapshot_before_permanent_delete = permanent.snapshot_id.is_some();
-
-    let (failure_id, failure_path, _failure_session) =
-        make_probe_trash(paths, &format!("T-31a probe snapshot failure {stamp}"))?;
-    let forced_failure = permanently_delete_trashed_session_sync(app, paths, &failure_id, true);
-    let forced_snapshot_failure_aborts_delete = forced_failure.is_err() && failure_path.is_file();
-
-    let mut auto_purge_executes_7 = false;
-    let mut auto_purge_executes_30 = false;
-    let mut auto_purge_executes_90 = false;
-    for days in [7_u32, 30, 90] {
-        let (trash_id, trash_path, session) =
-            make_probe_trash(paths, &format!("T-31a probe auto {days} {stamp}"))?;
-        set_probe_deleted_at(&trash_path, &session.session_id, days as i64 + 1)?;
-        set_session_trash_settings_for_probe(paths, true, days)?;
-        let result = run_session_trash_auto_purge_sync(app, paths)?;
-        let purged = result.trash_ids.contains(&trash_id) && !trash_path.exists();
-        match days {
-            7 => auto_purge_executes_7 = purged,
-            30 => auto_purge_executes_30 = purged,
-            90 => auto_purge_executes_90 = purged,
-            _ => {}
-        }
-    }
-    let saved = read_trash_settings(paths)?;
-    let auto_purge_setting_saves = saved.auto_purge_enabled && saved.auto_purge_days == 90;
-
-    make_probe_trash(paths, &format!("T-31a probe empty A {stamp}"))?;
-    make_probe_trash(paths, &format!("T-31a probe empty B {stamp}"))?;
-    let before_empty = list_trashed_session_metadata(paths)?;
-    let empty = delete_trash_items_sync(app, paths, before_empty.clone(), false)?;
-    let after_empty = list_trashed_session_metadata(paths)?;
-    let empty_trash_clears_after_confirmation =
-        empty.deleted_count == before_empty.len() && after_empty.is_empty() && empty.snapshot_id.is_some();
-    let _display_trash =
-        make_probe_trash(paths, &format!("T-31a probe display trash {stamp}"))?;
-    set_session_trash_settings_for_probe(paths, false, 30)?;
-
-    Ok(SessionTrashProbeSummary {
-        chunk: "T-31a".to_string(),
-        data_root: Some(paths.data_root.to_string_lossy().to_string()),
-        trash_view_lists_all,
-        metadata_correct,
-        restore_moves_back_to_active,
-        permanent_delete_removes_file,
-        permanent_delete_not_recoverable,
-        empty_trash_clears_after_confirmation,
-        auto_purge_setting_saves,
-        auto_purge_executes_7,
-        auto_purge_executes_30,
-        auto_purge_executes_90,
-        snapshot_before_permanent_delete,
-        forced_snapshot_failure_aborts_delete,
-        typed_rust_commands_only: true,
-        renderer_fs_access_absent: true,
-        trash_count_before_empty: before_empty.len(),
-        timestamp: Some(Local::now().to_rfc3339()),
-    })
-}
 
 fn set_session_trash_settings_for_probe(
     paths: &CodeDwellerPaths,

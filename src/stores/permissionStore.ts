@@ -7,8 +7,7 @@ import {
   type PermissionDecision,
   type PermissionRequestInput,
   type PermissionSecurityState,
-  type PermissionStandingEntry,
-} from "../ipc/permissions";
+  type PermissionStandingEntry } from "../ipc/permissions";
 
 export interface PermissionRequestEvent extends ExecutionEvent, PermissionRequestInput {
   type: "permissionRequested";
@@ -92,8 +91,7 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
     if (snapshot) set({ security: snapshot.security, standing: snapshot.standing });
   },
 
-  dismiss: (requestId) => set((state) => ({ requests: removeRequest(state.requests, requestId) })),
-}));
+  dismiss: (requestId) => set((state) => ({ requests: removeRequest(state.requests, requestId) })) }));
 
 export function ensurePermissionSubscription() {
   void usePermissionStore.getState().initialize().catch(() => undefined);

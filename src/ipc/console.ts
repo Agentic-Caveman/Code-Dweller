@@ -10,9 +10,7 @@ export const CONSOLE_COMMANDS = {
   write: "console_write",
   submit: "console_submit_command",
   resize: "console_resize",
-  stop: "console_stop",
-  runProbe: "console_run_probe",
-} as const;
+  stop: "console_stop",} as const;
 
 export type ConsoleShell = "powerShell" | "wslBash";
 
@@ -65,28 +63,7 @@ export interface ConsoleStateSnapshot {
   commands: ConsoleCommandRecord[];
 }
 
-export interface ConsoleProbeSummary {
-  chunk: "T-25" | string;
-  dataRoot: string;
-  consoleOpensDocked: boolean;
-  shortcutBindingRendered: boolean;
-  popoutAlwaysOnTop: boolean;
-  interactivePowerShell: boolean;
-  streamedOutput: boolean;
-  exitCodeCaptured: boolean;
-  wslOptInDefaultOff: boolean;
-  wslSelectionRequiresOptIn: boolean;
-  wslFallbackPowerShell: boolean;
-  wslAvailable: boolean;
-  wslBashWorksWhenAvailableAndOptedIn: boolean;
-  userCommandsEmitExecutionEvents: boolean;
-  agentRunCommandDistinct: boolean;
-  sharedWorkingDirectory: boolean;
-  positionPreferenceUsesStore: boolean;
-  agentCommandsStillPermissionGated: boolean;
-  browserDomConfirmed: boolean;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -149,17 +126,4 @@ export async function consoleResize(input: ConsoleResizeInput): Promise<void> {
 export async function consoleStop(): Promise<ConsoleStateSnapshot> {
   if (hasTauriRuntime()) return invoke<ConsoleStateSnapshot>(CONSOLE_COMMANDS.stop);
   return consoleStateSnapshot();
-}
-
-export async function consoleRunProbe(): Promise<ConsoleProbeSummary> {
-  if (hasTauriRuntime()) return invoke<ConsoleProbeSummary>(CONSOLE_COMMANDS.runProbe);
-  return fetchJson<ConsoleProbeSummary>("/__codedweller/console-verification-state");
-}
-
-export async function fetchConsoleProbeState(): Promise<ConsoleProbeSummary | null> {
-  try {
-    return await fetchJson<ConsoleProbeSummary>("/__codedweller/console-verification-state");
-  } catch {
-    return null;
-  }
 }

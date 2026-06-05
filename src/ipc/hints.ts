@@ -8,7 +8,6 @@ export const HINT_COMMANDS = {
   setGlobalEnabled: "hints_set_global_enabled",
   resetAll: "hints_reset_all",
   emitProbeEvent: "hints_emit_probe_event",
-  runProbe: "hints_run_probe",
 } as const;
 
 export type HintId =
@@ -43,22 +42,7 @@ export interface HintProbeEventResult {
   emitted: boolean;
 }
 
-export interface HintProbeSummary {
-  chunk: "T-27";
-  dataRoot: string;
-  hintsPath: string;
-  typedRustCommands: boolean;
-  atomicWrite: boolean;
-  underConfigDir: boolean;
-  allDefaultHintsSeeded: boolean;
-  firedPersists: boolean;
-  disableAllSingleWrite: boolean;
-  individualDismissSeparate: boolean;
-  resetRestoresHints: boolean;
-  probeEventEmitterAvailable: boolean;
-  browserDomConfirmed: boolean;
-  timestamp: string;
-}
+
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -123,15 +107,3 @@ export async function hintsEmitProbeEvent(hintId: HintId): Promise<HintProbeEven
   return { hintId, eventType: String(event.type), emitted: true };
 }
 
-export async function hintsRunProbe(): Promise<HintProbeSummary> {
-  if (hasTauriRuntime()) return invoke<HintProbeSummary>(HINT_COMMANDS.runProbe);
-  return fetchJson<HintProbeSummary>("/__codedweller/hint-verification-state");
-}
-
-export async function fetchHintProbeState(): Promise<HintProbeSummary | null> {
-  try {
-    return await fetchJson<HintProbeSummary>("/__codedweller/hint-verification-state");
-  } catch {
-    return null;
-  }
-}
