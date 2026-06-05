@@ -1373,21 +1373,7 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
 
 
 
-fn session_json(session_id: &str, title: &str) -> Value {
-    let now = Local::now().to_rfc3339();
-    json!({
-        "sessionId": session_id,
-        "createdAt": now,
-        "updatedAt": now,
-        "messages": [{"id":"probe","role":"user","content":title,"createdAt":now}],
-        "tokenCount": 3,
-        "contextSize": 3,
-        "compactBoundaryMessageCount": 0,
-        "title": title,
-        "interactionMode": "caveman",
-        "workspaceRoot": null
-    })
-}
+
 
 fn ensure_data_dirs(paths: &CodeDwellerPaths) -> CommandResult<()> {
     for dir in [

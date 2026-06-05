@@ -650,15 +650,7 @@ fn normalize_google_model(raw: &Value) -> Option<FrontierModel> {
     })
 }
 
-fn sample_models(provider: FrontierProviderId) -> Vec<FrontierModel> {
-    vec![FrontierModel {
-        id: format!("{}-verification-model", provider.as_str()),
-        name: format!("{} Verification Model", provider.label()),
-        provider,
-        context_window: 128_000,
-        pricing: None,
-    }]
-}
+
 
 fn format_model_name(model_id: &str) -> String {
     model_id
