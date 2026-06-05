@@ -513,13 +513,15 @@ pub(crate) fn clear_bindings(state: &TaskBoardState) {
     registry.task_to_agent.clear();
 }
 
-pub(crate) fn issue_binding_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
+/// Reserve the one-agent/one-task binding in the in-memory registry only. No
+/// task-record mutation, no event emission — pure state so the binding
+/// invariants (one agent ⇒ one active task, one task ⇒ one active agent) are
+/// directly unit-testable. Errors if either side is already held.
+pub(crate) fn reserve_binding(
     state: &TaskBoardState,
     agent_id: &str,
     task_id: &str,
-) -> CommandResult<BindingSnapshot> {
+) -> CommandResult<()> {
     let agent_id = normalize_agent(agent_id);
     let task_id = task_id.to_string();
     let mut registry = state.bindings.lock().unwrap();
@@ -536,28 +538,80 @@ pub(crate) fn issue_binding_inner(
     registry
         .agent_to_task
         .insert(agent_id.clone(), task_id.clone());
-    registry
+    registry.task_to_agent.insert(task_id, agent_id);
+    Ok(())
+}
+
+/// True when `task_id` currently holds an active binding to some agent.
+pub(crate) fn task_bound(state: &TaskBoardState, task_id: &str) -> Option<String> {
+    state
+        .bindings
+        .lock()
+        .unwrap()
         .task_to_agent
-        .insert(task_id.clone(), agent_id.clone());
-    drop(registry);
+        .get(task_id)
+        .cloned()
+}
+
+/// Apply the binding activation to a task record in memory: stamp the agent and
+/// lock time, and (only from `Queued`) transition to the activation status.
+/// CAVEMAN tasks activate to `Active`; worker subtasks activate to `Delegated`.
+/// Pure — no IO, no events — so the activation transition is unit-testable.
+pub(crate) fn activate_bound_task(
+    task: &mut TaskBoardTask,
+    agent_id: &str,
+    activation: TaskStatus,
+) {
+    let agent_id = normalize_agent(agent_id);
+    task.assigned_agent = Some(agent_id.clone());
+    task.locked_at = Some(now());
+    if task.status == TaskStatus::Queued {
+        transition_task_status(task, activation, Some(agent_id));
+    }
+}
+
+pub(crate) fn issue_binding_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    agent_id: &str,
+    task_id: &str,
+) -> CommandResult<BindingSnapshot> {
+    issue_binding_with_activation(app, paths, state, agent_id, task_id, TaskStatus::Active)
+}
+
+/// Issue a binding for a worker sub-agent. Identical to `issue_binding_inner`
+/// except the activation transition is `Queued → Delegated` (one agent ⇒ one
+/// delegated subtask) instead of `Queued → Active`. Slice C: this prepares and
+/// binds work; the worker inference loop lands in Slice D.
+pub(crate) fn issue_subagent_binding_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    agent_id: &str,
+    task_id: &str,
+) -> CommandResult<BindingSnapshot> {
+    issue_binding_with_activation(app, paths, state, agent_id, task_id, TaskStatus::Delegated)
+}
+
+fn issue_binding_with_activation(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    agent_id: &str,
+    task_id: &str,
+    activation: TaskStatus,
+) -> CommandResult<BindingSnapshot> {
+    let agent_id = normalize_agent(agent_id);
+    let task_id = task_id.to_string();
+    reserve_binding(state, &agent_id, &task_id)?;
 
     let mut tasks = read_tasks(&paths)?;
     if let Some(task) = tasks
         .iter_mut()
         .find(|candidate| candidate.task_id == task_id)
     {
-        task.assigned_agent = Some(agent_id.clone());
-        task.locked_at = Some(now());
-        if task.status == TaskStatus::Queued {
-            let from = task.status.clone();
-            task.status = TaskStatus::Active;
-            task.state_history.push(TaskStateTransition {
-                at: now(),
-                from,
-                to: TaskStatus::Active,
-                by: Some(agent_id.clone()),
-            });
-        }
+        activate_bound_task(task, &agent_id, activation);
     }
     write_tasks(&paths, &tasks)?;
     emit_task_event(

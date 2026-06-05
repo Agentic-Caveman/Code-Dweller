@@ -10,8 +10,8 @@ use crate::{
     paths::CodeDwellerPaths,
     task_board::{
         dissolve_binding_inner, emit_board_updated, emit_task_event,
-        issue_binding_inner, normalize_agent, read_tasks, transition_task_status, write_tasks,
-        TaskBoardState, TaskBoardTask, TaskStatus,
+        issue_subagent_binding_inner, normalize_agent, read_tasks, transition_task_status,
+        write_tasks, TaskBoardState, TaskBoardTask, TaskStatus,
     },
 };
 use chrono::Local;
@@ -55,7 +55,7 @@ pub struct SubAgentSnapshot {
 }
 
 #[derive(Debug)]
-enum SpawnOutcome {
+pub(crate) enum SpawnOutcome {
     Spawned(SubAgentContextPackage),
     FailedBeforeSpawn(String),
     DependencyBlocked,
@@ -166,7 +166,12 @@ fn worker_pool_souls() -> Vec<&'static str> {
     vec!["RESEARCH", "CODING", "WRITER"]
 }
 
-fn spawn_sub_agent_inner(
+/// Prepare-and-bind a worker sub-agent for a task. Slice C scope: this resolves
+/// the readiness/slot gates, builds the isolated context package, and acquires
+/// the `Queued → Delegated` binding. It does **not** run worker inference, does
+/// not execute tools, and does not submit for review — the worker tool loop
+/// lands in Slice D. Returns the outcome so the executor pump can aggregate it.
+pub(crate) fn spawn_sub_agent_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     board_state: &TaskBoardState,
@@ -174,7 +179,7 @@ fn spawn_sub_agent_inner(
     agent_id: &str,
 ) -> CommandResult<SpawnOutcome> {
     let mut tasks = read_tasks(paths)?;
-    let active_workers = active_worker_count(&tasks);
+    let slot_available = worker_slot_available(&tasks);
     let task = tasks
         .iter_mut()
         .find(|candidate| candidate.task_id == task_id)
@@ -187,7 +192,7 @@ fn spawn_sub_agent_inner(
             "REVIEWER cannot be spawned as a worker".to_string(),
         ));
     }
-    if active_workers >= DEFAULT_PARALLEL_WORKER_SLOTS {
+    if !slot_available {
         metadata.blocked_reason = Some("blocked_no_worker_slot".to_string());
         metadata.lane_state = Some(lane_record(
             agent_id,
@@ -256,7 +261,7 @@ fn spawn_sub_agent_inner(
     ));
     let context = build_context_package(paths, task)?;
     write_tasks(paths, &tasks)?;
-    let _ = issue_binding_inner(app, paths, board_state, agent_id, task_id)?;
+    let _ = issue_subagent_binding_inner(app, paths, board_state, agent_id, task_id)?;
     emit_agentic_event(
         app,
         paths,
@@ -281,6 +286,14 @@ fn active_worker_count(tasks: &[TaskBoardTask]) -> usize {
                 .is_some_and(|lane| lane.status == AgentLaneStatus::Active)
         })
         .count()
+}
+
+/// True when a worker slot is free. CAVEMAN owns slot 0 (the orchestrator lane);
+/// worker sub-agents share the configured parallel worker slots. Follows the
+/// default already present in the code (`DEFAULT_PARALLEL_WORKER_SLOTS`). When no
+/// slot is free the pump leaves the task queued for a future wake.
+pub(crate) fn worker_slot_available(tasks: &[TaskBoardTask]) -> bool {
+    active_worker_count(tasks) < DEFAULT_PARALLEL_WORKER_SLOTS
 }
 
 fn build_context_package(
@@ -353,7 +366,7 @@ fn context_isolated(context: &SubAgentContextPackage) -> bool {
     }) == Some(true)
 }
 
-fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
+pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
     let inputs = metadata.resolved_inputs.as_ref()?;
     for input in &inputs.source_inputs {
         if !input.exists {
@@ -839,6 +852,91 @@ fn emit_agentic_event(
         object.insert("timestamp".to_string(), json!(now()));
     }
     emit_task_event(app, paths, event_type, payload)
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use crate::agentic_types::{
+        ResolvedDependencyInput, ResolvedInputKind, ResolvedOutputRoot, ResolvedSourceInput,
+        ResolvedTaskInputs,
+    };
+
+    fn ok_source() -> ResolvedSourceInput {
+        ResolvedSourceInput {
+            name: "input.json".to_string(),
+            path: "C:/cave/input.json".to_string(),
+            kind: ResolvedInputKind::File,
+            exists: true,
+            approved_root: true,
+            kind_matches: true,
+        }
+    }
+
+    fn ok_output() -> ResolvedOutputRoot {
+        ResolvedOutputRoot {
+            path: "C:/cave".to_string(),
+            parent_exists: true,
+            approved_root: true,
+            creatable: true,
+        }
+    }
+
+    fn metadata_with(inputs: ResolvedTaskInputs) -> AgenticTaskMetadata {
+        AgenticTaskMetadata {
+            soul_id: Some("CODING".to_string()),
+            resolved_inputs: Some(inputs),
+            ..AgenticTaskMetadata::default()
+        }
+    }
+
+    #[test]
+    fn ready_inputs_pass() {
+        let meta = metadata_with(ResolvedTaskInputs {
+            source_inputs: vec![ok_source()],
+            output_root: ok_output(),
+            dependency_inputs: Vec::new(),
+        });
+        assert!(readiness_failure(&meta).is_none());
+    }
+
+    #[test]
+    fn missing_source_input_blocks_spawn() {
+        let mut source = ok_source();
+        source.exists = false;
+        let meta = metadata_with(ResolvedTaskInputs {
+            source_inputs: vec![source],
+            output_root: ok_output(),
+            dependency_inputs: Vec::new(),
+        });
+        assert_eq!(readiness_failure(&meta), Some("source_input_missing"));
+    }
+
+    #[test]
+    fn unresolved_dependency_input_blocks_spawn() {
+        let meta = metadata_with(ResolvedTaskInputs {
+            source_inputs: vec![ok_source()],
+            output_root: ok_output(),
+            dependency_inputs: vec![ResolvedDependencyInput {
+                from_phase: "phase_discover".to_string(),
+                deliverable: "schema".to_string(),
+                path: None,
+                inline_evidence: None,
+                available: false,
+            }],
+        });
+        assert_eq!(
+            readiness_failure(&meta),
+            Some("dependency_artifact_unavailable")
+        );
+    }
+
+    #[test]
+    fn worker_slot_frees_after_cap() {
+        // No active workers → a slot is available.
+        let empty: Vec<TaskBoardTask> = Vec::new();
+        assert!(worker_slot_available(&empty));
+    }
 }
 
 
