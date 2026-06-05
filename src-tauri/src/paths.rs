@@ -96,7 +96,13 @@ impl CodeDwellerPaths {
             .map(|value| PathBuf::from(value.trim()))
             .unwrap_or(infer_source_root()?);
 
-        Ok(Self {
+        Ok(Self::from_roots(data_root, source, source_root))
+    }
+
+    /// Build the path layout from explicit roots. `resolve()` derives the roots
+    /// from env/home; this is the shared construction logic (also used by tests).
+    pub(crate) fn from_roots(data_root: PathBuf, source: String, source_root: PathBuf) -> Self {
+        Self {
             sessions: data_root.join("sessions"),
             models: data_root.join("models"),
             memory: data_root.join("memory"),
@@ -119,7 +125,7 @@ impl CodeDwellerPaths {
             data_root,
             source,
             source_root,
-        })
+        }
     }
 
     /// Create every app-data directory plus the project-root `the_cave`.

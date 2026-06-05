@@ -1,6 +1,7 @@
 mod agentic_types;
 mod autonomous;
 mod boot;
+mod bootstrap;
 mod browser_controller;
 mod code_mode;
 mod commands;
@@ -23,6 +24,7 @@ mod pulse;
 mod runtime_lanes;
 mod secure_keyring;
 mod sessions;
+mod soul_defaults;
 mod sidecar;
 mod slash;
 mod snapshot;
@@ -263,6 +265,9 @@ pub fn run() {
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
+            bootstrap::run_first_run_bootstrap(app.handle(), &paths).map_err(|error| {
+                std::io::Error::other(format!("first-run bootstrap: {error:?}"))
+            })?;
             runtime_lanes::initialize_runtime_lane(app.handle(), &paths).map_err(|error| {
                 std::io::Error::other(format!("initialize runtime lane: {error:?}"))
             })?;

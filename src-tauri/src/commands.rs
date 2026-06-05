@@ -62,6 +62,7 @@ pub enum CommandError {
     SlashProbeFailed(String),
     BootFailed(String),
     BootProbeFailed(String),
+    BootstrapFailed(String),
     PreferencesFailed(String),
     KnowledgeFailed(String),
     KnowledgeProbeFailed(String),
