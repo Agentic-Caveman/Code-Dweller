@@ -9,7 +9,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
 };
-use tauri::{AppHandle, Emitter};
+use tauri::Emitter;
 
 pub const EXECUTION_EVENT_NAME: &str = "execution-event";
 
@@ -287,6 +287,8 @@ pub enum ExecutionEventType {
     ToolRetrievalRedundancyNudge,
     #[serde(rename = "toolTransportDiagnostic")]
     ToolTransportDiagnostic,
+    #[serde(rename = "toolCoverageIncomplete")]
+    ToolCoverageIncomplete,
     #[serde(rename = "toolWorkspaceCheckpointed")]
     ToolWorkspaceCheckpointed,
     #[serde(rename = "userRejectedTask")]
@@ -307,8 +309,8 @@ pub struct ExecutionEvent {
 
 
 
-pub fn emit_execution_event(
-    app: &AppHandle,
+pub fn emit_execution_event<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     paths: &CodeDwellerPaths,
     event: &ExecutionEvent,
 ) -> CommandResult<()> {
@@ -322,6 +324,8 @@ pub fn emit_execution_event(
         .map_err(|error| CommandError::EventEmitFailed(error.to_string()))?;
     Ok(())
 }
+
+
 
 
 

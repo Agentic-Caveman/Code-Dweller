@@ -194,7 +194,7 @@ fn observations_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::Path
         .join(format!("{task_id}.jsonl"))
 }
 
-fn read_observations(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<Vec<Value>> {
+pub(crate) fn read_observations(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<Vec<Value>> {
     let path = observations_path(paths, task_id);
     if !path.exists() {
         return Ok(Vec::new());
@@ -217,6 +217,29 @@ fn read_observations(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<V
         })?);
     }
     Ok(observations)
+}
+
+pub fn append_observation(
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    observation: &Value,
+) -> CommandResult<()> {
+    let dir = paths.tasks.join("observations");
+    fs::create_dir_all(&dir).map_err(|error| {
+        CommandError::TaskBoardFailed(format!("create observations dir: {error}"))
+    })?;
+    let path = dir.join(format!("{task_id}.jsonl"));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| CommandError::TaskBoardFailed(format!("open {}: {error}", path.display())))?;
+    let line = serde_json::to_string(observation)
+        .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    use std::io::Write;
+    writeln!(file, "{line}")
+        .map_err(|error| CommandError::TaskBoardFailed(format!("write {}: {error}", path.display())))?;
+    Ok(())
 }
 
 fn write_observations(

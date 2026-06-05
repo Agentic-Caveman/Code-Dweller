@@ -94,6 +94,46 @@ struct VerifierReport {
     review_ready: bool,
 }
 
+struct VerifierReadinessFailureResult {
+    status: TaskStatus,
+    transition_by: Option<String>,
+    lane_status: AgentLaneStatus,
+    event_type: ExecutionEventType,
+    observation: Value,
+    error: String,
+}
+
+fn verifier_readiness_failure_result(
+    agent_id: &str,
+    task_id: &str,
+    report: &crate::agentic_evidence::VerifierReport,
+) -> VerifierReadinessFailureResult {
+    let error = crate::agentic_evidence::sanitize_content(&format!(
+        "Readiness verification failed: {}",
+        report.hard_blockers.join("; ")
+    ));
+    let mut observation = json!({
+        "type": "readiness_failure",
+        "failureKind": "verifier_readiness",
+        "taskId": task_id,
+        "agentId": normalize_agent(agent_id),
+        "hardBlockers": report.hard_blockers,
+        "missingEvidence": report.missing_evidence,
+        "coverageStatus": report.coverage_status,
+        "report": report,
+        "timestamp": now(),
+    });
+    crate::agentic_evidence::sanitize_json_value(&mut observation);
+    VerifierReadinessFailureResult {
+        status: TaskStatus::Failed,
+        transition_by: Some("SYSTEM_VERIFIER".to_string()),
+        lane_status: AgentLaneStatus::Blocked,
+        event_type: ExecutionEventType::TaskFailed,
+        observation,
+        error,
+    }
+}
+
 fn now() -> String {
     Local::now().to_rfc3339()
 }
@@ -413,32 +453,99 @@ pub(crate) fn submit_subagent_for_review_inner(
         .iter_mut()
         .find(|candidate| candidate.task_id == task_id)
         .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    task.agent_summary = Some(summary.trim().to_string());
+    task.agent_summary = Some(crate::agentic_evidence::sanitize_content(summary.trim()));
     task.has_unread_activity = Some(true);
+
+    let evidence = crate::agentic_evidence::derive_evidence(paths, task)?;
+    let report = crate::agentic_evidence::verify_evidence(task, &evidence);
+
     if let Some(metadata) = task.agentic.as_mut() {
-        metadata.lane_state = Some(lane_record(
-            agent_id,
-            task_id,
-            AgentLaneStatus::PendingReview,
-            false,
-        ));
+        for check in &mut metadata.evidence_checks {
+            if check.id.contains("exist") || check.description.contains("exist") {
+                check.satisfied = evidence.deliverables_exist;
+            } else if check.id.contains("read") || check.description.contains("read") {
+                check.satisfied = evidence.source_inputs_read;
+            } else if check.id.contains("command") || check.description.contains("command") {
+                check.satisfied = evidence.command_evidence_exists;
+            } else if check.id.contains("dependency") || check.description.contains("dependency") {
+                check.satisfied = evidence.dependency_evidence_present;
+            } else if check.id.contains("coverage") || check.description.contains("coverage") {
+                check.satisfied = evidence.search_coverage_complete;
+            } else {
+                check.satisfied = report.review_ready;
+            }
+        }
     }
-    transition_task_status(
-        task,
-        TaskStatus::PendingAgentReview,
-        Some(normalize_agent(agent_id)),
-    );
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
-    let _ = dissolve_binding_inner(app, paths, board_state, agent_id)?;
-    emit_agentic_event(
-        app,
-        paths,
-        ExecutionEventType::SubtaskPendingReview,
-        json!({ "taskId": task_id, "agentId": normalize_agent(agent_id) }),
-    )?;
-    emit_board_updated(app, paths)?;
-    Ok(next)
+
+    let mut report_json = serde_json::to_value(&report).unwrap_or_default();
+    crate::agentic_evidence::sanitize_json_value(&mut report_json);
+    let obs = json!({
+        "type": "verifier_report",
+        "report": report_json,
+        "timestamp": now(),
+    });
+    let _ = crate::task_board::append_observation(paths, task_id, &obs);
+
+    if report.review_ready {
+        if let Some(metadata) = task.agentic.as_mut() {
+            metadata.lane_state = Some(lane_record(
+                agent_id,
+                task_id,
+                AgentLaneStatus::PendingReview,
+                false,
+            ));
+        }
+        transition_task_status(
+            task,
+            TaskStatus::PendingAgentReview,
+            Some(normalize_agent(agent_id)),
+        );
+        let next = task.clone();
+        write_tasks(paths, &tasks)?;
+        let _ = dissolve_binding_inner(app, paths, board_state, agent_id)?;
+        emit_agentic_event(
+            app,
+            paths,
+            ExecutionEventType::SubtaskPendingReview,
+            json!({ "taskId": task_id, "agentId": normalize_agent(agent_id) }),
+        )?;
+        emit_board_updated(app, paths)?;
+        Ok(next)
+    } else {
+        let failure = verifier_readiness_failure_result(agent_id, task_id, &report);
+        let _ = crate::task_board::append_observation(paths, task_id, &failure.observation);
+        task.error = Some(failure.error.clone());
+        if let Some(metadata) = task.agentic.as_mut() {
+            metadata.lane_state = Some(lane_record(
+                agent_id,
+                task_id,
+                failure.lane_status,
+                false,
+            ));
+        }
+        transition_task_status(
+            task,
+            failure.status,
+            failure.transition_by.clone(),
+        );
+        let next = task.clone();
+        write_tasks(paths, &tasks)?;
+        let _ = dissolve_binding_inner(app, paths, board_state, agent_id)?;
+        emit_agentic_event(
+            app,
+            paths,
+            failure.event_type,
+            json!({
+                "taskId": task_id,
+                "agentId": normalize_agent(agent_id),
+                "error": failure.error,
+                "failureKind": "verifier_readiness",
+                "report": report_json,
+            }),
+        )?;
+        emit_board_updated(app, paths)?;
+        Ok(next)
+    }
 }
 
 pub(crate) fn fail_subagent_for_review_inner(
@@ -481,19 +588,10 @@ pub(crate) fn fail_subagent_for_review_inner(
     Ok(next)
 }
 
-fn deterministic_verifier(task: &TaskBoardTask) -> CommandResult<VerifierReport> {
-    let metadata = task.agentic.as_ref().ok_or_else(|| {
-        CommandError::SubAgentFailed(format!(
-            "agentic metadata missing for task: {}",
-            task.task_id
-        ))
-    })?;
-    let review_ready = metadata
-        .evidence_checks
-        .iter()
-        .filter(|check| check.severity == EvidenceSeverity::HardBlocker)
-        .all(|check| check.satisfied);
-    Ok(VerifierReport { review_ready })
+fn deterministic_verifier(paths: &CodeDwellerPaths, task: &TaskBoardTask) -> CommandResult<VerifierReport> {
+    let evidence = crate::agentic_evidence::derive_evidence(paths, task)?;
+    let report = crate::agentic_evidence::verify_evidence(task, &evidence);
+    Ok(VerifierReport { review_ready: report.review_ready })
 }
 
 fn apply_verifier_reject(
@@ -941,6 +1039,34 @@ mod readiness_tests {
         // No active workers → a slot is available.
         let empty: Vec<TaskBoardTask> = Vec::new();
         assert!(worker_slot_available(&empty));
+    }
+
+    #[test]
+    fn readiness_failure_result_is_not_reviewer_rejection() {
+        let report = crate::agentic_evidence::VerifierReport {
+            review_ready: false,
+            hard_blockers: vec!["Source input not read: C:/cave/input.json".to_string()],
+            soft_findings: Vec::new(),
+            evidence_summary: "Verification complete".to_string(),
+            missing_evidence: vec!["C:/cave/input.json".to_string()],
+            coverage_status: "COMPLETE".to_string(),
+            sanitized_evidence_refs: vec!["source:C:/cave/input.json".to_string()],
+        };
+
+        let result = verifier_readiness_failure_result("CODING", "task-1", &report);
+
+        assert_eq!(result.status, TaskStatus::Failed);
+        assert_eq!(result.transition_by.as_deref(), Some("SYSTEM_VERIFIER"));
+        assert_eq!(result.lane_status, AgentLaneStatus::Blocked);
+        assert_eq!(result.event_type, ExecutionEventType::TaskFailed);
+        assert_eq!(
+            result.observation.get("type").and_then(Value::as_str),
+            Some("readiness_failure")
+        );
+        assert_eq!(
+            result.observation.get("failureKind").and_then(Value::as_str),
+            Some("verifier_readiness")
+        );
     }
 }
 

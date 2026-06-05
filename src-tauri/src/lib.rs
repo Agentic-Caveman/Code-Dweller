@@ -1,3 +1,4 @@
+mod agentic_evidence;
 mod agentic_plan;
 mod agentic_runtime;
 mod agentic_types;
@@ -140,6 +141,8 @@ pub fn run() {
             tools::tools_registry_list,
             tools::tools_collect_calls,
             tools::tools_execute_call,
+            tools::search_large_file,
+            tools::read_large_file_range,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
             sessions::create_session,
