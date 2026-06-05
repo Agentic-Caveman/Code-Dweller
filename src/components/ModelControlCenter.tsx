@@ -4,6 +4,7 @@ import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
 import type { HuggingFaceExplorerResult, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
 import type { MessagingBridgeCard as MessagingBridge } from "../ipc/messaging";
+import type { ModelProfile } from "../ipc/sidecar";
 import type { TtsProviderCard as TtsProvider } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
 import { useModelControlStore } from "../stores/modelControlStore";
@@ -273,7 +274,7 @@ function LocalModelPanel() {
             <div className="grid max-w-[1720px] grid-cols-[minmax(0,1fr)_560px] gap-5">
               <div className="col-span-full flex min-w-0 flex-col gap-4">
                 <PanelCard title="Projected VRAM Allocation">
-                  <VramMeters projectedVramMb={projectedVramMb} />
+                  <VramMeters projectedVramMb={projectedVramMb} tensorSplit={profile.tensorSplit} />
                 </PanelCard>
                 <PanelCard title="GPU Offload">
                   <div className="mb-3 flex items-center justify-between">
@@ -357,13 +358,14 @@ function LocalModelPanel() {
   );
 }
 
-function VramMeters({ projectedVramMb }: { projectedVramMb: number }) {
+function VramMeters({ projectedVramMb, tensorSplit }: { projectedVramMb: number; tensorSplit?: number[] | null }) {
   const hardware = useModelControlStore((store) => store.state?.hardware ?? null);
   const gpus = hardware?.gpus.length ? hardware.gpus : [{ index: 0, name: "Detected GPU / CPU fallback", vramTotalMb: Math.max(projectedVramMb * 2, 8192), vramUsedMb: 0, vramFreeMb: Math.max(projectedVramMb * 2, 8192) }];
+  const projectedByGpu = splitProjectedVram(projectedVramMb, tensorSplit, gpus.length);
   return (
     <>
-      {gpus.map((gpu) => {
-        const projected = Math.round(projectedVramMb / Math.max(gpus.length, 1));
+      {gpus.map((gpu, index) => {
+        const projected = projectedByGpu[index] ?? 0;
         const total = Math.max(gpu.vramTotalMb, projected, 1);
         const pct = Math.min(100, Math.round(((gpu.vramUsedMb + projected) / total) * 100));
         return <Meter key={gpu.index} label={`${gpu.name} · ${formatMb(total)}`} value={`${formatMb(gpu.vramUsedMb + projected)} / ${formatMb(total)}`} pct={pct} />;
@@ -377,8 +379,11 @@ function VramMeters({ projectedVramMb }: { projectedVramMb: number }) {
 
 function TensorSplitControls({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   const gpus = useModelControlStore((store) => store.state?.hardware.gpus ?? []);
-  const parts = value.split(",").map((part) => part.trim());
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const parts = draft.split(",").map((part) => part.trim());
   const rows = gpus.length > 1 ? gpus : fallbackGpuRows();
+  const commitDraft = () => onChange(draft);
   return (
     <div data-tensor-split-control>
       <div className="mono mb-1 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Tensor Split</div>
@@ -392,7 +397,14 @@ function TensorSplitControls({ value, onChange }: { value: string; onChange: (va
               onChange={(event) => {
                 const next = [...parts];
                 next[index] = event.currentTarget.value;
-                onChange(next.join(","));
+                setDraft(next.join(","));
+              }}
+              onBlur={commitDraft}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  commitDraft();
+                  event.currentTarget.blur();
+                }
               }}
               className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
             />
@@ -1075,7 +1087,7 @@ function SectionLabel({ children, tone = "cyan" }: { children: ReactNode; tone?:
   return <span className="mono text-[10px] font-semibold uppercase tracking-[1.3px]" style={{ color: toneVar[tone] }}>{children}</span>;
 }
 
-function estimateProjectedVram(model: ModelLibraryEntry | null, profile: { nGpuLayers?: number; ctxSize?: number }, gpus: ModelGpuInfo[]) {
+function estimateProjectedVram(model: ModelLibraryEntry | null, profile: Pick<ModelProfile, "nGpuLayers" | "ctxSize">, gpus: ModelGpuInfo[]) {
   if (!model) return 0;
   const layers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), model.layerCount || 1));
   const layerFraction = layers / Math.max(model.layerCount || 1, 1);
@@ -1083,6 +1095,24 @@ function estimateProjectedVram(model: ModelLibraryEntry | null, profile: { nGpuL
   const kvMb = Math.max(1, Math.round((Number(profile.ctxSize ?? model.contextLength) / 1024) * 6));
   const overhead = gpus.length > 1 ? 512 : 256;
   return Math.round(weightMb + kvMb + overhead);
+}
+
+function splitProjectedVram(projectedVramMb: number, tensorSplit: number[] | null | undefined, gpuCount: number) {
+  if (gpuCount <= 0) return [];
+  if (gpuCount === 1) return [projectedVramMb];
+  const weights = Array.from({ length: gpuCount }, (_, index) => {
+    const value = Number(tensorSplit?.[index] ?? (index === 0 ? 1 : 0));
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  });
+  const total = weights.reduce((sum, value) => sum + value, 0);
+  if (total <= 0) return weights.map((_, index) => (index === 0 ? projectedVramMb : 0));
+  let allocated = 0;
+  return weights.map((weight, index) => {
+    if (index === weights.length - 1) return Math.max(0, projectedVramMb - allocated);
+    const share = Math.round((projectedVramMb * weight) / total);
+    allocated += share;
+    return share;
+  });
 }
 
 function fallbackGpuRows(): ModelGpuInfo[] {

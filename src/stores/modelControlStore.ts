@@ -65,13 +65,6 @@ function parseTensorSplit(value: string | number[] | null | undefined): number[]
   return parsed.length > 0 ? parsed : null;
 }
 
-function normalizeTensorSplit(values: number[] | null): number[] | null {
-  if (!values?.length) return null;
-  const total = values.reduce((sum, value) => sum + value, 0);
-  if (total <= 0) return null;
-  return values.map((value) => Number((value / total).toFixed(3)));
-}
-
 function estimateProjectedVram(model: ModelLibraryEntry | null, profile: ModelProfile, state: ModelControlState | null) {
   if (!model) return 0;
   const layers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), model.layerCount || 1));
@@ -130,7 +123,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
 
   setTensorSplitText: (value) => {
     set((state) => ({
-      profile: { ...state.profile, tensorSplit: normalizeTensorSplit(parseTensorSplit(value)) },
+      profile: { ...state.profile, tensorSplit: parseTensorSplit(value) },
     }));
   },
 
