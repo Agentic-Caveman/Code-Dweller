@@ -2,7 +2,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
-    tools::{ToolExecutionMetadata, ToolExecutionResult},
+    tools::ToolExecutionMetadata,
 };
 use base64::{engine::general_purpose, Engine as _};
 use chromiumoxide::{
@@ -95,15 +95,7 @@ pub struct BrowserSearchResult {
     pub snippet: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserQueryRoute {
-    pub query: String,
-    pub route: String,
-    pub delegated_agent: Option<String>,
-    pub caveman_direct: bool,
-    pub reason: String,
-}
+
 
 
 
@@ -969,64 +961,7 @@ pub(crate) async fn execute_debug_tool(
     }
 }
 
-pub(crate) fn route_browser_query(
-    query: &str,
-    explicit_browser_request: bool,
-) -> BrowserQueryRoute {
-    let lower = query.to_ascii_lowercase();
-    let time_sensitive = [
-        "latest",
-        "today",
-        "current",
-        "now",
-        "news",
-        "price",
-        "schedule",
-        "recent",
-        "2026",
-        "this week",
-    ]
-    .iter()
-    .any(|signal| lower.contains(signal));
-    let explicit = explicit_browser_request
-        || [
-            "browse",
-            "browser",
-            "research",
-            "search the web",
-            "find sources",
-            "navigate",
-            "click",
-            "fill",
-            "submit",
-        ]
-        .iter()
-        .any(|signal| lower.contains(signal));
-    let direct =
-        lower.contains("caveman browse directly") || lower.contains("caveman may browse directly");
 
-    if explicit || time_sensitive {
-        BrowserQueryRoute {
-            query: query.to_string(),
-            route: "browser-sub-agent".to_string(),
-            delegated_agent: Some(BROWSER_TASK_AGENT.to_string()),
-            caveman_direct: direct,
-            reason: if explicit {
-                "explicit-research-or-automation".to_string()
-            } else {
-                "time-sensitive-query".to_string()
-            },
-        }
-    } else {
-        BrowserQueryRoute {
-            query: query.to_string(),
-            route: "model-weights".to_string(),
-            delegated_agent: None,
-            caveman_direct: false,
-            reason: "stable-factual-query".to_string(),
-        }
-    }
-}
 
 async fn ensure_session<'a>(
     app: &AppHandle,

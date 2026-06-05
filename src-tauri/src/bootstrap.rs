@@ -236,15 +236,7 @@ fn seed_cavemen_prompts(paths: &CodeDwellerPaths) -> CommandResult<Vec<PathBuf>>
     Ok(seeded)
 }
 
-/// Seed the real worker-soul prompts and manifests on demand. Used by the
-/// sub-agent probe in place of the old `ensure_probe_souls()` placeholder
-/// seeder, so probes never write placeholder prompts into the real app-data root.
-pub(crate) fn ensure_worker_souls(paths: &CodeDwellerPaths) -> CommandResult<()> {
-    migrate_probe_placeholder_prompts(paths)?;
-    seed_cavemen_prompts(paths)?;
-    soul_defaults::ensure_seeded(paths)?;
-    Ok(())
-}
+
 
 // Exact prompt bodies the old `sub_agents::ensure_probe_souls()` used to write.
 // They are the ONLY bodies eligible for automatic replacement by the real

@@ -278,9 +278,7 @@ fn collect_models(
     Ok(())
 }
 
-fn count_gguf(paths: &CodeDwellerPaths) -> CommandResult<usize> {
-    Ok(list_models(paths)?.len())
-}
+
 
 fn relative_model_id(paths: &CodeDwellerPaths, path: &Path) -> CommandResult<String> {
     let relative = path.strip_prefix(&paths.models).map_err(|error| {
