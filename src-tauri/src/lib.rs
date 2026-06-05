@@ -1,4 +1,5 @@
 mod agentic_plan;
+mod agentic_runtime;
 mod agentic_types;
 mod autonomous;
 mod boot;
@@ -51,6 +52,7 @@ pub fn run() {
         .manage(sidecar::LlamaSidecarState::default())
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
+        .manage(agentic_runtime::AgenticRuntimeState::default())
         .manage(task_board::TaskBoardState::default())
         .manage(task_executor::TaskExecutorState::default())
         .manage(pulse::PulseState::default())

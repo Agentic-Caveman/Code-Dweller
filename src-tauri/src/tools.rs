@@ -4,6 +4,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -195,6 +196,30 @@ pub struct ToolExecutionMetadata {
     pub autonomous_mode: Option<AutonomousMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_permission_granted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub require_active_binding: bool,
+}
+
+impl Default for ToolExecutionMetadata {
+    fn default() -> Self {
+        Self {
+            task_id: None,
+            request_id: None,
+            tool_call_id: None,
+            autonomous_mode: None,
+            explicit_permission_granted: None,
+            agent_id: None,
+            binding_id: None,
+            allowed_tools: None,
+            require_active_binding: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -255,59 +280,59 @@ pub async fn tools_execute_call(
         paths.inner(),
         autonomous.inner(),
         Some(browser.inner()),
+        None,
         request,
     )
     .await
 }
-
-
 
 pub(crate) async fn execute_call(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     autonomous: &AutonomousState,
     browser: Option<&BrowserControllerState>,
+    board_state: Option<&TaskBoardState>,
     request: ToolExecuteRequest,
 ) -> CommandResult<ToolExecutionResult> {
     let timestamp = Local::now().to_rfc3339();
     let call = request.call;
     let tool_name = call.name.clone();
     let tool_call_id = call.id.clone();
-    let metadata = request.metadata.unwrap_or(ToolExecutionMetadata {
-        task_id: None,
-        request_id: None,
-        tool_call_id: None,
-        autonomous_mode: None,
-        explicit_permission_granted: None,
-    });
+    let metadata = request.metadata.unwrap_or_default();
     let result = match validate_call(&call) {
         Ok(()) => {
-            let action_type = action_class_for_tool(&tool_name, &call.arguments);
-            let explicit_debug_eval_grant = metadata.explicit_permission_granted == Some(true)
-                && action_type == "action:debug-eval";
-            let gate = autonomous.evaluate_action(
-                app,
-                paths,
-                AutonomousEvaluationInput {
-                    action_type: action_type.clone(),
-                    description: format!("Tool call: {tool_name}"),
-                    target: tool_target(&tool_name, &call.arguments),
-                    mode: metadata.autonomous_mode,
-                    snapshot_available: tool_name.starts_with("write_file")
-                        || tool_name == "knowledge_write",
-                    snapshot_id: metadata
-                        .task_id
-                        .as_ref()
-                        .map(|task| format!("tool-snapshot:{task}")),
-                },
-                None,
-                !explicit_debug_eval_grant,
-                true,
-            )?;
-            if gate.prompt_required && !explicit_debug_eval_grant {
-                Err(format!("Tool call requires prompt: {}", gate.reason))
+            if let Err(error) = ensure_scoped_tool_allowed(&call, &metadata) {
+                Err(error)
+            } else if let Err(error) = ensure_active_binding_scope(board_state, &metadata) {
+                Err(error)
             } else {
-                run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await
+                let action_type = action_class_for_tool(&tool_name, &call.arguments);
+                let explicit_debug_eval_grant = metadata.explicit_permission_granted == Some(true)
+                    && action_type == "action:debug-eval";
+                let gate = autonomous.evaluate_action(
+                    app,
+                    paths,
+                    AutonomousEvaluationInput {
+                        action_type: action_type.clone(),
+                        description: format!("Tool call: {tool_name}"),
+                        target: tool_target(&tool_name, &call.arguments),
+                        mode: metadata.autonomous_mode,
+                        snapshot_available: tool_name.starts_with("write_file")
+                            || tool_name == "knowledge_write",
+                        snapshot_id: metadata
+                            .task_id
+                            .as_ref()
+                            .map(|task| format!("tool-snapshot:{task}")),
+                    },
+                    None,
+                    !explicit_debug_eval_grant,
+                    true,
+                )?;
+                if gate.prompt_required && !explicit_debug_eval_grant {
+                    Err(format!("Tool call requires prompt: {}", gate.reason))
+                } else {
+                    run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await
+                }
             }
         }
         Err(error) => Err(error.message),
@@ -400,6 +425,60 @@ async fn run_tool(
         ),
         _ => Err(format!("No executor implemented for {tool_name}")),
     }
+}
+
+fn ensure_scoped_tool_allowed(
+    call: &NormalizedToolCall,
+    metadata: &ToolExecutionMetadata,
+) -> Result<(), String> {
+    let Some(allowed_tools) = metadata.allowed_tools.as_ref() else {
+        return Ok(());
+    };
+    if allowed_tools.iter().any(|tool| tool == &call.name) {
+        return Ok(());
+    }
+    Err(format!(
+        "Tool '{}' is outside the active worker scope.",
+        call.name
+    ))
+}
+
+fn ensure_active_binding_scope(
+    board_state: Option<&TaskBoardState>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<(), String> {
+    if !metadata.require_active_binding {
+        return Ok(());
+    }
+    let board_state = board_state
+        .ok_or_else(|| "Worker tool call requires a task binding registry.".to_string())?;
+    let task_id = metadata
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|task_id| !task_id.is_empty())
+        .ok_or_else(|| "Worker tool call requires task_id metadata.".to_string())?;
+    let agent_id = metadata
+        .agent_id
+        .as_deref()
+        .map(normalize_agent)
+        .filter(|agent_id| !agent_id.is_empty())
+        .ok_or_else(|| "Worker tool call requires agent_id metadata.".to_string())?;
+    let expected_binding_id = format!("{agent_id}:{task_id}");
+    if metadata.binding_id.as_deref() != Some(expected_binding_id.as_str()) {
+        return Err("Worker tool call binding_id does not match task/agent metadata.".to_string());
+    }
+    if held_binding(board_state, &agent_id).as_deref() != Some(task_id) {
+        return Err(format!(
+            "Worker '{agent_id}' does not hold an active binding for task '{task_id}'."
+        ));
+    }
+    if task_bound(board_state, task_id).as_deref() != Some(agent_id.as_str()) {
+        return Err(format!(
+            "Task '{task_id}' is not actively bound to worker '{agent_id}'."
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn collect_tool_calls(
@@ -503,6 +582,57 @@ pub(crate) fn collect_tool_calls(
         format_error: None,
         corrective_feedback: None,
     })
+}
+
+pub(crate) fn transport_policy_allows_native(policy: &ToolTransportPolicy) -> bool {
+    matches!(
+        policy,
+        ToolTransportPolicy::Native
+            | ToolTransportPolicy::NativeOrEnvelope
+            | ToolTransportPolicy::Unknown
+    )
+}
+
+pub(crate) fn transport_policy_allows_envelope(policy: &ToolTransportPolicy) -> bool {
+    matches!(
+        policy,
+        ToolTransportPolicy::TextEnvelope
+            | ToolTransportPolicy::NativeOrEnvelope
+            | ToolTransportPolicy::Unknown
+    )
+}
+
+pub(crate) fn build_tool_transport_instructions(
+    nonce: &str,
+    policy: &ToolTransportPolicy,
+    allowed_tools: &[String],
+) -> String {
+    let allowed = if allowed_tools.is_empty() {
+        registry()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        allowed_tools.join(", ")
+    };
+    let native_note = if transport_policy_allows_native(policy) {
+        "Prefer native function/tool calls when the provider supports them."
+    } else {
+        "Do not use native function/tool calls for this turn."
+    };
+    format!(
+        "Tool transport for this assistant turn:\n\
+         - Allowed tools: {allowed}\n\
+         - {native_note}\n\
+         - If you cannot emit a native tool call and tool use is required, emit exactly one strict text envelope and no surrounding prose.\n\
+         - The envelope nonce is: {nonce}\n\
+         - Envelope format:\n\
+         {OPEN_PREFIX}{nonce}>>>\n\
+         [{{\"name\":\"tool_name\",\"arguments\":{{\"key\":\"value\"}}}}]\n\
+         {CLOSE_PREFIX}{nonce}>>>\n\
+         - If no tool is needed, answer normally without an envelope."
+    )
 }
 
 fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<NormalizedToolCall>> {
@@ -1128,6 +1258,7 @@ fn probe_metadata(task_id: &str, autonomous_mode: AutonomousMode) -> ToolExecuti
         tool_call_id: None,
         autonomous_mode: Some(autonomous_mode),
         explicit_permission_granted: None,
+        ..ToolExecutionMetadata::default()
     }
 }
 
@@ -1229,17 +1360,29 @@ pub(crate) fn emit_tool_transport_diagnostic(
     paths: &CodeDwellerPaths,
     result: &CollectToolCallsResult,
 ) -> CommandResult<bool> {
+    let mut payload = serde_json::to_value(&result.diagnostics)
+        .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    if let Value::Object(object) = &mut payload {
+        object.insert("source".to_string(), json!(result.source));
+        object.insert(
+            "correctiveFeedbackPresent".to_string(),
+            json!(result.corrective_feedback.is_some()),
+        );
+        object.insert(
+            "formatErrorReason".to_string(),
+            json!(result
+                .format_error
+                .as_ref()
+                .map(|error| error.reason.clone())),
+        );
+        object.insert("timestamp".to_string(), json!(Local::now().to_rfc3339()));
+    }
     emit_execution_event(
         app,
         paths,
         &ExecutionEvent {
             event_type: ExecutionEventType::ToolTransportDiagnostic,
-            payload: json!({
-                "selectedPolicy": result.diagnostics.selected_policy,
-                "arbitrationResult": result.diagnostics.arbitration_result,
-                "normalizedToolNames": result.diagnostics.normalized_tool_names,
-                "timestamp": Local::now().to_rfc3339(),
-            }),
+            payload,
         },
     )?;
     Ok(true)
@@ -1398,4 +1541,160 @@ fn search_dir(root: &Path, keyword: &str, matches: &mut Vec<Value>) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        paths::CodeDwellerPaths,
+        task_board::{reserve_binding, TaskBoardState},
+    };
+
+    fn collect_input(content: String, policy: ToolTransportPolicy) -> CollectToolCallsInput {
+        CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn: content,
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: policy,
+            responses_path: false,
+        }
+    }
+
+    #[test]
+    fn native_tool_calls_win_over_text_envelope() {
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: native_input_search(),
+            assistant_content_this_turn: envelope(
+                "nonce-1",
+                r#"[{"name":"read_file","arguments":{"path":"Cargo.toml"}}]"#,
+            ),
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "native");
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].source, ToolTransportSource::Native);
+        assert!(result.diagnostics.native_won_over_envelope);
+        assert!(result.diagnostics.envelope_suppressed_from_display);
+    }
+
+    #[test]
+    fn malformed_strict_envelope_returns_corrective_feedback_without_calls() {
+        let result = collect_tool_calls(collect_input(
+            envelope(
+                "nonce-1",
+                r#"{"name":"search_files","arguments":{"path":"src","keyword":"Tool"}}"#,
+            ),
+            ToolTransportPolicy::TextEnvelope,
+        ))
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(
+            result
+                .format_error
+                .as_ref()
+                .map(|error| error.reason.as_str()),
+            Some("json_not_array")
+        );
+        assert!(result.corrective_feedback.is_some());
+    }
+
+    #[test]
+    fn disabled_tools_leave_envelope_text_as_non_executable_content() {
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn: envelope(
+                "nonce-1",
+                r#"[{"name":"read_file","arguments":{"path":"Cargo.toml"}}]"#,
+            ),
+            tools_enabled: false,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
+        assert!(result.corrective_feedback.is_none());
+        assert!(!result.diagnostics.envelope_suppressed_from_display);
+    }
+
+    #[test]
+    fn responses_path_does_not_use_text_envelope_fallback() {
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn: envelope(
+                "nonce-1",
+                r#"[{"name":"read_file","arguments":{"path":"Cargo.toml"}}]"#,
+            ),
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::Native,
+            responses_path: true,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
+        assert!(result.corrective_feedback.is_none());
+        assert!(result.diagnostics.text_envelope_detected);
+    }
+
+    #[test]
+    fn scoped_tool_allowlist_blocks_unlisted_tool() {
+        let call = NormalizedToolCall {
+            id: "call-1".to_string(),
+            name: "write_file".to_string(),
+            arguments: BTreeMap::new(),
+            source: ToolTransportSource::Native,
+            raw: None,
+        };
+        let metadata = ToolExecutionMetadata {
+            allowed_tools: Some(vec!["read_file".to_string()]),
+            ..ToolExecutionMetadata::default()
+        };
+
+        let error = ensure_scoped_tool_allowed(&call, &metadata).unwrap_err();
+        assert!(error.contains("outside the active worker scope"));
+    }
+
+    #[test]
+    fn active_binding_scope_requires_matching_agent_task_and_binding_id() {
+        let board = TaskBoardState::default();
+        reserve_binding(&board, "CODING", "task-1").unwrap();
+        let metadata = ToolExecutionMetadata {
+            task_id: Some("task-1".to_string()),
+            agent_id: Some("CODING".to_string()),
+            binding_id: Some("CODING:task-1".to_string()),
+            require_active_binding: true,
+            ..ToolExecutionMetadata::default()
+        };
+        assert!(ensure_active_binding_scope(Some(&board), &metadata).is_ok());
+
+        let forged = ToolExecutionMetadata {
+            binding_id: Some("WRITER:task-1".to_string()),
+            ..metadata
+        };
+        assert!(ensure_active_binding_scope(Some(&board), &forged).is_err());
+    }
+
+    #[test]
+    fn soul_write_guard_blocks_boot_and_cavemen_roots() {
+        let root = std::env::temp_dir().join(format!("code-dweller-tools-{}", Uuid::new_v4()));
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+
+        assert!(ensure_not_soul_write(&paths, &paths.boot.join("BOOT.md")).is_err());
+        assert!(ensure_not_soul_write(&paths, &paths.cavemen.join("CODING.md")).is_err());
+        assert!(ensure_not_soul_write(&paths, &paths.tasks.join("task.json")).is_ok());
+    }
 }

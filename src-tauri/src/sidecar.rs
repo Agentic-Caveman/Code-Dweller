@@ -286,6 +286,9 @@ async fn load_model_inner(
     profile: ModelProfile,
     kind: SidecarKind,
 ) -> CommandResult<SidecarStatus> {
+    if matches!(kind, SidecarKind::Inference) {
+        crate::inference::reset_tool_transport_state_for_app(app);
+    }
     if sidecar.inner.lock().unwrap().child.is_some() {
         let _ = unload_model_inner(app, paths, sidecar, kind).await?;
     }
@@ -423,6 +426,9 @@ async fn unload_model_inner(
     sidecar: &LlamaSidecarState,
     kind: SidecarKind,
 ) -> CommandResult<UnloadResult> {
+    if matches!(kind, SidecarKind::Inference) {
+        crate::inference::reset_tool_transport_state_for_app(app);
+    }
     let (child, model_id, pid) = {
         let mut inner = sidecar.inner.lock().unwrap();
         let child = inner.child.take();
@@ -741,6 +747,9 @@ fn handle_sidecar_exit(
     }) else {
         return;
     };
+    if matches!(kind, SidecarKind::Inference) {
+        crate::inference::reset_tool_transport_state_for_app(app);
+    }
 
     if was_loaded && !expected {
         let _ = emit_inference_error(

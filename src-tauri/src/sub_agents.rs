@@ -296,7 +296,7 @@ pub(crate) fn worker_slot_available(tasks: &[TaskBoardTask]) -> bool {
     active_worker_count(tasks) < DEFAULT_PARALLEL_WORKER_SLOTS
 }
 
-fn build_context_package(
+pub(crate) fn build_context_package(
     paths: &CodeDwellerPaths,
     task: &TaskBoardTask,
 ) -> CommandResult<SubAgentContextPackage> {
@@ -313,6 +313,11 @@ fn build_context_package(
     let soul_file = fs::read_to_string(&soul_path).map_err(|error| {
         CommandError::SubAgentFailed(format!("read soul {}: {error}", soul_path.display()))
     })?;
+    let scoped_tools = if metadata.scoped_tools.is_empty() {
+        scoped_tools_for_soul(soul_id)
+    } else {
+        metadata.scoped_tools.clone()
+    };
     Ok(SubAgentContextPackage {
         soul_file,
         task_description: task.description.clone(),
@@ -327,7 +332,7 @@ fn build_context_package(
         expected_deliverables: metadata.expected_deliverables.clone(),
         evidence_checks: metadata.evidence_checks.clone(),
         retry_constraints: metadata.retry_constraints.clone(),
-        scoped_tools: metadata.scoped_tools.clone(),
+        scoped_tools,
     })
 }
 
@@ -395,7 +400,7 @@ pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'stat
     None
 }
 
-fn submit_subagent_for_review_inner(
+pub(crate) fn submit_subagent_for_review_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     board_state: &TaskBoardState,
@@ -436,7 +441,7 @@ fn submit_subagent_for_review_inner(
     Ok(next)
 }
 
-fn fail_subagent_for_review_inner(
+pub(crate) fn fail_subagent_for_review_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     board_state: &TaskBoardState,

@@ -1,26 +1,29 @@
 use crate::{
     autonomous::{AutonomousMode, AutonomousState},
+    browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     sidecar::{self, LlamaSidecarState},
     subscription::{self, SubscriptionState},
+    task_board::TaskBoardState,
     tools::{
         self, CollectToolCallsInput, NativeFunctionCall, NativeToolCallInput, NormalizedToolCall,
-        ToolExecuteRequest, ToolExecutionMetadata, ToolTransportPolicy,
+        ToolExecuteRequest, ToolExecutionMetadata, ToolTransportDiagnostics, ToolTransportPolicy,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 pub const INFERENCE_TOKEN_EVENT: &str = "inference-token";
 pub const INFERENCE_DONE_EVENT: &str = "inference-done";
@@ -31,6 +34,7 @@ const IMAGE_TOKEN_ESTIMATE: u32 = 768;
 const SUBSCRIPTION_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SUBSCRIPTION_NO_PROGRESS_LIMIT: u32 = 3;
+const CHAT_NO_PROGRESS_LIMIT: u32 = 3;
 
 #[derive(Default)]
 pub struct InferenceState {
@@ -46,6 +50,55 @@ struct InferenceInner {
     active_requests: HashMap<String, Arc<ActiveRequest>>,
     frontier_route: Option<FrontierRoute>,
     subscription_route: Option<SubscriptionRoute>,
+    transport_state: ToolTransportState,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ToolTransportState {
+    current_tool_nonce: Option<String>,
+    active_request_id: Option<String>,
+    last_diagnostics: Option<ToolTransportDiagnostics>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InferenceToolConfig {
+    pub enabled: bool,
+    pub model_tool_transport_policy: Option<ToolTransportPolicy>,
+    pub metadata: Option<ToolExecutionMetadata>,
+    pub allowed_tools: Vec<String>,
+}
+
+impl InferenceToolConfig {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            enabled: false,
+            model_tool_transport_policy: None,
+            metadata: None,
+            allowed_tools: Vec::new(),
+        }
+    }
+
+    fn subscription_default() -> Self {
+        Self {
+            enabled: true,
+            model_tool_transport_policy: Some(ToolTransportPolicy::Native),
+            metadata: None,
+            allowed_tools: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InternalInferenceOutcome {
+    pub done: InferenceDonePayload,
+    pub generated_content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolTransportStateSnapshot {
+    pub current_tool_nonce: Option<String>,
+    pub active_request_id: Option<String>,
+    pub last_arbitration_result: Option<String>,
 }
 
 #[derive(Debug)]
@@ -93,7 +146,6 @@ struct SubscriptionRoute {
     context_max: u32,
     probe: bool,
 }
-
 
 #[derive(Debug, Clone)]
 enum GenerationRoute {
@@ -210,12 +262,6 @@ pub struct InferenceErrorPayload {
     pub code: Option<String>,
 }
 
-
-
-
-
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextGuardResult {
@@ -227,8 +273,6 @@ pub struct ContextGuardResult {
     pub percent: u32,
     pub auto_compact_recommended: bool,
 }
-
-
 
 #[tauri::command]
 pub async fn inference_generate(
@@ -326,7 +370,50 @@ pub fn guard_inference_generate(
     build_context_guard_result(&messages, context_used, context_max)
 }
 
+pub(crate) fn reset_tool_transport_state(inference: &InferenceState) {
+    let mut inner = inference.inner.lock().unwrap();
+    inner.transport_state = ToolTransportState::default();
+}
 
+pub(crate) fn reset_tool_transport_state_for_app(app: &AppHandle) {
+    if let Some(inference) = app.try_state::<InferenceState>() {
+        reset_tool_transport_state(inference.inner());
+    }
+}
+
+pub(crate) fn tool_transport_state_snapshot(
+    inference: &InferenceState,
+) -> ToolTransportStateSnapshot {
+    let inner = inference.inner.lock().unwrap();
+    ToolTransportStateSnapshot {
+        current_tool_nonce: inner.transport_state.current_tool_nonce.clone(),
+        active_request_id: inner.transport_state.active_request_id.clone(),
+        last_arbitration_result: inner
+            .transport_state
+            .last_diagnostics
+            .as_ref()
+            .map(|diagnostics| diagnostics.arbitration_result.clone()),
+    }
+}
+
+fn set_transport_turn_state(inference: &InferenceState, request_id: &str, nonce: Option<String>) {
+    let mut inner = inference.inner.lock().unwrap();
+    inner.transport_state.current_tool_nonce = nonce;
+    inner.transport_state.active_request_id = Some(request_id.to_string());
+}
+
+fn record_transport_diagnostics(inference: &InferenceState, diagnostics: ToolTransportDiagnostics) {
+    let mut inner = inference.inner.lock().unwrap();
+    inner.transport_state.last_diagnostics = Some(diagnostics);
+}
+
+fn clear_active_transport_state(inference: &InferenceState, request_id: &str) {
+    let mut inner = inference.inner.lock().unwrap();
+    if inner.transport_state.active_request_id.as_deref() == Some(request_id) {
+        inner.transport_state.current_tool_nonce = None;
+        inner.transport_state.active_request_id = None;
+    }
+}
 
 async fn generate_inner(
     app: &AppHandle,
@@ -339,6 +426,70 @@ async fn generate_inner(
     params: GenerateParams,
     request_id: String,
 ) -> CommandResult<InferenceDonePayload> {
+    Ok(generate_inner_with_options(
+        app,
+        paths,
+        sidecar,
+        inference,
+        autonomous,
+        subscription_state,
+        None,
+        None,
+        InferenceToolConfig::disabled(),
+        messages,
+        params,
+        request_id,
+    )
+    .await?
+    .done)
+}
+
+pub(crate) async fn generate_internal(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+    inference: &InferenceState,
+    autonomous: &AutonomousState,
+    subscription_state: &SubscriptionState,
+    browser: Option<&BrowserControllerState>,
+    board_state: Option<&TaskBoardState>,
+    tool_config: InferenceToolConfig,
+    messages: Vec<Value>,
+    params: GenerateParams,
+    request_id: String,
+) -> CommandResult<InternalInferenceOutcome> {
+    let _guard = sidecar::acquire_lifecycle_lock(sidecar).await;
+    generate_inner_with_options(
+        app,
+        paths,
+        sidecar,
+        inference,
+        autonomous,
+        subscription_state,
+        browser,
+        board_state,
+        tool_config,
+        messages,
+        params,
+        request_id,
+    )
+    .await
+}
+
+async fn generate_inner_with_options(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+    inference: &InferenceState,
+    autonomous: &AutonomousState,
+    subscription_state: &SubscriptionState,
+    browser: Option<&BrowserControllerState>,
+    board_state: Option<&TaskBoardState>,
+    tool_config: InferenceToolConfig,
+    messages: Vec<Value>,
+    params: GenerateParams,
+    request_id: String,
+) -> CommandResult<InternalInferenceOutcome> {
     if request_id.trim().is_empty() {
         return Err(CommandError::InferenceFailed(
             "requestId is required before inference_generate".to_string(),
@@ -359,12 +510,20 @@ async fn generate_inner(
     }
     let cancel = register_active_request(inference, &request_id)?;
     let result = if matches!(route, GenerationRoute::Subscription { .. }) {
+        let subscription_tool_config = if tool_config.enabled {
+            tool_config.clone()
+        } else {
+            InferenceToolConfig::subscription_default()
+        };
         stream_subscription_responses(
             app,
             paths,
             inference,
             autonomous,
             subscription_state,
+            browser,
+            board_state,
+            subscription_tool_config,
             route.clone(),
             messages,
             params,
@@ -377,6 +536,10 @@ async fn generate_inner(
             app,
             paths,
             inference,
+            autonomous,
+            browser,
+            board_state,
+            tool_config.clone(),
             route.clone(),
             messages,
             params,
@@ -389,9 +552,9 @@ async fn generate_inner(
     remove_active_request(inference, &request_id);
 
     match result {
-        Ok(done) => {
-            emit_done(app, &done)?;
-            Ok(done)
+        Ok(outcome) => {
+            emit_done(app, &outcome.done)?;
+            Ok(outcome)
         }
         Err(_) if cancel.is_cancelled() => {
             let done = InferenceDonePayload {
@@ -404,7 +567,10 @@ async fn generate_inner(
                 route: route.name().to_string(),
             };
             emit_done(app, &done)?;
-            Ok(done)
+            Ok(InternalInferenceOutcome {
+                done,
+                generated_content: String::new(),
+            })
         }
         Err(error) => {
             let message = error_message(&error);
@@ -425,13 +591,217 @@ async fn stream_chat_completion(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     inference: &InferenceState,
+    autonomous: &AutonomousState,
+    browser: Option<&BrowserControllerState>,
+    board_state: Option<&TaskBoardState>,
+    tool_config: InferenceToolConfig,
     route: GenerationRoute,
     messages: Vec<Value>,
     params: GenerateParams,
     request_id: String,
     cancel: Arc<ActiveRequest>,
     _payload_tokens: u32,
-) -> CommandResult<InferenceDonePayload> {
+) -> CommandResult<InternalInferenceOutcome> {
+    let mut working_messages = messages;
+    let mut seen_requests = HashSet::new();
+    let mut seen_results = HashSet::new();
+    let mut consecutive_no_progress = 0_u32;
+    let mut accumulated_tool_call_length = 0_usize;
+    let mut accumulated_reasoning_length = 0_usize;
+
+    loop {
+        let prepared = prepare_chat_tool_transport(&route, &working_messages, &tool_config);
+        set_transport_turn_state(inference, &request_id, prepared.nonce.clone());
+        let pass = stream_chat_completion_once(
+            app,
+            paths,
+            inference,
+            &route,
+            prepared.messages.clone(),
+            params.clone(),
+            request_id.clone(),
+            cancel.clone(),
+            prepared.native_tools_enabled,
+            prepared.buffer_visible_content,
+            tool_config.allowed_tools.clone(),
+        )
+        .await?;
+        accumulated_tool_call_length =
+            accumulated_tool_call_length.saturating_add(pass.done.tool_call_length);
+        accumulated_reasoning_length =
+            accumulated_reasoning_length.saturating_add(pass.done.reasoning_length);
+
+        let arbitration = tools::collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: pass.native_tool_calls.clone(),
+            assistant_content_this_turn: pass.generated_content.clone(),
+            tools_enabled: prepared.tools_enabled,
+            current_tool_nonce: prepared.nonce.clone(),
+            model_tool_transport_policy: prepared.policy.clone(),
+            responses_path: false,
+        })?;
+        tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
+        record_transport_diagnostics(inference, arbitration.diagnostics.clone());
+
+        if prepared.buffer_visible_content
+            && !arbitration.diagnostics.envelope_suppressed_from_display
+        {
+            emit_buffered_content(app, &request_id, &pass.generated_content)?;
+        }
+
+        if !prepared.tools_enabled || arbitration.tool_calls.is_empty() {
+            clear_active_transport_state(inference, &request_id);
+            let mut done = pass.done;
+            done.tool_call_length = accumulated_tool_call_length;
+            done.reasoning_length = accumulated_reasoning_length;
+            return Ok(InternalInferenceOutcome {
+                done,
+                generated_content: pass.generated_content,
+            });
+        }
+
+        if let Some(feedback) = arbitration.corrective_feedback.as_ref() {
+            emit_corrective_feedback(app, &request_id, feedback)?;
+            clear_active_transport_state(inference, &request_id);
+            let mut done = pass.done;
+            done.finish_reason = Some(
+                arbitration
+                    .format_error
+                    .as_ref()
+                    .map(|error| format!("tool_format_error:{}", error.reason))
+                    .unwrap_or_else(|| "tool_format_error".to_string()),
+            );
+            done.tool_call_length = accumulated_tool_call_length;
+            done.reasoning_length = accumulated_reasoning_length;
+            return Ok(InternalInferenceOutcome {
+                done,
+                generated_content: pass.generated_content,
+            });
+        }
+
+        let tool_messages = execute_normalized_tool_calls(
+            app,
+            paths,
+            autonomous,
+            browser,
+            board_state,
+            &arbitration.tool_calls,
+            &request_id,
+            &tool_config,
+            false,
+        )
+        .await?;
+        let request_fingerprint =
+            serde_json::to_string(&arbitration.tool_calls).unwrap_or_default();
+        let result_fingerprint = serde_json::to_string(&tool_messages).unwrap_or_default();
+        let made_progress =
+            seen_requests.insert(request_fingerprint) || seen_results.insert(result_fingerprint);
+        if made_progress {
+            consecutive_no_progress = 0;
+        } else {
+            consecutive_no_progress = consecutive_no_progress.saturating_add(1);
+        }
+
+        let assistant_content = if arbitration.diagnostics.envelope_suppressed_from_display {
+            String::new()
+        } else {
+            pass.generated_content.clone()
+        };
+        working_messages.push(json!({
+            "role": "assistant",
+            "content": assistant_content,
+            "tool_calls": openai_tool_calls_from_normalized(&arbitration.tool_calls),
+        }));
+        working_messages.extend(tool_messages);
+
+        if consecutive_no_progress >= CHAT_NO_PROGRESS_LIMIT {
+            clear_active_transport_state(inference, &request_id);
+            return Ok(InternalInferenceOutcome {
+                done: InferenceDonePayload {
+                    request_id,
+                    finish_reason: Some("tool_loop_no_progress".to_string()),
+                    content_length: 0,
+                    reasoning_length: accumulated_reasoning_length,
+                    tool_call_length: accumulated_tool_call_length,
+                    max_tokens: params.max_tokens,
+                    route: route.name().to_string(),
+                },
+                generated_content: String::new(),
+            });
+        }
+    }
+}
+
+struct PreparedChatTransport {
+    messages: Vec<Value>,
+    nonce: Option<String>,
+    policy: ToolTransportPolicy,
+    tools_enabled: bool,
+    native_tools_enabled: bool,
+    buffer_visible_content: bool,
+}
+
+fn prepare_chat_tool_transport(
+    route: &GenerationRoute,
+    messages: &[Value],
+    tool_config: &InferenceToolConfig,
+) -> PreparedChatTransport {
+    let policy = tool_config
+        .model_tool_transport_policy
+        .clone()
+        .unwrap_or_else(|| default_chat_tool_transport_policy(route));
+    let tools_enabled = tool_config.enabled && !matches!(policy, ToolTransportPolicy::Unsupported);
+    let envelope_allowed = tools_enabled && tools::transport_policy_allows_envelope(&policy);
+    let native_tools_enabled = tools_enabled && tools::transport_policy_allows_native(&policy);
+    let nonce = envelope_allowed.then(|| format!("tool-nonce-{}", Uuid::new_v4()));
+    let mut prepared_messages = messages.to_vec();
+    if let Some(nonce) = nonce.as_deref() {
+        prepared_messages.push(json!({
+            "role": "system",
+            "content": tools::build_tool_transport_instructions(
+                nonce,
+                &policy,
+                &tool_config.allowed_tools,
+            ),
+        }));
+    }
+    PreparedChatTransport {
+        messages: prepared_messages,
+        nonce,
+        policy,
+        tools_enabled,
+        native_tools_enabled,
+        buffer_visible_content: envelope_allowed,
+    }
+}
+
+fn default_chat_tool_transport_policy(route: &GenerationRoute) -> ToolTransportPolicy {
+    match route {
+        GenerationRoute::Local { .. } | GenerationRoute::Frontier { .. } => {
+            ToolTransportPolicy::NativeOrEnvelope
+        }
+        GenerationRoute::Subscription { .. } => ToolTransportPolicy::Native,
+    }
+}
+
+struct ChatCompletionPassResult {
+    done: InferenceDonePayload,
+    generated_content: String,
+    native_tool_calls: Vec<NativeToolCallInput>,
+}
+
+async fn stream_chat_completion_once(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    route: &GenerationRoute,
+    messages: Vec<Value>,
+    params: GenerateParams,
+    request_id: String,
+    cancel: Arc<ActiveRequest>,
+    native_tools_enabled: bool,
+    buffer_visible_content: bool,
+    allowed_tools: Vec<String>,
+) -> CommandResult<ChatCompletionPassResult> {
     let client = reqwest::Client::new();
     let mut body = json!({
         "model": route.model_id(),
@@ -461,6 +831,10 @@ async fn stream_chat_completion(
     if let Some(stop) = params.stop {
         body["stop"] = json!(stop);
     }
+    if native_tools_enabled {
+        body["tools"] = json!(chat_completion_tools(&allowed_tools));
+        body["tool_choice"] = json!("auto");
+    }
 
     let mut response = client
         .post(route.endpoint())
@@ -485,6 +859,7 @@ async fn stream_chat_completion(
     let mut generated_content = String::new();
     let mut generated_reasoning = String::new();
     let mut generated_tool_calls = String::new();
+    let mut native_tool_calls = ChatToolCallAccumulator::default();
     let mut finish_reason = None;
     let mut completed = false;
 
@@ -522,7 +897,9 @@ async fn stream_chat_completion(
                 &mut generated_content,
                 &mut generated_reasoning,
                 &mut generated_tool_calls,
+                &mut native_tool_calls,
                 &mut finish_reason,
+                !buffer_visible_content,
             )? {
                 completed = true;
                 break;
@@ -540,15 +917,84 @@ async fn stream_chat_completion(
         }
     }
 
-    Ok(InferenceDonePayload {
-        request_id,
-        finish_reason,
-        content_length: generated_content.len(),
-        reasoning_length: generated_reasoning.len(),
-        tool_call_length: generated_tool_calls.len(),
-        max_tokens: params.max_tokens,
-        route: route.name().to_string(),
+    Ok(ChatCompletionPassResult {
+        done: InferenceDonePayload {
+            request_id,
+            finish_reason,
+            content_length: generated_content.len(),
+            reasoning_length: generated_reasoning.len(),
+            tool_call_length: generated_tool_calls.len(),
+            max_tokens: params.max_tokens,
+            route: route.name().to_string(),
+        },
+        generated_content,
+        native_tool_calls: native_tool_calls.complete(),
     })
+}
+
+#[derive(Default)]
+struct ChatToolCallAccumulator {
+    calls: BTreeMap<usize, AccumulatedChatToolCall>,
+}
+
+#[derive(Default)]
+struct AccumulatedChatToolCall {
+    id: Option<String>,
+    call_type: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+impl ChatToolCallAccumulator {
+    fn push_delta(&mut self, value: &Value) {
+        let Some(items) = value.as_array() else {
+            return;
+        };
+        for (fallback_index, item) in items.iter().enumerate() {
+            let index = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|index| index as usize)
+                .unwrap_or(fallback_index);
+            let entry = self.calls.entry(index).or_default();
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if !id.trim().is_empty() {
+                    entry.id = Some(id.to_string());
+                }
+            }
+            if let Some(call_type) = item.get("type").and_then(Value::as_str) {
+                if !call_type.trim().is_empty() {
+                    entry.call_type = Some(call_type.to_string());
+                }
+            }
+            if let Some(function) = item.get("function") {
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    entry.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                    entry.arguments.push_str(arguments);
+                }
+            }
+        }
+    }
+
+    fn complete(self) -> Vec<NativeToolCallInput> {
+        self.calls
+            .into_values()
+            .map(|call| NativeToolCallInput {
+                id: call.id,
+                call_type: call.call_type.or_else(|| Some("function".to_string())),
+                function: Some(NativeFunctionCall {
+                    name: Some(call.name),
+                    arguments: Some(if call.arguments.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        call.arguments
+                    }),
+                }),
+            })
+            .collect()
+    }
 }
 
 struct SubscriptionPassResult {
@@ -563,12 +1009,15 @@ async fn stream_subscription_responses(
     inference: &InferenceState,
     autonomous: &AutonomousState,
     subscription_state: &SubscriptionState,
+    browser: Option<&BrowserControllerState>,
+    board_state: Option<&TaskBoardState>,
+    tool_config: InferenceToolConfig,
     route: GenerationRoute,
     messages: Vec<Value>,
     params: GenerateParams,
     request_id: String,
     cancel: Arc<ActiveRequest>,
-) -> CommandResult<InferenceDonePayload> {
+) -> CommandResult<InternalInferenceOutcome> {
     let mut working_messages = messages;
     let mut seen_requests = HashSet::new();
     let mut seen_results = HashSet::new();
@@ -587,6 +1036,7 @@ async fn stream_subscription_responses(
             params.clone(),
             request_id.clone(),
             cancel.clone(),
+            &tool_config.allowed_tools,
         )
         .await?;
         accumulated_tool_call_length =
@@ -597,15 +1047,21 @@ async fn stream_subscription_responses(
             let mut done = pass.done;
             done.tool_call_length = accumulated_tool_call_length;
             done.reasoning_length = accumulated_reasoning_length;
-            return Ok(done);
+            return Ok(InternalInferenceOutcome {
+                done,
+                generated_content: pass.generated_content,
+            });
         }
 
-        let tool_messages = execute_subscription_tool_calls(
+        let tool_messages = execute_normalized_tool_calls(
             app,
             paths,
             autonomous,
+            browser,
+            board_state,
             &pass.tool_calls,
             &request_id,
+            &tool_config,
             matches!(route, GenerationRoute::Subscription { probe: true, .. }),
         )
         .await?;
@@ -625,14 +1081,17 @@ async fn stream_subscription_responses(
         }));
         working_messages.extend(tool_messages);
         if consecutive_no_progress >= SUBSCRIPTION_NO_PROGRESS_LIMIT {
-            return Ok(InferenceDonePayload {
-                request_id,
-                finish_reason: Some("tool_loop_no_progress".to_string()),
-                content_length: 0,
-                reasoning_length: accumulated_reasoning_length,
-                tool_call_length: accumulated_tool_call_length,
-                max_tokens: params.max_tokens,
-                route: route.name().to_string(),
+            return Ok(InternalInferenceOutcome {
+                done: InferenceDonePayload {
+                    request_id,
+                    finish_reason: Some("tool_loop_no_progress".to_string()),
+                    content_length: 0,
+                    reasoning_length: accumulated_reasoning_length,
+                    tool_call_length: accumulated_tool_call_length,
+                    max_tokens: params.max_tokens,
+                    route: route.name().to_string(),
+                },
+                generated_content: String::new(),
             });
         }
     }
@@ -648,9 +1107,10 @@ async fn stream_subscription_responses_once(
     params: GenerateParams,
     request_id: String,
     cancel: Arc<ActiveRequest>,
+    allowed_tools: &[String],
 ) -> CommandResult<SubscriptionPassResult> {
     let client = reqwest::Client::new();
-    let body = subscription_responses_body(&route, &messages);
+    let body = subscription_responses_body(&route, &messages, allowed_tools);
     let probe = matches!(route, GenerationRoute::Subscription { probe: true, .. });
     let mut response = send_subscription_responses_request(
         app,
@@ -1018,38 +1478,43 @@ fn process_subscription_sse_data(
     Ok(false)
 }
 
-async fn execute_subscription_tool_calls(
+async fn execute_normalized_tool_calls(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     autonomous: &AutonomousState,
+    browser: Option<&BrowserControllerState>,
+    board_state: Option<&TaskBoardState>,
     tool_calls: &[NormalizedToolCall],
     request_id: &str,
+    tool_config: &InferenceToolConfig,
     probe: bool,
 ) -> CommandResult<Vec<Value>> {
     let mut tool_messages = Vec::new();
     for call in tool_calls {
+        let mut metadata = tool_config.metadata.clone().unwrap_or_default();
+        if probe && metadata.task_id.is_none() {
+            metadata.task_id = Some("t19b-subscription-responses-probe".to_string());
+        }
+        metadata.request_id = Some(request_id.to_string());
+        metadata.tool_call_id = Some(call.id.clone());
+        if probe && metadata.autonomous_mode.is_none() {
+            metadata.autonomous_mode = Some(AutonomousMode::Fafo);
+        }
+        if tool_config.enabled
+            && !tool_config.allowed_tools.is_empty()
+            && metadata.allowed_tools.is_none()
+        {
+            metadata.allowed_tools = Some(tool_config.allowed_tools.clone());
+        }
         let result: crate::tools::ToolExecutionResult = tools::execute_call(
             app,
             paths,
             autonomous,
-            None,
+            browser,
+            board_state,
             ToolExecuteRequest {
                 call: call.clone(),
-                metadata: Some(ToolExecutionMetadata {
-                    task_id: if probe {
-                        Some("t19b-subscription-responses-probe".to_string())
-                    } else {
-                        None
-                    },
-                    request_id: Some(request_id.to_string()),
-                    tool_call_id: Some(call.id.clone()),
-                    autonomous_mode: if probe {
-                        Some(AutonomousMode::Fafo)
-                    } else {
-                        None
-                    },
-                    explicit_permission_granted: None,
-                }),
+                metadata: Some(metadata),
             },
         )
         .await?;
@@ -1081,7 +1546,63 @@ fn openai_tool_calls_from_normalized(tool_calls: &[NormalizedToolCall]) -> Vec<V
         .collect()
 }
 
-fn subscription_responses_body(route: &GenerationRoute, messages: &[Value]) -> Value {
+fn filtered_registry(allowed_tools: &[String]) -> Vec<tools::ToolDefinition> {
+    let mut definitions = tools::registry();
+    if allowed_tools.is_empty() {
+        return definitions;
+    }
+    let allowed = allowed_tools
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    definitions.retain(|tool| allowed.contains(tool.name.as_str()));
+    definitions
+}
+
+fn tool_parameters(tool: &tools::ToolDefinition) -> Value {
+    let properties = tool
+        .input_schema
+        .properties
+        .iter()
+        .map(|(name, property)| {
+            (
+                name.clone(),
+                json!({
+                    "type": property.property_type,
+                    "description": property.description,
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    json!({
+        "type": tool.input_schema.schema_type,
+        "properties": properties,
+        "required": tool.input_schema.required,
+    })
+}
+
+fn chat_completion_tools(allowed_tools: &[String]) -> Vec<Value> {
+    filtered_registry(allowed_tools)
+        .into_iter()
+        .map(|tool| {
+            let parameters = tool_parameters(&tool);
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": parameters,
+                }
+            })
+        })
+        .collect()
+}
+
+fn subscription_responses_body(
+    route: &GenerationRoute,
+    messages: &[Value],
+    allowed_tools: &[String],
+) -> Value {
     let instructions = messages
         .iter()
         .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
@@ -1096,7 +1617,7 @@ fn subscription_responses_body(route: &GenerationRoute, messages: &[Value]) -> V
         "input": input,
         "stream": true,
         "store": false,
-        "tools": subscription_response_tools(),
+        "tools": subscription_response_tools(allowed_tools),
     })
 }
 
@@ -1144,33 +1665,16 @@ fn subscription_input_items(messages: &[Value]) -> Vec<Value> {
     items
 }
 
-fn subscription_response_tools() -> Vec<Value> {
-    tools::registry()
+fn subscription_response_tools(allowed_tools: &[String]) -> Vec<Value> {
+    filtered_registry(allowed_tools)
         .into_iter()
         .map(|tool| {
-            let properties = tool
-                .input_schema
-                .properties
-                .into_iter()
-                .map(|(name, property)| {
-                    (
-                        name,
-                        json!({
-                            "type": property.property_type,
-                            "description": property.description,
-                        }),
-                    )
-                })
-                .collect::<serde_json::Map<_, _>>();
+            let parameters = tool_parameters(&tool);
             json!({
                 "type": "function",
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": {
-                    "type": tool.input_schema.schema_type,
-                    "properties": properties,
-                    "required": tool.input_schema.required,
-                }
+                "parameters": parameters,
             })
         })
         .collect()
@@ -1191,7 +1695,9 @@ fn process_sse_line(
     generated_content: &mut String,
     generated_reasoning: &mut String,
     generated_tool_calls: &mut String,
+    native_tool_calls: &mut ChatToolCallAccumulator,
     finish_reason: &mut Option<String>,
+    emit_content_immediately: bool,
 ) -> CommandResult<bool> {
     if line.is_empty() || !line.starts_with("data: ") {
         return Ok(false);
@@ -1218,6 +1724,7 @@ fn process_sse_line(
         return Ok(false);
     };
     if let Some(tool_calls) = delta.get("tool_calls") {
+        native_tool_calls.push_delta(tool_calls);
         let serialized = serde_json::to_string(tool_calls).map_err(|error| {
             CommandError::InferenceFailed(format!("serialize tool call delta: {error}"))
         })?;
@@ -1285,14 +1792,16 @@ fn process_sse_line(
                 estimate_text_tokens(token),
                 route.context_max(),
             )?;
-            emit_token(
-                app,
-                &InferenceTokenPayload {
-                    request_id: request_id.to_string(),
-                    token: token.to_string(),
-                    kind: "content".to_string(),
-                },
-            )?;
+            if emit_content_immediately {
+                emit_token(
+                    app,
+                    &InferenceTokenPayload {
+                        request_id: request_id.to_string(),
+                        token: token.to_string(),
+                        kind: "content".to_string(),
+                    },
+                )?;
+            }
             if route.context_max() > 0
                 && inference.inner.lock().unwrap().authoritative_context_used >= route.context_max()
             {
@@ -1303,6 +1812,38 @@ fn process_sse_line(
         }
     }
     Ok(cancel.is_cancelled())
+}
+
+fn emit_buffered_content(app: &AppHandle, request_id: &str, content: &str) -> CommandResult<()> {
+    if content.is_empty() {
+        return Ok(());
+    }
+    emit_token(
+        app,
+        &InferenceTokenPayload {
+            request_id: request_id.to_string(),
+            token: content.to_string(),
+            kind: "content".to_string(),
+        },
+    )
+}
+
+fn emit_corrective_feedback(
+    app: &AppHandle,
+    request_id: &str,
+    feedback: &str,
+) -> CommandResult<()> {
+    if feedback.trim().is_empty() {
+        return Ok(());
+    }
+    emit_token(
+        app,
+        &InferenceTokenPayload {
+            request_id: request_id.to_string(),
+            token: feedback.to_string(),
+            kind: "toolCall".to_string(),
+        },
+    )
 }
 
 fn register_active_request(
@@ -1682,8 +2223,6 @@ fn estimate_text_tokens(content: &str) -> u32 {
     }
 }
 
-
-
 fn error_message(error: &CommandError) -> String {
     match error {
         CommandError::VerificationWriteFailed(message)
@@ -1748,5 +2287,55 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::DataPortabilityFailed(message)
         | CommandError::DataPortabilityProbeFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_chat_transport_mints_nonce_and_injects_instruction() {
+        let route = GenerationRoute::Local {
+            model_id: "local-model".to_string(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
+            context_max: 4096,
+        };
+        let config = InferenceToolConfig {
+            enabled: true,
+            model_tool_transport_policy: Some(ToolTransportPolicy::NativeOrEnvelope),
+            metadata: None,
+            allowed_tools: vec!["echo_test".to_string()],
+        };
+        let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
+
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+
+        let nonce = prepared.nonce.expect("nonce should be minted");
+        assert!(prepared.native_tools_enabled);
+        assert!(prepared.buffer_visible_content);
+        assert_eq!(prepared.messages.len(), 2);
+        let instruction = prepared.messages[1]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(instruction.contains(&nonce));
+        assert!(instruction.contains("echo_test"));
+    }
+
+    #[test]
+    fn reset_tool_transport_state_clears_active_nonce_and_request() {
+        let inference = InferenceState::default();
+        set_transport_turn_state(&inference, "request-1", Some("nonce-1".to_string()));
+
+        let before = tool_transport_state_snapshot(&inference);
+        assert_eq!(before.current_tool_nonce.as_deref(), Some("nonce-1"));
+        assert_eq!(before.active_request_id.as_deref(), Some("request-1"));
+
+        reset_tool_transport_state(&inference);
+        let after = tool_transport_state_snapshot(&inference);
+        assert!(after.current_tool_nonce.is_none());
+        assert!(after.active_request_id.is_none());
+        assert!(after.last_arbitration_result.is_none());
     }
 }
