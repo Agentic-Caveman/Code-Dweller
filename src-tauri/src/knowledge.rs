@@ -457,6 +457,121 @@ pub(crate) fn tool_get_registry(paths: &CodeDwellerPaths) -> Result<Value, Strin
         .map_err(command_error_to_string)
 }
 
+// ---------------------------------------------------------------------------
+// First-run bootstrap helpers — invoked by `bootstrap.rs` at startup. The typed
+// store under knowledge/ is the canonical and only knowledge system; the legacy
+// memory/knowledge_graph.json is never seeded (owner decision 2026-06-04).
+// ---------------------------------------------------------------------------
+
+/// Ensure the knowledge store skeleton exists: knowledge/, knowledge/nodes/,
+/// knowledge/registry.json (from `default_registry()`), and knowledge/index.json
+/// (`{ "entries": [] }`). Never overwrites existing files.
+pub(crate) fn ensure_knowledge_files(paths: &CodeDwellerPaths) -> CommandResult<()> {
+    ensure_dirs(paths)?;
+    let registry = registry_path(paths);
+    if !registry.is_file() {
+        atomic_write_json(&registry, &default_registry())?;
+    }
+    let index = index_path(paths);
+    if !index.is_file() {
+        atomic_write_json(
+            &index,
+            &IndexFile {
+                entries: Vec::new(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Seed the two initial identity fact nodes (`fact-agent-identity`,
+/// `fact-user-identity`) through the real write path with a Seed bypass, then
+/// write the knowledge/.seeded marker. Idempotent: skips entirely if the marker
+/// exists or either identity node is already present (so existing Electron data
+/// roots are not re-seeded or duplicated). Mirrors Electron
+/// `seedInitialUserModelNodes`. Returns whether seeding ran.
+pub(crate) fn seed_initial_user_model_nodes(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    agent_name: &str,
+    user_name: &str,
+) -> CommandResult<bool> {
+    if !identity_seed_pending(paths) {
+        return Ok(false);
+    }
+
+    let agent_name = if agent_name.trim().is_empty() {
+        "Agent"
+    } else {
+        agent_name
+    };
+    let user_name = if user_name.trim().is_empty() {
+        "User"
+    } else {
+        user_name
+    };
+
+    let agent_input = KnowledgeWriteInput {
+        node_id: "fact-agent-identity".to_string(),
+        node_type: "fact".to_string(),
+        title: format!("Agent identity: {agent_name}"),
+        summary: format!("The primary agent running inside Code Dweller is named \"{agent_name}\"."),
+        content: format!(
+            "The agent's display name is \"{agent_name}\". This is the name shown in the sidebar, dashboard greeting, and chat header. The user can change the name in Settings → Personalization."
+        ),
+        edges: Vec::new(),
+        confidence: None,
+        bookmarked: None,
+    };
+    let user_input = KnowledgeWriteInput {
+        node_id: "fact-user-identity".to_string(),
+        node_type: "fact".to_string(),
+        title: format!("User identity: {user_name}"),
+        summary: format!("The primary user is addressed as \"{user_name}\"."),
+        content: format!(
+            "The user prefers to be called \"{user_name}\". This is how the agent addresses them in conversation. The user can change this in Settings → Personalization."
+        ),
+        edges: Vec::new(),
+        confidence: None,
+        bookmarked: None,
+    };
+
+    let seed_options = || KnowledgeWriteOptions {
+        session_id: None,
+        bypass_reason: Some(KnowledgeBypassReason::Seed),
+        incognito: Some(false),
+    };
+
+    let agent = write_inner(app, paths, agent_input, seed_options(), SnapshotMode::Normal)?;
+    if !agent.ok {
+        return Err(CommandError::KnowledgeFailed(format!(
+            "seed fact-agent-identity rejected: {:?}",
+            agent.reason
+        )));
+    }
+    let user = write_inner(app, paths, user_input, seed_options(), SnapshotMode::Normal)?;
+    if !user.ok {
+        return Err(CommandError::KnowledgeFailed(format!(
+            "seed fact-user-identity rejected: {:?}",
+            user.reason
+        )));
+    }
+
+    // Marker only after both writes succeed.
+    let marker = paths.knowledge.join(".seeded");
+    fs::write(&marker, Local::now().to_rfc3339())
+        .map_err(|error| CommandError::KnowledgeFailed(format!("write .seeded marker: {error}")))?;
+    Ok(true)
+}
+
+/// Whether first-run identity seeding should run: false once the .seeded marker
+/// exists or either identity node is already present.
+pub(crate) fn identity_seed_pending(paths: &CodeDwellerPaths) -> bool {
+    !(paths.knowledge.join(".seeded").exists()
+        || node_file_path(paths, "fact-agent-identity").exists()
+        || node_file_path(paths, "fact-user-identity").exists())
+}
+
 fn snapshot_for_paths(paths: &CodeDwellerPaths) -> CommandResult<KnowledgeSnapshot> {
     let registry = read_registry(paths)?;
     let index = read_index(paths)?.entries;

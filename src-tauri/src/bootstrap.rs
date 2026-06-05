@@ -18,6 +18,7 @@
 use crate::{
     boot,
     commands::{CommandError, CommandResult},
+    knowledge,
     paths::CodeDwellerPaths,
     soul_defaults,
 };
@@ -44,7 +45,16 @@ pub struct BootstrapSummary {
     pub seeded_cavemen: Vec<String>,
     pub seeded_agentic_planning_skill: bool,
     pub souls: soul_defaults::SoulSeedResult,
+    pub knowledge: KnowledgeSeedResult,
     pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeSeedResult {
+    pub seeded_registry: bool,
+    pub seeded_index: bool,
+    pub seeded_identity_nodes: bool,
 }
 
 /// Run the full first-run bootstrap: create directories, then seed default
@@ -81,6 +91,7 @@ fn seed_default_files(
     // exists; the orphan-manifest pass then skips ids that already have one.
     let souls = soul_defaults::ensure_seeded(paths)?;
     let seeded_agentic_planning_skill = seed_agentic_planning_skill(paths)?;
+    let knowledge = seed_knowledge_store(app, paths)?;
 
     Ok(BootstrapSummary {
         data_root: paths.data_root.to_string_lossy().to_string(),
@@ -96,8 +107,48 @@ fn seed_default_files(
             .collect(),
         seeded_agentic_planning_skill,
         souls,
+        knowledge,
         timestamp: Local::now().to_rfc3339(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge store — registry/index skeleton + initial identity fact nodes.
+// The typed knowledge/ store is the only knowledge system; the legacy
+// memory/knowledge_graph.json is never seeded.
+// ---------------------------------------------------------------------------
+
+fn seed_knowledge_store(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+) -> CommandResult<KnowledgeSeedResult> {
+    let registry_existed = paths.knowledge.join("registry.json").is_file();
+    let index_existed = paths.knowledge.join("index.json").is_file();
+    knowledge::ensure_knowledge_files(paths)?;
+
+    // Identity nodes seed from the preference fallback values (same as Electron),
+    // skipping if already seeded.
+    let agent_name = read_preference_string(paths, "agentName", "Agent");
+    let user_name = read_preference_string(paths, "userName", "User");
+    let seeded_identity_nodes =
+        knowledge::seed_initial_user_model_nodes(app, paths, &agent_name, &user_name)?;
+
+    Ok(KnowledgeSeedResult {
+        seeded_registry: !registry_existed,
+        seeded_index: !index_existed,
+        seeded_identity_nodes,
+    })
+}
+
+/// Read a string preference from config/app.json, falling back when missing or
+/// invalid. Used to seed identity nodes with the current names.
+fn read_preference_string(paths: &CodeDwellerPaths, key: &str, fallback: &str) -> String {
+    fs::read(paths.config.join("app.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get(key).and_then(|v| v.as_str()).map(ToString::to_string))
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -636,6 +687,66 @@ mod tests {
             fs::read_to_string(paths.cavemen.join("CODING.md")).unwrap(),
             "# my own coding soul"
         );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn knowledge_files_seed_registry_and_index_idempotently() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+
+        assert!(!paths.knowledge.join("registry.json").is_file());
+        assert!(!paths.knowledge.join("index.json").is_file());
+
+        knowledge::ensure_knowledge_files(&paths).unwrap();
+        assert!(paths.knowledge.join("nodes").is_dir());
+
+        let registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.knowledge.join("registry.json")).unwrap())
+                .unwrap();
+        assert!(registry["nodeTypes"].as_array().unwrap().len() >= 10);
+        assert!(registry["edgeTypes"].as_array().unwrap().len() >= 10);
+
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.knowledge.join("index.json")).unwrap()).unwrap();
+        assert!(index["entries"].as_array().unwrap().is_empty());
+
+        // Idempotent: existing files are left byte-for-byte untouched.
+        let registry_before = fs::read(paths.knowledge.join("registry.json")).unwrap();
+        knowledge::ensure_knowledge_files(&paths).unwrap();
+        assert_eq!(
+            fs::read(paths.knowledge.join("registry.json")).unwrap(),
+            registry_before
+        );
+
+        // Legacy single-file graph must never be created.
+        assert!(!paths.memory.join("knowledge_graph.json").exists());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn identity_seed_pending_tracks_marker_and_nodes() {
+        let (base, paths) = temp_paths();
+        ensure_app_directories(&paths).unwrap();
+        knowledge::ensure_knowledge_files(&paths).unwrap();
+
+        // Fresh store: seeding is pending.
+        assert!(knowledge::identity_seed_pending(&paths));
+
+        // The .seeded marker stops repeat seeding.
+        fs::write(paths.knowledge.join(".seeded"), "2026-06-04T00:00:00Z").unwrap();
+        assert!(!knowledge::identity_seed_pending(&paths));
+        fs::remove_file(paths.knowledge.join(".seeded")).unwrap();
+
+        // An already-present identity node also stops seeding (existing data root).
+        fs::write(
+            paths.knowledge.join("nodes").join("fact-user-identity.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(!knowledge::identity_seed_pending(&paths));
 
         let _ = fs::remove_dir_all(base);
     }
