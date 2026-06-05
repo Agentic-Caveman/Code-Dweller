@@ -12,6 +12,12 @@ use tauri::{AppHandle, Manager};
 const DATA_ROOT_ENV: &str = "CODE_DWELLER_APP_DATA_ROOT";
 const SOURCE_ROOT_ENV: &str = "CODE_DWELLER_SOURCE_ROOT";
 
+// App-data directories created on every startup. Mirrors Electron's
+// `ensureAppDirectories()` directory list. Two Tauri-only directories are kept
+// because Tauri features depend on them: `sessions/.trash` (session trash) and
+// `voices` (TTS voice reference store). Root-level `souls` and app-data
+// `the_cave` are intentionally absent: soul manifests live under `config/souls`
+// and `the_cave` lives in the project root (owner decision 2026-06-04).
 const APP_DATA_DIRS: &[&str] = &[
     "sessions",
     "sessions/.trash",
@@ -30,12 +36,11 @@ const APP_DATA_DIRS: &[&str] = &[
     "boot",
     "cavemen",
     "cache",
+    "cache/logos",
     "pulse",
     "tasks",
     "tasks/archive",
     "tasks/observations",
-    "souls",
-    "the_cave",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,19 +110,30 @@ impl CodeDwellerPaths {
             cache: data_root.join("cache"),
             pulse: data_root.join("pulse"),
             tasks: data_root.join("tasks"),
-            souls: data_root.join("souls"),
-            the_cave: data_root.join("the_cave"),
+            // Soul manifests live under config/souls (parity with Electron's
+            // SOULS_DIR = appPath('config', 'souls')), never a root-level dir.
+            souls: data_root.join("config").join("souls"),
+            // the_cave is the project-root artifact workspace, matching Electron's
+            // CAVE_ROOT = PROJECT_ROOT/the_cave. It is NOT under app-data.
+            the_cave: source_root.join("the_cave"),
             data_root,
             source,
             source_root,
         })
     }
 
-    pub fn bootstrap(&self) -> Result<(), Box<dyn Error>> {
+    /// Create every app-data directory plus the project-root `the_cave`.
+    /// Idempotent: missing directories are created, existing ones untouched.
+    pub fn ensure_directories(&self) -> Result<(), Box<dyn Error>> {
         for relative in APP_DATA_DIRS {
             fs::create_dir_all(self.data_root.join(relative))?;
         }
+        fs::create_dir_all(&self.the_cave)?;
+        Ok(())
+    }
 
+    pub fn bootstrap(&self) -> Result<(), Box<dyn Error>> {
+        self.ensure_directories()?;
         self.append_boot_event()?;
         Ok(())
     }
