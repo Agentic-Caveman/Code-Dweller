@@ -4,9 +4,9 @@ use crate::{
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
-    fs::{self, OpenOptions},
+    fs::OpenOptions,
     io::Write,
 };
 use tauri::{AppHandle, Emitter};

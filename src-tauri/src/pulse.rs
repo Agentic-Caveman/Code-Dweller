@@ -5,7 +5,7 @@ use crate::{
     paths::CodeDwellerPaths,
     sidecar::LlamaSidecarState,
     task_board::{
-        clear_bindings, emit_board_updated, emit_task_event, fail_task_inner, held_binding,
+        emit_board_updated, emit_task_event, held_binding,
         read_tasks, write_tasks, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus,
         TaskStatus,
     },

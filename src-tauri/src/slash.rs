@@ -4,7 +4,7 @@ use crate::{
     paths::CodeDwellerPaths,
 };
 use chrono::Local;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, State};
 

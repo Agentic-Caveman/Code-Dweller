@@ -1,9 +1,7 @@
 use crate::{
     autonomous::{AutonomousMode, AutonomousState},
     commands::{CommandError, CommandResult},
-    execution_stream::{
-        current_daily_log_path, emit_execution_event, ExecutionEvent, ExecutionEventType,
-    },
+    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     sidecar::{self, LlamaSidecarState},
     subscription::{self, SubscriptionState},
@@ -12,20 +10,14 @@ use crate::{
         ToolExecuteRequest, ToolExecutionMetadata, ToolTransportPolicy,
     },
 };
-use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    thread,
-    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Notify;

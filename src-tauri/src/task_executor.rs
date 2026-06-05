@@ -1,17 +1,17 @@
 use crate::{
     boot,
-    commands::{CommandError, CommandResult},
+    commands::CommandResult,
     execution_stream::ExecutionEventType,
     paths::CodeDwellerPaths,
     task_board::{
-        clear_bindings, dissolve_binding_inner, emit_task_event, held_binding,
+        emit_task_event, held_binding,
         issue_binding_inner, normalize_agent, read_tasks,
         ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, sync::Mutex};
+use std::{collections::HashSet, sync::Mutex};
 use tauri::{AppHandle, State};
 
 const CAVEMAN_AGENT_ID: &str = "CAVEMAN";

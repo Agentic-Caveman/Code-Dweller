@@ -3,16 +3,15 @@ use crate::{
         AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry,
         DeliverableRecord, DependencyContract, EvidenceCheck, EvidenceSeverity,
         ExpectedDeliverable, ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState,
-        ResolvedDependencyInput, ResolvedInputKind, ResolvedOutputRoot, ResolvedSourceInput,
         ResolvedTaskInputs, RetryConstraints, RetryScope, ReviewerDecision, ReviewerVerdict,
     },
     commands::{CommandError, CommandResult},
-    execution_stream::{current_daily_log_path, ExecutionEventType},
+    execution_stream::ExecutionEventType,
     paths::CodeDwellerPaths,
     task_board::{
-        clear_bindings, dissolve_binding_inner, emit_board_updated, emit_task_event,
+        dissolve_binding_inner, emit_board_updated, emit_task_event,
         issue_binding_inner, normalize_agent, read_tasks, transition_task_status, write_tasks,
-        TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
+        TaskBoardState, TaskBoardTask, TaskStatus,
     },
 };
 use chrono::Local;
@@ -22,8 +21,6 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::Path,
-    thread,
-    time::Duration,
 };
 use tauri::{AppHandle, State};
 

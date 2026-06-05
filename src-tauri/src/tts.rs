@@ -9,7 +9,6 @@ use serde_json::json;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 use tauri::{AppHandle, State};

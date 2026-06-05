@@ -1,19 +1,13 @@
 use crate::{
-    autonomous::{AutonomousMode, AutonomousState},
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
-    tools::{
-        execute_call, NormalizedToolCall, ToolExecuteRequest, ToolExecutionMetadata,
-        ToolTransportSource,
-    },
 };
 use chrono::Local;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::PathBuf,
@@ -22,7 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 pub const CONSOLE_OUTPUT_EVENT_NAME: &str = "console-output";

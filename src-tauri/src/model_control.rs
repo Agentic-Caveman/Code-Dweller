@@ -1,9 +1,8 @@
 use crate::{
     commands::{CommandError, CommandResult},
-    model_profiles,
     paths::CodeDwellerPaths,
     runtime_lanes::{self, RuntimeLaneState},
-    sidecar::{self, EmbeddingSidecarState, LlamaSidecarState, ModelProfile, SidecarStatus},
+    sidecar::{self, EmbeddingSidecarState, LlamaSidecarState, SidecarStatus},
 };
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
