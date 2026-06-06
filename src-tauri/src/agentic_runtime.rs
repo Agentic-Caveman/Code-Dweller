@@ -35,11 +35,11 @@ pub(crate) enum WorkerStartOutcome {
 }
 
 impl AgenticRuntimeState {
-    fn try_mark_running(&self, task_id: &str) -> bool {
+    pub(crate) fn try_mark_running(&self, task_id: &str) -> bool {
         self.running.lock().unwrap().insert(task_id.to_string())
     }
 
-    fn finish_running(&self, task_id: &str) {
+    pub(crate) fn finish_running(&self, task_id: &str) {
         self.running.lock().unwrap().remove(task_id);
     }
 
@@ -195,6 +195,124 @@ pub(crate) async fn run_delegated_worker_from_app(
                 task_id,
                 &reason,
             );
+            Err(error)
+        }
+    }
+}
+
+pub(crate) fn start_final_synthesis(app: AppHandle, parent_task_id: String) {
+    tauri::async_runtime::spawn(async move {
+        let _ = run_final_synthesis_from_app(&app, &parent_task_id).await;
+        if let Some(runtime) = app.try_state::<AgenticRuntimeState>() {
+            runtime.finish_running(&parent_task_id);
+        }
+    });
+}
+
+pub(crate) async fn run_final_synthesis_from_app(
+    app: &AppHandle,
+    parent_task_id: &str,
+) -> CommandResult<TaskBoardTask> {
+    let paths = app
+        .try_state::<CodeDwellerPaths>()
+        .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    let board_state = app
+        .try_state::<TaskBoardState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("task board state unavailable".to_string()))?;
+    let sidecar = app.try_state::<LlamaSidecarState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("inference sidecar state unavailable".to_string())
+    })?;
+    let inference_state = app
+        .try_state::<InferenceState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("inference state unavailable".to_string()))?;
+    let autonomous_state = app
+        .try_state::<AutonomousState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("autonomous state unavailable".to_string()))?;
+    let subscription_state = app.try_state::<SubscriptionState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("subscription state unavailable".to_string())
+    })?;
+    let browser_state = app.try_state::<BrowserControllerState>();
+
+    let tasks = read_tasks(paths.inner())?;
+    crate::sub_agents::parent_ready_for_synthesis(&tasks, parent_task_id)
+        .map_err(|reason| CommandError::SubAgentFailed(format!("parent not ready for synthesis: {}", reason)))?;
+
+    let parent = tasks
+        .iter()
+        .find(|candidate| candidate.task_id == parent_task_id)
+        .cloned()
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("parent not found: {}", parent_task_id)))?;
+
+    let results = crate::sub_agents::aggregate_accepted_results(&tasks, parent_task_id);
+    let messages = crate::sub_agents::build_synthesis_messages(paths.inner(), &parent, &results)?;
+
+    let tool_config = InferenceToolConfig {
+        enabled: false,
+        model_tool_transport_policy: None,
+        metadata: Some(ToolExecutionMetadata {
+            task_id: Some(parent_task_id.to_string()),
+            request_id: None,
+            tool_call_id: None,
+            autonomous_mode: Some(AutonomousMode::Autonomous),
+            explicit_permission_granted: None,
+            agent_id: Some("CAVEMAN".to_string()),
+            binding_id: None,
+            allowed_tools: Some(Vec::new()),
+            require_active_binding: false,
+        }),
+        allowed_tools: Vec::new(),
+    };
+
+    let request_id = format!("synthesis-{parent_task_id}-{}", Uuid::new_v4());
+    
+    let _ = crate::task_board::emit_task_event(
+        app,
+        paths.inner(),
+        crate::execution_stream::ExecutionEventType::FinalSynthesisStarted,
+        json!({ "taskId": parent_task_id }),
+    );
+
+    let result = inference::generate_internal(
+        app,
+        paths.inner(),
+        sidecar.inner(),
+        inference_state.inner(),
+        autonomous_state.inner(),
+        subscription_state.inner(),
+        browser_state.as_ref().map(|state| state.inner()),
+        Some(board_state.inner()),
+        tool_config,
+        messages,
+        worker_generate_params(),
+        request_id,
+    )
+    .await;
+
+    match result {
+        Ok(outcome) => {
+            let synthesis = if outcome.generated_content.trim().is_empty() {
+                "Final synthesis completed. No textual summary was produced.".to_string()
+            } else {
+                outcome.generated_content
+            };
+            crate::sub_agents::complete_parent_for_user_review(app, paths.inner(), parent_task_id, &synthesis)
+        }
+        Err(error) => {
+            let reason = command_error_message(&error);
+            let _ = crate::task_board::emit_task_event(
+                app,
+                paths.inner(),
+                crate::execution_stream::ExecutionEventType::FinalSynthesisFailed,
+                json!({ "taskId": parent_task_id, "reason": reason }),
+            );
+            
+            let mut mutable_tasks = read_tasks(paths.inner())?;
+            if let Some(p) = mutable_tasks.iter_mut().find(|candidate| candidate.task_id == parent_task_id) {
+                p.error = Some(format!("Final synthesis failed: {}", reason));
+                let _ = crate::task_board::write_tasks(paths.inner(), &mutable_tasks);
+                let _ = crate::task_board::emit_board_updated(app, paths.inner());
+            }
+            
             Err(error)
         }
     }

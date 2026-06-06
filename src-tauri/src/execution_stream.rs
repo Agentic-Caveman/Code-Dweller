@@ -163,6 +163,14 @@ pub enum ExecutionEventType {
     PhasePopulated,
     #[serde(rename = "phaseUnblocked")]
     PhaseUnblocked,
+    #[serde(rename = "parentReadyForSynthesis")]
+    ParentReadyForSynthesis,
+    #[serde(rename = "finalSynthesisStarted")]
+    FinalSynthesisStarted,
+    #[serde(rename = "finalSynthesisFailed")]
+    FinalSynthesisFailed,
+    #[serde(rename = "parentPendingUserReview")]
+    ParentPendingUserReview,
     #[serde(rename = "planMaterialized")]
     PlanMaterialized,
     #[serde(rename = "planParseError")]

@@ -311,6 +311,14 @@ pub(crate) fn emit_board_updated(app: &AppHandle, paths: &CodeDwellerPaths) -> C
     emit_task_event(app, paths, ExecutionEventType::TaskBoardUpdated, json!({}))
 }
 
+pub(crate) fn try_recompute_phases(app: &AppHandle, paths: &CodeDwellerPaths, task: &TaskBoardTask) {
+    if let Some(agentic) = &task.agentic {
+        if let Some(parent_id) = &agentic.parent_task_id {
+            let _ = crate::sub_agents::recompute_and_persist_phases(app, paths, parent_id);
+        }
+    }
+}
+
 pub(crate) fn normalize_agent(agent_id: &str) -> String {
     let trimmed = agent_id.trim();
     if trimmed.is_empty() || trimmed == "main" {
@@ -438,6 +446,7 @@ pub fn task_board_set_status(
     });
     let next = task.clone();
     write_tasks(&paths, &tasks)?;
+    try_recompute_phases(&app, &paths, &next);
     emit_task_event(
         &app,
         &paths,
@@ -498,6 +507,7 @@ pub fn task_board_reject_task(
     });
     let next = task.clone();
     write_tasks(&paths, &tasks)?;
+    try_recompute_phases(&app, &paths, &next);
     emit_task_event(
         &app,
         &paths,
@@ -637,6 +647,13 @@ fn issue_binding_with_activation(
         activate_bound_task(task, &agent_id, activation);
     }
     write_tasks(&paths, &tasks)?;
+    
+    // Check phase completion for the task we just activated
+    let activated_task = read_tasks(&paths)?.into_iter().find(|t| t.task_id == task_id);
+    if let Some(task) = activated_task {
+        try_recompute_phases(app, paths, &task);
+    }
+
     emit_task_event(
         app,
         paths,
@@ -705,6 +722,7 @@ pub(crate) fn submit_for_review_inner(
     });
     let next = task.clone();
     write_tasks(paths, &tasks)?;
+    try_recompute_phases(app, paths, &next);
     let _ = dissolve_binding_inner(app, paths, state, agent_id)?;
     emit_task_event(
         app,
@@ -740,6 +758,7 @@ pub(crate) fn fail_task_inner(
     });
     let next = task.clone();
     write_tasks(paths, &tasks)?;
+    try_recompute_phases(app, paths, &next);
     let _ = dissolve_binding_inner(app, paths, state, agent_id)?;
     emit_task_event(
         app,
