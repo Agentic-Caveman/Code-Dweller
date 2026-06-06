@@ -1331,8 +1331,6 @@ trait LocalDateParts {
     fn year(&self) -> i32;
     fn month(&self) -> u32;
     fn day(&self) -> u32;
-    fn hour(&self) -> u32;
-    fn minute(&self) -> u32;
 }
 
 impl<Tz: chrono::TimeZone> LocalDateParts for chrono::DateTime<Tz> {
@@ -1348,11 +1346,4 @@ impl<Tz: chrono::TimeZone> LocalDateParts for chrono::DateTime<Tz> {
         chrono::Datelike::day(self)
     }
 
-    fn hour(&self) -> u32 {
-        chrono::Timelike::hour(self)
-    }
-
-    fn minute(&self) -> u32 {
-        chrono::Timelike::minute(self)
-    }
 }

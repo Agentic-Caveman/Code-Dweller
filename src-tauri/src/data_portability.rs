@@ -5,7 +5,7 @@ use crate::{
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     fs,

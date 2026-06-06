@@ -1,14 +1,11 @@
 use crate::{
-    agentic_types::{
-        AgenticTaskMetadata, BlockerType, EvidenceSeverity, ExpectedDeliverable,
-        ExpectedDeliverableKind, ResolvedTaskInputs, ToolCoverageResult, ToolSkip,
-    },
+    agentic_types::{ExpectedDeliverableKind, ToolCoverageResult},
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
     task_board::{read_observations, TaskBoardTask},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -399,7 +396,7 @@ pub struct VerifierReport {
 
 pub fn verify_evidence(task: &TaskBoardTask, evidence: &DerivedEvidence) -> VerifierReport {
     let mut hard_blockers = Vec::new();
-    let mut soft_findings = Vec::new();
+    let soft_findings = Vec::new();
     let mut missing_evidence = Vec::new();
 
     // Missing output artifact
@@ -533,12 +530,12 @@ mod tests {
     use super::*;
     use crate::agentic_types::{
         AgenticTaskMetadata, ExpectedDeliverable, ExpectedDeliverableKind, ResolvedInputKind,
-        ResolvedOutputRoot, ResolvedSourceInput, ResolvedTaskInputs, ToolCoverageResult, ToolSkip,
-        ResolvedDependencyInput,
+        ResolvedOutputRoot, ResolvedSourceInput, ResolvedTaskInputs, ResolvedDependencyInput,
     };
     use crate::task_board::{TaskBoardTask, TaskStatus};
     use std::fs;
     use std::path::PathBuf;
+    use serde_json::json;
 
 
 
