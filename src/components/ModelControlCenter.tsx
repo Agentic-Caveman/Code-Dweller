@@ -182,7 +182,9 @@ function LocalModelPanel() {
   const projectedVramMb = estimateProjectedVram(selected, profile, state?.hardware.gpus ?? []);
   const layerCount = selected?.layerCount ?? 1;
   const offloadLayers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), layerCount));
-  const tensorSplit = profile.tensorSplit?.join(", ") ?? "1";
+  const gpuCount = state?.hardware.gpus.length ?? 0;
+  const tensorSplit = tensorSplitTextForGpuCount(profile.tensorSplit, gpuCount);
+  const splitError = tensorSplitError(profile.tensorSplit, gpuCount);
 
   const handleSave = async () => {
     setSaving(true);
@@ -266,7 +268,7 @@ function LocalModelPanel() {
               <SmallButton tone="amber" onClick={() => void unloadActiveModel()}>
                 Unload
               </SmallButton>
-              <SmallButton tone="gold" filled onClick={handleLoad} disabled={loading}>
+              <SmallButton tone="gold" filled onClick={handleLoad} disabled={loading || Boolean(splitError)}>
                 {loading ? "Loading" : "Load Model"}
               </SmallButton>
             </div>
@@ -336,6 +338,11 @@ function LocalModelPanel() {
                   />
                 </div>
                 <div className="my-1 h-px bg-[rgba(77,184,200,0.08)]" />
+                {splitError && (
+                  <p data-tensor-split-error className="mono m-0 text-[10px] font-semibold text-[var(--status-red)]">
+                    {splitError}
+                  </p>
+                )}
                 <TensorSplitControls value={tensorSplit} onChange={setTensorSplitText} />
               </PanelCard>
               <PanelCard title="Generation">
@@ -360,8 +367,17 @@ function LocalModelPanel() {
 
 function VramMeters({ projectedVramMb, tensorSplit }: { projectedVramMb: number; tensorSplit?: number[] | null }) {
   const hardware = useModelControlStore((store) => store.state?.hardware ?? null);
-  const gpus = hardware?.gpus.length ? hardware.gpus : [{ index: 0, name: "Detected GPU / CPU fallback", vramTotalMb: Math.max(projectedVramMb * 2, 8192), vramUsedMb: 0, vramFreeMb: Math.max(projectedVramMb * 2, 8192) }];
-  const projectedByGpu = splitProjectedVram(projectedVramMb, tensorSplit, gpus.length);
+  const gpus = hardware?.gpus ?? [];
+  const projectedByGpu = splitProjectedVram(projectedVramMb, validTensorSplitForGpuCount(tensorSplit, gpus.length), gpus.length);
+
+  if (gpus.length === 0) {
+    return (
+      <p data-vram-cpu-only className="mono m-0 text-[10px] text-[var(--text-muted)]">
+        CPU-only mode. No detected GPU VRAM allocation is available.
+      </p>
+    );
+  }
+
   return (
     <>
       {gpus.map((gpu, index) => {
@@ -381,19 +397,46 @@ function TensorSplitControls({ value, onChange }: { value: string; onChange: (va
   const gpus = useModelControlStore((store) => store.state?.hardware.gpus ?? []);
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
-  const parts = draft.split(",").map((part) => part.trim());
-  const rows = gpus.length > 1 ? gpus : fallbackGpuRows();
+
+  if (gpus.length === 0) {
+    return (
+      <div data-tensor-split-control data-tensor-split-mode="cpu" data-tensor-split-row-count={0}>
+        <div className="mono mb-1 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Tensor Split</div>
+        <p className="mono m-0 text-[10px] text-[var(--text-muted)]">CPU-only mode. Tensor split is unavailable.</p>
+      </div>
+    );
+  }
+
+  if (gpus.length === 1) {
+    return (
+      <div data-tensor-split-control data-tensor-split-mode="single" data-tensor-split-row-count={1}>
+        <div className="mono mb-1 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Tensor Split</div>
+        <p className="mono m-0 text-[10px] text-[var(--text-muted)]">
+          Single GPU detected: {gpus[0]?.name}. Multi-GPU tensor split is unavailable.
+        </p>
+      </div>
+    );
+  }
+
+  const parts = draft
+    ? draft.split(",").map((part) => part.trim())
+    : Array.from({ length: gpus.length }, () => "");
+  const invalid = parts.length !== gpus.length || parts.some((part) => {
+    const value = Number(part);
+    return !Number.isFinite(value) || value < 0;
+  });
   const commitDraft = () => onChange(draft);
+
   return (
-    <div data-tensor-split-control>
+    <div data-tensor-split-control data-tensor-split-mode="multi" data-tensor-split-row-count={gpus.length} data-tensor-split-valid={!invalid}>
       <div className="mono mb-1 text-[10px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">Tensor Split</div>
       <div className="grid grid-cols-2 gap-2">
-        {rows.map((gpu, index) => (
+        {gpus.map((gpu, index) => (
           <label key={gpu.index} className="grid grid-cols-[1fr_72px] items-center gap-2">
             <span className="truncate text-[11.5px] font-semibold text-[var(--text-primary)]">{gpu.name}</span>
             <input
               data-tensor-split-input={index}
-              value={parts[index] ?? (index === 0 ? "1" : "0")}
+              value={parts[index] ?? ""}
               onChange={(event) => {
                 const next = [...parts];
                 next[index] = event.currentTarget.value;
@@ -411,6 +454,11 @@ function TensorSplitControls({ value, onChange }: { value: string; onChange: (va
           </label>
         ))}
       </div>
+      {invalid && (
+        <p className="mono m-0 pt-1 text-[10px] text-[var(--status-red)]">
+          Enter one finite non-negative value per detected GPU.
+        </p>
+      )}
     </div>
   );
 }
@@ -1097,6 +1145,29 @@ function estimateProjectedVram(model: ModelLibraryEntry | null, profile: Pick<Mo
   return Math.round(weightMb + kvMb + overhead);
 }
 
+function tensorSplitTextForGpuCount(tensorSplit: number[] | null | undefined, gpuCount: number) {
+  return gpuCount > 1 && tensorSplit?.length ? tensorSplit.join(", ") : "";
+}
+
+function validTensorSplitForGpuCount(tensorSplit: number[] | null | undefined, gpuCount: number) {
+  if (!tensorSplit?.length) return null;
+  if (gpuCount <= 1) return null;
+  if (tensorSplit.length !== gpuCount) return null;
+  if (tensorSplit.some((value) => !Number.isFinite(value) || value < 0)) return null;
+  return tensorSplit;
+}
+
+function tensorSplitError(tensorSplit: number[] | null | undefined, gpuCount: number) {
+  if (gpuCount <= 1 || !tensorSplit?.length) return null;
+  if (tensorSplit.length !== gpuCount) {
+    return `Tensor split has ${tensorSplit.length} entries for ${gpuCount} detected GPUs.`;
+  }
+  if (tensorSplit.some((value) => !Number.isFinite(value) || value < 0)) {
+    return "Tensor split values must be finite non-negative numbers.";
+  }
+  return null;
+}
+
 function splitProjectedVram(projectedVramMb: number, tensorSplit: number[] | null | undefined, gpuCount: number) {
   if (gpuCount <= 0) return [];
   if (gpuCount === 1) return [projectedVramMb];
@@ -1113,13 +1184,6 @@ function splitProjectedVram(projectedVramMb: number, tensorSplit: number[] | nul
     allocated += share;
     return share;
   });
-}
-
-function fallbackGpuRows(): ModelGpuInfo[] {
-  return [
-    { index: 0, name: "GPU 0", vramTotalMb: 16384, vramUsedMb: 0, vramFreeMb: 16384 },
-    { index: 1, name: "GPU 1", vramTotalMb: 12288, vramUsedMb: 0, vramFreeMb: 12288 },
-  ];
 }
 
 function formatBytes(bytes: number) {
