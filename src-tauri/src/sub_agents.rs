@@ -138,40 +138,7 @@ fn now() -> String {
     Local::now().to_rfc3339()
 }
 
-fn initial_phase_registry(coding_task_id: &str, writer_task_id: &str) -> PhaseRegistry {
-    let mut registry = BTreeMap::new();
-    registry.insert(
-        "phase_build".to_string(),
-        PhaseRecord {
-            id: "phase_build".to_string(),
-            description: "Build artifact".to_string(),
-            depends_on: None,
-            tasks: vec![coding_task_id.to_string()],
-            state: PhaseState::Active,
-        },
-    );
-    registry.insert(
-        "phase_write".to_string(),
-        PhaseRecord {
-            id: "phase_write".to_string(),
-            description: "Write handoff from accepted artifact".to_string(),
-            depends_on: Some("phase_build".to_string()),
-            tasks: vec![writer_task_id.to_string()],
-            state: PhaseState::Waiting,
-        },
-    );
-    registry.insert(
-        "phase_final_judgment".to_string(),
-        PhaseRecord {
-            id: "phase_final_judgment".to_string(),
-            description: "Final judgment phase".to_string(),
-            depends_on: Some("phase_write".to_string()),
-            tasks: Vec::new(),
-            state: PhaseState::Waiting,
-        },
-    );
-    registry
-}
+
 
 
 
@@ -309,8 +276,7 @@ pub(crate) fn spawn_sub_agent_inner(
         json!({
             "taskId": task_id,
             "agentId": normalize_agent(agent_id),
-            "soulLabel": format!("{}.md", normalize_agent(agent_id)),
-            "contextKeys": context_keys(&context)
+            "soulLabel": format!("{}.md", normalize_agent(agent_id))
         }),
     )?;
     Ok(SpawnOutcome::Spawned(context))
@@ -376,40 +342,7 @@ pub(crate) fn build_context_package(
     })
 }
 
-fn context_keys(context: &SubAgentContextPackage) -> Vec<String> {
-    serde_json::to_value(context)
-        .ok()
-        .and_then(|value| {
-            value
-                .as_object()
-                .map(|object| object.keys().cloned().collect::<Vec<_>>())
-        })
-        .unwrap_or_default()
-}
 
-fn context_isolated(context: &SubAgentContextPackage) -> bool {
-    let expected = [
-        "soulFile",
-        "taskDescription",
-        "completionCriteria",
-        "resolvedInputs",
-        "dependencyContracts",
-        "expectedDeliverables",
-        "evidenceChecks",
-        "retryConstraints",
-        "scopedTools",
-    ]
-    .into_iter()
-    .collect::<HashSet<_>>();
-    serde_json::to_value(context).ok().and_then(|value| {
-        value.as_object().map(|object| {
-            object.keys().map(String::as_str).collect::<HashSet<_>>() == expected
-                && !value.to_string().contains("conversationHistory")
-                && !value.to_string().contains("knowledgeGraph")
-                && !value.to_string().contains("userName")
-        })
-    }) == Some(true)
-}
 
 pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
     let inputs = metadata.resolved_inputs.as_ref()?;
@@ -1107,21 +1040,7 @@ fn set_task_status(
     Ok(next)
 }
 
-fn set_lane_state(
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    lane: AgentLaneRecord,
-    status: TaskStatus,
-) -> CommandResult<()> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    ensure_metadata(task).lane_state = Some(lane);
-    transition_task_status(task, status, Some("worker-slot-probe".to_string()));
-    write_tasks(paths, &tasks)
-}
+
 
 
 

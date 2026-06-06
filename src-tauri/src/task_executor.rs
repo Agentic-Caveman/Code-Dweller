@@ -620,20 +620,7 @@ fn task_status(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<Option<
     Ok(task_by_id(paths, task_id)?.map(|task| task.status))
 }
 
-fn task_has_transition(task: &TaskBoardTask, from: TaskStatus, to: TaskStatus) -> bool {
-    serde_json::to_value(&task.state_history)
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .is_some_and(|transitions| {
-            transitions.iter().any(|transition| {
-                transition.get("from").is_some_and(|value| {
-                    serde_json::from_value::<TaskStatus>(value.clone()).ok() == Some(from.clone())
-                }) && transition.get("to").is_some_and(|value| {
-                    serde_json::from_value::<TaskStatus>(value.clone()).ok() == Some(to.clone())
-                })
-            })
-        })
-}
+
 
 // SLICE_C_TEST_BOUNDARY — source below is test-only; the guard tests scan only
 // the production source above this marker.
