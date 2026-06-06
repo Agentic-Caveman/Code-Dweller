@@ -1667,3 +1667,15 @@ async fn close_browser(state: &BrowserControllerState) {
         let _ = session.browser.wait().await;
     }
 }
+
+/// Close the app-launched headless browser on exit so chrome-headless-shell is
+/// not orphaned. The debug-bridge session intentionally connects to the user's
+/// own Chrome, so it is left untouched here — only the browser we spawned is
+/// terminated. Bounded by a timeout so a wedged CDP connection cannot stall
+/// shutdown.
+pub fn terminate_browser_on_exit(app: &AppHandle) {
+    let state = app.state::<BrowserControllerState>();
+    tauri::async_runtime::block_on(async {
+        let _ = tokio::time::timeout(Duration::from_secs(5), close_browser(state.inner())).await;
+    });
+}

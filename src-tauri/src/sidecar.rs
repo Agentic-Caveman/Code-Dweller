@@ -1,14 +1,14 @@
 use crate::{
     commands::{CommandError, CommandResult},
-    execution_stream::{
-        emit_execution_event, ExecutionEvent, ExecutionEventType,
-    },
+    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     runtime_lanes,
 };
+use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -31,6 +31,10 @@ const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
 const DEFAULT_MMAP: bool = true;
+const NVIDIA_SMI_PATHS: &[&str] = &[
+    "C:\\Windows\\System32\\nvidia-smi.exe",
+    "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
+];
 const MIN_PORT: u16 = 49152;
 const MAX_PORT: u16 = 65535;
 const HEALTH_TIMEOUT_MS: u64 = 120_000;
@@ -99,6 +103,8 @@ struct SidecarInner {
     last_runtime_lane: String,
     last_runtime_binary: String,
     last_recommended_parallel: u32,
+    last_placement: Option<MeasuredPlacement>,
+    pending_devices: Vec<PlacementDevice>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -156,6 +162,34 @@ pub struct SidecarStatus {
     pub recommended_parallel: u32,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementDevice {
+    pub name: String,
+    pub buffer_size_mi_b: f64,
+    pub raw_pre_load_used_mi_b: Option<f64>,
+    pub raw_post_load_used_mi_b: Option<f64>,
+    pub used_vram_mi_b: Option<f64>,
+    pub vram_total_mi_b: Option<f64>,
+    pub measured_delta_mi_b: Option<f64>,
+    pub model_buffer_mi_b: Option<f64>,
+    pub context_buffer_mi_b: Option<f64>,
+    pub compute_buffer_mi_b: Option<f64>,
+    pub recurrent_buffer_mi_b: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasuredPlacement {
+    pub model_id: String,
+    pub source: String,
+    pub profile: ModelProfile,
+    pub devices: Vec<PlacementDevice>,
+    pub measured_at: String,
+    pub context_size: Option<u32>,
+    pub kv_per_token_mi_b: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnloadResult {
@@ -171,12 +205,20 @@ struct ResolvedLaunch {
     display_model_path: PathBuf,
     ctx_size: u32,
     args: Vec<String>,
+    command_plan: Option<RuntimeCommandPlan>,
     cuda_visible_devices: Option<String>,
     nvidia_smi_status: String,
     sidecar_name: String,
     runtime_lane: String,
     runtime_binary: String,
     recommended_parallel: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeCommandPlan {
+    executable_path: PathBuf,
+    current_dir: PathBuf,
+    path_prepend: PathBuf,
 }
 
 #[tauri::command]
@@ -220,6 +262,198 @@ pub async fn unload_model(
 #[tauri::command]
 pub fn sidecar_get_status(sidecar: State<'_, LlamaSidecarState>) -> SidecarStatus {
     sidecar_status(sidecar.inner())
+}
+
+/// Pre-load VRAM planning via `llama-fit-params --fit-print`.
+///
+/// This is the allocator-grade pre-load planning source: it reports the
+/// per-device buffer sizes llama.cpp would allocate for the given profile
+/// without performing a real load, so the Model Control Center can render a
+/// fit verdict before the model is ever loaded. Profiles that fit-print cannot
+/// plan (mmproj / embedding / speculative) are rejected with a clear reason so
+/// the UI can fall back to the metadata-unavailable / repair flow.
+#[tauri::command]
+pub async fn plan_fit_print(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    model_id: String,
+    profile: ModelProfile,
+) -> CommandResult<MeasuredPlacement> {
+    if profile
+        .mmproj
+        .as_deref()
+        .map(|value| !value.is_empty())
+        .unwrap_or(false)
+    {
+        return Err(CommandError::ModelLoadFailed(
+            "Pre-load planning skipped: fit-print does not support local mmproj placement for this profile.".to_string(),
+        ));
+    }
+    if profile.embedding_mode.unwrap_or(false)
+        || profile
+            .embedding_model_id
+            .as_deref()
+            .map(|value| !value.is_empty())
+            .unwrap_or(false)
+    {
+        return Err(CommandError::ModelLoadFailed(
+            "Pre-load planning skipped: fit-print does not support embedding placement for this profile.".to_string(),
+        ));
+    }
+    if profile
+        .spec_type
+        .as_deref()
+        .map(|value| value != "disabled")
+        .unwrap_or(false)
+    {
+        return Err(CommandError::ModelLoadFailed(
+            "Pre-load planning skipped: fit-print does not support speculative placement for this profile.".to_string(),
+        ));
+    }
+
+    let model_path = resolve_model_file(paths.inner(), &model_id)?;
+    let model_estimate_mb = model_path
+        .metadata()
+        .map(|metadata| (metadata.len() / 1_048_576).saturating_add(512))
+        .unwrap_or(4096);
+    // Re-uses the 60s-cached runtime detection, so this does not re-poll
+    // nvidia-smi on every profile edit — only the fit-print binary runs.
+    let runtime = runtime_lanes::resolve_launch_runtime(
+        &app,
+        paths.inner(),
+        model_estimate_mb,
+        profile.parallel.or(profile.parallel_slots),
+    )?;
+    let plan = resolve_fit_print_command_plan(&app, runtime.lane).ok_or_else(|| {
+        CommandError::ModelLoadFailed(format!(
+            "Pre-load planning unavailable: llama-fit-params binary not found for the {} runtime lane.",
+            runtime.lane.as_str()
+        ))
+    })?;
+    let tensor_split = tensor_split_for_launch(
+        profile.tensor_split.as_deref(),
+        runtime.lane,
+        runtime.detected_gpu_count,
+    )?;
+    let ctx_size = profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE);
+    let parallel_slots = runtime.parallel.max(1);
+
+    let mut args = vec![
+        "--fit-print".to_string(),
+        "on".to_string(),
+        "--fit".to_string(),
+        "off".to_string(),
+        "--model".to_string(),
+        model_path.to_string_lossy().to_string(),
+        "--ctx-size".to_string(),
+        ctx_size.to_string(),
+        "--n-gpu-layers".to_string(),
+        profile.n_gpu_layers.unwrap_or(0).to_string(),
+        "--flash-attn".to_string(),
+        if profile.flash_attention.unwrap_or(DEFAULT_FLASH_ATTENTION) {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        },
+        "--cache-type-k".to_string(),
+        profile
+            .cache_type_k
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CACHE_TYPE.to_string()),
+        "--cache-type-v".to_string(),
+        profile
+            .cache_type_v
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CACHE_TYPE.to_string()),
+        "--batch-size".to_string(),
+        profile.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).to_string(),
+        "--ubatch-size".to_string(),
+        profile
+            .ubatch_size
+            .unwrap_or(DEFAULT_UBATCH_SIZE)
+            .to_string(),
+        "--parallel".to_string(),
+        parallel_slots.to_string(),
+    ];
+    if let Some(tensor_split) = tensor_split {
+        args.push("--tensor-split".to_string());
+        args.push(
+            tensor_split
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    args.push(if profile.mmap.unwrap_or(DEFAULT_MMAP) {
+        "--mmap".to_string()
+    } else {
+        "--no-mmap".to_string()
+    });
+    if profile.mlock.unwrap_or(false) {
+        args.push("--mlock".to_string());
+    }
+
+    let path_env = sidecar_process_path(&app, Some(plan.path_prepend.as_path()))?;
+    let executable_path = plan.executable_path.clone();
+    let current_dir = plan.current_dir.clone();
+    let cuda_visible_devices = runtime.cuda_visible_devices.clone();
+
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        let mut command = StdCommand::new(&executable_path);
+        command.args(&args).current_dir(&current_dir);
+        if let Some(path_env) = path_env {
+            command.env("PATH", path_env);
+        }
+        if let Some(cuda_visible_devices) = cuda_visible_devices {
+            command.env("CUDA_VISIBLE_DEVICES", cuda_visible_devices);
+        }
+        command.output()
+    })
+    .await
+    .map_err(|error| CommandError::ModelLoadFailed(format!("fit-print task join error: {error}")))?
+    .map_err(|error| {
+        CommandError::ModelLoadFailed(format!("fit-print failed to launch: {error}"))
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CommandError::ModelLoadFailed(format!(
+            "fit-print failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let devices = parse_fit_print_output(&stdout);
+    if !devices.iter().any(|device| is_cuda_device_name(&device.name)) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(CommandError::ModelLoadFailed(format!(
+            "fit-print returned no GPU placement rows{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        )));
+    }
+
+    let mut kv_per_token_mi_b = None;
+    let total_kv: f64 = devices.iter().filter_map(|d| d.context_buffer_mi_b).sum();
+    if total_kv > 0.0 && ctx_size > 0 {
+        kv_per_token_mi_b = Some(total_kv / ctx_size as f64);
+    }
+
+    Ok(MeasuredPlacement {
+        model_id,
+        source: "fit-print-preload".to_string(),
+        profile,
+        devices,
+        measured_at: Local::now().to_rfc3339(),
+        context_size: Some(ctx_size),
+        kv_per_token_mi_b,
+    })
 }
 
 #[tauri::command]
@@ -308,24 +542,40 @@ async fn load_model_inner(
             return Err(error);
         }
     };
+    let pre_load_vram = query_vram_snapshots();
 
     let port = choose_random_port(sidecar.inner.lock().unwrap().last_selected_port)?;
     let mut args = resolved.args.clone();
     replace_port_arg(&mut args, port);
 
-    let mut command = app
-        .shell()
-        .sidecar(&resolved.sidecar_name)
-        .map_err(|error| CommandError::ModelLoadFailed(format!("create sidecar command: {error}")))?
-        .args(args.clone());
+    let mut command = if let Some(plan) = &resolved.command_plan {
+        app.shell()
+            .command(&plan.executable_path)
+            .current_dir(&plan.current_dir)
+    } else {
+        app.shell()
+            .sidecar(&resolved.sidecar_name)
+            .map_err(|error| {
+                CommandError::ModelLoadFailed(format!("create sidecar command: {error}"))
+            })?
+    }
+    .args(args.clone());
     if let Some(cuda_visible_devices) = &resolved.cuda_visible_devices {
         command = command.env("CUDA_VISIBLE_DEVICES", cuda_visible_devices);
     }
-    if let Some(path_value) = sidecar_process_path(app)? {
+    if let Some(path_value) = sidecar_process_path(
+        app,
+        resolved
+            .command_plan
+            .as_ref()
+            .map(|plan| plan.path_prepend.as_path()),
+    )? {
         command = command.env("PATH", path_value);
     }
-    if let Some(backend_path) = sidecar_backend_path(app) {
-        command = command.env("GGML_BACKEND_PATH", backend_path);
+    if resolved.command_plan.is_none() {
+        if let Some(backend_path) = sidecar_backend_path(app) {
+            command = command.env("GGML_BACKEND_PATH", backend_path);
+        }
     }
 
     let (rx, child) = match command.spawn() {
@@ -361,6 +611,7 @@ async fn load_model_inner(
         inner.last_runtime_lane = resolved.runtime_lane.clone();
         inner.last_runtime_binary = resolved.runtime_binary.clone();
         inner.last_recommended_parallel = resolved.recommended_parallel;
+        inner.pending_devices = Vec::new();
     }
 
     spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, kind);
@@ -393,6 +644,40 @@ async fn load_model_inner(
         inner.loaded = true;
         inner.health_ready = true;
         inner.context_max = resolved.ctx_size;
+    }
+
+    let post_load_vram = query_vram_snapshots();
+    let pending_devices = {
+        let inner = sidecar.inner.lock().unwrap();
+        inner.pending_devices.clone()
+    };
+    let measured_placement = build_measured_placement(
+        &resolved.model_id,
+        &profile,
+        &pre_load_vram,
+        &post_load_vram,
+        &pending_devices,
+    );
+    if let Some(placement) = measured_placement {
+        {
+            let mut inner = sidecar.inner.lock().unwrap();
+            inner.last_placement = Some(placement.clone());
+        }
+        let _ = persist_measured_placement(paths, &placement);
+        emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::ModelPlacement,
+                payload: json!({
+                    "modelId": placement.model_id,
+                    "source": placement.source,
+                    "profile": placement.profile,
+                    "devices": placement.devices,
+                    "measuredAt": placement.measured_at,
+                }),
+            },
+        )?;
     }
 
     emit_execution_event(
@@ -491,7 +776,10 @@ fn tensor_split_for_launch(
     if values.is_empty() {
         return Ok(None);
     }
-    if values.iter().any(|value| !value.is_finite() || *value < 0.0) {
+    if values
+        .iter()
+        .any(|value| !value.is_finite() || *value < 0.0)
+    {
         return Err(CommandError::ModelLoadFailed(
             "tensor_split values must be finite non-negative numbers.".to_string(),
         ));
@@ -554,6 +842,7 @@ fn resolve_launch(
         model_estimate_mb,
         profile.parallel.or(profile.parallel_slots),
     )?;
+    let command_plan = resolve_runtime_command_plan(app, runtime.lane, &runtime.binary_file);
     let tensor_split = tensor_split_for_launch(
         profile.tensor_split.as_deref(),
         runtime.lane,
@@ -652,11 +941,15 @@ fn resolve_launch(
         display_model_path: model_path,
         ctx_size,
         args,
+        runtime_binary: command_plan
+            .as_ref()
+            .map(|plan| plan.executable_path.to_string_lossy().to_string())
+            .unwrap_or_else(|| runtime.binary_file.clone()),
+        command_plan,
         cuda_visible_devices: runtime.cuda_visible_devices,
         nvidia_smi_status: runtime.nvidia_smi_status,
         sidecar_name: runtime.sidecar_name,
         runtime_lane: runtime.lane.as_str().to_string(),
-        runtime_binary: runtime.binary_file,
         recommended_parallel: parallel_slots,
     })
 }
@@ -717,9 +1010,24 @@ fn spawn_sidecar_watcher(
                     }
                 }
                 CommandEvent::Stderr(bytes) => {
-                    let line = String::from_utf8_lossy(&bytes);
-                    if !line.trim().is_empty() {
-                        println!("[llama-server stderr] {}", line.trim());
+                    let text = String::from_utf8_lossy(&bytes);
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            println!("[llama-server stderr] {}", trimmed);
+                            match kind {
+                                SidecarKind::Inference => {
+                                    if let Some(s) = app.try_state::<LlamaSidecarState>() {
+                                        capture_placement_line(s.inner(), trimmed);
+                                    }
+                                }
+                                SidecarKind::Embedding => {
+                                    if let Some(s) = app.try_state::<EmbeddingSidecarState>() {
+                                        capture_placement_line(s.inner().inner(), trimmed);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 CommandEvent::Error(error) => {
@@ -736,11 +1044,18 @@ fn spawn_sidecar_watcher(
     });
 }
 
-fn sidecar_process_path(app: &AppHandle) -> CommandResult<Option<String>> {
-    let Some(dll_dir) = sidecar_dll_dir(app) else {
+fn sidecar_process_path(
+    app: &AppHandle,
+    path_prepend: Option<&Path>,
+) -> CommandResult<Option<String>> {
+    let fallback_dir = sidecar_dll_dir(app);
+    let Some(first_dir) = path_prepend
+        .map(Path::to_path_buf)
+        .or_else(|| fallback_dir.clone())
+    else {
         return Ok(None);
     };
-    let mut entries = vec![dll_dir];
+    let mut entries = vec![first_dir];
     if let Some(current_path) = env::var_os("PATH") {
         entries.extend(env::split_paths(&current_path));
     }
@@ -767,6 +1082,67 @@ fn sidecar_backend_path(app: &AppHandle) -> Option<String> {
     sidecar_dll_dir(app)
         .filter(|path| path.join("ggml-cpu-x64.dll").is_file())
         .map(|path| path.to_string_lossy().to_string())
+}
+
+fn resolve_runtime_command_plan(
+    app: &AppHandle,
+    lane: runtime_lanes::RuntimeLane,
+    binary_file: &str,
+) -> Option<RuntimeCommandPlan> {
+    runtime_binaries_dirs(app)
+        .into_iter()
+        .find_map(|binaries_dir| {
+            runtime_command_plan_for_binaries(lane, binary_file, &binaries_dir)
+        })
+}
+
+fn runtime_command_plan_for_binaries(
+    lane: runtime_lanes::RuntimeLane,
+    binary_file: &str,
+    binaries_dir: &Path,
+) -> Option<RuntimeCommandPlan> {
+    let runtime_dir = match lane {
+        runtime_lanes::RuntimeLane::CudaBlackwell => binaries_dir.join("llama").join("cuda13"),
+        _ => return None,
+    };
+    let executable_path = runtime_dir.join(binary_file);
+    executable_path.is_file().then(|| RuntimeCommandPlan {
+        executable_path,
+        current_dir: runtime_dir.clone(),
+        path_prepend: runtime_dir.clone(),
+    })
+}
+
+/// Locate the `llama-fit-params` binary that ships alongside the runtime-lane
+/// llama-server build, so pre-load planning links against the same ggml/cuda
+/// DLLs the real load uses.
+fn resolve_fit_print_command_plan(
+    app: &AppHandle,
+    lane: runtime_lanes::RuntimeLane,
+) -> Option<RuntimeCommandPlan> {
+    runtime_binaries_dirs(app).into_iter().find_map(|binaries_dir| {
+        runtime_command_plan_for_binaries(lane, "llama-fit-params.exe", &binaries_dir)
+    })
+}
+
+fn runtime_binaries_dirs(app: &AppHandle) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        dirs.push(resource_dir.join("binaries"));
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        dirs.push(PathBuf::from(manifest_dir).join("binaries"));
+    }
+    dedupe_paths(dirs)
+}
+
+fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.into_iter().fold(Vec::new(), |mut deduped, path| {
+        if !deduped.iter().any(|existing| existing == &path) {
+            deduped.push(path);
+        }
+        deduped
+    })
 }
 
 fn handle_sidecar_exit(
@@ -918,6 +1294,577 @@ fn health_is_ready(port: u16) -> bool {
         && response.contains("\"ok\"")
 }
 
+#[derive(Debug, Clone)]
+struct VramSnapshot {
+    index: u32,
+    used_mib: f64,
+    total_mib: f64,
+}
+
+/// Fresh per-GPU `(index, used_mib, total_mib)` straight from nvidia-smi, for
+/// callers that need live VRAM rather than the 60s-cached runtime detection.
+pub(crate) fn current_vram_usage() -> Vec<(u32, f64, f64)> {
+    query_vram_snapshots()
+        .into_iter()
+        .map(|snapshot| (snapshot.index, snapshot.used_mib, snapshot.total_mib))
+        .collect()
+}
+
+fn query_vram_snapshots() -> Vec<VramSnapshot> {
+    let Some(path) = NVIDIA_SMI_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+    else {
+        return Vec::new();
+    };
+    let Ok(output) = StdCommand::new(path)
+        .args([
+            "--query-gpu=index,memory.total,memory.used",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let parts = line.split(',').map(str::trim).collect::<Vec<_>>();
+            if parts.len() < 3 {
+                return None;
+            }
+            Some(VramSnapshot {
+                index: parts[0].parse::<u32>().ok()?,
+                total_mib: parts[1].parse::<f64>().ok()?,
+                used_mib: parts[2].parse::<f64>().ok()?,
+            })
+        })
+        .collect()
+}
+
+fn build_measured_placement(
+    model_id: &str,
+    profile: &ModelProfile,
+    pre_load: &[VramSnapshot],
+    post_load: &[VramSnapshot],
+    pending_devices: &[PlacementDevice],
+) -> Option<MeasuredPlacement> {
+    let mut devices = Vec::new();
+
+    let has_parsed_logs = !pending_devices.is_empty() && pending_devices.iter().any(|d| {
+        d.model_buffer_mi_b.is_some() || d.context_buffer_mi_b.is_some()
+    });
+
+    if has_parsed_logs {
+        for device in pending_devices {
+            if device.name == "Host" {
+                continue;
+            }
+            let mut dev = device.clone();
+            if let Some(index) = parse_gpu_index(&device.name) {
+                if let Some(post) = post_load.iter().find(|snapshot| snapshot.index == index) {
+                    dev.vram_total_mi_b = Some(post.total_mib);
+                    dev.used_vram_mi_b = Some(post.used_mib);
+                    dev.raw_post_load_used_mi_b = Some(post.used_mib);
+                    if let Some(pre) = pre_load.iter().find(|snapshot| snapshot.index == index) {
+                        dev.raw_pre_load_used_mi_b = Some(pre.used_mib);
+                        dev.measured_delta_mi_b = Some((post.used_mib - pre.used_mib).max(0.0));
+                    }
+                }
+            }
+            devices.push(dev);
+        }
+    } else {
+        for post in post_load {
+            let pre = pre_load.iter().find(|snapshot| snapshot.index == post.index);
+            let pre_used = pre.map(|snapshot| snapshot.used_mib).unwrap_or(post.used_mib);
+            let delta = (post.used_mib - pre_used).max(0.0);
+            if delta <= 0.0 {
+                continue;
+            }
+            devices.push(PlacementDevice {
+                name: format!("CUDA{}", post.index),
+                buffer_size_mi_b: delta,
+                raw_pre_load_used_mi_b: Some(pre_used),
+                raw_post_load_used_mi_b: Some(post.used_mib),
+                used_vram_mi_b: Some(post.used_mib),
+                vram_total_mi_b: Some(post.total_mib),
+                measured_delta_mi_b: Some(delta),
+                model_buffer_mi_b: None,
+                context_buffer_mi_b: None,
+                compute_buffer_mi_b: None,
+                recurrent_buffer_mi_b: None,
+            });
+        }
+    }
+
+    if devices.is_empty() {
+        return None;
+    }
+
+    let context_size = profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE);
+    let mut kv_per_token_mi_b = None;
+    if has_parsed_logs {
+        let total_kv: f64 = devices.iter().filter_map(|d| d.context_buffer_mi_b).sum();
+        if total_kv > 0.0 && context_size > 0 {
+            kv_per_token_mi_b = Some(total_kv / context_size as f64);
+        }
+    }
+
+    Some(MeasuredPlacement {
+        model_id: model_id.to_string(),
+        source: "measured-load".to_string(),
+        profile: profile.clone(),
+        devices,
+        measured_at: Local::now().to_rfc3339(),
+        context_size: Some(context_size),
+        kv_per_token_mi_b,
+    })
+}
+
+fn is_cuda_device_name(name: &str) -> bool {
+    name.len() > 4
+        && name.starts_with("CUDA")
+        && name[4..].chars().all(|character| character.is_ascii_digit())
+}
+
+/// Parse `llama-fit-params --fit-print` stdout rows of the form
+/// `CUDA0 <model> <context> <compute>` (MiB) into placement devices, summing
+/// the three buffers into a single residency figure (`bufferSizeMiB`) that the
+/// allocator consumes the same way it consumes a measured nvidia-smi delta.
+fn parse_fit_print_output(stdout: &str) -> Vec<PlacementDevice> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let parts = line.split_whitespace().collect::<Vec<_>>();
+            if parts.len() < 4 {
+                return None;
+            }
+            let name = parts[0];
+            if !(is_cuda_device_name(name) || name == "Host") {
+                return None;
+            }
+            let model = parts[1].parse::<f64>().ok()?;
+            let context = parts[2].parse::<f64>().ok()?;
+            let compute = parts[3].parse::<f64>().ok()?;
+            let residency = model + context + compute;
+            Some(PlacementDevice {
+                name: name.to_string(),
+                buffer_size_mi_b: residency,
+                raw_pre_load_used_mi_b: None,
+                raw_post_load_used_mi_b: None,
+                used_vram_mi_b: None,
+                vram_total_mi_b: None,
+                measured_delta_mi_b: None,
+                model_buffer_mi_b: Some(model),
+                context_buffer_mi_b: Some(context),
+                compute_buffer_mi_b: Some(compute),
+                recurrent_buffer_mi_b: None,
+            })
+        })
+        .collect()
+}
+
+fn parse_gpu_index(name: &str) -> Option<u32> {
+    if name.starts_with("CUDA") {
+        name[4..].parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_breakdown_line(line: &str) -> Option<(String, f64, f64, f64, f64, Option<f64>, Option<f64>)> {
+    if !line.contains('|') {
+        return None;
+    }
+    let parts: Vec<&str> = line.split('|').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let part2 = parts[1].trim();
+    let part3 = parts[2].trim();
+
+    let name = if part2.contains("Host") {
+        "Host".to_string()
+    } else if let Some(idx) = part2.find("CUDA") {
+        let after_cuda = &part2[idx..];
+        let end_idx = after_cuda.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(after_cuda.len());
+        after_cuda[..end_idx].to_string()
+    } else {
+        return None;
+    };
+
+    // Check for parentheses
+    if let (Some(start), Some(end)) = (part3.find('('), part3.find(')')) {
+        let inside = &part3[start + 1..end];
+        let eq_parts: Vec<&str> = inside.split('=').map(|s| s.trim()).collect();
+        if eq_parts.len() == 2 {
+            let used = eq_parts[0].parse::<f64>().ok()?;
+            let plus_parts: Vec<&str> = eq_parts[1].split('+').map(|s| s.trim()).collect();
+            if plus_parts.len() == 3 {
+                let model = plus_parts[0].parse::<f64>().ok()?;
+                let context = plus_parts[1].parse::<f64>().ok()?;
+                let compute = plus_parts[2].parse::<f64>().ok()?;
+                
+                // Parse total and free from the outer part
+                let outer_eq_parts: Vec<&str> = part3[..start].split('=').map(|s| s.trim()).collect();
+                let mut total = None;
+                let mut free = None;
+                if !outer_eq_parts.is_empty() {
+                    total = outer_eq_parts[0].parse::<f64>().ok();
+                }
+                if outer_eq_parts.len() >= 2 {
+                    if let Some(plus_idx) = outer_eq_parts[1].find('+') {
+                        free = outer_eq_parts[1][..plus_idx].trim().parse::<f64>().ok();
+                    }
+                }
+
+                return Some((name, model, context, compute, used, total, free));
+            }
+        }
+    } else {
+        // Host format: 344 = 272 + 0 + 72
+        let eq_parts: Vec<&str> = part3.split('=').map(|s| s.trim()).collect();
+        if eq_parts.len() == 2 {
+            let used = eq_parts[0].parse::<f64>().ok()?;
+            let plus_parts: Vec<&str> = eq_parts[1].split('+').map(|s| s.trim()).collect();
+            if plus_parts.len() == 3 {
+                let model = plus_parts[0].parse::<f64>().ok()?;
+                let context = plus_parts[1].parse::<f64>().ok()?;
+                let compute = plus_parts[2].parse::<f64>().ok()?;
+                return Some((name, model, context, compute, used, None, None));
+            }
+        }
+    }
+    None
+}
+
+fn parse_load_tensors_line(line: &str) -> Option<(String, f64)> {
+    if !line.contains("load_tensors:") || !line.contains("model buffer size") {
+        return None;
+    }
+    let parts: Vec<&str> = line.split("model buffer size").collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let left = parts[0].trim();
+    let right = parts[1].trim();
+
+    let name = if let Some(idx) = left.find("load_tensors:") {
+        let device_part = left[idx + "load_tensors:".len()..].trim();
+        if device_part.contains("CPU_Mapped") {
+            "Host".to_string()
+        } else {
+            device_part.to_string()
+        }
+    } else {
+        return None;
+    };
+
+    let val_part = right.trim_start_matches('=').trim();
+    let val_tokens: Vec<&str> = val_part.split_whitespace().collect();
+    if !val_tokens.is_empty() {
+        if let Ok(val) = val_tokens[0].parse::<f64>() {
+            return Some((name, val));
+        }
+    }
+    None
+}
+
+fn parse_kv_cache_line(line: &str) -> Option<(String, f64)> {
+    if !line.contains("llama_kv_cache:") || !line.contains("KV buffer size") {
+        return None;
+    }
+    let parts: Vec<&str> = line.split("KV buffer size").collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let left = parts[0].trim();
+    let right = parts[1].trim();
+
+    let name = if let Some(idx) = left.find("llama_kv_cache:") {
+        let device_part = left[idx + "llama_kv_cache:".len()..].trim();
+        device_part.to_string()
+    } else {
+        return None;
+    };
+
+    let val_part = right.trim_start_matches('=').trim();
+    let val_tokens: Vec<&str> = val_part.split_whitespace().collect();
+    if !val_tokens.is_empty() {
+        if let Ok(val) = val_tokens[0].parse::<f64>() {
+            return Some((name, val));
+        }
+    }
+    None
+}
+
+fn parse_recurrent_line(line: &str) -> Option<(String, f64)> {
+    if !line.contains("llama_memory_recurrent:") || !line.contains("RS buffer size") {
+        return None;
+    }
+    let parts: Vec<&str> = line.split("RS buffer size").collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let left = parts[0].trim();
+    let right = parts[1].trim();
+
+    let name = if let Some(idx) = left.find("llama_memory_recurrent:") {
+        let device_part = left[idx + "llama_memory_recurrent:".len()..].trim();
+        device_part.to_string()
+    } else {
+        return None;
+    };
+
+    let val_part = right.trim_start_matches('=').trim();
+    let val_tokens: Vec<&str> = val_part.split_whitespace().collect();
+    if !val_tokens.is_empty() {
+        if let Ok(val) = val_tokens[0].parse::<f64>() {
+            return Some((name, val));
+        }
+    }
+    None
+}
+
+fn parse_compute_line(line: &str) -> Option<(String, f64)> {
+    if !line.contains("sched_reserve:") || !line.contains("compute buffer size") {
+        return None;
+    }
+    let parts: Vec<&str> = line.split("compute buffer size").collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let left = parts[0].trim();
+    let right = parts[1].trim();
+
+    let name = if let Some(idx) = left.find("sched_reserve:") {
+        let device_part = left[idx + "sched_reserve:".len()..].trim();
+        device_part.to_string()
+    } else {
+        return None;
+    };
+
+    let val_part = right.trim_start_matches('=').trim();
+    let val_tokens: Vec<&str> = val_part.split_whitespace().collect();
+    if !val_tokens.is_empty() {
+        if let Ok(val) = val_tokens[0].parse::<f64>() {
+            return Some((name, val));
+        }
+    }
+    None
+}
+
+fn recalculate_buffer_size(device: &mut PlacementDevice) {
+    let model = device.model_buffer_mi_b.unwrap_or(0.0);
+    let context = device.context_buffer_mi_b.unwrap_or(0.0);
+    let compute = device.compute_buffer_mi_b.unwrap_or(0.0);
+    let recurrent = device.recurrent_buffer_mi_b.unwrap_or(0.0);
+    device.buffer_size_mi_b = model + context + compute + recurrent;
+}
+
+fn capture_placement_line(sidecar: &LlamaSidecarState, line: &str) {
+    if let Some((name, model, context, compute, used, total, free)) = parse_breakdown_line(line) {
+        let mut inner = sidecar.inner.lock().unwrap();
+        let idx_opt = inner.pending_devices.iter().position(|d| d.name == name);
+        let mut device = PlacementDevice {
+            name: name.clone(),
+            buffer_size_mi_b: model + context + compute,
+            raw_pre_load_used_mi_b: free.map(|f| total.unwrap_or(0.0) - f),
+            model_buffer_mi_b: Some(model),
+            context_buffer_mi_b: Some(context),
+            compute_buffer_mi_b: Some(compute),
+            recurrent_buffer_mi_b: None,
+            raw_post_load_used_mi_b: Some(used),
+            used_vram_mi_b: Some(used),
+            vram_total_mi_b: total,
+            measured_delta_mi_b: None,
+        };
+        if let Some(idx) = idx_opt {
+            let existing = &mut inner.pending_devices[idx];
+            existing.buffer_size_mi_b = device.buffer_size_mi_b;
+            existing.model_buffer_mi_b = device.model_buffer_mi_b;
+            existing.context_buffer_mi_b = device.context_buffer_mi_b;
+            existing.compute_buffer_mi_b = device.compute_buffer_mi_b;
+            existing.raw_post_load_used_mi_b = device.raw_post_load_used_mi_b;
+            existing.used_vram_mi_b = device.used_vram_mi_b;
+            existing.vram_total_mi_b = device.vram_total_mi_b;
+            recalculate_buffer_size(existing);
+        } else {
+            recalculate_buffer_size(&mut device);
+            inner.pending_devices.push(device);
+        }
+        return;
+    }
+
+    if let Some((name, model)) = parse_load_tensors_line(line) {
+        let mut inner = sidecar.inner.lock().unwrap();
+        let idx_opt = inner.pending_devices.iter().position(|d| d.name == name);
+        if let Some(idx) = idx_opt {
+            let existing = &mut inner.pending_devices[idx];
+            existing.model_buffer_mi_b = Some(model);
+            recalculate_buffer_size(existing);
+        } else {
+            let mut device = PlacementDevice {
+                name,
+                buffer_size_mi_b: model,
+                raw_pre_load_used_mi_b: None,
+                raw_post_load_used_mi_b: None,
+                used_vram_mi_b: None,
+                vram_total_mi_b: None,
+                measured_delta_mi_b: None,
+                model_buffer_mi_b: Some(model),
+                context_buffer_mi_b: None,
+                compute_buffer_mi_b: None,
+                recurrent_buffer_mi_b: None,
+            };
+            recalculate_buffer_size(&mut device);
+            inner.pending_devices.push(device);
+        }
+        return;
+    }
+
+    if let Some((name, kv)) = parse_kv_cache_line(line) {
+        let mut inner = sidecar.inner.lock().unwrap();
+        let idx_opt = inner.pending_devices.iter().position(|d| d.name == name);
+        if let Some(idx) = idx_opt {
+            let existing = &mut inner.pending_devices[idx];
+            existing.context_buffer_mi_b = Some(kv);
+            recalculate_buffer_size(existing);
+        } else {
+            let mut device = PlacementDevice {
+                name,
+                buffer_size_mi_b: kv,
+                raw_pre_load_used_mi_b: None,
+                raw_post_load_used_mi_b: None,
+                used_vram_mi_b: None,
+                vram_total_mi_b: None,
+                measured_delta_mi_b: None,
+                model_buffer_mi_b: None,
+                context_buffer_mi_b: Some(kv),
+                compute_buffer_mi_b: None,
+                recurrent_buffer_mi_b: None,
+            };
+            recalculate_buffer_size(&mut device);
+            inner.pending_devices.push(device);
+        }
+        return;
+    }
+
+    if let Some((name, rs)) = parse_recurrent_line(line) {
+        let mut inner = sidecar.inner.lock().unwrap();
+        let idx_opt = inner.pending_devices.iter().position(|d| d.name == name);
+        if let Some(idx) = idx_opt {
+            let existing = &mut inner.pending_devices[idx];
+            existing.recurrent_buffer_mi_b = Some(rs);
+            recalculate_buffer_size(existing);
+        } else {
+            let mut device = PlacementDevice {
+                name,
+                buffer_size_mi_b: rs,
+                raw_pre_load_used_mi_b: None,
+                raw_post_load_used_mi_b: None,
+                used_vram_mi_b: None,
+                vram_total_mi_b: None,
+                measured_delta_mi_b: None,
+                model_buffer_mi_b: None,
+                context_buffer_mi_b: None,
+                compute_buffer_mi_b: None,
+                recurrent_buffer_mi_b: Some(rs),
+            };
+            recalculate_buffer_size(&mut device);
+            inner.pending_devices.push(device);
+        }
+        return;
+    }
+
+    if let Some((name, compute)) = parse_compute_line(line) {
+        let mut inner = sidecar.inner.lock().unwrap();
+        let idx_opt = inner.pending_devices.iter().position(|d| d.name == name);
+        if let Some(idx) = idx_opt {
+            let existing = &mut inner.pending_devices[idx];
+            existing.compute_buffer_mi_b = Some(compute);
+            recalculate_buffer_size(existing);
+        } else {
+            let mut device = PlacementDevice {
+                name,
+                buffer_size_mi_b: compute,
+                raw_pre_load_used_mi_b: None,
+                raw_post_load_used_mi_b: None,
+                used_vram_mi_b: None,
+                vram_total_mi_b: None,
+                measured_delta_mi_b: None,
+                model_buffer_mi_b: None,
+                context_buffer_mi_b: None,
+                compute_buffer_mi_b: Some(compute),
+                recurrent_buffer_mi_b: None,
+            };
+            recalculate_buffer_size(&mut device);
+            inner.pending_devices.push(device);
+        }
+        return;
+    }
+}
+
+fn measured_placements_path(paths: &CodeDwellerPaths) -> PathBuf {
+    paths.config.join("vram-placements.json")
+}
+
+pub(crate) fn read_measured_placements(
+    paths: &CodeDwellerPaths,
+) -> BTreeMap<String, Vec<MeasuredPlacement>> {
+    let path = measured_placements_path(paths);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, Vec<MeasuredPlacement>>>(&raw).unwrap_or_default()
+}
+
+fn persist_measured_placement(
+    paths: &CodeDwellerPaths,
+    placement: &MeasuredPlacement,
+) -> CommandResult<()> {
+    let mut placements = read_measured_placements(paths);
+    let entries = placements.entry(placement.model_id.clone()).or_default();
+    entries.retain(|entry| !same_placement_profile(&entry.profile, &placement.profile));
+    entries.insert(0, placement.clone());
+    entries.truncate(8);
+    fs::create_dir_all(&paths.config)
+        .map_err(|error| CommandError::ModelLoadFailed(format!("create config dir: {error}")))?;
+    let bytes = serde_json::to_vec_pretty(&placements)
+        .map_err(|error| CommandError::ModelLoadFailed(format!("serialize placements: {error}")))?;
+    fs::write(measured_placements_path(paths), bytes)
+        .map_err(|error| CommandError::ModelLoadFailed(format!("write placements: {error}")))?;
+    Ok(())
+}
+
+fn same_placement_profile(left: &ModelProfile, right: &ModelProfile) -> bool {
+    placement_profile_value(left) == placement_profile_value(right)
+}
+
+fn placement_profile_value(profile: &ModelProfile) -> Value {
+    let mut value = Map::new();
+    value.insert("nGpuLayers".to_string(), json!(profile.n_gpu_layers.unwrap_or(0)));
+    value.insert("tensorSplit".to_string(), json!(profile.tensor_split));
+    value.insert("ctxSize".to_string(), json!(profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)));
+    value.insert("cacheTypeK".to_string(), json!(profile.cache_type_k.as_deref().unwrap_or(DEFAULT_CACHE_TYPE)));
+    value.insert("cacheTypeV".to_string(), json!(profile.cache_type_v.as_deref().unwrap_or(DEFAULT_CACHE_TYPE)));
+    value.insert("batchSize".to_string(), json!(profile.batch_size.unwrap_or(DEFAULT_BATCH_SIZE)));
+    value.insert("ubatchSize".to_string(), json!(profile.ubatch_size.unwrap_or(DEFAULT_UBATCH_SIZE)));
+    value.insert("parallel".to_string(), json!(profile.parallel.or(profile.parallel_slots).unwrap_or(1).max(1)));
+    value.insert("flashAttention".to_string(), json!(profile.flash_attention.unwrap_or(DEFAULT_FLASH_ATTENTION)));
+    value.insert("mmproj".to_string(), json!(profile.mmproj));
+    value.insert("embeddingModelId".to_string(), json!(profile.embedding_model_id));
+    value.insert("embeddingMode".to_string(), json!(profile.embedding_mode.unwrap_or(false)));
+    value.insert("specType".to_string(), json!(profile.spec_type.as_deref().unwrap_or("disabled")));
+    value.insert("specDraftNMax".to_string(), json!(profile.spec_draft_n_max.unwrap_or(2).clamp(1, 20)));
+    Value::Object(value)
+}
+
 fn choose_random_port(avoid: Option<u16>) -> CommandResult<u16> {
     let range = u32::from(MAX_PORT - MIN_PORT + 1);
     let nanos = SystemTime::now()
@@ -990,6 +1937,49 @@ fn emit_inference_error(
             }),
         },
     )
+}
+
+/// Best-effort synchronous termination of every running llama-server child,
+/// called from the Tauri exit handler. Dropping a `CommandChild` only detaches
+/// it, so without this an app close leaves the sidecar orphaned and still
+/// holding the model in VRAM.
+pub fn terminate_sidecars_on_exit(app: &AppHandle) {
+    terminate_sidecar_child(app.state::<LlamaSidecarState>().inner());
+    terminate_sidecar_child(app.state::<EmbeddingSidecarState>().inner().inner());
+}
+
+fn terminate_sidecar_child(state: &LlamaSidecarState) {
+    let (child, pid) = {
+        let Ok(mut inner) = state.inner.lock() else {
+            return;
+        };
+        inner.loaded = false;
+        inner.health_ready = false;
+        (inner.child.take(), inner.pid.take())
+    };
+    if let Some(child) = child {
+        let _ = child.kill();
+    }
+    // Fall back to a hard kill by PID (whole tree) in case the handle was
+    // already gone but the process kept running.
+    if let Some(pid) = pid {
+        force_kill_pid(pid);
+    }
+}
+
+fn force_kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = StdCommand::new("C:\\Windows\\System32\\taskkill.exe")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = StdCommand::new("/bin/kill")
+            .args(["-9", &pid.to_string()])
+            .output();
+    }
 }
 
 fn process_is_running(pid: u32) -> bool {
@@ -1118,5 +2108,27 @@ mod tests {
             tensor_split_for_launch(Some(&[1.0, f32::NAN]), RuntimeLane::CudaModern, 2),
             "finite non-negative",
         );
+    }
+
+    #[test]
+    fn cuda_blackwell_uses_colocated_cuda13_runtime_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "code-dweller-cuda13-runtime-test-{}",
+            std::process::id()
+        ));
+        let runtime_dir = root.join("llama").join("cuda13");
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        let binary_file = RuntimeLane::CudaBlackwell.binary_file();
+        std::fs::write(runtime_dir.join(binary_file), b"").expect("create runtime exe");
+
+        let plan =
+            runtime_command_plan_for_binaries(RuntimeLane::CudaBlackwell, binary_file, &root)
+                .expect("cuda-blackwell should resolve to colocated runtime");
+
+        assert_eq!(plan.executable_path, runtime_dir.join(binary_file));
+        assert_eq!(plan.current_dir, runtime_dir);
+        assert_eq!(plan.path_prepend, runtime_dir);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -94,16 +94,6 @@ function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile
   return { ...profile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
 }
 
-function estimateProjectedVram(model: ModelLibraryEntry | null, profile: ModelProfile, state: ModelControlState | null) {
-  if (!model) return 0;
-  const layers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), model.layerCount || 1));
-  const layerFraction = layers / Math.max(model.layerCount || 1, 1);
-  const weightMb = model.sizeMb * layerFraction;
-  const kvMb = Math.max(1, Math.round((Number(profile.ctxSize ?? model.contextLength) / 1024) * 6));
-  const gpuOverhead = state && state.hardware.gpus.length > 1 ? 512 : 256;
-  return Math.round(weightMb + kvMb + gpuOverhead);
-}
-
 export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   state: null,
   selectedModelId: null,
@@ -180,10 +170,18 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       set({ error });
       throw new Error(error);
     }
-    const status = await loadModel(selected, profileForLaunch(get().profile, gpuCount));
-    set({ statusMessage: "Model loaded", error: null });
-    await get().refresh();
-    return status;
+    try {
+      const status = await loadModel(selected, profileForLaunch(get().profile, gpuCount));
+      set({ statusMessage: "Model loaded", error: null });
+      return status;
+    } catch (loadError) {
+      set({ error: loadError instanceof Error ? loadError.message : String(loadError) });
+      throw loadError;
+    } finally {
+      // Re-poll nvidia after every load attempt (pass or fail) so the allocator
+      // baseline reflects what the GPU actually holds once the load resolves.
+      await get().refresh();
+    }
   },
 
   unloadActiveModel: async () => {
@@ -244,7 +242,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     return state?.models.find((model) => model.id === selected) ?? null;
   },
 
-  projectedVramMb: () => estimateProjectedVram(get().selectedModel(), get().profile, get().state),
+  projectedVramMb: () => 0,
 
   tensorSplitValues: () => parseTensorSplit(get().profile.tensorSplit) }));
 

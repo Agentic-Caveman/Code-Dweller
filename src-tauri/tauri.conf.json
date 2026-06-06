@@ -38,6 +38,7 @@
     ],
     "resources": [
       "binaries/*.dll",
+      "binaries/llama/cuda13",
       "binaries/chrome-headless-shell-win64"
     ],
     "icon": [
