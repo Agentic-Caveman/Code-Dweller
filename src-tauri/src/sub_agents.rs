@@ -151,10 +151,6 @@ fn scoped_tools_for_soul(soul_id: &str) -> Vec<String> {
     .collect()
 }
 
-fn worker_pool_souls() -> Vec<&'static str> {
-    vec!["RESEARCH", "CODING", "WRITER"]
-}
-
 /// Prepare-and-bind a worker sub-agent for a task. Slice C scope: this resolves
 /// the readiness/slot gates, builds the isolated context package, and acquires
 /// the `Queued → Delegated` binding. It does **not** run worker inference, does

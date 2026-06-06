@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -26,8 +26,6 @@ const CONFIG_FILE: &str = "messaging-bridges.json";
 const WHATSAPP_TARGET: &str = "CodeDweller_MESSAGING_WHATSAPP_SESSION";
 const TELEGRAM_TARGET: &str = "CodeDweller_MESSAGING_TELEGRAM";
 const DISCORD_TARGET: &str = "CodeDweller_MESSAGING_DISCORD";
-const PROBE_TARGET: &str = "CodeDweller_MESSAGING_PROBE";
-const PROBE_SECRET: &str = "messaging-bridge-probe-secret";
 
 #[derive(Default)]
 pub struct MessagingRuntimeState {
@@ -1216,30 +1214,3 @@ fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-fn contains_secret_in_tree(root: &Path, secret: &str) -> bool {
-    if secret.is_empty() || !root.exists() {
-        return false;
-    }
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(_) => return false,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if contains_secret_in_tree(&path, secret) {
-                return true;
-            }
-        } else if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| matches!(ext, "json" | "jsonl" | "log" | "txt"))
-            && fs::read_to_string(&path)
-                .map(|body| body.contains(secret))
-                .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
-}

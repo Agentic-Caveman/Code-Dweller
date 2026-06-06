@@ -1,7 +1,7 @@
 use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{
-        current_daily_log_path, emit_execution_event, ExecutionEvent, ExecutionEventType,
+        emit_execution_event, ExecutionEvent, ExecutionEventType,
     },
     paths::CodeDwellerPaths,
     runtime_lanes,
@@ -24,7 +24,6 @@ use tauri_plugin_shell::{
 };
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
-const MISSING_SIDECAR_FOR_VERIFICATION: &str = "__missing_llama_server";
 const DEFAULT_CONTEXT_SIZE: u32 = 4096;
 const REPAIR_LOAD_CONTEXT_SIZE: u32 = 512;
 const DEFAULT_FLASH_ATTENTION: bool = true;
@@ -927,24 +926,6 @@ pub(crate) fn sidecar_status_snapshot(sidecar: &LlamaSidecarState) -> SidecarSta
     sidecar_status(sidecar)
 }
 
-pub(crate) async fn unload_model_for_inference(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    sidecar: &LlamaSidecarState,
-) -> CommandResult<UnloadResult> {
-    let _guard = acquire_lifecycle_lock(sidecar).await;
-    unload_model_inner(app, paths, sidecar, SidecarKind::Inference).await
-}
-
-pub(crate) async fn unload_model_for_embedding(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    sidecar: &LlamaSidecarState,
-) -> CommandResult<UnloadResult> {
-    let _guard = acquire_lifecycle_lock(sidecar).await;
-    unload_model_inner(app, paths, sidecar, SidecarKind::Embedding).await
-}
-
 fn emit_inference_error(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -965,54 +946,6 @@ fn emit_inference_error(
             }),
         },
     )
-}
-
-fn emit_missing_sidecar_spawn_failure(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    marker: &str,
-) -> CommandResult<bool> {
-    let result = app
-        .shell()
-        .sidecar(MISSING_SIDECAR_FOR_VERIFICATION)
-        .and_then(|command| command.args(["--version"]).spawn().map(|_| ()));
-    if let Err(error) = result {
-        let message = format!("{marker}: missing sidecar spawn failed as expected: {error}");
-        emit_inference_error(app, paths, "MODEL_LOAD_FAILED", message.clone(), message)?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn force_crash_for_verification(sidecar: &LlamaSidecarState) -> CommandResult<()> {
-    let child = {
-        let mut inner = sidecar.inner.lock().unwrap();
-        inner.child.take()
-    };
-    let Some(child) = child else {
-        return Err(CommandError::SidecarProbeFailed(
-            "no sidecar child available to crash".to_string(),
-        ));
-    };
-    child.kill().map_err(|error| {
-        CommandError::SidecarProbeFailed(format!("kill sidecar for crash probe: {error}"))
-    })
-}
-
-fn wait_for_log(paths: &CodeDwellerPaths, pattern: &str, timeout: Duration) -> CommandResult<()> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if fs::read_to_string(current_daily_log_path(paths))
-            .unwrap_or_default()
-            .contains(pattern)
-        {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Err(CommandError::SidecarProbeFailed(format!(
-        "execution log did not contain {pattern}"
-    )))
 }
 
 fn process_is_running(pid: u32) -> bool {

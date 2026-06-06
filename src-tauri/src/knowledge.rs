@@ -32,7 +32,6 @@ const USER_MODEL_TYPES: &[&str] = &[
 
 static SEARCH_LOG: OnceLock<Mutex<HashMap<String, Vec<SearchLogEntry>>>> = OnceLock::new();
 static INDEX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static PROBE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -217,7 +216,6 @@ struct SearchLogEntry {
 #[derive(Debug, Clone)]
 enum SnapshotMode {
     Normal,
-    ForcedId(String),
 }
 
 #[tauri::command]
@@ -428,7 +426,7 @@ pub(crate) fn tool_get_registry(paths: &CodeDwellerPaths) -> Result<Value, Strin
 }
 
 // ---------------------------------------------------------------------------
-// First-run bootstrap helpers — invoked by `bootstrap.rs` at startup. The typed
+// First-run bootstrap helpers â€” invoked by `bootstrap.rs` at startup. The typed
 // store under knowledge/ is the canonical and only knowledge system; the legacy
 // memory/knowledge_graph.json is never seeded (owner decision 2026-06-04).
 // ---------------------------------------------------------------------------
@@ -487,7 +485,7 @@ pub(crate) fn seed_initial_user_model_nodes(
         title: format!("Agent identity: {agent_name}"),
         summary: format!("The primary agent running inside Code Dweller is named \"{agent_name}\"."),
         content: format!(
-            "The agent's display name is \"{agent_name}\". This is the name shown in the sidebar, dashboard greeting, and chat header. The user can change the name in Settings → Personalization."
+            "The agent's display name is \"{agent_name}\". This is the name shown in the sidebar, dashboard greeting, and chat header. The user can change the name in Settings â†’ Personalization."
         ),
         edges: Vec::new(),
         confidence: None,
@@ -499,7 +497,7 @@ pub(crate) fn seed_initial_user_model_nodes(
         title: format!("User identity: {user_name}"),
         summary: format!("The primary user is addressed as \"{user_name}\"."),
         content: format!(
-            "The user prefers to be called \"{user_name}\". This is how the agent addresses them in conversation. The user can change this in Settings → Personalization."
+            "The user prefers to be called \"{user_name}\". This is how the agent addresses them in conversation. The user can change this in Settings â†’ Personalization."
         ),
         edges: Vec::new(),
         confidence: None,
@@ -1090,12 +1088,6 @@ fn create_knowledge_snapshot(
         SnapshotMode::Normal => {
             snapshot::create_snapshot_sync(app, paths, "pre-knowledge-graph-write")?
         }
-        SnapshotMode::ForcedId(id) => snapshot::create_snapshot_with_id_for_probe(
-            app,
-            paths,
-            "pre-knowledge-graph-write",
-            id,
-        )?,
     };
     Ok(metadata.id)
 }
@@ -1472,10 +1464,6 @@ fn search_log() -> &'static Mutex<HashMap<String, Vec<SearchLogEntry>>> {
 
 fn index_lock() -> &'static Mutex<()> {
     INDEX_LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn probe_lock() -> &'static Mutex<()> {
-    PROBE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn emit_graph_event(
