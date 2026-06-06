@@ -601,10 +601,5 @@ fn trail(path: &Path) -> String {
     }
 }
 
-fn path_is_under(path: &Path, root: &Path) -> bool {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    path.starts_with(root)
-}
 
 

@@ -54,7 +54,7 @@ pub struct SubAgentSnapshot {
 
 #[derive(Debug)]
 pub(crate) enum SpawnOutcome {
-    Spawned(SubAgentContextPackage),
+    Spawned,
     FailedBeforeSpawn(String),
     DependencyBlocked,
     BlockedNoWorkerSlot,
@@ -244,7 +244,7 @@ pub(crate) fn spawn_sub_agent_inner(
         AgentLaneStatus::Active,
         false,
     ));
-    let context = build_context_package(paths, task)?;
+    let _context = build_context_package(paths, task)?;
     write_tasks(paths, &tasks)?;
     let _ = issue_subagent_binding_inner(app, paths, board_state, agent_id, task_id)?;
     emit_agentic_event(
@@ -257,7 +257,7 @@ pub(crate) fn spawn_sub_agent_inner(
             "soulLabel": format!("{}.md", normalize_agent(agent_id))
         }),
     )?;
-    Ok(SpawnOutcome::Spawned(context))
+    Ok(SpawnOutcome::Spawned)
 }
 
 fn active_worker_count(tasks: &[TaskBoardTask]) -> usize {

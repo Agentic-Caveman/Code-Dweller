@@ -98,7 +98,6 @@ pub struct DataExportManifest {
 #[serde(rename_all = "camelCase")]
 pub struct DataExportResult {
     archive_path: String,
-    manifest: DataExportManifest,
     entry_count: usize,
     bytes_written: u64,
     used_dialog: bool,
@@ -166,7 +165,6 @@ struct ArchivePayload {
 #[derive(Debug, Clone)]
 struct Archive {
     entries: BTreeMap<String, Vec<u8>>,
-    manifest: DataExportManifest,
 }
 
 #[tauri::command]
@@ -222,7 +220,7 @@ fn export_data_sync(
             CommandError::DataPortabilityFailed(format!("create export dir: {error}"))
         })?;
     }
-    let (entries, manifest) = build_export_entries(paths)?;
+    let (entries, _manifest) = build_export_entries(paths)?;
     write_zip_archive(&target, &entries)?;
     let bytes_written = target
         .metadata()
@@ -232,7 +230,6 @@ fn export_data_sync(
         .len();
     Ok(DataExportResult {
         archive_path: target.to_string_lossy().to_string(),
-        manifest,
         entry_count: entries.len(),
         bytes_written,
         used_dialog,
@@ -1233,10 +1230,10 @@ fn read_zip_archive(path: &Path) -> CommandResult<Archive> {
     let manifest_bytes = entries.get(MANIFEST_ENTRY).ok_or_else(|| {
         CommandError::DataPortabilityFailed("archive is missing manifest.json".to_string())
     })?;
-    let manifest = serde_json::from_slice::<DataExportManifest>(manifest_bytes).map_err(|error| {
+    let _manifest = serde_json::from_slice::<DataExportManifest>(manifest_bytes).map_err(|error| {
         CommandError::DataPortabilityFailed(format!("parse manifest.json: {error}"))
     })?;
-    Ok(Archive { entries, manifest })
+    Ok(Archive { entries })
 }
 
 fn write_zip_archive(path: &Path, entries: &[ZipEntry]) -> CommandResult<()> {

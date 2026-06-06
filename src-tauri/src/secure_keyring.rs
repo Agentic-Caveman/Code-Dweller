@@ -58,18 +58,6 @@ pub(crate) fn delete(target: &str) -> Result<(), String> {
     })
 }
 
-pub(crate) fn round_trip(target: &str, value: &str) -> Result<bool, String> {
-    validate_target(target)?;
-    let target = target.to_string();
-    let value = value.to_string();
-    run_worker(move || {
-        let entry = explicit_entry(&target)?;
-        write_entry(&entry, &value)?;
-        let stored = read_entry(&entry)?;
-        delete_entry(&entry)?;
-        Ok(stored.as_deref() == Some(value.as_str()))
-    })
-}
 
 #[cfg(windows)]
 fn explicit_entry(target: &str) -> Result<Entry, String> {

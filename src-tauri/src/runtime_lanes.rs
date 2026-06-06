@@ -260,13 +260,6 @@ fn state_from_detection(
 
 
 
-fn runtime_failure_steps(detection: &RuntimeDetection) -> String {
-    if detection.gpus.is_empty() {
-        "No compatible GPU runtime was available. Use the CPU lane, confirm the bundled binary exists, then retry model loading.".to_string()
-    } else {
-        "The selected GPU runtime failed verification. Check the NVIDIA driver, CUDA compatibility, and bundled runtime files, then retry.".to_string()
-    }
-}
 
 fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
     let wsl_blocked_by_opt_in =
