@@ -15,11 +15,9 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_shell::ShellExt;
-use uuid::Uuid;
 
 const OPEN_PREFIX: &str = "<<<CODE_DWELLER_TOOL_CALLS:";
 const CLOSE_PREFIX: &str = "<<<END_CODE_DWELLER_TOOL_CALLS:";
@@ -2311,6 +2309,7 @@ fn normalize_path_prefix(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
     use crate::{
         paths::CodeDwellerPaths,
         task_board::{reserve_binding, TaskBoardState},

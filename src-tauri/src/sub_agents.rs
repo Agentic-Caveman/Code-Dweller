@@ -1,8 +1,7 @@
 use crate::{
     agentic_types::{
-        AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata,
-        DependencyContract, EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
-        ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState, ResolvedTaskInputs,
+        AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, DependencyContract, EvidenceCheck,
+        ExpectedDeliverable, ExpectedDeliverableKind, PhaseRegistry, PhaseState, ResolvedTaskInputs,
         RetryConstraints, ReviewerDecision,
     },
     commands::{CommandError, CommandResult},
@@ -18,9 +17,8 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::HashMap,
     fs,
-    path::Path,
 };
 use tauri::{AppHandle, State};
 
@@ -89,11 +87,6 @@ pub fn sub_agent_snapshot(paths: State<'_, CodeDwellerPaths>) -> CommandResult<S
 
 
 
-#[derive(Debug)]
-struct VerifierReport {
-    review_ready: bool,
-}
-
 struct VerifierReadinessFailureResult {
     status: TaskStatus,
     transition_by: Option<String>,
@@ -139,17 +132,6 @@ fn now() -> String {
 }
 
 
-
-
-
-fn expected_file(id: &str, path: &Path) -> ExpectedDeliverable {
-    ExpectedDeliverable {
-        id: id.to_string(),
-        kind: ExpectedDeliverableKind::File,
-        path: path.to_string_lossy().to_string(),
-        description: format!("Expected file deliverable {id}"),
-    }
-}
 
 fn scoped_tools_for_soul(soul_id: &str) -> Vec<String> {
     match soul_id {

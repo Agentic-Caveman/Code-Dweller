@@ -33,7 +33,6 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 
-const BUNDLED_BROWSER_BASE: &str = "binaries/chrome-headless-shell-win64/chromium-headless-shell";
 #[cfg(target_os = "windows")]
 const BUNDLED_BROWSER_FILE: &str =
     "binaries/chrome-headless-shell-win64/chromium-headless-shell-x86_64-pc-windows-msvc.exe";
