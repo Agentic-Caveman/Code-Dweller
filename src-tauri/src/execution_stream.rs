@@ -201,8 +201,16 @@ pub enum ExecutionEventType {
     ReasoningStep,
     #[serde(rename = "recoveryComplete")]
     RecoveryComplete,
+    #[serde(rename = "reviewerBlockerClassified")]
+    ReviewerBlockerClassified,
     #[serde(rename = "reviewSubmitted")]
     ReviewSubmitted,
+    #[serde(rename = "reviewRetryExhausted")]
+    ReviewRetryExhausted,
+    #[serde(rename = "reviewRetryScheduled")]
+    ReviewRetryScheduled,
+    #[serde(rename = "reviewRetryStarted")]
+    ReviewRetryStarted,
     #[serde(rename = "securityDestructiveActionCancelled")]
     SecurityDestructiveActionCancelled,
     #[serde(rename = "securityDestructiveActionExecuted")]
@@ -245,6 +253,10 @@ pub enum ExecutionEventType {
     SubtaskFailureDecision,
     #[serde(rename = "subtaskPendingReview")]
     SubtaskPendingReview,
+    #[serde(rename = "prerequisiteInserted")]
+    PrerequisiteInserted,
+    #[serde(rename = "retryPreventedNoNewEvidence")]
+    RetryPreventedNoNewEvidence,
     #[serde(rename = "taskBoardUpdated")]
     TaskBoardUpdated,
     #[serde(rename = "taskCancelled")]
@@ -261,6 +273,8 @@ pub enum ExecutionEventType {
     TaskReordered,
     #[serde(rename = "taskRequeuedForRework")]
     TaskRequeuedForRework,
+    #[serde(rename = "taskResumedAfterPrerequisite")]
+    TaskResumedAfterPrerequisite,
     #[serde(rename = "taskStarted")]
     TaskStarted,
     #[serde(rename = "taskStateChanged")]

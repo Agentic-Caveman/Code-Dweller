@@ -1,9 +1,9 @@
 use crate::{
     agentic_types::{
         AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry,
-        DeliverableRecord, DependencyContract, EvidenceCheck, EvidenceSeverity,
-        ExpectedDeliverable, ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState,
-        ResolvedTaskInputs, RetryConstraints, RetryScope, ReviewerDecision, ReviewerVerdict,
+        DependencyContract, EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
+        ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState, ResolvedTaskInputs,
+        RetryConstraints, RetryScope, ReviewerVerdict,
     },
     commands::{CommandError, CommandResult},
     execution_stream::ExecutionEventType,
@@ -510,6 +510,7 @@ pub(crate) fn submit_subagent_for_review_inner(
             json!({ "taskId": task_id, "agentId": normalize_agent(agent_id) }),
         )?;
         emit_board_updated(app, paths)?;
+        crate::reviewer_lane::start_reviewer_for_task(app, task_id);
         Ok(next)
     } else {
         let failure = verifier_readiness_failure_result(agent_id, task_id, &report);
@@ -653,119 +654,7 @@ fn apply_reviewer_verdict_inner(
     task_id: &str,
     verdict: ReviewerVerdict,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    let metadata = ensure_metadata(task);
-    metadata.reviewer_verdict = Some(verdict.clone());
-    metadata.attempt_ledger.push(AttemptLedgerEntry {
-        at: now(),
-        actor: REVIEWER_SOUL.to_string(),
-        decision: match verdict.decision {
-            ReviewerDecision::Accept => "accept",
-            ReviewerDecision::Reject => "reject",
-            ReviewerDecision::AcceptPartial => "accept_partial",
-            ReviewerDecision::Abandon => "abandon",
-        }
-        .to_string(),
-        summary: verdict.summary.clone(),
-        model_called: true,
-        retry_constraints: None,
-    });
-    match verdict.decision {
-        ReviewerDecision::Accept => {
-            if let Some(deliverable) = metadata.expected_deliverables.first() {
-                metadata.deliverables.push(DeliverableRecord {
-                    id: deliverable.id.clone(),
-                    task_id: task_id.to_string(),
-                    kind: deliverable.kind.clone(),
-                    path: deliverable.path.clone(),
-                    summary: verdict.summary.clone(),
-                    accepted_at: now(),
-                });
-            }
-            let soul_id = metadata
-                .soul_id
-                .clone()
-                .unwrap_or_else(|| "worker".to_string());
-            metadata.lane_state = Some(lane_record(
-                &soul_id,
-                task_id,
-                AgentLaneStatus::Completed,
-                true,
-            ));
-            transition_task_status(task, TaskStatus::Completed, Some(REVIEWER_SOUL.to_string()));
-            let next = task.clone();
-            write_tasks(paths, &tasks)?;
-            emit_agentic_event(
-                app,
-                paths,
-                ExecutionEventType::DeliverableAccepted,
-                json!({ "taskId": task_id, "actor": REVIEWER_SOUL }),
-            )?;
-            emit_agentic_event(
-                app,
-                paths,
-                ExecutionEventType::TaskCompleted,
-                json!({ "taskId": task_id, "actor": REVIEWER_SOUL }),
-            )?;
-            emit_board_updated(app, paths)?;
-            Ok(next)
-        }
-        ReviewerDecision::Reject => {
-            let mut retry = RetryConstraints {
-                attempt: metadata
-                    .retry_constraints
-                    .as_ref()
-                    .map(|current| current.attempt.saturating_add(1))
-                    .unwrap_or(1),
-                scope: verdict.scope.clone(),
-                preserve: verdict.preserve.clone(),
-                change_only: verdict.change_only.clone(),
-                forbidden: verdict.forbidden.clone(),
-                required_tools: Vec::new(),
-                reason: verdict.summary.clone(),
-            };
-            if verdict.scope == Some(RetryScope::TransportOnly) {
-                retry.required_tools.push("write_file_chunked".to_string());
-                retry
-                    .forbidden
-                    .push("repeat failed single-call write_file transport".to_string());
-            }
-            metadata.retry_constraints = Some(retry.clone());
-            if let Some(entry) = metadata.attempt_ledger.last_mut() {
-                entry.retry_constraints = Some(retry);
-            }
-            transition_task_status(task, TaskStatus::Queued, Some(REVIEWER_SOUL.to_string()));
-            let next = task.clone();
-            write_tasks(paths, &tasks)?;
-            emit_agentic_event(
-                app,
-                paths,
-                ExecutionEventType::DeliverableRejected,
-                json!({ "taskId": task_id, "actor": REVIEWER_SOUL, "scope": verdict.scope }),
-            )?;
-            emit_agentic_event(
-                app,
-                paths,
-                ExecutionEventType::TaskRequeuedForRework,
-                json!({ "taskId": task_id, "reason": verdict.summary }),
-            )?;
-            emit_board_updated(app, paths)?;
-            Ok(next)
-        }
-        // Slice A schema extension: these decisions are not wired until Slice F.
-        // Route conservatively as unsupported (no transition, no persistence)
-        // rather than reusing Accept/Reject behavior.
-        ReviewerDecision::AcceptPartial => Err(CommandError::SubAgentFailed(format!(
-            "reviewer decision 'accept_partial' is not yet wired (Slice F): {task_id}"
-        ))),
-        ReviewerDecision::Abandon => Err(CommandError::SubAgentFailed(format!(
-            "reviewer decision 'abandon' is not yet wired (Slice F): {task_id}"
-        ))),
-    }
+    crate::reviewer_lane::apply_reviewer_verdict_inner(app, paths, task_id, verdict)
 }
 
 fn apply_reviewer_failure_decision(
@@ -774,30 +663,17 @@ fn apply_reviewer_failure_decision(
     task_id: &str,
     summary: &str,
 ) -> CommandResult<TaskBoardTask> {
-    let task = apply_reviewer_verdict_inner(
+    crate::reviewer_lane::apply_failure_lane_decision_inner(
         app,
         paths,
         task_id,
-        ReviewerVerdict {
-            decision: ReviewerDecision::Reject,
-            scope: Some(RetryScope::LogicOnly),
-            findings: vec![summary.to_string()],
-            summary: summary.to_string(),
-            preserve: vec!["partial evidence".to_string()],
-            change_only: vec!["failed scope".to_string()],
-            forbidden: vec!["unrelated phase work".to_string()],
-            blocker_type: None,
-            missing_evidence: Vec::new(),
-            required_prerequisite: None,
+        crate::reviewer_lane::FailureLaneDecision {
+            decision: crate::reviewer_lane::FailureLaneDecisionKind::Retry,
+            reason: summary.to_string(),
+            blocker_type: Some(crate::agentic_types::BlockerType::QualityDefect),
+            prerequisite: None,
         },
-    )?;
-    emit_agentic_event(
-        app,
-        paths,
-        ExecutionEventType::SubtaskFailureDecision,
-        json!({ "taskId": task_id, "decision": "retry", "summary": summary }),
-    )?;
-    Ok(task)
+    )
 }
 
 

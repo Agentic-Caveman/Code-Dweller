@@ -1,0 +1,2071 @@
+use crate::{
+    agentic_evidence::{
+        derive_evidence, sanitize_content, sanitize_json_value, verify_evidence, DerivedEvidence,
+        VerifierReport,
+    },
+    agentic_types::{
+        AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry, BlockerType,
+        DeliverableRecord, EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
+        ExpectedDeliverableKind, InferenceFailureClass, PrerequisiteTaskRequest,
+        ReviewRetryState, ReviewerDecision, ReviewerVerdict, RetryConstraints, RetryScope,
+    },
+    commands::{CommandError, CommandResult},
+    execution_stream::ExecutionEventType,
+    paths::CodeDwellerPaths,
+    task_board::{self, transition_task_status, TaskBoardTask, TaskStatus},
+};
+use chrono::{Duration, Local};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{fs, time::Duration as StdDuration};
+use tauri::Manager;
+use uuid::Uuid;
+
+pub(crate) const MAX_REVIEW_ATTEMPTS: u32 = 5;
+const MAX_REVIEW_INFERENCE_RETRIES: u32 = 3;
+const REVIEWER_SOUL: &str = "REVIEWER";
+const FAILURE_LANE_ACTOR: &str = "FAILURE_LANE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ReviewerLaneEventType {
+    ReviewerBlockerClassified,
+    PrerequisiteInserted,
+    TaskResumedAfterPrerequisite,
+    RetryPreventedNoNewEvidence,
+    ReviewRetryScheduled,
+    ReviewRetryStarted,
+    ReviewRetryExhausted,
+    DeliverableAccepted,
+    DeliverableRejected,
+    TaskCompleted,
+    TaskFailed,
+    TaskRequeuedForRework,
+    SubtaskFailureDecision,
+}
+
+impl ReviewerLaneEventType {
+    fn execution_event_type(self) -> ExecutionEventType {
+        match self {
+            Self::ReviewerBlockerClassified => ExecutionEventType::ReviewerBlockerClassified,
+            Self::PrerequisiteInserted => ExecutionEventType::PrerequisiteInserted,
+            Self::TaskResumedAfterPrerequisite => ExecutionEventType::TaskResumedAfterPrerequisite,
+            Self::RetryPreventedNoNewEvidence => ExecutionEventType::RetryPreventedNoNewEvidence,
+            Self::ReviewRetryScheduled => ExecutionEventType::ReviewRetryScheduled,
+            Self::ReviewRetryStarted => ExecutionEventType::ReviewRetryStarted,
+            Self::ReviewRetryExhausted => ExecutionEventType::ReviewRetryExhausted,
+            Self::DeliverableAccepted => ExecutionEventType::DeliverableAccepted,
+            Self::DeliverableRejected => ExecutionEventType::DeliverableRejected,
+            Self::TaskCompleted => ExecutionEventType::TaskCompleted,
+            Self::TaskFailed => ExecutionEventType::TaskFailed,
+            Self::TaskRequeuedForRework => ExecutionEventType::TaskRequeuedForRework,
+            Self::SubtaskFailureDecision => ExecutionEventType::SubtaskFailureDecision,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewerLaneEvent {
+    pub event_type: ReviewerLaneEventType,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReviewRouteAction {
+    Accepted,
+    QueuedRetry,
+    EscalatedFailureLane,
+    AcceptedPartial,
+    Abandoned,
+    RetryPreventedNoNewEvidence,
+    ReviewCapReached,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct ReviewRouteOutcome {
+    pub action: ReviewRouteAction,
+    pub task: TaskBoardTask,
+    pub events: Vec<ReviewerLaneEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum FailureLaneDecisionKind {
+    Retry,
+    AcceptPartial,
+    Abandon,
+    InsertPrerequisite,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct FailureLaneDecision {
+    pub decision: FailureLaneDecisionKind,
+    pub reason: String,
+    pub blocker_type: Option<BlockerType>,
+    pub prerequisite: Option<PrerequisiteTaskRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum FailureLaneAction {
+    Retried,
+    AcceptedPartial,
+    Abandoned,
+    PrerequisiteInserted { prerequisite_task_id: String },
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct FailureLaneOutcome {
+    pub action: FailureLaneAction,
+    pub task: TaskBoardTask,
+    pub events: Vec<ReviewerLaneEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewerEvidencePacket {
+    pub evidence: DerivedEvidence,
+    pub readiness_report: VerifierReport,
+    pub evidence_fingerprint: String,
+}
+
+fn now() -> String {
+    Local::now().to_rfc3339()
+}
+
+fn parent_task_id(task: &TaskBoardTask) -> Option<String> {
+    task.agentic
+        .as_ref()
+        .and_then(|metadata| metadata.parent_task_id.clone())
+}
+
+fn blocker_type_str(blocker_type: BlockerType) -> &'static str {
+    match blocker_type {
+        BlockerType::QualityDefect => "quality_defect",
+        BlockerType::MissingInput => "missing_input",
+        BlockerType::ToolLimitation => "tool_limitation",
+        BlockerType::DependencyMissing => "dependency_missing",
+        BlockerType::ScopeMismatch => "scope_mismatch",
+    }
+}
+
+fn decision_str(decision: &ReviewerDecision) -> &'static str {
+    match decision {
+        ReviewerDecision::Accept => "accept",
+        ReviewerDecision::Reject => "reject",
+        ReviewerDecision::AcceptPartial => "accept_partial",
+        ReviewerDecision::Abandon => "abandon",
+    }
+}
+
+fn event(event_type: ReviewerLaneEventType, mut payload: Value) -> ReviewerLaneEvent {
+    if let Value::Object(object) = &mut payload {
+        object.insert("timestamp".to_string(), json!(now()));
+    }
+    ReviewerLaneEvent { event_type, payload }
+}
+
+fn ensure_metadata(task: &mut TaskBoardTask) -> &mut AgenticTaskMetadata {
+    if task.agentic.is_none() {
+        task.agentic = Some(AgenticTaskMetadata::default());
+    }
+    task.agentic.as_mut().unwrap()
+}
+
+fn lane_record(task: &TaskBoardTask, status: AgentLaneStatus, collapsed: bool) -> AgentLaneRecord {
+    let soul = task
+        .agentic
+        .as_ref()
+        .and_then(|metadata| metadata.soul_id.clone())
+        .or_else(|| task.assigned_agent.clone())
+        .unwrap_or_else(|| "WORKER".to_string());
+    AgentLaneRecord {
+        agent_id: soul.clone(),
+        soul_id: soul.clone(),
+        soul_label: format!("{soul}.md"),
+        task_id: task.task_id.clone(),
+        status,
+        collapsed,
+    }
+}
+
+fn reviewer_rejection_count(task: &TaskBoardTask) -> u32 {
+    task.agentic
+        .as_ref()
+        .map(|metadata| {
+            metadata
+                .attempt_ledger
+                .iter()
+                .filter(|entry| entry.actor == REVIEWER_SOUL && entry.decision == "reject")
+                .count() as u32
+        })
+        .unwrap_or(0)
+}
+
+fn push_reviewer_ledger(task: &mut TaskBoardTask, verdict: &ReviewerVerdict) {
+    let metadata = ensure_metadata(task);
+    metadata.reviewer_verdict = Some(verdict.clone());
+    metadata.attempt_ledger.push(AttemptLedgerEntry {
+        at: now(),
+        actor: REVIEWER_SOUL.to_string(),
+        decision: decision_str(&verdict.decision).to_string(),
+        summary: verdict.summary.clone(),
+        model_called: true,
+        retry_constraints: None,
+    });
+}
+
+fn set_last_ledger_retry(task: &mut TaskBoardTask, retry: RetryConstraints) {
+    if let Some(metadata) = task.agentic.as_mut() {
+        if let Some(entry) = metadata.attempt_ledger.last_mut() {
+            entry.retry_constraints = Some(retry);
+        }
+    }
+}
+
+pub(crate) fn normalize_reviewer_verdict(
+    mut verdict: ReviewerVerdict,
+    readiness_report: &VerifierReport,
+    evidence: &DerivedEvidence,
+) -> CommandResult<ReviewerVerdict> {
+    verdict.summary = sanitize_content(verdict.summary.trim());
+    if verdict.summary.is_empty() {
+        return Err(CommandError::SubAgentFailed(
+            "reviewer verdict summary is required".to_string(),
+        ));
+    }
+    verdict.findings = verdict
+        .findings
+        .into_iter()
+        .map(|finding| sanitize_content(finding.trim()))
+        .filter(|finding| !finding.is_empty())
+        .collect();
+    verdict.missing_evidence = verdict
+        .missing_evidence
+        .into_iter()
+        .map(|missing| sanitize_content(missing.trim()))
+        .filter(|missing| !missing.is_empty())
+        .collect();
+
+    match verdict.decision {
+        ReviewerDecision::Accept => {
+            verdict.blocker_type = None;
+        }
+        ReviewerDecision::Reject => {
+            if verdict.blocker_type.is_none() {
+                verdict.blocker_type = Some(infer_blocker_type(&verdict, readiness_report, evidence));
+            }
+        }
+        ReviewerDecision::AcceptPartial => {
+            if verdict.blocker_type.is_none() {
+                verdict.blocker_type = Some(BlockerType::ScopeMismatch);
+            }
+        }
+        ReviewerDecision::Abandon => {
+            if verdict.blocker_type.is_none() {
+                verdict.blocker_type = Some(BlockerType::ScopeMismatch);
+            }
+        }
+    }
+    Ok(verdict)
+}
+
+fn infer_blocker_type(
+    verdict: &ReviewerVerdict,
+    readiness_report: &VerifierReport,
+    evidence: &DerivedEvidence,
+) -> BlockerType {
+    if !evidence.search_coverage_complete
+        || !evidence.skipped_large_file_handled
+        || readiness_report.coverage_status.eq_ignore_ascii_case("INCOMPLETE")
+    {
+        return BlockerType::ToolLimitation;
+    }
+    if !evidence.dependency_evidence_present || !evidence.missing_dependencies.is_empty() {
+        return BlockerType::DependencyMissing;
+    }
+    if !evidence.source_inputs_read
+        || !evidence.unread_sources.is_empty()
+        || !verdict.missing_evidence.is_empty()
+        || !readiness_report.missing_evidence.is_empty()
+    {
+        return BlockerType::MissingInput;
+    }
+
+    let text = format!(
+        "{}\n{}\n{}",
+        verdict.summary,
+        verdict.findings.join("\n"),
+        verdict.missing_evidence.join("\n")
+    )
+    .to_ascii_lowercase();
+    if text.contains("tool")
+        || text.contains("coverage")
+        || text.contains("truncated")
+        || text.contains("skipped")
+        || text.contains("large file")
+    {
+        BlockerType::ToolLimitation
+    } else if text.contains("dependency")
+        || text.contains("prerequisite")
+        || text.contains("upstream")
+    {
+        BlockerType::DependencyMissing
+    } else if text.contains("missing input")
+        || text.contains("source input")
+        || text.contains("missing source")
+    {
+        BlockerType::MissingInput
+    } else if text.contains("scope") || text.contains("too narrow") || text.contains("too broad") {
+        BlockerType::ScopeMismatch
+    } else {
+        BlockerType::QualityDefect
+    }
+}
+
+pub(crate) fn reviewer_evidence_fingerprint(
+    task: &TaskBoardTask,
+    evidence: &DerivedEvidence,
+    readiness_report: &VerifierReport,
+) -> String {
+    let input = json!({
+        "taskId": task.task_id,
+        "expectedDeliverables": task.agentic.as_ref().map(|m| &m.expected_deliverables),
+        "evidence": {
+            "deliverablesExist": evidence.deliverables_exist,
+            "deliverablesReadable": evidence.deliverables_readable,
+            "deliverablesParseJsonOk": evidence.deliverables_parse_json_ok,
+            "sourceInputsRead": evidence.source_inputs_read,
+            "commandEvidenceExists": evidence.command_evidence_exists,
+            "commandExitCodes": evidence.command_exit_codes,
+            "toolLogsPresent": evidence.tool_logs_present,
+            "claimedArtifactsReal": evidence.claimed_artifacts_real,
+            "searchCoverageComplete": evidence.search_coverage_complete,
+            "skippedLargeFileHandled": evidence.skipped_large_file_handled,
+            "dependencyEvidencePresent": evidence.dependency_evidence_present,
+            "missingDeliverables": evidence.missing_deliverables,
+            "unreadableDeliverables": evidence.unreadable_deliverables,
+            "jsonParseErrors": evidence.json_parse_errors,
+            "unreadSources": evidence.unread_sources,
+            "failedCommands": evidence.failed_commands,
+            "skippedLargeFilesUnhandled": evidence.skipped_large_files_unhandled,
+            "missingDependencies": evidence.missing_dependencies,
+        },
+        "readiness": {
+            "reviewReady": readiness_report.review_ready,
+            "hardBlockers": readiness_report.hard_blockers,
+            "missingEvidence": readiness_report.missing_evidence,
+            "coverageStatus": readiness_report.coverage_status,
+            "sanitizedEvidenceRefs": readiness_report.sanitized_evidence_refs,
+        }
+    });
+    let canonical = serde_json::to_vec(&input).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(canonical);
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn load_reviewer_evidence_packet(
+    paths: &CodeDwellerPaths,
+    task: &TaskBoardTask,
+) -> CommandResult<ReviewerEvidencePacket> {
+    let evidence = derive_evidence(paths, task)?;
+    let readiness_report = verify_evidence(task, &evidence);
+    let evidence_fingerprint = reviewer_evidence_fingerprint(task, &evidence, &readiness_report);
+    Ok(ReviewerEvidencePacket {
+        evidence,
+        readiness_report,
+        evidence_fingerprint,
+    })
+}
+
+pub(crate) fn build_reviewer_messages(
+    paths: &CodeDwellerPaths,
+    task: &TaskBoardTask,
+    packet: &ReviewerEvidencePacket,
+) -> CommandResult<Vec<Value>> {
+    if !packet.readiness_report.review_ready {
+        return Err(CommandError::SubAgentFailed(format!(
+            "reviewer cannot run before evidence readiness passes: {}",
+            task.task_id
+        )));
+    }
+    let soul_path = paths.cavemen.join("REVIEWER.md");
+    let soul_prompt = fs::read_to_string(&soul_path).unwrap_or_else(|_| {
+        "You are REVIEWER. Inspect only the task packet and real evidence. Return strict JSON only."
+            .to_string()
+    });
+    let mut payload = json!({
+        "taskId": task.task_id,
+        "parentTaskId": parent_task_id(task),
+        "taskDescription": task.description,
+        "completionCriteria": task.completion_criteria,
+        "expectedDeliverables": task.agentic.as_ref().map(|m| &m.expected_deliverables),
+        "sanitizedEvidenceSummary": packet.readiness_report.evidence_summary,
+        "readinessReport": packet.readiness_report,
+        "derivedEvidence": packet.evidence,
+        "attemptLedger": task.agentic.as_ref().map(|m| &m.attempt_ledger),
+        "priorRejectionHistory": task.rejection_history,
+        "workerSummary": task.agent_summary,
+        "verdictContract": {
+            "decision": ["accept", "reject", "accept_partial", "abandon"],
+            "blockerType": ["quality_defect", "missing_input", "tool_limitation", "dependency_missing", "scope_mismatch"],
+            "required": ["decision", "summary"],
+            "rejectRequiresBlockerType": true
+        }
+    });
+    sanitize_json_value(&mut payload);
+    let payload = serde_json::to_string_pretty(&payload).map_err(|error| {
+        CommandError::SerializationFailed(format!("serialize reviewer packet: {error}"))
+    })?;
+    Ok(vec![
+        json!({
+            "role": "system",
+            "content": format!(
+                "{}\n\nReturn a single JSON object matching the verdict contract. Do not repair, rewrite, or execute worker output.",
+                soul_prompt.trim()
+            ),
+        }),
+        json!({
+            "role": "user",
+            "content": format!("Review this delegated subtask after deterministic evidence readiness passed.\n\n{payload}"),
+        }),
+    ])
+}
+
+pub(crate) fn parse_reviewer_verdict_json(content: &str) -> CommandResult<ReviewerVerdict> {
+    let trimmed = content.trim();
+    let json_text = if trimmed.starts_with("```") && trimmed.ends_with("```") {
+        trimmed
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim()
+    } else {
+        trimmed
+    };
+    serde_json::from_str::<ReviewerVerdict>(json_text).map_err(|error| {
+        CommandError::SubAgentFailed(format!("parse reviewer verdict JSON: {error}"))
+    })
+}
+
+fn record_acceptance(task: &mut TaskBoardTask, summary: &str, partial: bool) {
+    let task_id = task.task_id.clone();
+    let deliverable = task
+        .agentic
+        .as_ref()
+        .and_then(|metadata| metadata.expected_deliverables.first().cloned())
+        .unwrap_or_else(|| ExpectedDeliverable {
+            id: if partial {
+                "partial-result".to_string()
+            } else {
+                "result".to_string()
+            },
+            kind: ExpectedDeliverableKind::InlineSummary,
+            path: String::new(),
+            description: "Reviewer accepted result".to_string(),
+        });
+    let metadata = ensure_metadata(task);
+    metadata.deliverables.push(DeliverableRecord {
+        id: deliverable.id,
+        task_id,
+        kind: deliverable.kind,
+        path: deliverable.path,
+        summary: summary.to_string(),
+        accepted_at: now(),
+    });
+}
+
+fn quality_retry_constraints(verdict: &ReviewerVerdict, attempt: u32) -> RetryConstraints {
+    let mut retry = RetryConstraints {
+        attempt,
+        scope: verdict.scope.clone().or(Some(RetryScope::LogicOnly)),
+        preserve: if verdict.preserve.is_empty() {
+            vec!["prior attempt history".to_string(), "usable evidence".to_string()]
+        } else {
+            verdict.preserve.clone()
+        },
+        change_only: if verdict.change_only.is_empty() {
+            vec!["reviewer rejected scope".to_string()]
+        } else {
+            verdict.change_only.clone()
+        },
+        forbidden: if verdict.forbidden.is_empty() {
+            vec!["unrelated task scope".to_string()]
+        } else {
+            verdict.forbidden.clone()
+        },
+        required_tools: Vec::new(),
+        reason: verdict.summary.clone(),
+    };
+    if retry.scope == Some(RetryScope::TransportOnly) {
+        retry.required_tools.push("write_file_chunked".to_string());
+        retry
+            .forbidden
+            .push("repeat failed single-call write_file transport".to_string());
+    }
+    retry
+}
+
+pub(crate) fn apply_reviewer_verdict_to_tasks(
+    tasks: &mut [TaskBoardTask],
+    task_id: &str,
+    verdict: ReviewerVerdict,
+    evidence_fingerprint: &str,
+    readiness_report: &VerifierReport,
+    evidence: &DerivedEvidence,
+) -> CommandResult<ReviewRouteOutcome> {
+    let index = tasks
+        .iter()
+        .position(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    if !readiness_report.review_ready {
+        return Err(CommandError::SubAgentFailed(format!(
+            "reviewer verdict refused because readiness failed: {task_id}"
+        )));
+    }
+
+    let verdict = normalize_reviewer_verdict(verdict, readiness_report, evidence)?;
+    let previous_rejections = reviewer_rejection_count(&tasks[index]);
+    let previous_fingerprint = tasks[index].last_evidence_fingerprint.clone();
+    let mut events = Vec::new();
+
+    {
+        let task = &mut tasks[index];
+        task.review_retry = None;
+        task.last_evidence_fingerprint = Some(evidence_fingerprint.to_string());
+        push_reviewer_ledger(task, &verdict);
+    }
+
+    match verdict.decision {
+        ReviewerDecision::Accept => {
+            {
+                let task = &mut tasks[index];
+                record_acceptance(task, &verdict.summary, false);
+                let lane = lane_record(task, AgentLaneStatus::Completed, true);
+                ensure_metadata(task).lane_state = Some(lane);
+                transition_task_status(task, TaskStatus::Completed, Some(REVIEWER_SOUL.to_string()));
+            }
+            events.push(event(
+                ReviewerLaneEventType::DeliverableAccepted,
+                json!({ "taskId": task_id, "actor": REVIEWER_SOUL }),
+            ));
+            events.push(event(
+                ReviewerLaneEventType::TaskCompleted,
+                json!({ "taskId": task_id, "actor": REVIEWER_SOUL }),
+            ));
+            let resumed = resume_tasks_waiting_on_prerequisite(tasks, task_id)?;
+            for resumed_task_id in resumed {
+                let parent_task_id = tasks
+                    .iter()
+                    .find(|task| task.task_id == resumed_task_id)
+                    .and_then(parent_task_id);
+                events.push(event(
+                    ReviewerLaneEventType::TaskResumedAfterPrerequisite,
+                    json!({
+                        "taskId": resumed_task_id,
+                        "prerequisiteTaskId": task_id,
+                        "parentTaskId": parent_task_id,
+                    }),
+                ));
+            }
+            Ok(ReviewRouteOutcome {
+                action: ReviewRouteAction::Accepted,
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+        ReviewerDecision::Reject => {
+            let blocker_type = verdict.blocker_type.ok_or_else(|| {
+                CommandError::SubAgentFailed("normalized rejection lacks blocker type".to_string())
+            })?;
+            {
+                let task = &mut tasks[index];
+                task.blocker_type = Some(blocker_type);
+                task.error = Some(verdict.summary.clone());
+                let lane = lane_record(task, AgentLaneStatus::FailedReview, false);
+                ensure_metadata(task).lane_state = Some(lane);
+            }
+            events.push(event(
+                ReviewerLaneEventType::ReviewerBlockerClassified,
+                json!({
+                    "taskId": task_id,
+                    "parentTaskId": parent_task_id(&tasks[index]),
+                    "blockerType": blocker_type_str(blocker_type),
+                    "decision": "reject",
+                    "retryCount": previous_rejections,
+                    "reason": verdict.summary,
+                }),
+            ));
+
+            if blocker_type != BlockerType::QualityDefect {
+                transition_task_status(
+                    &mut tasks[index],
+                    TaskStatus::FailedPendingReview,
+                    Some(REVIEWER_SOUL.to_string()),
+                );
+                events.push(event(
+                    ReviewerLaneEventType::DeliverableRejected,
+                    json!({
+                        "taskId": task_id,
+                        "actor": REVIEWER_SOUL,
+                        "blockerType": blocker_type_str(blocker_type),
+                    }),
+                ));
+                events.push(event(
+                    ReviewerLaneEventType::SubtaskFailureDecision,
+                    json!({
+                        "taskId": task_id,
+                        "decision": "failure_lane",
+                        "blockerType": blocker_type_str(blocker_type),
+                        "reason": tasks[index].error,
+                    }),
+                ));
+                return Ok(ReviewRouteOutcome {
+                    action: ReviewRouteAction::EscalatedFailureLane,
+                    task: tasks[index].clone(),
+                    events,
+                });
+            }
+
+            if previous_fingerprint
+                .as_deref()
+                .is_some_and(|previous| previous == evidence_fingerprint)
+            {
+                transition_task_status(
+                    &mut tasks[index],
+                    TaskStatus::FailedPendingReview,
+                    Some(REVIEWER_SOUL.to_string()),
+                );
+                let reason = "retry prevented because reviewer saw no new evidence";
+                tasks[index].reviewer_notes = Some(reason.to_string());
+                events.push(event(
+                    ReviewerLaneEventType::RetryPreventedNoNewEvidence,
+                    json!({
+                        "taskId": task_id,
+                        "parentTaskId": parent_task_id(&tasks[index]),
+                        "blockerType": blocker_type_str(blocker_type),
+                        "decision": "retry_prevented",
+                        "retryCount": previous_rejections,
+                        "evidenceFingerprint": evidence_fingerprint,
+                        "reason": reason,
+                    }),
+                ));
+                return Ok(ReviewRouteOutcome {
+                    action: ReviewRouteAction::RetryPreventedNoNewEvidence,
+                    task: tasks[index].clone(),
+                    events,
+                });
+            }
+
+            if previous_rejections >= MAX_REVIEW_ATTEMPTS {
+                transition_task_status(
+                    &mut tasks[index],
+                    TaskStatus::FailedPendingReview,
+                    Some(REVIEWER_SOUL.to_string()),
+                );
+                let reason = format!(
+                    "review rejection cap reached after {MAX_REVIEW_ATTEMPTS} attempts"
+                );
+                tasks[index].reviewer_notes = Some(reason.clone());
+                events.push(event(
+                    ReviewerLaneEventType::SubtaskFailureDecision,
+                    json!({
+                        "taskId": task_id,
+                        "parentTaskId": parent_task_id(&tasks[index]),
+                        "blockerType": blocker_type_str(blocker_type),
+                        "decision": "review_cap_reached",
+                        "retryCount": previous_rejections,
+                        "reason": reason,
+                    }),
+                ));
+                return Ok(ReviewRouteOutcome {
+                    action: ReviewRouteAction::ReviewCapReached,
+                    task: tasks[index].clone(),
+                    events,
+                });
+            }
+
+            let retry = quality_retry_constraints(&verdict, previous_rejections + 1);
+            ensure_metadata(&mut tasks[index]).retry_constraints = Some(retry.clone());
+            set_last_ledger_retry(&mut tasks[index], retry);
+            transition_task_status(
+                &mut tasks[index],
+                TaskStatus::Queued,
+                Some(REVIEWER_SOUL.to_string()),
+            );
+            events.push(event(
+                ReviewerLaneEventType::DeliverableRejected,
+                json!({
+                    "taskId": task_id,
+                    "actor": REVIEWER_SOUL,
+                    "blockerType": blocker_type_str(blocker_type),
+                }),
+            ));
+            events.push(event(
+                ReviewerLaneEventType::TaskRequeuedForRework,
+                json!({
+                    "taskId": task_id,
+                    "parentTaskId": parent_task_id(&tasks[index]),
+                    "blockerType": blocker_type_str(blocker_type),
+                    "decision": "retry",
+                    "retryCount": previous_rejections + 1,
+                    "reason": tasks[index].error,
+                }),
+            ));
+            Ok(ReviewRouteOutcome {
+                action: ReviewRouteAction::QueuedRetry,
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+        ReviewerDecision::AcceptPartial => {
+            {
+                let task = &mut tasks[index];
+                task.blocker_type = verdict.blocker_type;
+                task.reviewer_notes = Some(format!("partial acceptance: {}", verdict.summary));
+                record_acceptance(task, &format!("PARTIAL: {}", verdict.summary), true);
+                let lane = lane_record(task, AgentLaneStatus::Completed, true);
+                ensure_metadata(task).lane_state = Some(lane);
+                transition_task_status(task, TaskStatus::Completed, Some(REVIEWER_SOUL.to_string()));
+            }
+            events.push(event(
+                ReviewerLaneEventType::DeliverableAccepted,
+                json!({ "taskId": task_id, "actor": REVIEWER_SOUL, "decision": "accept_partial" }),
+            ));
+            events.push(event(
+                ReviewerLaneEventType::TaskCompleted,
+                json!({ "taskId": task_id, "actor": REVIEWER_SOUL, "decision": "accept_partial" }),
+            ));
+            Ok(ReviewRouteOutcome {
+                action: ReviewRouteAction::AcceptedPartial,
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+        ReviewerDecision::Abandon => {
+            {
+                let task = &mut tasks[index];
+                task.blocker_type = verdict.blocker_type;
+                task.error = Some(verdict.summary.clone());
+                task.reviewer_notes = Some(format!("abandoned: {}", verdict.summary));
+                let lane = lane_record(task, AgentLaneStatus::FailedReview, true);
+                ensure_metadata(task).lane_state = Some(lane);
+                transition_task_status(task, TaskStatus::Failed, Some(REVIEWER_SOUL.to_string()));
+            }
+            events.push(event(
+                ReviewerLaneEventType::TaskFailed,
+                json!({ "taskId": task_id, "actor": REVIEWER_SOUL, "decision": "abandon", "reason": tasks[index].error }),
+            ));
+            Ok(ReviewRouteOutcome {
+                action: ReviewRouteAction::Abandoned,
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn apply_failure_lane_decision_to_tasks(
+    tasks: &mut Vec<TaskBoardTask>,
+    task_id: &str,
+    decision: FailureLaneDecision,
+) -> CommandResult<FailureLaneOutcome> {
+    let index = tasks
+        .iter()
+        .position(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    let mut events = Vec::new();
+    let reason = sanitize_content(decision.reason.trim());
+    let reason = if reason.is_empty() {
+        "failure lane decision".to_string()
+    } else {
+        reason
+    };
+
+    match decision.decision {
+        FailureLaneDecisionKind::Retry => {
+            let blocker_type = decision.blocker_type.unwrap_or(BlockerType::QualityDefect);
+            if !matches!(blocker_type, BlockerType::QualityDefect | BlockerType::ScopeMismatch) {
+                return Err(CommandError::SubAgentFailed(format!(
+                    "failure lane retry not allowed for blocker {}",
+                    blocker_type_str(blocker_type)
+                )));
+            }
+            let retry = RetryConstraints {
+                attempt: reviewer_rejection_count(&tasks[index]).saturating_add(1),
+                scope: Some(RetryScope::LogicOnly),
+                preserve: vec!["prior attempt history".to_string(), "usable evidence".to_string()],
+                change_only: vec!["failure-lane scoped work".to_string()],
+                forbidden: vec!["restart from scratch without guidance".to_string()],
+                required_tools: Vec::new(),
+                reason: reason.clone(),
+            };
+            ensure_metadata(&mut tasks[index]).retry_constraints = Some(retry.clone());
+            ensure_metadata(&mut tasks[index]).attempt_ledger.push(AttemptLedgerEntry {
+                at: now(),
+                actor: FAILURE_LANE_ACTOR.to_string(),
+                decision: "retry".to_string(),
+                summary: reason.clone(),
+                model_called: false,
+                retry_constraints: Some(retry),
+            });
+            tasks[index].blocker_type = Some(blocker_type);
+            transition_task_status(
+                &mut tasks[index],
+                TaskStatus::Queued,
+                Some(FAILURE_LANE_ACTOR.to_string()),
+            );
+            events.push(event(
+                ReviewerLaneEventType::SubtaskFailureDecision,
+                json!({
+                    "taskId": task_id,
+                    "parentTaskId": parent_task_id(&tasks[index]),
+                    "blockerType": blocker_type_str(blocker_type),
+                    "decision": "retry",
+                    "retryCount": reviewer_rejection_count(&tasks[index]),
+                    "reason": reason,
+                }),
+            ));
+            Ok(FailureLaneOutcome {
+                action: FailureLaneAction::Retried,
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+        FailureLaneDecisionKind::AcceptPartial => {
+            tasks[index].reviewer_notes = Some(format!("partial acceptance: {reason}"));
+            record_acceptance(&mut tasks[index], &format!("PARTIAL: {reason}"), true);
+            transition_task_status(
+                &mut tasks[index],
+                TaskStatus::Completed,
+                Some(FAILURE_LANE_ACTOR.to_string()),
+            );
+            events.push(event(
+                ReviewerLaneEventType::SubtaskFailureDecision,
+                json!({
+                    "taskId": task_id,
+                    "parentTaskId": parent_task_id(&tasks[index]),
+                    "decision": "accept_partial",
+                    "reason": reason,
+                }),
+            ));
+            Ok(FailureLaneOutcome {
+                action: FailureLaneAction::AcceptedPartial,
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+        FailureLaneDecisionKind::Abandon => {
+            tasks[index].error = Some(reason.clone());
+            tasks[index].reviewer_notes = Some(format!("abandoned: {reason}"));
+            transition_task_status(
+                &mut tasks[index],
+                TaskStatus::Failed,
+                Some(FAILURE_LANE_ACTOR.to_string()),
+            );
+            events.push(event(
+                ReviewerLaneEventType::SubtaskFailureDecision,
+                json!({
+                    "taskId": task_id,
+                    "parentTaskId": parent_task_id(&tasks[index]),
+                    "decision": "abandon",
+                    "reason": reason,
+                }),
+            ));
+            Ok(FailureLaneOutcome {
+                action: FailureLaneAction::Abandoned,
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+        FailureLaneDecisionKind::InsertPrerequisite => {
+            let request = decision.prerequisite.ok_or_else(|| {
+                CommandError::SubAgentFailed(
+                    "insert_prerequisite requires prerequisite request".to_string(),
+                )
+            })?;
+            let prerequisite_id = format!("task-prereq-{}", Uuid::new_v4());
+            let blocked_meta = tasks[index].agentic.clone().unwrap_or_default();
+            let prerequisite = prerequisite_task(&prerequisite_id, &request, &blocked_meta);
+            tasks[index].waiting_for_prerequisite = Some(prerequisite_id.clone());
+            tasks[index].blocker_type = decision.blocker_type;
+            tasks[index].reviewer_notes = Some(format!(
+                "waiting for prerequisite {prerequisite_id}: {reason}"
+            ));
+            ensure_metadata(&mut tasks[index]).attempt_ledger.push(AttemptLedgerEntry {
+                at: now(),
+                actor: FAILURE_LANE_ACTOR.to_string(),
+                decision: "insert_prerequisite".to_string(),
+                summary: reason.clone(),
+                model_called: false,
+                retry_constraints: None,
+            });
+            transition_task_status(
+                &mut tasks[index],
+                TaskStatus::FailedPendingReview,
+                Some(FAILURE_LANE_ACTOR.to_string()),
+            );
+            tasks.push(prerequisite);
+            events.push(event(
+                ReviewerLaneEventType::PrerequisiteInserted,
+                json!({
+                    "blockedTaskId": task_id,
+                    "prerequisiteTaskId": prerequisite_id,
+                    "parentTaskId": blocked_meta.parent_task_id,
+                    "blockerType": decision.blocker_type.map(blocker_type_str),
+                    "decision": "insert_prerequisite",
+                    "retryCount": reviewer_rejection_count(&tasks[index]),
+                    "reason": reason,
+                }),
+            ));
+            Ok(FailureLaneOutcome {
+                action: FailureLaneAction::PrerequisiteInserted {
+                    prerequisite_task_id: prerequisite_id,
+                },
+                task: tasks[index].clone(),
+                events,
+            })
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn prerequisite_task(
+    task_id: &str,
+    request: &PrerequisiteTaskRequest,
+    blocked_meta: &AgenticTaskMetadata,
+) -> TaskBoardTask {
+    let evidence_description = if request.required_evidence.is_empty() {
+        request.reason.clone()
+    } else {
+        request.required_evidence.join("; ")
+    };
+    TaskBoardTask {
+        id: task_id.to_string(),
+        task_id: task_id.to_string(),
+        description: request.prerequisite_title.clone(),
+        status: TaskStatus::Queued,
+        created: now(),
+        source: "failure-lane-prerequisite".to_string(),
+        locked_at: None,
+        assigned_agent: Some("RESEARCH".to_string()),
+        priority: None,
+        error: None,
+        task_type: Some("agentic_subtask".to_string()),
+        intake_status: None,
+        activation_policy: None,
+        completion_criteria: Some(request.success_criteria.join("\n")),
+        context_injections: vec![format!(
+            "Prerequisite for {}: {}",
+            request.blocked_task_id, request.reason
+        )],
+        has_unread_activity: None,
+        agent_summary: None,
+        reviewer_notes: None,
+        rejection_history: Vec::new(),
+        phase_registry: None,
+        agentic: Some(AgenticTaskMetadata {
+            parent_task_id: blocked_meta.parent_task_id.clone(),
+            phase_id: blocked_meta.phase_id.clone(),
+            soul_id: Some("RESEARCH".to_string()),
+            executable: Some(true),
+            resolved_inputs: blocked_meta.resolved_inputs.clone(),
+            dependency_contracts: blocked_meta.dependency_contracts.clone(),
+            expected_deliverables: vec![ExpectedDeliverable {
+                id: "prerequisite-evidence".to_string(),
+                kind: ExpectedDeliverableKind::InlineSummary,
+                path: String::new(),
+                description: evidence_description,
+            }],
+            evidence_checks: request
+                .required_evidence
+                .iter()
+                .map(|evidence| EvidenceCheck {
+                    id: format!("prerequisite-{}", evidence.replace(' ', "-")),
+                    description: evidence.clone(),
+                    severity: EvidenceSeverity::ReviewNote,
+                    satisfied: false,
+                })
+                .collect(),
+            scoped_tools: vec![
+                "read_file".to_string(),
+                "read_json".to_string(),
+                "search_files".to_string(),
+            ],
+            ..AgenticTaskMetadata::default()
+        }),
+        state_history: Vec::new(),
+        waiting_for_prerequisite: None,
+        last_evidence_fingerprint: None,
+        blocker_type: None,
+        review_retry: None,
+    }
+}
+
+pub(crate) fn resume_tasks_waiting_on_prerequisite(
+    tasks: &mut [TaskBoardTask],
+    prerequisite_task_id: &str,
+) -> CommandResult<Vec<String>> {
+    let prerequisite = tasks
+        .iter()
+        .find(|task| task.task_id == prerequisite_task_id)
+        .cloned()
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!(
+                "prerequisite task not found: {prerequisite_task_id}"
+            ))
+        })?;
+    if prerequisite.status != TaskStatus::Completed {
+        return Ok(Vec::new());
+    }
+    let deliverables = prerequisite
+        .agentic
+        .as_ref()
+        .map(|metadata| metadata.deliverables.clone())
+        .unwrap_or_default();
+    let mut resumed = Vec::new();
+    for task in tasks.iter_mut() {
+        if task.waiting_for_prerequisite.as_deref() != Some(prerequisite_task_id) {
+            continue;
+        }
+        task.waiting_for_prerequisite = None;
+        task.review_retry = None;
+        task.error = None;
+        task.context_injections.push(format!(
+            "Accepted prerequisite {prerequisite_task_id}: {}",
+            deliverables
+                .iter()
+                .map(|deliverable| deliverable.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+        if let Some(metadata) = task.agentic.as_mut() {
+            for deliverable in &deliverables {
+                metadata.deliverables.push(DeliverableRecord {
+                    id: format!("prerequisite:{}", deliverable.id),
+                    task_id: task.task_id.clone(),
+                    kind: deliverable.kind.clone(),
+                    path: deliverable.path.clone(),
+                    summary: deliverable.summary.clone(),
+                    accepted_at: now(),
+                });
+            }
+            metadata.attempt_ledger.push(AttemptLedgerEntry {
+                at: now(),
+                actor: FAILURE_LANE_ACTOR.to_string(),
+                decision: "resume_after_prerequisite".to_string(),
+                summary: format!("resumed after prerequisite {prerequisite_task_id}"),
+                model_called: false,
+                retry_constraints: metadata.retry_constraints.clone(),
+            });
+        }
+        transition_task_status(task, TaskStatus::Queued, Some(FAILURE_LANE_ACTOR.to_string()));
+        resumed.push(task.task_id.clone());
+    }
+    Ok(resumed)
+}
+
+pub(crate) fn classify_reviewer_inference_failure(message: &str) -> InferenceFailureClass {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("no model loaded")
+        || lower.contains("model not loaded")
+        || lower.contains("call load_model")
+    {
+        InferenceFailureClass::LocalModelUnavailable
+    } else if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
+    {
+        InferenceFailureClass::RateLimit
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication")
+    {
+        InferenceFailureClass::AuthenticationFailure
+    } else if lower.contains("missing provider")
+        || lower.contains("missing token")
+        || lower.contains("missing endpoint")
+        || lower.contains("provider config")
+    {
+        InferenceFailureClass::PermanentConfigurationError
+    } else if lower.contains("und_err_headers_timeout")
+        || lower.contains("econnreset")
+        || lower.contains("etimedout")
+        || lower.contains("timeout")
+        || lower.contains("http 5")
+        || lower.contains("status 5")
+    {
+        InferenceFailureClass::ProviderTransportFailure
+    } else {
+        InferenceFailureClass::Unknown
+    }
+}
+
+fn failure_class_str(class: InferenceFailureClass) -> &'static str {
+    match class {
+        InferenceFailureClass::LocalModelUnavailable => "local_model_unavailable",
+        InferenceFailureClass::ProviderTransportFailure => "provider_transport_failure",
+        InferenceFailureClass::RateLimit => "rate_limit",
+        InferenceFailureClass::AuthenticationFailure => "authentication_failure",
+        InferenceFailureClass::PermanentConfigurationError => "permanent_configuration_error",
+        InferenceFailureClass::Unknown => "unknown",
+    }
+}
+
+fn review_retry_delay_ms(retry_count: u32) -> u64 {
+    2_u64.saturating_pow(retry_count).saturating_mul(2000)
+}
+
+#[allow(dead_code)]
+pub(crate) fn pending_review_has_wake_source(task: &TaskBoardTask) -> bool {
+    if task.status != TaskStatus::PendingAgentReview {
+        return false;
+    }
+    let Some(retry) = task.review_retry.as_ref() else {
+        return false;
+    };
+    matches!(
+        retry.failure_class,
+        Some(InferenceFailureClass::LocalModelUnavailable)
+    ) || retry.next_retry_ts.is_some()
+}
+
+pub(crate) fn apply_reviewer_inference_failure_to_task(
+    task: &mut TaskBoardTask,
+    class: InferenceFailureClass,
+) -> CommandResult<Vec<ReviewerLaneEvent>> {
+    let mut events = Vec::new();
+    let current_count = task.review_retry.as_ref().map(|retry| retry.retry_count).unwrap_or(0);
+    match class {
+        InferenceFailureClass::LocalModelUnavailable => {
+            task.review_retry = Some(ReviewRetryState {
+                retry_count: current_count,
+                next_retry_ts: None,
+                failure_class: Some(class),
+            });
+            task.error = Some("reviewer waiting for modelLoaded".to_string());
+        }
+        InferenceFailureClass::ProviderTransportFailure
+        | InferenceFailureClass::RateLimit
+        | InferenceFailureClass::Unknown => {
+            let next_count = current_count.saturating_add(1);
+            if next_count > MAX_REVIEW_INFERENCE_RETRIES {
+                task.review_retry = Some(ReviewRetryState {
+                    retry_count: current_count,
+                    next_retry_ts: None,
+                    failure_class: Some(class),
+                });
+                task.error = Some(format!(
+                    "review inference retry exhausted: {}",
+                    failure_class_str(class)
+                ));
+                transition_task_status(
+                    task,
+                    TaskStatus::FailedPendingReview,
+                    Some(REVIEWER_SOUL.to_string()),
+                );
+                events.push(event(
+                    ReviewerLaneEventType::ReviewRetryExhausted,
+                    json!({
+                        "taskId": task.task_id,
+                        "parentTaskId": parent_task_id(task),
+                        "failureClass": failure_class_str(class),
+                        "retryCount": current_count,
+                        "decision": "failed_pending_review",
+                        "reason": task.error,
+                    }),
+                ));
+            } else {
+                let delay_ms = review_retry_delay_ms(next_count);
+                let next_retry_ts = (Local::now() + Duration::milliseconds(delay_ms as i64))
+                    .to_rfc3339();
+                task.review_retry = Some(ReviewRetryState {
+                    retry_count: next_count,
+                    next_retry_ts: Some(next_retry_ts.clone()),
+                    failure_class: Some(class),
+                });
+                task.error = Some(format!(
+                    "review inference retry scheduled: {}",
+                    failure_class_str(class)
+                ));
+                events.push(event(
+                    ReviewerLaneEventType::ReviewRetryScheduled,
+                    json!({
+                        "taskId": task.task_id,
+                        "parentTaskId": parent_task_id(task),
+                        "failureClass": failure_class_str(class),
+                        "retryCount": next_count,
+                        "nextRetryTimestamp": next_retry_ts,
+                        "decision": "retry",
+                        "reason": task.error,
+                    }),
+                ));
+            }
+        }
+        InferenceFailureClass::AuthenticationFailure
+        | InferenceFailureClass::PermanentConfigurationError => {
+            task.review_retry = Some(ReviewRetryState {
+                retry_count: current_count,
+                next_retry_ts: None,
+                failure_class: Some(class),
+            });
+            task.error = Some(format!(
+                "review inference terminal failure: {}",
+                failure_class_str(class)
+            ));
+            transition_task_status(
+                task,
+                TaskStatus::FailedPendingReview,
+                Some(REVIEWER_SOUL.to_string()),
+            );
+        }
+    }
+    Ok(events)
+}
+
+fn emit_reviewer_events(
+    app: &tauri::AppHandle,
+    paths: &CodeDwellerPaths,
+    events: &[ReviewerLaneEvent],
+) -> CommandResult<()> {
+    for event in events {
+        task_board::emit_task_event(
+            app,
+            paths,
+            event.event_type.execution_event_type(),
+            event.payload.clone(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_reviewer_verdict_inner(
+    app: &tauri::AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    verdict: ReviewerVerdict,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = task_board::read_tasks(paths)?;
+    let task = tasks
+        .iter()
+        .find(|candidate| candidate.task_id == task_id)
+        .cloned()
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    let packet = load_reviewer_evidence_packet(paths, &task)?;
+    let outcome = apply_reviewer_verdict_to_tasks(
+        &mut tasks,
+        task_id,
+        verdict,
+        &packet.evidence_fingerprint,
+        &packet.readiness_report,
+        &packet.evidence,
+    )?;
+    task_board::write_tasks(paths, &tasks)?;
+    emit_reviewer_events(app, paths, &outcome.events)?;
+    task_board::emit_board_updated(app, paths)?;
+    Ok(outcome.task)
+}
+
+#[allow(dead_code)]
+pub(crate) fn apply_failure_lane_decision_inner(
+    app: &tauri::AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    decision: FailureLaneDecision,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = task_board::read_tasks(paths)?;
+    let outcome = apply_failure_lane_decision_to_tasks(&mut tasks, task_id, decision)?;
+    task_board::write_tasks(paths, &tasks)?;
+    emit_reviewer_events(app, paths, &outcome.events)?;
+    task_board::emit_board_updated(app, paths)?;
+    Ok(outcome.task)
+}
+
+fn command_error_message(error: &CommandError) -> String {
+    serde_json::to_value(error)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("{error:?}"))
+}
+
+pub(crate) fn pending_review_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
+    Ok(task_board::read_tasks(paths)?
+        .into_iter()
+        .filter(|task| task.status == TaskStatus::PendingAgentReview)
+        .collect())
+}
+
+fn retry_state_due(task: &TaskBoardTask) -> bool {
+    let Some(next_retry_ts) = task
+        .review_retry
+        .as_ref()
+        .and_then(|retry| retry.next_retry_ts.as_deref())
+    else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(next_retry_ts)
+        .map(|ts| ts <= Local::now())
+        .unwrap_or(true)
+}
+
+pub(crate) fn start_reviewer_for_task(app: &tauri::AppHandle, task_id: &str) {
+    let app = app.clone();
+    let task_id = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let _ = run_reviewer_for_task_from_app(&app, &task_id).await;
+    });
+}
+
+pub(crate) fn start_reviewer_recovery_sweep(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(paths) = app.try_state::<CodeDwellerPaths>() else {
+            return;
+        };
+        let Ok(tasks) = pending_review_tasks(paths.inner()) else {
+            return;
+        };
+        for task in tasks {
+            let should_start = task.review_retry.is_none()
+                || retry_state_due(&task)
+                || matches!(
+                    task.review_retry.as_ref().and_then(|retry| retry.failure_class),
+                    Some(InferenceFailureClass::LocalModelUnavailable)
+                );
+            if should_start {
+                start_reviewer_for_task(&app, &task.task_id);
+            }
+        }
+    });
+}
+
+pub(crate) async fn run_reviewer_for_task_from_app(
+    app: &tauri::AppHandle,
+    task_id: &str,
+) -> CommandResult<TaskBoardTask> {
+    use crate::{
+        autonomous::{AutonomousMode, AutonomousState},
+        browser_controller::BrowserControllerState,
+        inference::{self, GenerateParams, InferenceState, InferenceToolConfig},
+        sidecar::LlamaSidecarState,
+        subscription::SubscriptionState,
+        task_board::TaskBoardState,
+        tools::ToolExecutionMetadata,
+    };
+
+    let paths = app
+        .try_state::<CodeDwellerPaths>()
+        .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    let sidecar = app.try_state::<LlamaSidecarState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("inference sidecar state unavailable".to_string())
+    })?;
+    let inference_state = app
+        .try_state::<InferenceState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("inference state unavailable".to_string()))?;
+    let autonomous_state = app
+        .try_state::<AutonomousState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("autonomous state unavailable".to_string()))?;
+    let subscription_state = app.try_state::<SubscriptionState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("subscription state unavailable".to_string())
+    })?;
+    let board_state = app.try_state::<TaskBoardState>();
+    let browser_state = app.try_state::<BrowserControllerState>();
+
+    let task = task_board::read_tasks(paths.inner())?
+        .into_iter()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    if task.status != TaskStatus::PendingAgentReview {
+        return Err(CommandError::SubAgentFailed(format!(
+            "task is not pending agent review: {task_id}"
+        )));
+    }
+    let packet = load_reviewer_evidence_packet(paths.inner(), &task)?;
+    if !packet.readiness_report.review_ready {
+        mark_pending_review_readiness_failure_inner(
+            app,
+            paths.inner(),
+            task_id,
+            &packet.readiness_report,
+        )?;
+        return Err(CommandError::SubAgentFailed(format!(
+            "reviewer refused readiness failure for task: {task_id}"
+        )));
+    }
+    let messages = build_reviewer_messages(paths.inner(), &task, &packet)?;
+    let allowed_tools = vec!["read_file".to_string(), "read_json".to_string()];
+    let tool_config = InferenceToolConfig {
+        enabled: true,
+        model_tool_transport_policy: None,
+        metadata: Some(ToolExecutionMetadata {
+            task_id: Some(task_id.to_string()),
+            request_id: None,
+            tool_call_id: None,
+            autonomous_mode: Some(AutonomousMode::Autonomous),
+            explicit_permission_granted: None,
+            agent_id: Some(REVIEWER_SOUL.to_string()),
+            binding_id: None,
+            allowed_tools: Some(allowed_tools.clone()),
+            require_active_binding: false,
+        }),
+        allowed_tools,
+    };
+    let request_id = format!("reviewer-{task_id}-{}", Uuid::new_v4());
+    let result = inference::generate_internal(
+        app,
+        paths.inner(),
+        sidecar.inner(),
+        inference_state.inner(),
+        autonomous_state.inner(),
+        subscription_state.inner(),
+        browser_state.as_ref().map(|state| state.inner()),
+        board_state.as_ref().map(|state| state.inner()),
+        tool_config,
+        messages,
+        GenerateParams {
+            max_tokens: Some(1024),
+            temperature: Some(0.1),
+            top_p: Some(0.9),
+            ..GenerateParams::default()
+        },
+        request_id,
+    )
+    .await;
+
+    match result {
+        Ok(outcome) => {
+            let raw = outcome.generated_content;
+            let parsed = parse_reviewer_verdict_json(&raw).and_then(|verdict| {
+                normalize_reviewer_verdict(verdict, &packet.readiness_report, &packet.evidence)
+            });
+            match parsed {
+                Ok(normalized) => apply_reviewer_verdict_inner(app, paths.inner(), task_id, normalized),
+                Err(error) => {
+                    handle_reviewer_inference_failure_inner(
+                        app,
+                        paths.inner(),
+                        task_id,
+                        InferenceFailureClass::Unknown,
+                    )?;
+                    Err(error)
+                }
+            }
+        }
+        Err(error) => {
+            let class = classify_reviewer_inference_failure(&command_error_message(&error));
+            handle_reviewer_inference_failure_inner(app, paths.inner(), task_id, class)?;
+            Err(error)
+        }
+    }
+}
+
+fn mark_pending_review_readiness_failure_inner(
+    app: &tauri::AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    report: &VerifierReport,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = task_board::read_tasks(paths)?;
+    let index = tasks
+        .iter()
+        .position(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    let error = sanitize_content(&format!(
+        "Readiness verification failed before reviewer: {}",
+        report.hard_blockers.join("; ")
+    ));
+    tasks[index].error = Some(error.clone());
+    tasks[index].review_retry = None;
+    let lane = lane_record(&tasks[index], AgentLaneStatus::Blocked, false);
+    if let Some(metadata) = tasks[index].agentic.as_mut() {
+        metadata.blocked_reason = Some("verifier_readiness".to_string());
+        metadata.lane_state = Some(lane);
+    }
+    transition_task_status(
+        &mut tasks[index],
+        TaskStatus::Failed,
+        Some("SYSTEM_VERIFIER".to_string()),
+    );
+    let task = tasks[index].clone();
+    task_board::write_tasks(paths, &tasks)?;
+    task_board::emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::TaskFailed,
+        json!({
+            "taskId": task_id,
+            "error": error,
+            "failureKind": "verifier_readiness",
+            "report": report,
+        }),
+    )?;
+    task_board::emit_board_updated(app, paths)?;
+    Ok(task)
+}
+
+pub(crate) fn handle_reviewer_inference_failure_inner(
+    app: &tauri::AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    class: InferenceFailureClass,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = task_board::read_tasks(paths)?;
+    let index = tasks
+        .iter()
+        .position(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    let events = apply_reviewer_inference_failure_to_task(&mut tasks[index], class)?;
+    let task = tasks[index].clone();
+    let retry_count = task.review_retry.as_ref().map(|retry| retry.retry_count).unwrap_or(0);
+    let retry_delay = task
+        .review_retry
+        .as_ref()
+        .and_then(|retry| retry.next_retry_ts.as_ref())
+        .map(|_| review_retry_delay_ms(retry_count));
+    task_board::write_tasks(paths, &tasks)?;
+    emit_reviewer_events(app, paths, &events)?;
+    task_board::emit_board_updated(app, paths)?;
+    if let Some(delay_ms) = retry_delay {
+        schedule_reviewer_retry_timer(app, task_id, class, retry_count, delay_ms);
+    }
+    Ok(task)
+}
+
+fn schedule_reviewer_retry_timer(
+    app: &tauri::AppHandle,
+    task_id: &str,
+    class: InferenceFailureClass,
+    retry_count: u32,
+    delay_ms: u64,
+) {
+    let app = app.clone();
+    let task_id = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(StdDuration::from_millis(delay_ms)).await;
+        if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
+            let _ = task_board::emit_task_event(
+                &app,
+                paths.inner(),
+                ExecutionEventType::ReviewRetryStarted,
+                json!({
+                    "taskId": task_id,
+                    "failureClass": failure_class_str(class),
+                    "retryCount": retry_count,
+                    "reason": "scheduled review retry started",
+                    "timestamp": now(),
+                }),
+            );
+        }
+        let _ = run_reviewer_for_task_from_app(&app, &task_id).await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agentic_evidence::{DerivedEvidence, VerifierReport},
+        agentic_types::{
+            AgenticTaskMetadata, BlockerType, DeliverableRecord, ExpectedDeliverable,
+            ExpectedDeliverableKind, InferenceFailureClass, ReviewerDecision, ReviewerVerdict,
+        },
+        task_board::{TaskBoardTask, TaskStatus},
+    };
+
+    fn base_task(task_id: &str, status: TaskStatus) -> TaskBoardTask {
+        TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: format!("review task {task_id}"),
+            status,
+            created: "2026-06-05T00:00:00Z".to_string(),
+            source: "test".to_string(),
+            locked_at: None,
+            assigned_agent: Some("CODING".to_string()),
+            priority: None,
+            error: None,
+            task_type: Some("agentic_subtask".to_string()),
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: Some("ship evidence-backed work".to_string()),
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: Some("worker summary".to_string()),
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: Some(AgenticTaskMetadata {
+                parent_task_id: Some("parent-1".to_string()),
+                phase_id: Some("phase-build".to_string()),
+                soul_id: Some("CODING".to_string()),
+                expected_deliverables: vec![ExpectedDeliverable {
+                    id: "artifact".to_string(),
+                    kind: ExpectedDeliverableKind::File,
+                    path: "artifact.txt".to_string(),
+                    description: "artifact".to_string(),
+                }],
+                ..AgenticTaskMetadata::default()
+            }),
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        }
+    }
+
+    fn ready_report() -> VerifierReport {
+        VerifierReport {
+            review_ready: true,
+            hard_blockers: Vec::new(),
+            soft_findings: Vec::new(),
+            evidence_summary: "ready".to_string(),
+            missing_evidence: Vec::new(),
+            coverage_status: "COMPLETE".to_string(),
+            sanitized_evidence_refs: vec!["deliverable:artifact.txt".to_string()],
+        }
+    }
+
+    fn ready_evidence() -> DerivedEvidence {
+        DerivedEvidence {
+            deliverables_exist: true,
+            deliverables_readable: true,
+            deliverables_parse_json_ok: true,
+            source_inputs_read: true,
+            command_evidence_exists: true,
+            command_exit_codes: vec![0],
+            tool_logs_present: true,
+            claimed_artifacts_real: true,
+            search_coverage_complete: true,
+            skipped_large_file_handled: true,
+            dependency_evidence_present: true,
+            missing_deliverables: Vec::new(),
+            unreadable_deliverables: Vec::new(),
+            json_parse_errors: Vec::new(),
+            unread_sources: Vec::new(),
+            failed_commands: Vec::new(),
+            skipped_large_files_unhandled: Vec::new(),
+            missing_dependencies: Vec::new(),
+        }
+    }
+
+    fn verdict(decision: ReviewerDecision, blocker_type: Option<BlockerType>) -> ReviewerVerdict {
+        ReviewerVerdict {
+            decision,
+            blocker_type,
+            findings: vec!["finding".to_string()],
+            summary: "review summary".to_string(),
+            scope: None,
+            preserve: Vec::new(),
+            change_only: Vec::new(),
+            forbidden: Vec::new(),
+            missing_evidence: Vec::new(),
+            required_prerequisite: None,
+        }
+    }
+
+    #[test]
+    fn valid_accept_verdict_completes_subtask() {
+        let mut tasks = vec![base_task("sub-1", TaskStatus::PendingAgentReview)];
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::Accept, None),
+            "fingerprint-a",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::Accepted);
+        assert_eq!(tasks[0].status, TaskStatus::Completed);
+        assert_eq!(tasks[0].last_evidence_fingerprint.as_deref(), Some("fingerprint-a"));
+        let deliverables = &tasks[0].agentic.as_ref().unwrap().deliverables;
+        assert_eq!(deliverables.len(), 1);
+    }
+
+    #[test]
+    fn strict_json_verdict_parsing_accepts_valid_shape() {
+        let parsed = parse_reviewer_verdict_json(
+            r#"{"decision":"reject","blockerType":"quality_defect","summary":"Needs polish","findings":["weak evidence"]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.decision, ReviewerDecision::Reject);
+        assert_eq!(parsed.blocker_type, Some(BlockerType::QualityDefect));
+        assert_eq!(parsed.summary, "Needs polish");
+    }
+
+    #[test]
+    fn quality_reject_queues_retry_within_cap_and_preserves_history() {
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+        task.last_evidence_fingerprint = Some("older".to_string());
+        let mut tasks = vec![task];
+
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect)),
+            "newer",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::QueuedRetry);
+        assert_eq!(tasks[0].status, TaskStatus::Queued);
+        assert_eq!(tasks[0].last_evidence_fingerprint.as_deref(), Some("newer"));
+        assert_eq!(tasks[0].agentic.as_ref().unwrap().attempt_ledger.len(), 1);
+        assert!(tasks[0].agentic.as_ref().unwrap().retry_constraints.is_some());
+    }
+
+    #[test]
+    fn changed_evidence_allows_retry_after_prior_rejection() {
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+        task.last_evidence_fingerprint = Some("old".to_string());
+        task.agentic.as_mut().unwrap().attempt_ledger.push(
+            crate::agentic_types::AttemptLedgerEntry {
+                at: "2026-06-05T00:00:00Z".to_string(),
+                actor: "REVIEWER".to_string(),
+                decision: "reject".to_string(),
+                summary: "prior reject".to_string(),
+                model_called: true,
+                retry_constraints: None,
+            },
+        );
+        let mut tasks = vec![task];
+
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect)),
+            "new",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::QueuedRetry);
+        assert_eq!(tasks[0].agentic.as_ref().unwrap().attempt_ledger.len(), 2);
+        assert_eq!(tasks[0].last_evidence_fingerprint.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn missing_blocker_type_is_inferred_conservatively() {
+        let mut evidence = ready_evidence();
+        evidence.search_coverage_complete = false;
+        let mut report = ready_report();
+        report.coverage_status = "INCOMPLETE".to_string();
+        let normalized = normalize_reviewer_verdict(
+            verdict(ReviewerDecision::Reject, None),
+            &report,
+            &evidence,
+        )
+        .unwrap();
+
+        assert_eq!(normalized.blocker_type, Some(BlockerType::ToolLimitation));
+    }
+
+    #[test]
+    fn incomplete_tool_coverage_routes_to_failure_lane_without_blind_retry() {
+        let mut evidence = ready_evidence();
+        evidence.search_coverage_complete = false;
+        let mut report = ready_report();
+        report.coverage_status = "INCOMPLETE".to_string();
+        let mut tasks = vec![base_task("sub-1", TaskStatus::PendingAgentReview)];
+
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::Reject, None),
+            "fingerprint-a",
+            &report,
+            &evidence,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::EscalatedFailureLane);
+        assert_eq!(tasks[0].status, TaskStatus::FailedPendingReview);
+        assert_eq!(tasks[0].blocker_type, Some(BlockerType::ToolLimitation));
+        assert!(outcome
+            .events
+            .iter()
+            .any(|event| event.event_type == ReviewerLaneEventType::ReviewerBlockerClassified));
+    }
+
+    #[test]
+    fn accept_partial_records_partial_without_parent_synthesis() {
+        let mut tasks = vec![
+            base_task("parent-1", TaskStatus::Queued),
+            base_task("sub-1", TaskStatus::PendingAgentReview),
+        ];
+        tasks[0].task_type = Some("agentic_parent".to_string());
+
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::AcceptPartial, Some(BlockerType::ScopeMismatch)),
+            "fingerprint-a",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::AcceptedPartial);
+        assert_eq!(tasks[1].status, TaskStatus::Completed);
+        assert_eq!(tasks[0].status, TaskStatus::Queued);
+        assert!(tasks[1].reviewer_notes.as_deref().unwrap().contains("partial"));
+    }
+
+    #[test]
+    fn abandon_terminates_subtask_with_reason() {
+        let mut tasks = vec![base_task("sub-1", TaskStatus::PendingAgentReview)];
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::Abandon, Some(BlockerType::ScopeMismatch)),
+            "fingerprint-a",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::Abandoned);
+        assert_eq!(tasks[0].status, TaskStatus::Failed);
+        assert!(tasks[0].error.as_deref().unwrap().contains("review summary"));
+    }
+
+    #[test]
+    fn identical_evidence_prevents_retry() {
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+        task.last_evidence_fingerprint = Some("same".to_string());
+        let mut tasks = vec![task];
+
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect)),
+            "same",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::RetryPreventedNoNewEvidence);
+        assert_eq!(tasks[0].status, TaskStatus::FailedPendingReview);
+        assert!(outcome
+            .events
+            .iter()
+            .any(|event| event.event_type == ReviewerLaneEventType::RetryPreventedNoNewEvidence));
+    }
+
+    #[test]
+    fn cap_of_five_prevents_further_quality_retries() {
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+        task.last_evidence_fingerprint = Some("old".to_string());
+        for idx in 0..MAX_REVIEW_ATTEMPTS {
+            task.agentic.as_mut().unwrap().attempt_ledger.push(
+                crate::agentic_types::AttemptLedgerEntry {
+                    at: "2026-06-05T00:00:00Z".to_string(),
+                    actor: "REVIEWER".to_string(),
+                    decision: "reject".to_string(),
+                    summary: format!("reject {idx}"),
+                    model_called: true,
+                    retry_constraints: None,
+                },
+            );
+        }
+        let mut tasks = vec![task];
+
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect)),
+            "new",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::ReviewCapReached);
+        assert_eq!(tasks[0].status, TaskStatus::FailedPendingReview);
+    }
+
+    #[test]
+    fn insert_prerequisite_parks_and_resume_requeues_blocked_task() {
+        let mut tasks = vec![base_task("blocked", TaskStatus::FailedPendingReview)];
+        let decision = FailureLaneDecision {
+            decision: FailureLaneDecisionKind::InsertPrerequisite,
+            reason: "missing runtime logs".to_string(),
+            blocker_type: Some(BlockerType::ToolLimitation),
+            prerequisite: Some(crate::agentic_types::PrerequisiteTaskRequest {
+                blocked_task_id: "blocked".to_string(),
+                reason: "missing runtime logs".to_string(),
+                required_evidence: vec!["runtime logs".to_string()],
+                prerequisite_title: "Collect runtime logs".to_string(),
+                success_criteria: vec!["logs attached".to_string()],
+            }),
+        };
+
+        let inserted = apply_failure_lane_decision_to_tasks(&mut tasks, "blocked", decision)
+            .unwrap();
+        assert!(inserted
+            .events
+            .iter()
+            .any(|event| event.event_type == ReviewerLaneEventType::PrerequisiteInserted));
+        let prerequisite_id = match inserted.action {
+            FailureLaneAction::PrerequisiteInserted { prerequisite_task_id } => prerequisite_task_id,
+            other => panic!("expected prerequisite insertion, got {other:?}"),
+        };
+
+        let blocked = tasks.iter().find(|task| task.task_id == "blocked").unwrap();
+        assert_eq!(blocked.waiting_for_prerequisite.as_deref(), Some(prerequisite_id.as_str()));
+        assert!(tasks.iter().any(|task| task.task_id == prerequisite_id));
+
+        let prerequisite = tasks
+            .iter_mut()
+            .find(|task| task.task_id == prerequisite_id)
+            .unwrap();
+        prerequisite.status = TaskStatus::Completed;
+        prerequisite.agentic.as_mut().unwrap().deliverables.push(DeliverableRecord {
+            id: "evidence".to_string(),
+            task_id: prerequisite_id.clone(),
+            kind: ExpectedDeliverableKind::InlineSummary,
+            path: String::new(),
+            summary: "logs attached".to_string(),
+            accepted_at: "2026-06-05T00:00:00Z".to_string(),
+        });
+
+        let resumed = resume_tasks_waiting_on_prerequisite(&mut tasks, &prerequisite_id).unwrap();
+        assert_eq!(resumed, vec!["blocked".to_string()]);
+        let blocked = tasks.iter().find(|task| task.task_id == "blocked").unwrap();
+        assert_eq!(blocked.status, TaskStatus::Queued);
+        assert!(blocked.waiting_for_prerequisite.is_none());
+        assert!(blocked
+            .context_injections
+            .iter()
+            .any(|entry| entry.contains("logs attached")));
+    }
+
+    #[test]
+    fn inference_failure_routing_never_strands_pending_without_wake() {
+        let mut local = base_task("local", TaskStatus::PendingAgentReview);
+        apply_reviewer_inference_failure_to_task(
+            &mut local,
+            InferenceFailureClass::LocalModelUnavailable,
+        )
+        .unwrap();
+        assert_eq!(local.status, TaskStatus::PendingAgentReview);
+        assert!(pending_review_has_wake_source(&local));
+
+        let plain_pending = base_task("plain", TaskStatus::PendingAgentReview);
+        assert!(!pending_review_has_wake_source(&plain_pending));
+
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+        apply_reviewer_inference_failure_to_task(
+            &mut task,
+            InferenceFailureClass::ProviderTransportFailure,
+        )
+        .unwrap();
+        assert_eq!(task.status, TaskStatus::PendingAgentReview);
+        assert!(pending_review_has_wake_source(&task));
+
+        apply_reviewer_inference_failure_to_task(
+            &mut task,
+            InferenceFailureClass::ProviderTransportFailure,
+        )
+        .unwrap();
+        apply_reviewer_inference_failure_to_task(
+            &mut task,
+            InferenceFailureClass::ProviderTransportFailure,
+        )
+        .unwrap();
+        apply_reviewer_inference_failure_to_task(
+            &mut task,
+            InferenceFailureClass::ProviderTransportFailure,
+        )
+        .unwrap();
+        assert_eq!(task.status, TaskStatus::FailedPendingReview);
+        assert!(!pending_review_has_wake_source(&task));
+    }
+
+    #[test]
+    fn auth_and_configuration_failures_do_not_retry_blindly() {
+        for class in [
+            InferenceFailureClass::AuthenticationFailure,
+            InferenceFailureClass::PermanentConfigurationError,
+        ] {
+            let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+            apply_reviewer_inference_failure_to_task(&mut task, class).unwrap();
+            assert_eq!(task.status, TaskStatus::FailedPendingReview);
+            assert!(task
+                .review_retry
+                .as_ref()
+                .and_then(|retry| retry.next_retry_ts.as_ref())
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn reviewer_messages_refuse_readiness_failure() {
+        let mut report = ready_report();
+        report.review_ready = false;
+        report.hard_blockers = vec!["Source input not read".to_string()];
+        let packet = ReviewerEvidencePacket {
+            evidence: ready_evidence(),
+            readiness_report: report,
+            evidence_fingerprint: "fingerprint".to_string(),
+        };
+        let root = std::env::temp_dir().join(format!(
+            "cd-reviewer-lane-{}",
+            std::process::id()
+        ));
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            root.clone(),
+            "test".to_string(),
+            root.join("src"),
+        );
+
+        let result = build_reviewer_messages(
+            &paths,
+            &base_task("sub-1", TaskStatus::PendingAgentReview),
+            &packet,
+        );
+
+        assert!(result.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn classifies_reviewer_inference_failures() {
+        assert_eq!(
+            classify_reviewer_inference_failure("No model loaded. Call load_model() first."),
+            InferenceFailureClass::LocalModelUnavailable
+        );
+        assert_eq!(
+            classify_reviewer_inference_failure("UND_ERR_HEADERS_TIMEOUT"),
+            InferenceFailureClass::ProviderTransportFailure
+        );
+        assert_eq!(
+            classify_reviewer_inference_failure("HTTP 429 rate limit"),
+            InferenceFailureClass::RateLimit
+        );
+        assert_eq!(
+            classify_reviewer_inference_failure("HTTP 401 unauthorized"),
+            InferenceFailureClass::AuthenticationFailure
+        );
+        assert_eq!(
+            classify_reviewer_inference_failure("missing provider config"),
+            InferenceFailureClass::PermanentConfigurationError
+        );
+    }
+}
