@@ -336,19 +336,6 @@ pub struct CompletionCriteria {
     pub acceptance_rubric: Vec<AcceptanceRubricItem>,
 }
 
-/// Per-attempt evidence fingerprint. Slice A is schema only — no hashing
-/// behavior yet; later slices populate `hash` and compare across attempts to
-/// guard against no-new-evidence retries.
-#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct EvidenceFingerprint {
-    #[serde(default)]
-    pub hash: String,
-    #[serde(default)]
-    pub attempt: u32,
-    #[serde(default)]
-    pub components: Vec<String>,
-}
 
 /// A file/path a retrieval tool could not fully cover, with an actionable
 /// follow-up. Consumed by the coverage/evidence work in a later slice.

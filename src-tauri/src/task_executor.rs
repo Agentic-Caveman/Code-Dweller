@@ -473,7 +473,7 @@ pub(crate) fn pump_sub_agents(
         }
 
         match spawn_sub_agent_inner(app, paths, board_state, &task.task_id, &agent_id)? {
-            SpawnOutcome::Spawned(_) => {
+            SpawnOutcome::Spawned => {
                 executor_state.track_sub_agent(&task.task_id);
                 let _ = crate::agentic_runtime::start_worker_for_task(app, &task.task_id)?;
                 summary.spawned.push(task.task_id.clone());

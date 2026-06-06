@@ -648,10 +648,6 @@ impl PermissionBrokerState {
         })
     }
 
-    fn clear_session_action(&self, action_type: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.session_standing.remove(action_type);
-    }
 
     fn read_permissions(&self, paths: &CodeDwellerPaths) -> CommandResult<VerifiedPermissions> {
         let verified = self.read_verified_file(paths)?;
@@ -836,9 +832,6 @@ impl PermissionBrokerState {
         Ok(())
     }
 
-    fn prompt_count(&self) -> u32 {
-        self.inner.lock().unwrap().prompt_count
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -933,33 +926,6 @@ pub fn autonomous_set_pre_approval(
 }
 
 
-
-fn autonomous_set_pre_approval_inner(
-    paths: &CodeDwellerPaths,
-    pre_approved: Vec<String>,
-) -> CommandResult<PreApprovalState> {
-    let allowed = PRE_APPROVABLE.iter().copied().collect::<HashSet<_>>();
-    let mut next = pre_approved
-        .into_iter()
-        .filter(|item| allowed.contains(item.as_str()))
-        .collect::<Vec<_>>();
-    next.sort();
-    next.dedup();
-    let path = preapproval_path(paths);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            CommandError::PermissionFailed(format!("create preapproval dir: {error}"))
-        })?;
-    }
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&PreApprovalFile { pre_approved: next }).map_err(|error| {
-            CommandError::PermissionFailed(format!("serialize preapproval: {error}"))
-        })?,
-    )
-    .map_err(|error| CommandError::PermissionFailed(format!("write preapproval: {error}")))?;
-    read_preapproval(paths)
-}
 
 fn read_preapproval(paths: &CodeDwellerPaths) -> CommandResult<PreApprovalState> {
     let file = fs::read_to_string(preapproval_path(paths))
@@ -1162,8 +1128,3 @@ fn preapproval_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths.config.join("autonomous-preapproval.json")
 }
 
-fn current_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
-    paths
-        .logs
-        .join(format!("execution-{}.log", Local::now().format("%Y-%m-%d")))
-}
