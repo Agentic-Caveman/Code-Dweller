@@ -1379,6 +1379,14 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function numberValue(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function commandExitCode(output: Record<string, unknown>): number | null {
+  return numberValue(output.exitCode) ?? numberValue(output.status);
+}
+
 function stableObservationKey(value: unknown, index: number): string {
   const text = JSON.stringify(value) || String(value);
   let hash = 2166136261;
@@ -1396,9 +1404,11 @@ function compactObservationText(value: unknown, max = 520): string {
 }
 
 function isRunCommandTool(record: Record<string, unknown>, command: string): boolean {
-  if (record.type !== "toolExecuted") return false;
+  if (record.type !== "toolExecuted" && record.type !== "tool_executed") return false;
   if (stringValue(record.toolName) !== "run_command") return false;
-  return stringValue(asRecord(record.input).command) === command;
+  const input = asRecord(record.input);
+  const argumentsRecord = asRecord(record.arguments);
+  return stringValue(input.command) === command || stringValue(argumentsRecord.command) === command;
 }
 
 function normalizeTaskObservations(observations: unknown[]): NormalizedTaskObservation[] {
@@ -1762,18 +1772,43 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
                 );
               }
               if (entry.kind === "tool-pair") {
-                const command = stringValue(entry.command.command) || stringValue(asRecord(entry.tool.input).command);
+                const command =
+                  stringValue(entry.command.command) ||
+                  stringValue(asRecord(entry.tool.input).command) ||
+                  stringValue(asRecord(entry.tool.arguments).command);
                 const output = asRecord(entry.tool.output);
+                const exitCode = commandExitCode(output);
+                const commandFailed = entry.tool.ok === false || (exitCode !== null && exitCode !== 0);
+                const hasToolOutput = entry.tool.output !== undefined && entry.tool.output !== null;
+                const toolErrored = entry.tool.ok === false && !hasToolOutput;
+                const statusLabel = exitCode !== null
+                  ? commandFailed
+                    ? "Command Failed"
+                    : "Success"
+                  : toolErrored
+                    ? "Tool Error"
+                    : entry.tool.ok === false
+                      ? "Tool Failed"
+                      : "Success";
                 return (
-                  <div key={entry.key} data-observation-kind="tool-pair" className="rounded-[7px] border border-[rgba(58,123,213,0.28)] bg-[rgba(58,123,213,0.08)] p-2">
-                    <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-blue)]">Command + Tool</div>
+                  <div
+                    key={entry.key}
+                    data-observation-kind="tool-pair"
+                    className={`rounded-[7px] border p-2 ${commandFailed ? "border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)]" : "border-[rgba(58,123,213,0.28)] bg-[rgba(58,123,213,0.08)]"}`}
+                  >
+                    <div className={`mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] ${commandFailed ? "text-[var(--status-red)]" : "text-[var(--accent-blue)]"}`}>
+                      {commandFailed ? "Command Failed" : "Command + Tool"}
+                    </div>
                     <div className="mono text-[10px] text-[var(--text-secondary)]">{command}</div>
                     <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">
-                      status {String(entry.command.status ?? (entry.tool.ok === false ? "failed" : "succeeded"))}
-                      {output.exitCode !== undefined ? ` · exit ${String(output.exitCode)}` : ""}
+                      status <span className={commandFailed ? "text-[var(--status-red)]" : "text-[var(--status-green)]"}>{statusLabel}</span>
+                      {exitCode !== null ? ` · exit ${String(exitCode)}` : ""}
                     </div>
                     {output.stdout !== undefined && (
                       <div className="mt-1 text-[10px] font-semibold text-[var(--text-secondary)]">{compactObservationText(output.stdout, 180)}</div>
+                    )}
+                    {output.stderr !== undefined && stringValue(output.stderr).trim() !== "" && (
+                      <div className="mt-1 text-[10px] font-semibold text-[var(--status-red)]">{compactObservationText(output.stderr, 220)}</div>
                     )}
                   </div>
                 );

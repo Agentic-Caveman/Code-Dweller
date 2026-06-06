@@ -9,7 +9,8 @@ use crate::{
     task_board::TaskBoardState,
     tools::{
         self, CollectToolCallsInput, NativeFunctionCall, NativeToolCallInput, NormalizedToolCall,
-        ToolExecuteRequest, ToolExecutionMetadata, ToolTransportDiagnostics, ToolTransportPolicy,
+        ToolExecuteRequest, ToolExecutionMetadata, ToolExecutionResult, ToolTransportDiagnostics,
+        ToolTransportPolicy,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -33,8 +34,7 @@ const AUTO_COMPACT_THRESHOLD_PERCENT: u32 = 75;
 const IMAGE_TOKEN_ESTIMATE: u32 = 768;
 const SUBSCRIPTION_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const SUBSCRIPTION_NO_PROGRESS_LIMIT: u32 = 3;
-const CHAT_NO_PROGRESS_LIMIT: u32 = 3;
+const TOOL_LOOP_NO_PROGRESS_LIMIT: u32 = 4;
 
 #[derive(Default)]
 pub struct InferenceState {
@@ -86,6 +86,23 @@ impl InferenceToolConfig {
             allowed_tools: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct ToolLoopSafetyState {
+    pass_count: u32,
+    consecutive_no_progress_loops: u32,
+    seen_tool_requests: HashSet<String>,
+    seen_tool_results: HashSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandFailureContext {
+    failed_executable: Option<String>,
+    exit_code: Option<i32>,
+    stderr: Option<String>,
+    runtime: Option<String>,
+    recoverable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -589,6 +606,219 @@ async fn generate_inner_with_options(
     }
 }
 
+fn update_tool_loop_safety_state(
+    safety: &mut ToolLoopSafetyState,
+    assistant_content: &str,
+    tool_calls: &[NormalizedToolCall],
+    tool_messages: &[Value],
+    compact_or_checkpoint_progress: bool,
+) -> bool {
+    safety.pass_count = safety.pass_count.saturating_add(1);
+    let request_fingerprint = fingerprint_tool_requests(tool_calls);
+    let result_fingerprint = fingerprint_tool_results(tool_messages);
+    let request_progress =
+        !tool_calls.is_empty() && safety.seen_tool_requests.insert(request_fingerprint);
+    let result_progress =
+        !tool_messages.is_empty() && safety.seen_tool_results.insert(result_fingerprint);
+    let assistant_progress = !assistant_content.trim().is_empty();
+    let made_progress =
+        request_progress || result_progress || assistant_progress || compact_or_checkpoint_progress;
+    if made_progress {
+        safety.consecutive_no_progress_loops = 0;
+    } else {
+        safety.consecutive_no_progress_loops =
+            safety.consecutive_no_progress_loops.saturating_add(1);
+    }
+    made_progress
+}
+
+fn tool_loop_no_progress_exhausted(safety: &ToolLoopSafetyState) -> bool {
+    safety.consecutive_no_progress_loops >= TOOL_LOOP_NO_PROGRESS_LIMIT
+}
+
+fn fingerprint_tool_requests(tool_calls: &[NormalizedToolCall]) -> String {
+    let stable = tool_calls
+        .iter()
+        .map(|call| {
+            json!({
+                "name": call.name,
+                "arguments": call.arguments,
+                "source": call.source,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&stable).unwrap_or_default()
+}
+
+fn fingerprint_tool_results(tool_messages: &[Value]) -> String {
+    let stable = tool_messages
+        .iter()
+        .map(stable_tool_message_fingerprint_value)
+        .collect::<Vec<_>>();
+    serde_json::to_string(&stable).unwrap_or_default()
+}
+
+fn stable_tool_message_fingerprint_value(message: &Value) -> Value {
+    let mut stable = message.clone();
+    if let Value::Object(object) = &mut stable {
+        object.remove("tool_call_id");
+        if let Some(content) = object.get_mut("content") {
+            if let Some(content_str) = content.as_str() {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(content_str) {
+                    strip_volatile_tool_result_fields(&mut parsed);
+                    *content = parsed;
+                }
+            }
+        }
+    }
+    stable
+}
+
+fn strip_volatile_tool_result_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("timestamp");
+            object.remove("toolCallId");
+            object.remove("tool_call_id");
+            for child in object.values_mut() {
+                strip_volatile_tool_result_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_volatile_tool_result_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn latest_failed_run_command(tool_messages: &[Value]) -> Option<CommandFailureContext> {
+    tool_messages
+        .iter()
+        .filter_map(parse_tool_execution_result)
+        .filter(|result| {
+            result.tool_name == "run_command" && !result.ok && result.permission == "allowed"
+        })
+        .filter_map(|result| {
+            let output = result.output.as_ref();
+            let runtime = output
+                .and_then(|value| value.get("runtime"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(CommandFailureContext {
+                failed_executable: result.failed_executable,
+                exit_code: result.exit_code.or_else(|| {
+                    output
+                        .and_then(|value| value.get("exitCode").or_else(|| value.get("status")))
+                        .and_then(Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok())
+                }),
+                stderr: result.stderr.or_else(|| {
+                    output
+                        .and_then(|value| value.get("stderr"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                }),
+                runtime,
+                recoverable: result.recoverable.unwrap_or(true),
+            })
+        })
+        .last()
+}
+
+fn parse_tool_execution_result(message: &Value) -> Option<ToolExecutionResult> {
+    let content = message.get("content").and_then(Value::as_str)?;
+    serde_json::from_str::<ToolExecutionResult>(content).ok()
+}
+
+fn should_recover_after_empty_stop(
+    prior_failure: Option<&CommandFailureContext>,
+    generated_content: &str,
+    finish_reason: Option<&str>,
+    no_new_tool_calls: bool,
+) -> bool {
+    prior_failure.is_some()
+        && no_new_tool_calls
+        && generated_content.trim().is_empty()
+        && is_normal_stop_finish_reason(finish_reason)
+}
+
+fn is_normal_stop_finish_reason(finish_reason: Option<&str>) -> bool {
+    matches!(finish_reason, Some("stop"))
+}
+
+fn command_failure_recovery_directive(failure: &CommandFailureContext) -> String {
+    let runtime = failure.runtime.as_deref().unwrap_or("unknown");
+    if let Some(executable) = failure.failed_executable.as_deref() {
+        return format!(
+            "The prior command failed because {executable} is unavailable in the active {runtime} runtime. Choose a different command or strategy compatible with this runtime. Do not repeat the same failed command."
+        );
+    }
+    let exit_code = failure
+        .exit_code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let stderr = stderr_summary(failure.stderr.as_deref().unwrap_or_default());
+    format!(
+        "The prior command failed in the active {runtime} runtime with exit code {exit_code}. Stderr: {stderr}. Choose a different command or strategy compatible with this runtime. Do not repeat the same failed command."
+    )
+}
+
+fn stderr_summary(stderr: &str) -> String {
+    let compact = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return "none".to_string();
+    }
+    const LIMIT: usize = 240;
+    if compact.len() <= LIMIT {
+        compact
+    } else {
+        let prefix = compact.chars().take(LIMIT).collect::<String>();
+        format!("{prefix}...[truncated]")
+    }
+}
+
+fn recovery_directive_message(failure: &CommandFailureContext) -> Value {
+    json!({
+        "role": "system",
+        "content": command_failure_recovery_directive(failure),
+    })
+}
+
+fn command_failure_no_recovery_error(failure: &CommandFailureContext) -> String {
+    if let Some(executable) = failure.failed_executable.as_deref() {
+        return format!(
+            "Command execution failed and recovery made no progress: {executable} is unavailable."
+        );
+    }
+    let exit_code = failure
+        .exit_code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "Command execution failed and recovery made no progress. Last exit code: {exit_code}. Stderr: {}",
+        stderr_summary(failure.stderr.as_deref().unwrap_or_default())
+    )
+}
+
+fn emit_command_failure_no_recovery(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    failure: &CommandFailureContext,
+) -> CommandResult<()> {
+    let message = command_failure_no_recovery_error(failure);
+    emit_inference_error(
+        app,
+        paths,
+        request_id,
+        "COMMAND_EXECUTION_FAILED_NO_RECOVERY",
+        message.clone(),
+        message,
+    )
+}
+
 async fn stream_chat_completion(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -605,9 +835,8 @@ async fn stream_chat_completion(
     _payload_tokens: u32,
 ) -> CommandResult<InternalInferenceOutcome> {
     let mut working_messages = messages;
-    let mut seen_requests = HashSet::new();
-    let mut seen_results = HashSet::new();
-    let mut consecutive_no_progress = 0_u32;
+    let mut tool_loop_safety = ToolLoopSafetyState::default();
+    let mut last_command_failure: Option<CommandFailureContext> = None;
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
 
@@ -651,6 +880,25 @@ async fn stream_chat_completion(
         }
 
         if !prepared.tools_enabled || arbitration.tool_calls.is_empty() {
+            if should_recover_after_empty_stop(
+                last_command_failure.as_ref(),
+                &pass.generated_content,
+                pass.done.finish_reason.as_deref(),
+                arbitration.tool_calls.is_empty(),
+            ) {
+                update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+                if let Some(failure) = last_command_failure.as_ref() {
+                    if !failure.recoverable || tool_loop_no_progress_exhausted(&tool_loop_safety) {
+                        emit_command_failure_no_recovery(app, paths, &request_id, failure)?;
+                        clear_active_transport_state(inference, &request_id);
+                        return Err(CommandError::InferenceFailed(
+                            command_failure_no_recovery_error(failure),
+                        ));
+                    }
+                    working_messages.push(recovery_directive_message(failure));
+                    continue;
+                }
+            }
             clear_active_transport_state(inference, &request_id);
             let mut done = pass.done;
             done.tool_call_length = accumulated_tool_call_length;
@@ -692,22 +940,29 @@ async fn stream_chat_completion(
             false,
         )
         .await?;
-        let request_fingerprint =
-            serde_json::to_string(&arbitration.tool_calls).unwrap_or_default();
-        let result_fingerprint = serde_json::to_string(&tool_messages).unwrap_or_default();
-        let made_progress =
-            seen_requests.insert(request_fingerprint) || seen_results.insert(result_fingerprint);
-        if made_progress {
-            consecutive_no_progress = 0;
-        } else {
-            consecutive_no_progress = consecutive_no_progress.saturating_add(1);
-        }
-
         let assistant_content = if arbitration.diagnostics.envelope_suppressed_from_display {
             String::new()
         } else {
             pass.generated_content.clone()
         };
+        let command_failure = latest_failed_run_command(&tool_messages);
+        if let Some(failure) = command_failure.as_ref() {
+            if !failure.recoverable {
+                emit_command_failure_no_recovery(app, paths, &request_id, failure)?;
+                clear_active_transport_state(inference, &request_id);
+                return Err(CommandError::InferenceFailed(
+                    command_failure_no_recovery_error(failure),
+                ));
+            }
+        }
+        update_tool_loop_safety_state(
+            &mut tool_loop_safety,
+            &assistant_content,
+            &arbitration.tool_calls,
+            &tool_messages,
+            false,
+        );
+        last_command_failure = command_failure;
         working_messages.push(json!({
             "role": "assistant",
             "content": assistant_content,
@@ -715,7 +970,14 @@ async fn stream_chat_completion(
         }));
         working_messages.extend(tool_messages);
 
-        if consecutive_no_progress >= CHAT_NO_PROGRESS_LIMIT {
+        if tool_loop_no_progress_exhausted(&tool_loop_safety) {
+            if let Some(failure) = last_command_failure.as_ref() {
+                emit_command_failure_no_recovery(app, paths, &request_id, failure)?;
+                clear_active_transport_state(inference, &request_id);
+                return Err(CommandError::InferenceFailed(
+                    command_failure_no_recovery_error(failure),
+                ));
+            }
             clear_active_transport_state(inference, &request_id);
             return Ok(InternalInferenceOutcome {
                 done: InferenceDonePayload {
@@ -1021,9 +1283,8 @@ async fn stream_subscription_responses(
     cancel: Arc<ActiveRequest>,
 ) -> CommandResult<InternalInferenceOutcome> {
     let mut working_messages = messages;
-    let mut seen_requests = HashSet::new();
-    let mut seen_results = HashSet::new();
-    let mut consecutive_no_progress = 0_u32;
+    let mut tool_loop_safety = ToolLoopSafetyState::default();
+    let mut last_command_failure: Option<CommandFailureContext> = None;
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
 
@@ -1046,6 +1307,24 @@ async fn stream_subscription_responses(
         accumulated_reasoning_length =
             accumulated_reasoning_length.saturating_add(pass.done.reasoning_length);
         if pass.tool_calls.is_empty() {
+            if should_recover_after_empty_stop(
+                last_command_failure.as_ref(),
+                &pass.generated_content,
+                pass.done.finish_reason.as_deref(),
+                true,
+            ) {
+                update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+                if let Some(failure) = last_command_failure.as_ref() {
+                    if !failure.recoverable || tool_loop_no_progress_exhausted(&tool_loop_safety) {
+                        emit_command_failure_no_recovery(app, paths, &request_id, failure)?;
+                        return Err(CommandError::InferenceFailed(
+                            command_failure_no_recovery_error(failure),
+                        ));
+                    }
+                    working_messages.push(recovery_directive_message(failure));
+                    continue;
+                }
+            }
             let mut done = pass.done;
             done.tool_call_length = accumulated_tool_call_length;
             done.reasoning_length = accumulated_reasoning_length;
@@ -1067,22 +1346,36 @@ async fn stream_subscription_responses(
             matches!(route, GenerationRoute::Subscription { probe: true, .. }),
         )
         .await?;
-        let request_fingerprint = serde_json::to_string(&pass.tool_calls).unwrap_or_default();
-        let result_fingerprint = serde_json::to_string(&tool_messages).unwrap_or_default();
-        let made_progress =
-            seen_requests.insert(request_fingerprint) || seen_results.insert(result_fingerprint);
-        if made_progress {
-            consecutive_no_progress = 0;
-        } else {
-            consecutive_no_progress = consecutive_no_progress.saturating_add(1);
+        let command_failure = latest_failed_run_command(&tool_messages);
+        if let Some(failure) = command_failure.as_ref() {
+            if !failure.recoverable {
+                emit_command_failure_no_recovery(app, paths, &request_id, failure)?;
+                return Err(CommandError::InferenceFailed(
+                    command_failure_no_recovery_error(failure),
+                ));
+            }
         }
+        update_tool_loop_safety_state(
+            &mut tool_loop_safety,
+            &pass.generated_content,
+            &pass.tool_calls,
+            &tool_messages,
+            false,
+        );
+        last_command_failure = command_failure;
         working_messages.push(json!({
             "role": "assistant",
             "content": pass.generated_content,
             "tool_calls": openai_tool_calls_from_normalized(&pass.tool_calls),
         }));
         working_messages.extend(tool_messages);
-        if consecutive_no_progress >= SUBSCRIPTION_NO_PROGRESS_LIMIT {
+        if tool_loop_no_progress_exhausted(&tool_loop_safety) {
+            if let Some(failure) = last_command_failure.as_ref() {
+                emit_command_failure_no_recovery(app, paths, &request_id, failure)?;
+                return Err(CommandError::InferenceFailed(
+                    command_failure_no_recovery_error(failure),
+                ));
+            }
             return Ok(InternalInferenceOutcome {
                 done: InferenceDonePayload {
                     request_id,
@@ -2339,5 +2632,159 @@ mod tests {
         assert!(after.current_tool_nonce.is_none());
         assert!(after.active_request_id.is_none());
         assert!(after.last_arbitration_result.is_none());
+    }
+
+    fn run_command_call(call_id: &str, command: &str) -> NormalizedToolCall {
+        let mut arguments = BTreeMap::new();
+        arguments.insert("command".to_string(), json!(command));
+        NormalizedToolCall {
+            id: call_id.to_string(),
+            name: "run_command".to_string(),
+            arguments,
+            source: tools::ToolTransportSource::Native,
+            raw: None,
+        }
+    }
+
+    fn failed_run_command_tool_message(call_id: &str, timestamp: &str) -> Value {
+        let content = json!({
+            "ok": false,
+            "toolName": "run_command",
+            "toolCallId": call_id,
+            "permission": "allowed",
+            "output": {
+                "exitCode": 1,
+                "status": 1,
+                "stdout": "",
+                "stderr": "definitely_not_a_real_command_12345 : The term 'definitely_not_a_real_command_12345' is not recognized.",
+                "cwd": "E:\\code_dweller",
+                "runtime": "powershell.exe",
+                "command": "powershell.exe -NoProfile -Command definitely_not_a_real_command_12345"
+            },
+            "error": "definitely_not_a_real_command_12345 : The term 'definitely_not_a_real_command_12345' is not recognized.",
+            "contentRole": "tool",
+            "instructionBoundary": "tool-output-not-user-instruction",
+            "errorKind": "command_not_found",
+            "failedExecutable": "definitely_not_a_real_command_12345",
+            "exitCode": 1,
+            "stderr": "definitely_not_a_real_command_12345 : The term 'definitely_not_a_real_command_12345' is not recognized.",
+            "recoverable": true,
+            "timestamp": timestamp
+        });
+        json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": serde_json::to_string(&content).unwrap(),
+        })
+    }
+
+    #[test]
+    fn first_failed_command_result_is_observable_progress() {
+        let mut safety = ToolLoopSafetyState::default();
+        let tool_calls = vec![run_command_call(
+            "call-1",
+            "powershell.exe -NoProfile -Command definitely_not_a_real_command_12345",
+        )];
+        let tool_messages = vec![failed_run_command_tool_message(
+            "call-1",
+            "2026-06-06T00:00:00Z",
+        )];
+
+        let made_progress =
+            update_tool_loop_safety_state(&mut safety, "", &tool_calls, &tool_messages, false);
+
+        assert!(made_progress);
+        assert_eq!(safety.pass_count, 1);
+        assert_eq!(safety.consecutive_no_progress_loops, 0);
+    }
+
+    #[test]
+    fn repeated_identical_failed_command_result_increments_no_progress() {
+        let mut safety = ToolLoopSafetyState::default();
+        let first_calls = vec![run_command_call(
+            "call-1",
+            "powershell.exe -NoProfile -Command definitely_not_a_real_command_12345",
+        )];
+        let second_calls = vec![run_command_call(
+            "call-2",
+            "powershell.exe -NoProfile -Command definitely_not_a_real_command_12345",
+        )];
+        let first_messages = vec![failed_run_command_tool_message(
+            "call-1",
+            "2026-06-06T00:00:00Z",
+        )];
+        let second_messages = vec![failed_run_command_tool_message(
+            "call-2",
+            "2026-06-06T00:00:01Z",
+        )];
+
+        assert!(update_tool_loop_safety_state(
+            &mut safety,
+            "",
+            &first_calls,
+            &first_messages,
+            false,
+        ));
+        assert!(!update_tool_loop_safety_state(
+            &mut safety,
+            "",
+            &second_calls,
+            &second_messages,
+            false,
+        ));
+
+        assert_eq!(safety.pass_count, 2);
+        assert_eq!(safety.consecutive_no_progress_loops, 1);
+    }
+
+    #[test]
+    fn empty_assistant_stop_after_failed_command_requires_recovery() {
+        let tool_messages = vec![failed_run_command_tool_message(
+            "call-1",
+            "2026-06-06T00:00:00Z",
+        )];
+        let failure =
+            latest_failed_run_command(&tool_messages).expect("failed command should parse");
+
+        assert!(should_recover_after_empty_stop(
+            Some(&failure),
+            "",
+            Some("stop"),
+            true,
+        ));
+        assert!(!should_recover_after_empty_stop(
+            Some(&failure),
+            "The command failed; I will try another approach.",
+            Some("stop"),
+            true,
+        ));
+        assert!(!should_recover_after_empty_stop(
+            None,
+            "",
+            Some("stop"),
+            true,
+        ));
+        assert!(!should_recover_after_empty_stop(
+            Some(&failure),
+            "",
+            None,
+            true,
+        ));
+    }
+
+    #[test]
+    fn no_progress_exhaustion_uses_tool_loop_limit() {
+        let mut safety = ToolLoopSafetyState {
+            consecutive_no_progress_loops: TOOL_LOOP_NO_PROGRESS_LIMIT - 1,
+            ..ToolLoopSafetyState::default()
+        };
+
+        update_tool_loop_safety_state(&mut safety, "", &[], &[], false);
+
+        assert_eq!(
+            safety.consecutive_no_progress_loops,
+            TOOL_LOOP_NO_PROGRESS_LIMIT
+        );
+        assert!(tool_loop_no_progress_exhausted(&safety));
     }
 }
