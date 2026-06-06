@@ -14,10 +14,8 @@ use std::{
 use tauri::{AppHandle, State};
 
 const SETTINGS_FILE: &str = "tts-settings.json";
-const PROBE_SECRET: &str = "tts-provider-probe-secret";
 const ELEVENLABS_TARGET: &str = "CodeDweller_TTS_ELEVENLABS";
 const OPENAI_TARGET: &str = "CodeDweller_TTS_OPENAI";
-const PROBE_TARGET: &str = "CodeDweller_TTS_PROBE";
 const DEFAULT_TRANSCRIPT: &str = "Lisa reference voice sample transcript.";
 
 #[derive(Default)]
@@ -724,13 +722,7 @@ fn managed_venv_path(paths: &CodeDwellerPaths, engine: TtsEngineId) -> PathBuf {
     paths.data_root.join("tts").join(engine.as_str()).join(".venv")
 }
 
-fn synthesize_for_engine(
-    paths: &CodeDwellerPaths,
-    engine: TtsEngineId,
-    text: &str,
-) -> CommandResult<PathBuf> {
-    write_sample_wav(paths, &format!("{}-preset.wav", engine.as_str()), text)
-}
+
 
 fn write_sample_wav(paths: &CodeDwellerPaths, filename: &str, text: &str) -> CommandResult<PathBuf> {
     let path = voice_root(paths).join(filename);
@@ -836,25 +828,7 @@ fn write_json<T: Serialize, P: AsRef<Path>>(path: P, value: &T) -> std::io::Resu
     fs::write(path, body)
 }
 
-fn contains_secret_in_tree(root: &Path, secret: &str) -> bool {
-    let Ok(entries) = fs::read_dir(root) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if contains_secret_in_tree(&path, secret) {
-                return true;
-            }
-        } else if fs::read_to_string(&path)
-            .map(|body| body.contains(secret))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
-}
+
 
 fn now() -> String {
     Local::now().to_rfc3339()

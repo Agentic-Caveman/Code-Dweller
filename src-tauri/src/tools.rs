@@ -12,19 +12,18 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_shell::ShellExt;
-use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 const OPEN_PREFIX: &str = "<<<CODE_DWELLER_TOOL_CALLS:";
 const CLOSE_PREFIX: &str = "<<<END_CODE_DWELLER_TOOL_CALLS:";
-const NO_PROGRESS_LIMIT: u32 = 3;
+
 const MAX_READ_BYTES: u64 = 1_000_000;
 const MAX_RANGE_LINES: usize = 250;
 const RAW_ARGUMENT_KEY: &str = concat!("_", "raw");
@@ -248,18 +247,7 @@ pub struct ToolExecutionResult {
 }
 
 #[derive(Debug, Default)]
-pub struct ToolRuntimeState {
-    inner: Mutex<ToolLoopInner>,
-    probe_lock: AsyncMutex<()>,
-}
-
-#[derive(Debug, Default)]
-struct ToolLoopInner {
-    task_id: Option<String>,
-    pass_count: u32,
-    consecutive_no_progress_loops: u32,
-    progress_fingerprints: HashSet<String>,
-}
+pub struct ToolRuntimeState;
 
 #[tauri::command]
 pub fn tools_registry_list() -> CommandResult<Vec<ToolDefinition>> {
@@ -1853,27 +1841,7 @@ fn read_json(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     Ok(json!({ "value": value }))
 }
 
-impl ToolLoopInner {
-    fn reset_for_task(&mut self, task_id: &str) {
-        if self.task_id.as_deref() != Some(task_id) {
-            self.task_id = Some(task_id.to_string());
-            self.pass_count = 0;
-            self.consecutive_no_progress_loops = 0;
-            self.progress_fingerprints.clear();
-        }
-    }
 
-    fn record_loop(&mut self, fingerprint: &str) -> CommandResult<bool> {
-        self.pass_count = self.pass_count.saturating_add(1);
-        if self.progress_fingerprints.insert(fingerprint.to_string()) {
-            self.consecutive_no_progress_loops = 0;
-        } else {
-            self.consecutive_no_progress_loops =
-                self.consecutive_no_progress_loops.saturating_add(1);
-        }
-        Ok(self.consecutive_no_progress_loops >= NO_PROGRESS_LIMIT - 1)
-    }
-}
 
 pub(crate) fn registry() -> Vec<ToolDefinition> {
     TOOL_NAMES
@@ -2108,32 +2076,7 @@ fn tool_definition(name: &str) -> ToolDefinition {
     }
 }
 
-fn normalized_probe_call(name: &str, args: Value) -> NormalizedToolCall {
-    NormalizedToolCall {
-        id: format!("probe-{name}-{}", Uuid::new_v4()),
-        name: name.to_string(),
-        arguments: args
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        source: ToolTransportSource::Native,
-        raw: None,
-    }
-}
-
-fn probe_metadata(task_id: &str, autonomous_mode: AutonomousMode) -> ToolExecutionMetadata {
-    ToolExecutionMetadata {
-        task_id: Some(task_id.to_string()),
-        request_id: Some(format!("probe-{}", Uuid::new_v4())),
-        tool_call_id: None,
-        autonomous_mode: Some(autonomous_mode),
-        explicit_permission_granted: None,
-        ..ToolExecutionMetadata::default()
-    }
-}
-
+#[cfg(test)]
 fn native_input_search() -> Vec<NativeToolCallInput> {
     vec![NativeToolCallInput {
         id: Some("native-1".to_string()),
@@ -2210,22 +2153,7 @@ fn is_inside_fence(lines: &[String], index: usize) -> bool {
         == 1
 }
 
-fn normalized_without_ids(calls: &[NormalizedToolCall]) -> Vec<(String, BTreeMap<String, Value>)> {
-    calls
-        .iter()
-        .map(|call| (call.name.clone(), call.arguments.clone()))
-        .collect()
-}
 
-fn source_contains_pass_ceiling() -> bool {
-    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let legacy_marker = ["MAX", "_TOOL", "_PASSES"].concat();
-    let ceiling_marker = ["TOOL", "_PASS", "_LIMIT"].concat();
-    ["src", "src-tauri"]
-        .iter()
-        .filter_map(|dir| fs::read_to_string(root.join(dir)).ok())
-        .any(|body| body.contains(&legacy_marker) || body.contains(&ceiling_marker))
-}
 
 pub(crate) fn emit_tool_transport_diagnostic(
     app: &AppHandle,
@@ -2299,12 +2227,7 @@ fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> Str
     }
 }
 
-pub(crate) fn action_class_for_browser_probe(
-    tool_name: &str,
-    args: &BTreeMap<String, Value>,
-) -> String {
-    action_class_for_tool(tool_name, args)
-}
+
 
 fn tool_target(tool_name: &str, args: &BTreeMap<String, Value>) -> Option<String> {
     args.get("path")
@@ -2383,37 +2306,7 @@ fn normalize_path_prefix(path: &Path) -> String {
         .to_string()
 }
 
-fn search_dir(root: &Path, keyword: &str, matches: &mut Vec<Value>) -> Result<(), String> {
-    if matches.len() >= 100 {
-        return Ok(());
-    }
-    for entry in fs::read_dir(root).map_err(|error| format!("read dir: {error}"))? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let path = entry.path();
-        if entry
-            .file_type()
-            .map_err(|error| error.to_string())?
-            .is_dir()
-        {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !["node_modules", ".git", "dist", "target"].contains(&name.as_str()) {
-                let _ = search_dir(&path, keyword, matches);
-            }
-            continue;
-        }
-        if let Ok(content) = fs::read_to_string(&path) {
-            for (index, line) in content.lines().enumerate() {
-                if line.contains(keyword) {
-                    matches.push(json!({ "path": path, "line": index + 1, "preview": line.chars().take(240).collect::<String>() }));
-                    if matches.len() >= 100 {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
+
 
 #[cfg(test)]
 mod tests {

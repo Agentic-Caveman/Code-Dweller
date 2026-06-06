@@ -1,9 +1,9 @@
 use crate::{
     agentic_types::{
-        AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry,
+        AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata,
         DependencyContract, EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
         ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState, ResolvedTaskInputs,
-        RetryConstraints, RetryScope, ReviewerDecision, ReviewerVerdict,
+        RetryConstraints, ReviewerDecision,
     },
     commands::{CommandError, CommandResult},
     execution_stream::ExecutionEventType,
@@ -525,93 +525,7 @@ pub(crate) fn fail_subagent_for_review_inner(
     Ok(next)
 }
 
-fn deterministic_verifier(paths: &CodeDwellerPaths, task: &TaskBoardTask) -> CommandResult<VerifierReport> {
-    let evidence = crate::agentic_evidence::derive_evidence(paths, task)?;
-    let report = crate::agentic_evidence::verify_evidence(task, &evidence);
-    Ok(VerifierReport { review_ready: report.review_ready })
-}
 
-fn apply_verifier_reject(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    summary: &str,
-) -> CommandResult<TaskBoardTask> {
-    let retry = RetryConstraints {
-        attempt: 1,
-        scope: Some(RetryScope::LogicOnly),
-        preserve: vec!["resolved inputs".to_string()],
-        change_only: vec!["failed evidence".to_string()],
-        forbidden: vec!["unrelated files".to_string()],
-        required_tools: Vec::new(),
-        reason: summary.to_string(),
-    };
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    let metadata = ensure_metadata(task);
-    metadata.retry_constraints = Some(retry.clone());
-    metadata.attempt_ledger.push(AttemptLedgerEntry {
-        at: now(),
-        actor: "SYSTEM_VERIFIER".to_string(),
-        decision: "reject".to_string(),
-        summary: summary.to_string(),
-        model_called: false,
-        retry_constraints: Some(retry),
-    });
-    transition_task_status(
-        task,
-        TaskStatus::Queued,
-        Some("SYSTEM_VERIFIER".to_string()),
-    );
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
-    crate::task_board::try_recompute_phases(app, paths, &next);
-    emit_agentic_event(
-        app,
-        paths,
-        ExecutionEventType::DeliverableRejected,
-        json!({ "taskId": task_id, "actor": "SYSTEM_VERIFIER", "modelCalled": false }),
-    )?;
-    emit_agentic_event(
-        app,
-        paths,
-        ExecutionEventType::TaskRequeuedForRework,
-        json!({ "taskId": task_id, "reason": summary }),
-    )?;
-    emit_board_updated(app, paths)?;
-    Ok(next)
-}
-
-fn apply_reviewer_verdict_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    verdict: ReviewerVerdict,
-) -> CommandResult<TaskBoardTask> {
-    crate::reviewer_lane::apply_reviewer_verdict_inner(app, paths, task_id, verdict)
-}
-
-fn apply_reviewer_failure_decision(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    summary: &str,
-) -> CommandResult<TaskBoardTask> {
-    crate::reviewer_lane::apply_failure_lane_decision_inner(
-        app,
-        paths,
-        task_id,
-        crate::reviewer_lane::FailureLaneDecision {
-            decision: crate::reviewer_lane::FailureLaneDecisionKind::Retry,
-            reason: summary.to_string(),
-            blocker_type: Some(crate::agentic_types::BlockerType::QualityDefect),
-            prerequisite: None,
-        },
-    )
-}
 
 
 
@@ -1009,47 +923,7 @@ pub(crate) fn complete_parent_for_user_review(
     Ok(next)
 }
 
-fn seed_task(task: TaskBoardTask, paths: &CodeDwellerPaths) -> CommandResult<()> {
-    let mut tasks = read_tasks(paths)?;
-    tasks.retain(|candidate| candidate.task_id != task.task_id);
-    tasks.push(task);
-    write_tasks(paths, &tasks)
-}
 
-fn task_by_id(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<TaskBoardTask> {
-    read_tasks(paths)?
-        .into_iter()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))
-}
-
-fn set_task_status(
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    status: TaskStatus,
-    by: &str,
-) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    transition_task_status(task, status, Some(by.to_string()));
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
-    Ok(next)
-}
-
-
-
-
-
-fn ensure_metadata(task: &mut TaskBoardTask) -> &mut AgenticTaskMetadata {
-    if task.agentic.is_none() {
-        task.agentic = Some(AgenticTaskMetadata::default());
-    }
-    task.agentic.as_mut().unwrap()
-}
 
 fn lane_record(
     agent_id: &str,

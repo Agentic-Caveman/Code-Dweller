@@ -96,19 +96,7 @@ impl QueueWakeTrigger {
         }
     }
 
-    fn external_triggers() -> [Self; 9] {
-        [
-            Self::TaskQueued,
-            Self::TaskStateChanged,
-            Self::BindingReleased,
-            Self::InferenceIdle,
-            Self::ModelLoaded,
-            Self::CompactFired,
-            Self::PhaseComplete,
-            Self::UserStart,
-            Self::SessionRestore,
-        ]
-    }
+
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -557,12 +545,7 @@ fn build_task_messages(
     ])
 }
 
-fn clear_executor_runtime(state: &TaskExecutorState) {
-    let mut runtime = state.runtime.lock().unwrap();
-    runtime.queue_decision_in_progress = false;
-    runtime.caveman_task_in_flight = None;
-    runtime.active_sub_agents.clear();
-}
+
 
 fn blocked_decision(
     trigger: QueueWakeTrigger,
@@ -610,15 +593,7 @@ fn emit_queue_blocked(
     )
 }
 
-fn task_by_id(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<Option<TaskBoardTask>> {
-    Ok(read_tasks(paths)?
-        .into_iter()
-        .find(|task| task.task_id == task_id))
-}
 
-fn task_status(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<Option<TaskStatus>> {
-    Ok(task_by_id(paths, task_id)?.map(|task| task.status))
-}
 
 
 
