@@ -208,7 +208,7 @@ export async function downloadHuggingFaceModel(request: ModelDownloadRequest): P
 export function defaultModelProfile(): ModelProfile {
   return {
     nGpuLayers: 0,
-    tensorSplit: [1],
+    tensorSplit: null,
     ctxSize: 4096,
     flashAttention: true,
     cacheTypeK: "f16",

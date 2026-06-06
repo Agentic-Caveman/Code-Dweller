@@ -149,6 +149,7 @@ pub struct RuntimeLaunchResolution {
     pub ffmpeg_available: bool,
     pub cuda_visible_devices: Option<String>,
     pub nvidia_smi_status: String,
+    pub detected_gpu_count: usize,
 }
 
 
@@ -207,6 +208,7 @@ pub(crate) fn resolve_launch_runtime(
         ffmpeg_available: state.ffmpeg_available,
         cuda_visible_devices: cuda_visible_devices(&state.detection),
         nvidia_smi_status: state.detection.nvidia_smi_status.clone(),
+        detected_gpu_count: state.detection.gpus.len(),
     })
 }
 

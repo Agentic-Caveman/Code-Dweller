@@ -61,6 +61,39 @@ function parseTensorSplit(value: string | number[] | null | undefined): number[]
   return parsed.length > 0 ? parsed : null;
 }
 
+function detectedGpuCount(state: ModelControlState | null): number {
+  return state?.hardware.gpus.length ?? 0;
+}
+
+// On zero- and single-GPU systems tensor split is never valid, so drop any
+// stale value so it can never leak back into the launch path. On multi-GPU
+// systems keep the parsed value as-is (count is validated separately).
+function profileForDetectedHardware(profile: ModelProfile, gpuCount: number): ModelProfile {
+  if (gpuCount <= 1) {
+    return { ...profile, tensorSplit: null };
+  }
+  return { ...profile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
+}
+
+function tensorSplitLaunchError(profile: ModelProfile, gpuCount: number): string | null {
+  if (gpuCount <= 1) return null;
+  const tensorSplit = parseTensorSplit(profile.tensorSplit);
+  if (!tensorSplit) return null;
+  if (tensorSplit.length !== gpuCount) {
+    return `Tensor split has ${tensorSplit.length} entries, but ${gpuCount} real GPUs are detected.`;
+  }
+  return null;
+}
+
+function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile {
+  const error = tensorSplitLaunchError(profile, gpuCount);
+  if (error) throw new Error(error);
+  if (gpuCount <= 1) {
+    return { ...profile, tensorSplit: null };
+  }
+  return { ...profile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
+}
+
 function estimateProjectedVram(model: ModelLibraryEntry | null, profile: ModelProfile, state: ModelControlState | null) {
   if (!model) return 0;
   const layers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), model.layerCount || 1));
@@ -90,7 +123,12 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       : nextState.models.find((model) => !model.isMmproj)?.id ?? null;
     let profile = get().profile;
     if (selected && selected !== existingSelected) {
-      profile = profileOrDefault(await loadModelProfile(selected).catch(() => null));
+      profile = profileForDetectedHardware(
+        profileOrDefault(await loadModelProfile(selected).catch(() => null)),
+        nextState.hardware.gpus.length,
+      );
+    } else {
+      profile = profileForDetectedHardware(profile, nextState.hardware.gpus.length);
     }
     set({
       state: nextState,
@@ -102,7 +140,10 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   },
 
   selectModel: async (modelId) => {
-    const profile = profileOrDefault(await loadModelProfile(modelId).catch(() => null));
+    const profile = profileForDetectedHardware(
+      profileOrDefault(await loadModelProfile(modelId).catch(() => null)),
+      detectedGpuCount(get().state),
+    );
     set({ selectedModelId: modelId, profile, error: null, statusMessage: "Profile loaded" });
   },
 
@@ -123,7 +164,8 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   saveSelectedProfile: async () => {
     const selected = get().selectedModelId;
     if (!selected) throw new Error("No model selected.");
-    const result = await saveModelProfile(selected, get().profile);
+    const profile = profileForDetectedHardware(get().profile, detectedGpuCount(get().state));
+    const result = await saveModelProfile(selected, profile);
     set({ profile: result.profile, statusMessage: "Profile saved", error: null });
     await get().refresh();
     return result;
@@ -132,7 +174,13 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   loadSelectedModel: async () => {
     const selected = get().selectedModelId;
     if (!selected) throw new Error("No model selected.");
-    const status = await loadModel(selected, get().profile);
+    const gpuCount = detectedGpuCount(get().state);
+    const error = tensorSplitLaunchError(get().profile, gpuCount);
+    if (error) {
+      set({ error });
+      throw new Error(error);
+    }
+    const status = await loadModel(selected, profileForLaunch(get().profile, gpuCount));
     set({ statusMessage: "Model loaded", error: null });
     await get().refresh();
     return status;

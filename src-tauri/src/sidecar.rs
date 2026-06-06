@@ -476,6 +476,48 @@ async fn unload_model_inner(
     })
 }
 
+/// Validate and sanitize a saved `tensor_split` profile value against the real
+/// detected GPU count before it can reach `llama-server` spawn args. The policy
+/// is intentionally forgiving of stale single-GPU values but rejects splits that
+/// are definitely invalid for the detected hardware.
+fn tensor_split_for_launch(
+    tensor_split: Option<&[f32]>,
+    lane: runtime_lanes::RuntimeLane,
+    detected_gpu_count: usize,
+) -> CommandResult<Option<Vec<f32>>> {
+    let Some(values) = tensor_split else {
+        return Ok(None);
+    };
+    if values.is_empty() {
+        return Ok(None);
+    }
+    if values.iter().any(|value| !value.is_finite() || *value < 0.0) {
+        return Err(CommandError::ModelLoadFailed(
+            "tensor_split values must be finite non-negative numbers.".to_string(),
+        ));
+    }
+    if matches!(lane, runtime_lanes::RuntimeLane::CpuOnly) || detected_gpu_count == 0 {
+        return Ok(None);
+    }
+    if detected_gpu_count == 1 {
+        if values.len() > 1 {
+            return Err(CommandError::ModelLoadFailed(format!(
+                "tensor_split has {} entries but only 1 detected GPU is available.",
+                values.len()
+            )));
+        }
+        return Ok(None);
+    }
+    if values.len() != detected_gpu_count {
+        return Err(CommandError::ModelLoadFailed(format!(
+            "tensor_split has {} entries but {} detected GPUs are available.",
+            values.len(),
+            detected_gpu_count
+        )));
+    }
+    Ok(Some(values.to_vec()))
+}
+
 fn resolve_launch(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -512,6 +554,11 @@ fn resolve_launch(
         model_estimate_mb,
         profile.parallel.or(profile.parallel_slots),
     )?;
+    let tensor_split = tensor_split_for_launch(
+        profile.tensor_split.as_deref(),
+        runtime.lane,
+        runtime.detected_gpu_count,
+    )?;
     let parallel_slots = runtime.parallel.max(1);
     let mut args = vec![
         "--model".to_string(),
@@ -533,17 +580,15 @@ fn resolve_launch(
         "--n-gpu-layers".to_string(),
         profile.n_gpu_layers.unwrap_or(0).to_string(),
     ]);
-    if let Some(tensor_split) = &profile.tensor_split {
-        if !tensor_split.is_empty() {
-            args.extend([
-                "--tensor-split".to_string(),
-                tensor_split
-                    .iter()
-                    .map(|value| value.to_string())
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ]);
-        }
+    if let Some(tensor_split) = tensor_split {
+        args.extend([
+            "--tensor-split".to_string(),
+            tensor_split
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        ]);
     }
     if let Some(threads) = profile.threads {
         args.extend(["--threads".to_string(), threads.to_string()]);
@@ -720,8 +765,7 @@ fn sidecar_dll_dir(app: &AppHandle) -> Option<PathBuf> {
 
 fn sidecar_backend_path(app: &AppHandle) -> Option<String> {
     sidecar_dll_dir(app)
-        .map(|path| path.join("ggml-cpu-x64.dll"))
-        .filter(|path| path.is_file())
+        .filter(|path| path.join("ggml-cpu-x64.dll").is_file())
         .map(|path| path.to_string_lossy().to_string())
 }
 
@@ -1008,5 +1052,71 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::MessagingFailed(message)
         | CommandError::DataPortabilityFailed(message)
         | CommandError::PreferencesFailed(message) => message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_lanes::RuntimeLane;
+
+    fn assert_model_load_failed(result: CommandResult<Option<Vec<f32>>>, expected: &str) {
+        match result {
+            Err(CommandError::ModelLoadFailed(message)) => {
+                assert!(
+                    message.contains(expected),
+                    "expected error to contain {expected:?}, got {message:?}"
+                );
+            }
+            other => panic!("expected ModelLoadFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cpu_lane_does_not_pass_tensor_split() {
+        let result = tensor_split_for_launch(Some(&[0.5, 0.5]), RuntimeLane::CpuOnly, 0)
+            .expect("cpu lane tensor split should be ignored");
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn single_gpu_omits_single_device_tensor_split() {
+        let result = tensor_split_for_launch(Some(&[1.0]), RuntimeLane::CudaModern, 1)
+            .expect("single-gpu tensor split should be omitted");
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn single_gpu_rejects_multi_entry_tensor_split() {
+        assert_model_load_failed(
+            tensor_split_for_launch(Some(&[0.5, 0.5]), RuntimeLane::CudaModern, 1),
+            "1 detected GPU",
+        );
+    }
+
+    #[test]
+    fn multi_gpu_accepts_matching_tensor_split_count() {
+        let result = tensor_split_for_launch(Some(&[0.5, 0.5]), RuntimeLane::CudaModern, 2)
+            .expect("matching multi-gpu tensor split should be accepted");
+
+        assert_eq!(result, Some(vec![0.5, 0.5]));
+    }
+
+    #[test]
+    fn multi_gpu_rejects_mismatched_tensor_split_count() {
+        assert_model_load_failed(
+            tensor_split_for_launch(Some(&[0.34, 0.33, 0.33]), RuntimeLane::CudaModern, 2),
+            "2 detected GPUs",
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_tensor_split_values() {
+        assert_model_load_failed(
+            tensor_split_for_launch(Some(&[1.0, f32::NAN]), RuntimeLane::CudaModern, 2),
+            "finite non-negative",
+        );
     }
 }
