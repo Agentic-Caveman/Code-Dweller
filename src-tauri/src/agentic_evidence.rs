@@ -746,7 +746,7 @@ mod tests {
         assert!(report_dep.hard_blockers.iter().any(|b| b.contains("Dependency evidence missing")));
 
         // 6. Incomplete tool coverage blocks readiness
-        let mut task_cov = task.clone();
+        let task_cov = task.clone();
         let obs_cov = json!({
             "type": "tool_executed",
             "toolName": "search_files",

@@ -496,21 +496,3 @@ fn run_git(root: &Path, args: &[&str]) -> Option<String> {
         .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn initialize_probe_git(root: &Path) {
-    let _ = run_git(root, &["init"]);
-    let _ = run_git(root, &["config", "user.email", "probe@codedweller.local"]);
-    let _ = run_git(root, &["config", "user.name", "Code Dweller Probe"]);
-    let _ = run_git(root, &["add", "."]);
-    let _ = run_git(root, &["commit", "-m", "seed t26c probe"]);
-}
-
-fn count_code_mode_events(paths: &CodeDwellerPaths) -> usize {
-    let log_path = paths.logs.join(format!(
-        "execution-{}.log",
-        Local::now().format("%Y-%m-%d")
-    ));
-    let Ok(body) = fs::read_to_string(log_path) else {
-        return 0;
-    };
-    body.matches("codeMode").count()
-}

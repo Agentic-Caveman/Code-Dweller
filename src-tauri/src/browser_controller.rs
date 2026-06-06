@@ -40,7 +40,6 @@ const BUNDLED_BROWSER_FILE: &str =
 const BUNDLED_BROWSER_FILE: &str = "binaries/chrome-headless-shell-win64/chromium-headless-shell";
 const BROWSER_TASK_AGENT: &str = "BROWSER";
 const DEBUG_TASK_AGENT: &str = "DEBUG_BRIDGE";
-const DEBUG_ENDPOINT_ENV: &str = "CODE_DWELLER_DEBUG_BRIDGE_ENDPOINT";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -128,8 +127,6 @@ pub struct BrowserControllerState {
 struct BrowserSession {
     browser: Browser,
     page: Page,
-    handler_polled: bool,
-    binary_path: PathBuf,
     generation: u64,
     refs: BTreeMap<String, BrowserSnapshotElement>,
 }
@@ -972,12 +969,12 @@ async fn ensure_session<'a>(
         return Ok(guard);
     }
 
-    let binary_path = bundled_browser_path(app).map_err(|error| format!("{error:?}"))?;
+    let browser_path = bundled_browser_path(app).map_err(|error| format!("{error:?}"))?;
     let user_data_dir = paths.cache.join("browser-controller-profile");
     fs::create_dir_all(&user_data_dir)
         .map_err(|error| format!("create browser profile: {error}"))?;
     let config = BrowserConfig::builder()
-        .chrome_executable(&binary_path)
+        .chrome_executable(&browser_path)
         .user_data_dir(&user_data_dir)
         .no_sandbox()
         .window_size(1280, 820)
@@ -1010,8 +1007,6 @@ async fn ensure_session<'a>(
     *guard = Some(BrowserSession {
         browser,
         page,
-        handler_polled: true,
-        binary_path,
         generation: 0,
         refs: BTreeMap::new(),
     });
@@ -1547,84 +1542,6 @@ fn bundled_browser_path(app: &AppHandle) -> CommandResult<PathBuf> {
     )))
 }
 
-fn read_architecture_files(paths: &CodeDwellerPaths) -> CommandResult<ArchitectureFiles> {
-    let src_tauri = paths.source_root.join("src-tauri");
-    let tauri_conf_path = src_tauri.join("tauri.conf.json");
-    let capability_path = src_tauri.join("capabilities").join("default.json");
-    let tauri_conf = fs::read_to_string(&tauri_conf_path).map_err(|error| {
-        CommandError::BrowserProbeFailed(format!("read {}: {error}", tauri_conf_path.display()))
-    })?;
-    let capabilities = fs::read_to_string(&capability_path).map_err(|error| {
-        CommandError::BrowserProbeFailed(format!("read {}: {error}", capability_path.display()))
-    })?;
-    Ok(ArchitectureFiles {
-        tauri_conf,
-        capabilities,
-    })
-}
-
-struct ArchitectureFiles {
-    tauri_conf: String,
-    capabilities: String,
-}
-
-fn source_contains_browser_webview(paths: &CodeDwellerPaths) -> bool {
-    let browser_source = fs::read_to_string(
-        paths
-            .source_root
-            .join("src-tauri")
-            .join("src")
-            .join("browser_controller.rs"),
-    )
-    .unwrap_or_default()
-    .to_ascii_lowercase();
-    let wv_compact = ["webview", "window"].concat();
-    let wv_snake = ["webview", "_", "window"].concat();
-    let remote_sig = ["remote", ":"].concat();
-    browser_source.contains(&wv_compact)
-        || browser_source.contains(&wv_snake)
-        || browser_source.contains(&remote_sig)
-}
-
-fn source_enables_target_cdp(paths: &CodeDwellerPaths) -> bool {
-    let source = fs::read_to_string(
-        paths
-            .source_root
-            .join("src-tauri")
-            .join("src")
-            .join("browser_controller.rs"),
-    )
-    .unwrap_or_default()
-    .to_ascii_lowercase();
-    let remote_debug_arg = ["remote", "-", "debugging", "-", "port"].concat();
-    let webview2_args = [
-        "webview2",
-        "_",
-        "additional",
-        "_",
-        "browser",
-        "_",
-        "arguments",
-    ]
-    .concat();
-    let devtools_flag = ["with", "_", "devtools"].concat();
-    source.contains(&remote_debug_arg)
-        || source.contains(&webview2_args)
-        || source.contains(&devtools_flag)
-}
-
-fn cdp_client_shared_with_t24(paths: &CodeDwellerPaths) -> bool {
-    let source = fs::read_to_string(
-        paths
-            .source_root
-            .join("src-tauri")
-            .join("src")
-            .join("browser_controller.rs"),
-    )
-    .unwrap_or_default();
-    source.contains("Browser::launch(") && source.contains("Browser::connect(")
-}
-
 fn validate_debug_endpoint(endpoint: &str) -> Result<String, String> {
     let endpoint = endpoint.trim();
     if endpoint.is_empty() {
@@ -1702,27 +1619,6 @@ fn result_type(value: &Value) -> &'static str {
         Value::Object(_) => "object",
     }
 }
-
-async fn current_binary_path(state: &BrowserControllerState) -> Option<String> {
-    state
-        .session
-        .lock()
-        .await
-        .as_ref()
-        .map(|session| session.binary_path.to_string_lossy().to_string())
-}
-
-async fn current_handler_polled(state: &BrowserControllerState) -> bool {
-    state
-        .session
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|session| session.handler_polled)
-}
-
-
-
 
 
 fn browser_action_class(args: &BTreeMap<String, Value>) -> &'static str {

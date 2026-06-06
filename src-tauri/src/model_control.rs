@@ -966,44 +966,6 @@ fn safe_filename(filename: &str) -> CommandResult<String> {
         .ok_or_else(|| CommandError::ModelControlFailed(format!("invalid filename: {filename}")))
 }
 
-fn estimate_vram_mb(
-    model: &ModelLibraryEntry,
-    layers: u32,
-    hardware: &ModelHardwareSummary,
-) -> u64 {
-    let layer_fraction = if model.layer_count == 0 {
-        0.0
-    } else {
-        (layers.min(model.layer_count) as f64) / (model.layer_count as f64)
-    };
-    let weight_mb = (model.size_mb * layer_fraction) as u64;
-    let kv_mb = (model.context_length as u64 / 1024).max(1) * 6;
-    let hardware_overhead = if hardware.gpus.len() > 1 { 512 } else { 256 };
-    weight_mb
-        .saturating_add(kv_mb)
-        .saturating_add(hardware_overhead)
-}
-
-fn tensor_split_valid(values: &[f32]) -> bool {
-    !values.is_empty()
-        && values
-            .iter()
-            .all(|value| value.is_finite() && *value >= 0.0)
-        && (values.iter().sum::<f32>() - 1.0).abs() < 0.001
-}
-
-fn snapshot_manifest_trigger(paths: &CodeDwellerPaths, snapshot_id: &str) -> Option<String> {
-    fs::read_to_string(paths.snapshots.join(snapshot_id).join("snapshot.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| {
-            value
-                .get("trigger")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-}
-
 fn format_system_time(time: SystemTime) -> String {
     DateTime::<Local>::from(time).to_rfc3339()
 }

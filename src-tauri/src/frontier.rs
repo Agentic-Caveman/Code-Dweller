@@ -18,7 +18,6 @@ use tauri::State;
 const FRONTIER_CONFIG_FILE: &str = "frontier-providers.json";
 const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers.json");
-const PROBE_SECRET: &str = "t18-secret-not-on-disk";
 
 const CARD_ORDER: [FrontierProviderId; 5] = [
     FrontierProviderId::Openai,
@@ -28,12 +27,6 @@ const CARD_ORDER: [FrontierProviderId; 5] = [
     FrontierProviderId::Openrouter,
 ];
 
-const API_PROVIDERS: [FrontierProviderId; 4] = [
-    FrontierProviderId::Openai,
-    FrontierProviderId::Anthropic,
-    FrontierProviderId::Google,
-    FrontierProviderId::Openrouter,
-];
 
 #[derive(Debug, Clone, Copy, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,13 +84,6 @@ impl FrontierProviderId {
         }
     }
 
-    fn probe_keyring_target(self) -> Option<String> {
-        if self.kind() == FrontierProviderKind::ApiKey {
-            Some(format!("CodeDweller_FrontierProbe_{}", self.as_str()))
-        } else {
-            None
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -693,7 +679,7 @@ fn load_oauth_config(paths: &CodeDwellerPaths) -> CommandResult<OAuthConfigLoad>
 
 /// First-run bootstrap seeder for config/oauth-providers.json. Seeds the
 /// repo-bundled config (which carries the ChatGPT subscription provider) only
-/// when the file is missing — never overwrites an existing file, even if it is
+/// when the file is missing â€” never overwrites an existing file, even if it is
 /// invalid (data-loss rule). Returns whether a new file was written.
 pub(crate) fn ensure_oauth_providers_file(paths: &CodeDwellerPaths) -> CommandResult<bool> {
     let path = paths.config.join(OAUTH_CONFIG_FILE);
@@ -778,34 +764,6 @@ where
         .map_err(|error| error_builder(format!("serialize {}: {error}", path.display())))?;
     fs::write(path, body)
         .map_err(|error| error_builder(format!("write {}: {error}", path.display())))
-}
-
-fn contains_secret_in_tree(root: &Path, secret: &str) -> bool {
-    let Ok(entries) = fs::read_dir(root) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            if contains_secret_in_tree(&path, secret) {
-                return true;
-            }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        if fs::read_to_string(&path)
-            .map(|body| body.contains(secret))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn now() -> String {

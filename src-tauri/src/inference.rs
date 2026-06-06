@@ -94,6 +94,7 @@ pub(crate) struct InternalInferenceOutcome {
     pub generated_content: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolTransportStateSnapshot {
     pub current_tool_nonce: Option<String>,
@@ -381,6 +382,7 @@ pub(crate) fn reset_tool_transport_state_for_app(app: &AppHandle) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn tool_transport_state_snapshot(
     inference: &InferenceState,
 ) -> ToolTransportStateSnapshot {

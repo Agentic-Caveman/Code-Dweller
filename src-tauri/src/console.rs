@@ -14,7 +14,6 @@ use std::{
     process::Command,
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -653,82 +652,6 @@ fn complete_latest_command(
     Some(record.clone())
 }
 
-async 
-
-fn write_to_session(state: &ConsoleState, data: &str) -> CommandResult<()> {
-    let mut inner = state
-        .inner
-        .lock()
-        .map_err(|_| CommandError::ConsoleFailed("console lock poisoned".to_string()))?;
-    let Some(session) = inner.session.as_mut() else {
-        return Err(CommandError::ConsoleFailed(
-            "console session is not running".to_string(),
-        ));
-    };
-    session
-        .writer
-        .write_all(data.as_bytes())
-        .map_err(|error| CommandError::ConsoleFailed(format!("write console stdin: {error}")))?;
-    session
-        .writer
-        .flush()
-        .map_err(|error| CommandError::ConsoleFailed(format!("flush console stdin: {error}")))
-}
-
-fn wait_for_output(state: &ConsoleState, needle: &str, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if state
-            .output
-            .lock()
-            .map(|entries| entries.iter().any(|entry| entry.chunk.contains(needle)))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
-    false
-}
-
-fn wait_for_session_output(state: &ConsoleState, session_id: &str, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if state
-            .output
-            .lock()
-            .map(|entries| entries.iter().any(|entry| entry.session_id == session_id))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
-    false
-}
-
-fn wait_for_command_exit(state: &ConsoleState, command: &str, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if state
-            .commands
-            .lock()
-            .map(|entries| {
-                entries.iter().any(|entry| {
-                    entry.command == command
-                        && entry.status == "succeeded"
-                        && entry.exit_code == Some(0)
-                })
-            })
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
-    false
-}
-
 fn select_shell(
     requested: ConsoleShell,
     wsl_opt_in: bool,
@@ -760,15 +683,6 @@ fn shell_command(shell: ConsoleShell) -> CommandBuilder {
             command.args(["-e", "bash", "-l"]);
             command
         }
-    }
-}
-
-fn exit_command(shell: ConsoleShell) -> &'static str {
-    match shell {
-        ConsoleShell::PowerShell => {
-            "$code = if ($global:LASTEXITCODE -ne $null) { $global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }; Write-Host \"__CODEDWELLER_EXIT:$code\""
-        }
-        ConsoleShell::WslBash => "printf '__CODEDWELLER_EXIT:%s\\n' \"$?\"",
     }
 }
 
