@@ -93,6 +93,10 @@ function obsNumber(observation: ObservationRecord, key: string): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function obsExitCode(observation: ObservationRecord): number | null {
+  return obsNumber(observation, "exitCode") ?? obsNumber(observation, "status");
+}
+
 function nestedRecord(observation: ObservationRecord, key: string): ObservationRecord {
   const value = observation[key];
   return isRecord(value) ? value : {};
@@ -733,7 +737,10 @@ function TerminalTab({
   historical: boolean;
 }) {
   const hasRunningOutput = observations.some((observation) => obsString(observation, "status") === "running");
-  const hasCompletedOutput = observations.some((observation) => obsString(observation, "status") === "succeeded");
+  const hasCompletedOutput = observations.some((observation) => {
+    const status = obsString(observation, "status");
+    return status === "succeeded" || status === "failed";
+  });
   return (
     <div
       data-viewport-terminal-tab="true"
@@ -752,18 +759,43 @@ function TerminalTab({
         <EmptyLine>No agent terminal output</EmptyLine>
       ) : (
         <div className="flex flex-col gap-2">
-          {observations.map((observation, index) => (
-            <div key={`${obsString(observation, "command")}-${index}`} className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] p-3">
-              <div className="flex items-center gap-2 text-[10px] text-[var(--accent-cyan)]">
-                <Terminal size={12} />
-                <span className="mono min-w-0 flex-1 truncate">{obsString(observation, "command")}</span>
-                <span className="mono text-[var(--text-muted)]">{obsString(observation, "status")}</span>
+          {observations.map((observation, index) => {
+            const exitCode = obsExitCode(observation);
+            const status = obsString(observation, "status");
+            const failed = status === "failed" || (exitCode !== null && exitCode !== 0);
+            const stdout = obsString(observation, "stdout");
+            const stderr = obsString(observation, "stderr");
+            return (
+              <div
+                key={`${obsString(observation, "command")}-${index}`}
+                className={`rounded-[8px] border p-3 ${failed ? "border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)]" : "border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)]"}`}
+              >
+                <div className={`flex items-center gap-2 text-[10px] ${failed ? "text-[var(--status-red)]" : "text-[var(--accent-cyan)]"}`}>
+                  <Terminal size={12} />
+                  <span className="mono min-w-0 flex-1 truncate">{obsString(observation, "command")}</span>
+                  <span className={`mono ${failed ? "text-[var(--status-red)]" : "text-[var(--text-muted)]"}`}>
+                    {failed ? "Command Failed" : status || "pending"}
+                    {exitCode !== null ? ` · exit ${exitCode}` : ""}
+                  </span>
+                </div>
+                {stdout.trim() !== "" && (
+                  <pre className="mono mt-2 max-h-[130px] overflow-auto whitespace-pre-wrap text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+                    {stdout}
+                  </pre>
+                )}
+                {stderr.trim() !== "" && (
+                  <pre className="mono mt-2 max-h-[130px] overflow-auto whitespace-pre-wrap text-[10.5px] leading-[1.55] text-[var(--status-red)]">
+                    {stderr}
+                  </pre>
+                )}
+                {stdout.trim() === "" && stderr.trim() === "" && (
+                  <pre className="mono mt-2 max-h-[130px] overflow-auto whitespace-pre-wrap text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+                    exit {exitCode ?? "pending"}
+                  </pre>
+                )}
               </div>
-              <pre className="mono mt-2 max-h-[130px] overflow-auto whitespace-pre-wrap text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
-                {obsString(observation, "stdout") || `exit ${obsNumber(observation, "exitCode") ?? "pending"}`}
-              </pre>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

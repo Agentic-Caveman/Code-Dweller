@@ -1,12 +1,12 @@
 use crate::{
+    agentic_evidence::{sanitize_content, sanitize_json_value},
+    agentic_types::{ToolCoverageResult, ToolSkip},
     autonomous::{AutonomousEvaluationInput, AutonomousMode, AutonomousState},
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
-    agentic_types::{ToolCoverageResult, ToolSkip},
-    agentic_evidence::{sanitize_content, sanitize_json_value},
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -241,7 +241,39 @@ pub struct ToolExecutionResult {
     pub error: Option<String>,
     pub content_role: String,
     pub instruction_boundary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_executable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recoverable: Option<bool>,
     pub timestamp: String,
+}
+
+#[derive(Debug, Clone)]
+struct ToolResultParts {
+    ok: bool,
+    output: Option<Value>,
+    error: Option<String>,
+    permission: String,
+    error_kind: Option<String>,
+    failed_executable: Option<String>,
+    exit_code: Option<i32>,
+    stderr: Option<String>,
+    recoverable: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct CommandFailureClassification {
+    error_kind: String,
+    failed_executable: Option<String>,
+    exit_code: Option<i32>,
+    stderr: Option<String>,
+    recoverable: bool,
 }
 
 #[derive(Debug, Default)]
@@ -282,7 +314,13 @@ pub async fn search_large_file(
     paths: State<'_, CodeDwellerPaths>,
     args: BTreeMap<String, Value>,
 ) -> Result<Value, String> {
-    search_large_file_inner(&app, paths.inner(), &args, &ToolExecutionMetadata::default()).await
+    search_large_file_inner(
+        &app,
+        paths.inner(),
+        &args,
+        &ToolExecutionMetadata::default(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -291,7 +329,13 @@ pub async fn read_large_file_range(
     paths: State<'_, CodeDwellerPaths>,
     args: BTreeMap<String, Value>,
 ) -> Result<Value, String> {
-    read_large_file_range_inner(&app, paths.inner(), &args, &ToolExecutionMetadata::default()).await
+    read_large_file_range_inner(
+        &app,
+        paths.inner(),
+        &args,
+        &ToolExecutionMetadata::default(),
+    )
+    .await
 }
 
 pub(crate) async fn execute_call(
@@ -346,19 +390,26 @@ pub(crate) async fn execute_call(
         Err(error) => Err(error.message),
     };
 
-    let (ok, output, error) = match result {
-        Ok(output_val) => (true, Some(sanitize_tool_output(output_val)), None),
-        Err(error_msg) => (false, None, Some(sanitize_tool_error(&error_msg))),
-    };
+    let parts = tool_result_parts_from_run_tool_result(&tool_name, result);
 
     if let Some(task_id) = &metadata.task_id {
+        if tool_name == "run_command" {
+            if let Some(command_obs) = build_command_observation(
+                &call.arguments,
+                parts.output.as_ref(),
+                parts.ok,
+                &timestamp,
+            ) {
+                let _ = crate::task_board::append_observation(paths, task_id, &command_obs);
+            }
+        }
         let obs = build_tool_observation(
             &tool_name,
             &tool_call_id,
             &call.arguments,
-            ok,
-            output.clone(),
-            error.clone(),
+            parts.ok,
+            parts.output.clone(),
+            parts.error.clone(),
             &timestamp,
         );
         let _ = crate::task_board::append_observation(paths, task_id, &obs);
@@ -372,24 +423,114 @@ pub(crate) async fn execute_call(
             payload: json!({
                 "toolName": tool_name,
                 "toolCallId": tool_call_id,
-                "ok": ok,
+                "ok": parts.ok,
                 "timestamp": timestamp,
                 "contentRole": "tool",
                 "taskId": metadata.task_id,
+                "output": parts.output,
+                "error": parts.error,
+                "errorKind": parts.error_kind,
+                "failedExecutable": parts.failed_executable,
+                "exitCode": parts.exit_code,
+                "stderr": parts.stderr,
+                "recoverable": parts.recoverable,
             }),
         },
     )?;
+
+    if tool_name == "run_command" {
+        if let Some(command_payload) =
+            build_command_observation(&call.arguments, parts.output.as_ref(), parts.ok, &timestamp)
+        {
+            let event_payload = observation_event_payload(command_payload);
+            emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::CommandRan,
+                    payload: event_payload,
+                },
+            )?;
+        }
+    }
+
     Ok(ToolExecutionResult {
-        ok,
+        ok: parts.ok,
         tool_name,
         tool_call_id,
-        permission: if ok { "allowed" } else { "blocked" }.to_string(),
-        output,
-        error,
+        permission: parts.permission,
+        output: parts.output,
+        error: parts.error,
         content_role: "tool".to_string(),
         instruction_boundary: "tool-output-not-user-instruction".to_string(),
+        error_kind: parts.error_kind,
+        failed_executable: parts.failed_executable,
+        exit_code: parts.exit_code,
+        stderr: parts.stderr,
+        recoverable: parts.recoverable,
         timestamp,
     })
+}
+
+fn tool_result_parts_from_run_tool_result(
+    tool_name: &str,
+    result: Result<Value, String>,
+) -> ToolResultParts {
+    match result {
+        Ok(output_val) => {
+            let output = sanitize_tool_output(output_val);
+            if tool_name == "run_command" {
+                if let Some(classification) = classify_command_failure(&output) {
+                    let error = classification
+                        .stderr
+                        .clone()
+                        .filter(|stderr| !stderr.trim().is_empty())
+                        .or_else(|| {
+                            Some(match classification.exit_code {
+                                Some(code) => format!("Command failed with exit code {code}."),
+                                None => "Command failed without an exit code.".to_string(),
+                            })
+                        })
+                        .map(|message| sanitize_tool_error(&message));
+                    return ToolResultParts {
+                        ok: false,
+                        output: Some(output),
+                        error,
+                        permission: "allowed".to_string(),
+                        error_kind: Some(classification.error_kind),
+                        failed_executable: classification.failed_executable,
+                        exit_code: classification.exit_code,
+                        stderr: classification
+                            .stderr
+                            .map(|stderr| sanitize_tool_error(&stderr)),
+                        recoverable: Some(classification.recoverable),
+                    };
+                }
+            }
+            ToolResultParts {
+                ok: true,
+                output: Some(output),
+                error: None,
+                permission: "allowed".to_string(),
+                error_kind: None,
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: None,
+            }
+        }
+        Err(error_msg) => ToolResultParts {
+            ok: false,
+            output: None,
+            error: Some(sanitize_tool_error(&error_msg)),
+            permission: "blocked".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+        },
+    }
 }
 
 async fn run_tool(
@@ -884,8 +1025,8 @@ fn validate_call(call: &NormalizedToolCall) -> Result<(), ToolFormatError> {
     Ok(())
 }
 
-async fn run_command(
-    app: &AppHandle,
+async fn run_command<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
 ) -> Result<Value, String> {
@@ -925,12 +1066,103 @@ async fn run_command(
         .output()
         .await
         .map_err(|error| format!("shell plugin command failed: {error}"))?;
-    Ok(json!({
-        "status": output.status.code(),
-        "stdout": String::from_utf8_lossy(&output.stdout).to_string(),
-        "stderr": String::from_utf8_lossy(&output.stderr).to_string(),
-        "cwd": cwd,
-    }))
+    Ok(build_run_command_output(
+        &command_line,
+        program,
+        &cwd,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    ))
+}
+
+fn build_run_command_output(
+    command_line: &str,
+    runtime: &str,
+    cwd: &Path,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+) -> Value {
+    json!({
+        "exitCode": exit_code,
+        "status": exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "cwd": cwd.to_string_lossy().to_string(),
+        "runtime": runtime,
+        "command": command_line,
+    })
+}
+
+fn command_exit_code(output: &Value) -> Option<i32> {
+    output
+        .get("exitCode")
+        .or_else(|| output.get("status"))
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok())
+}
+
+fn command_output_has_exit_field(output: &Value) -> bool {
+    output.get("exitCode").is_some() || output.get("status").is_some()
+}
+
+fn classify_command_failure(output: &Value) -> Option<CommandFailureClassification> {
+    if !command_output_has_exit_field(output) || command_exit_code(output) == Some(0) {
+        return None;
+    }
+    let stderr = output
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let failed_executable = failed_executable_from_stderr(&stderr);
+    Some(CommandFailureClassification {
+        error_kind: if failed_executable.is_some() {
+            "command_not_found".to_string()
+        } else {
+            "command_failed".to_string()
+        },
+        failed_executable,
+        exit_code: command_exit_code(output),
+        stderr: Some(stderr),
+        recoverable: true,
+    })
+}
+
+fn failed_executable_from_stderr(stderr: &str) -> Option<String> {
+    extract_between(stderr, "The term '", "'")
+        .or_else(|| {
+            extract_between(
+                stderr,
+                "'",
+                "' is not recognized as an internal or external command",
+            )
+        })
+        .or_else(|| {
+            stderr
+                .lines()
+                .find_map(|line| {
+                    line.split_once(" : The term ")
+                        .map(|(candidate, _)| candidate)
+                })
+                .map(str::to_string)
+        })
+        .and_then(|candidate| {
+            let trimmed = candidate
+                .trim()
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim()
+                .to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+}
+
+fn extract_between(text: &str, start: &str, end: &str) -> Option<String> {
+    let after_start = text.split_once(start)?.1;
+    let value = after_start.split_once(end)?.0.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn build_tool_coverage_result(
@@ -1010,6 +1242,40 @@ fn build_tool_observation(
         "error": error,
         "timestamp": timestamp,
     })
+}
+
+fn build_command_observation(
+    arguments: &BTreeMap<String, Value>,
+    output: Option<&Value>,
+    ok: bool,
+    timestamp: &str,
+) -> Option<Value> {
+    let command = output
+        .and_then(|value| value.get("command"))
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("command").and_then(Value::as_str))?;
+    let output = output.unwrap_or(&Value::Null);
+    let exit_code = command_exit_code(output);
+    let failed = !ok || exit_code.is_some_and(|code| code != 0);
+    Some(json!({
+        "type": "commandRan",
+        "origin": "agent",
+        "command": sanitize_content(command),
+        "cwd": output.get("cwd").and_then(Value::as_str).unwrap_or_default(),
+        "runtime": output.get("runtime").and_then(Value::as_str).unwrap_or_default(),
+        "status": if failed { "failed" } else { "succeeded" },
+        "exitCode": exit_code,
+        "stdout": output.get("stdout").and_then(Value::as_str).unwrap_or_default(),
+        "stderr": output.get("stderr").and_then(Value::as_str).unwrap_or_default(),
+        "timestamp": timestamp,
+    }))
+}
+
+fn observation_event_payload(mut observation: Value) -> Value {
+    if let Value::Object(object) = &mut observation {
+        object.remove("type");
+    }
+    observation
 }
 
 fn emit_incomplete_coverage<R: tauri::Runtime>(
@@ -1173,7 +1439,10 @@ fn read_file_range_result(
     }
 
     let file_content = fs::read_to_string(&path).map_err(|error| format!("read file: {error}"))?;
-    let lines = file_content.lines().map(ToString::to_string).collect::<Vec<_>>();
+    let lines = file_content
+        .lines()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     let requested_len = end - start + 1;
     let limit_hit = requested_len > MAX_RANGE_LINES;
     let selected = lines
@@ -1191,7 +1460,10 @@ fn read_file_range_result(
         if limit_hit {
             vec![ToolSkip {
                 path: path.to_string_lossy().to_string(),
-                reason: format!("Requested range ({} lines) exceeds MAX_RANGE_LINES ({})", requested_len, MAX_RANGE_LINES),
+                reason: format!(
+                    "Requested range ({} lines) exceeds MAX_RANGE_LINES ({})",
+                    requested_len, MAX_RANGE_LINES
+                ),
                 size_bytes: Some(metadata_fs.len()),
                 limit_bytes: Some(MAX_RANGE_LINES as u64),
                 actionable_next_tool: Some("read_large_file_range".to_string()),
@@ -1545,8 +1817,13 @@ async fn search_large_file_result(
             actionable_next_tool: None,
             suggested_args: None,
         };
-        let coverage =
-            build_tool_coverage_result(false, false, None, vec![skip], Some("Binary file rejected"));
+        let coverage = build_tool_coverage_result(
+            false,
+            false,
+            None,
+            vec![skip],
+            Some("Binary file rejected"),
+        );
         return Ok(json!({
             "path": path,
             "keyword": "",
@@ -1556,8 +1833,18 @@ async fn search_large_file_result(
     }
 
     let keyword = string_arg(args, "keyword")?;
-    let context_lines = args.get("contextLines").and_then(Value::as_f64).unwrap_or(0.0).max(0.0).min(10.0) as usize;
-    let max_matches = args.get("maxMatches").and_then(Value::as_f64).unwrap_or(100.0).max(1.0).min(500.0) as usize;
+    let context_lines = args
+        .get("contextLines")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0)
+        .min(10.0) as usize;
+    let max_matches = args
+        .get("maxMatches")
+        .and_then(Value::as_f64)
+        .unwrap_or(100.0)
+        .max(1.0)
+        .min(500.0) as usize;
 
     let file = fs::File::open(&path).map_err(|e| format!("failed to open file: {e}"))?;
     let reader = std::io::BufReader::new(file);
@@ -1674,8 +1961,13 @@ async fn read_large_file_range_result(
             actionable_next_tool: None,
             suggested_args: None,
         };
-        let coverage =
-            build_tool_coverage_result(false, false, None, vec![skip], Some("Binary file rejected"));
+        let coverage = build_tool_coverage_result(
+            false,
+            false,
+            None,
+            vec![skip],
+            Some("Binary file rejected"),
+        );
         return Ok(json!({
             "path": path,
             "content": "",
@@ -1687,8 +1979,16 @@ async fn read_large_file_range_result(
 
     let has_bytes = args.contains_key("startByte");
     if has_bytes {
-        let start_byte = args.get("startByte").and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as u64;
-        let mut end_byte = args.get("endByte").and_then(Value::as_f64).unwrap_or((start_byte + 1024) as f64).max(start_byte as f64) as u64;
+        let start_byte = args
+            .get("startByte")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as u64;
+        let mut end_byte = args
+            .get("endByte")
+            .and_then(Value::as_f64)
+            .unwrap_or((start_byte + 1024) as f64)
+            .max(start_byte as f64) as u64;
 
         let max_bytes = 100_000;
         let mut limit_hit = false;
@@ -1697,13 +1997,16 @@ async fn read_large_file_range_result(
             limit_hit = true;
         }
 
-        use std::io::Seek;
         use std::io::Read;
+        use std::io::Seek;
         let mut file = file;
-        file.seek(std::io::SeekFrom::Start(start_byte)).map_err(|e| format!("seek failed: {e}"))?;
+        file.seek(std::io::SeekFrom::Start(start_byte))
+            .map_err(|e| format!("seek failed: {e}"))?;
         let len_to_read = (end_byte - start_byte) as usize;
         let mut buffer = vec![0; len_to_read];
-        let n = file.read(&mut buffer).map_err(|e| format!("read failed: {e}"))?;
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| format!("read failed: {e}"))?;
         buffer.truncate(n);
 
         let content = String::from_utf8_lossy(&buffer).to_string();
@@ -1745,8 +2048,16 @@ async fn read_large_file_range_result(
         }));
     }
 
-    let start_line = args.get("startLine").and_then(Value::as_f64).unwrap_or(1.0).max(1.0) as usize;
-    let mut end_line = args.get("endLine").and_then(Value::as_f64).unwrap_or((start_line + 99) as f64).max(start_line as f64) as usize;
+    let start_line = args
+        .get("startLine")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .max(1.0) as usize;
+    let mut end_line = args
+        .get("endLine")
+        .and_then(Value::as_f64)
+        .unwrap_or((start_line + 99) as f64)
+        .max(start_line as f64) as usize;
 
     let max_lines = 1000;
     let mut limit_hit = false;
@@ -1838,8 +2149,6 @@ fn read_json(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     .map_err(|error| format!("parse json: {error}"))?;
     Ok(json!({ "value": value }))
 }
-
-
 
 pub(crate) fn registry() -> Vec<ToolDefinition> {
     TOOL_NAMES
@@ -2151,8 +2460,6 @@ fn is_inside_fence(lines: &[String], index: usize) -> bool {
         == 1
 }
 
-
-
 pub(crate) fn emit_tool_transport_diagnostic(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2188,8 +2495,14 @@ pub(crate) fn emit_tool_transport_diagnostic(
 
 fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> String {
     match tool_name {
-        "read_file" | "read_file_range" | "read_around_match" | "list_directory"
-        | "search_files" | "read_json" | "search_large_file" | "read_large_file_range" => "action:read-file".to_string(),
+        "read_file"
+        | "read_file_range"
+        | "read_around_match"
+        | "list_directory"
+        | "search_files"
+        | "read_json"
+        | "search_large_file"
+        | "read_large_file_range" => "action:read-file".to_string(),
         "write_file" | "write_file_chunked" => "action:write-file".to_string(),
         "knowledge_write" => "action:write-file".to_string(),
         "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
@@ -2224,8 +2537,6 @@ fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> Str
         _ => "action:reversible-local".to_string(),
     }
 }
-
-
 
 fn tool_target(tool_name: &str, args: &BTreeMap<String, Value>) -> Option<String> {
     args.get("path")
@@ -2304,16 +2615,14 @@ fn normalize_path_prefix(path: &Path) -> String {
         .to_string()
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
     use crate::{
         paths::CodeDwellerPaths,
         task_board::{reserve_binding, TaskBoardState},
     };
+    use uuid::Uuid;
 
     fn collect_input(content: String, policy: ToolTransportPolicy) -> CollectToolCallsInput {
         CollectToolCallsInput {
@@ -2466,7 +2775,8 @@ mod tests {
     async fn test_search_large_file() {
         let root = std::env::temp_dir().join(format!("cd-large-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
         paths.ensure_directories().unwrap();
 
         let file_path = root.join("large.txt");
@@ -2487,11 +2797,9 @@ mod tests {
             ..ToolExecutionMetadata::default()
         };
 
-        let result = search_large_file_result(
-            &paths,
-            &args,
-            &metadata
-        ).await.unwrap();
+        let result = search_large_file_result(&paths, &args, &metadata)
+            .await
+            .unwrap();
 
         let matches = result.get("matches").unwrap().as_array().unwrap();
         assert_eq!(matches.len(), 10);
@@ -2503,7 +2811,8 @@ mod tests {
     async fn test_read_large_file_range() {
         let root = std::env::temp_dir().join(format!("cd-large-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
         paths.ensure_directories().unwrap();
 
         let file_path = root.join("large.txt");
@@ -2515,7 +2824,9 @@ mod tests {
         args.insert("endByte".to_string(), json!(15.0));
 
         let metadata = ToolExecutionMetadata::default();
-        let result = read_large_file_range_result(&paths, &args, &metadata).await.unwrap();
+        let result = read_large_file_range_result(&paths, &args, &metadata)
+            .await
+            .unwrap();
         let content = result.get("content").unwrap().as_str().unwrap();
         assert_eq!(content, "abcde");
         let coverage = result.get("coverage").unwrap();
@@ -2527,12 +2838,109 @@ mod tests {
         let mut args_bin = BTreeMap::new();
         args_bin.insert("path".to_string(), json!(bin_path.to_string_lossy()));
 
-        let result_bin = read_large_file_range_result(&paths, &args_bin, &metadata).await.unwrap();
+        let result_bin = read_large_file_range_result(&paths, &args_bin, &metadata)
+            .await
+            .unwrap();
         let coverage_bin = result_bin.get("coverage").unwrap();
-        assert_eq!(coverage_bin.get("complete").unwrap().as_bool().unwrap(), false);
+        assert_eq!(
+            coverage_bin.get("complete").unwrap().as_bool().unwrap(),
+            false
+        );
         let skips = coverage_bin.get("skips").unwrap().as_array().unwrap();
         assert_eq!(skips.len(), 1);
-        assert!(skips[0].get("reason").unwrap().as_str().unwrap().contains("Binary"));
+        assert!(skips[0]
+            .get("reason")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("Binary"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_run_command_missing_command() {
+        let root = std::env::temp_dir().join(format!("cd-run-command-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        paths.ensure_directories().unwrap();
+
+        let process_output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "definitely_not_a_real_command_12345",
+            ])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let command = "powershell.exe -NoProfile -Command definitely_not_a_real_command_12345";
+        let output = build_run_command_output(
+            command,
+            "powershell.exe",
+            &root,
+            process_output.status.code(),
+            String::from_utf8_lossy(&process_output.stdout).to_string(),
+            String::from_utf8_lossy(&process_output.stderr).to_string(),
+        );
+        assert!(output.get("exitCode").is_some());
+        assert!(output.get("status").is_some());
+        assert_ne!(output.get("exitCode").and_then(Value::as_i64), Some(0));
+        assert_ne!(output.get("status").and_then(Value::as_i64), Some(0));
+        assert!(output
+            .get("stderr")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("definitely_not_a_real_command_12345"));
+
+        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output.clone()));
+        assert!(!parts.ok);
+        assert_eq!(parts.permission, "allowed");
+        assert_eq!(
+            parts.exit_code,
+            output
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .map(|code| code as i32)
+        );
+        assert_eq!(parts.error_kind.as_deref(), Some("command_not_found"));
+        assert_eq!(
+            parts.failed_executable.as_deref(),
+            Some("definitely_not_a_real_command_12345")
+        );
+        assert_eq!(parts.recoverable, Some(true));
+        assert!(parts
+            .stderr
+            .as_deref()
+            .unwrap_or_default()
+            .contains("definitely_not_a_real_command_12345"));
+    }
+
+    #[test]
+    fn test_run_command_generic_nonzero_failure_metadata() {
+        let output = json!({
+            "exitCode": 1,
+            "status": 1,
+            "stdout": "",
+            "stderr": "tests failed",
+            "cwd": "E:\\code_dweller",
+            "runtime": "powershell.exe",
+            "command": "powershell.exe -NoProfile -Command cargo test"
+        });
+
+        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output));
+
+        assert!(!parts.ok);
+        assert_eq!(parts.permission, "allowed");
+        assert_eq!(parts.error_kind.as_deref(), Some("command_failed"));
+        assert_eq!(parts.failed_executable, None);
+        assert_eq!(parts.exit_code, Some(1));
+        assert_eq!(parts.stderr.as_deref(), Some("tests failed"));
+        assert_eq!(parts.recoverable, Some(true));
+        assert!(parts
+            .output
+            .as_ref()
+            .and_then(|value| value.get("suggestedFallback"))
+            .is_none());
     }
 
     #[test]
@@ -2553,11 +2961,23 @@ mod tests {
             true,
         );
 
-        assert_eq!(payload.get("taskId").and_then(Value::as_str), Some("task-1"));
-        assert_eq!(payload.get("agentId").and_then(Value::as_str), Some("CODING"));
-        assert_eq!(payload.get("toolName").and_then(Value::as_str), Some("search_files"));
+        assert_eq!(
+            payload.get("taskId").and_then(Value::as_str),
+            Some("task-1")
+        );
+        assert_eq!(
+            payload.get("agentId").and_then(Value::as_str),
+            Some("CODING")
+        );
+        assert_eq!(
+            payload.get("toolName").and_then(Value::as_str),
+            Some("search_files")
+        );
         assert_eq!(payload.get("skippedCount").and_then(Value::as_u64), Some(1));
-        assert_eq!(payload.get("truncatedCapped").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            payload.get("truncatedCapped").and_then(Value::as_bool),
+            Some(true)
+        );
         assert_eq!(
             payload
                 .get("representativeReasons")
@@ -2584,7 +3004,9 @@ mod tests {
             "call-1",
             &args,
             true,
-            Some(sanitize_tool_output(json!({"stdout": "bearer_token: token-123"}))),
+            Some(sanitize_tool_output(
+                json!({"stdout": "bearer_token: token-123"}),
+            )),
             None,
             "2026-06-05T00:00:00Z",
         );
@@ -2626,19 +3048,32 @@ mod tests {
 
         assert_eq!(coverage.complete, false);
         let skips = &coverage.skips;
-        assert!(skips.iter().any(|s| s.reason.contains("too large") || s.reason.contains("large")));
+        assert!(skips
+            .iter()
+            .any(|s| s.reason.contains("too large") || s.reason.contains("large")));
         assert!(skips.iter().any(|s| s.reason.contains("Binary")));
 
         let cov_info = coverage.coverage.unwrap();
-        assert_eq!(cov_info.get("skippedLargeFiles").unwrap().as_i64().unwrap(), 1);
-        assert_eq!(cov_info.get("skippedBinaryFiles").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(
+            cov_info.get("skippedLargeFiles").unwrap().as_i64().unwrap(),
+            1
+        );
+        assert_eq!(
+            cov_info
+                .get("skippedBinaryFiles")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            1
+        );
 
         fs::remove_file(&large_file).unwrap();
         fs::remove_file(&bin_file).unwrap();
 
         let result_ok = search_files_result(&paths, &args, &metadata).unwrap();
         let coverage_ok_val = result_ok.get("coverage").unwrap();
-        let coverage_ok: ToolCoverageResult = serde_json::from_value(coverage_ok_val.clone()).unwrap();
+        let coverage_ok: ToolCoverageResult =
+            serde_json::from_value(coverage_ok_val.clone()).unwrap();
         assert_eq!(coverage_ok.complete, true);
         assert!(coverage_ok.skips.is_empty());
     }
@@ -2670,7 +3105,8 @@ mod tests {
 
         let result_bin = read_file_result(&paths, &args_bin, &metadata).unwrap();
         let coverage_bin_val = result_bin.get("coverage").unwrap();
-        let coverage_bin: ToolCoverageResult = serde_json::from_value(coverage_bin_val.clone()).unwrap();
+        let coverage_bin: ToolCoverageResult =
+            serde_json::from_value(coverage_bin_val.clone()).unwrap();
         assert_eq!(coverage_bin.complete, false);
         assert_eq!(coverage_bin.ok, false);
         assert_eq!(coverage_bin.skips.len(), 1);
