@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,7 +19,7 @@ use uuid::Uuid;
 const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers.json");
 const CREDENTIAL_TARGET: &str = "CodeDweller_Subscription_ChatGPT";
-const PROBE_CREDENTIAL_TARGET: &str = "CodeDweller_SubscriptionProbe_ChatGPT";
+
 
 const ACCESS_TOKEN_SAFETY_WINDOW_MS: u64 = 60_000;
 const SUBSCRIPTION_USER_AGENT: &str =
@@ -181,9 +180,6 @@ impl SubscriptionState {
         Ok(status_from_inner(paths, &inner, config.as_ref()))
     }
 
-    fn restore_inner(&self, saved: SubscriptionInner) {
-        *self.inner.lock().unwrap() = saved;
-    }
 }
 
 #[tauri::command]
@@ -324,9 +320,7 @@ pub fn subscription_disconnect(
 
 
 
-pub(crate) fn subscription_responses_endpoint(paths: &CodeDwellerPaths) -> CommandResult<String> {
-    Ok(load_subscription_config(paths)?.chatgpt.responses_endpoint)
-}
+
 
 pub(crate) async fn subscription_access_token(
     app: &AppHandle,
@@ -735,33 +729,7 @@ fn encode_query_component(value: &str) -> String {
         .collect()
 }
 
-fn contains_secret_in_tree(root: &Path, secret: &str) -> bool {
-    let Ok(entries) = fs::read_dir(root) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            if contains_secret_in_tree(&path, secret) {
-                return true;
-            }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        if fs::read_to_string(&path)
-            .map(|body| body.contains(secret))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
-}
+
 
 fn now() -> String {
     Local::now().to_rfc3339()

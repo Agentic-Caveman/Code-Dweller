@@ -242,29 +242,7 @@ pub fn append_observation(
     Ok(())
 }
 
-fn write_observations(
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    observations: &[Value],
-) -> CommandResult<()> {
-    let dir = paths.tasks.join("observations");
-    fs::create_dir_all(&dir).map_err(|error| {
-        CommandError::TaskBoardFailed(format!("create observations dir: {error}"))
-    })?;
-    let path = observations_path(paths, task_id);
-    let body = observations
-        .iter()
-        .map(|entry| {
-            serde_json::to_string(entry).map_err(|error| {
-                CommandError::TaskBoardFailed(format!("serialize observation: {error}"))
-            })
-        })
-        .collect::<CommandResult<Vec<_>>>()?
-        .join("\n");
-    fs::write(&path, format!("{body}\n")).map_err(|error| {
-        CommandError::TaskBoardFailed(format!("write {}: {error}", path.display()))
-    })
-}
+
 
 pub(crate) fn read_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
     let path = active_tasks_path(paths);
@@ -545,11 +523,7 @@ pub(crate) fn held_binding(state: &TaskBoardState, agent_id: &str) -> Option<Str
         .cloned()
 }
 
-pub(crate) fn clear_bindings(state: &TaskBoardState) {
-    let mut registry = state.bindings.lock().unwrap();
-    registry.agent_to_task.clear();
-    registry.task_to_agent.clear();
-}
+
 
 /// Reserve the one-agent/one-task binding in the in-memory registry only. No
 /// task-record mutation, no event emission — pure state so the binding
@@ -702,78 +676,9 @@ pub(crate) fn dissolve_binding_inner(
     Ok(task_id)
 }
 
-pub(crate) fn submit_for_review_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    state: &TaskBoardState,
-    agent_id: &str,
-    task_id: &str,
-    summary: &str,
-) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    let from = task.status.clone();
-    task.status = TaskStatus::PendingUserReview;
-    task.agent_summary = Some(summary.trim().to_string());
-    task.has_unread_activity = Some(true);
-    task.state_history.push(TaskStateTransition {
-        at: now(),
-        from,
-        to: TaskStatus::PendingUserReview,
-        by: Some(normalize_agent(agent_id)),
-    });
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
-    try_recompute_phases(app, paths, &next);
-    let _ = dissolve_binding_inner(app, paths, state, agent_id)?;
-    emit_task_event(
-        app,
-        paths,
-        ExecutionEventType::TaskStateChanged,
-        json!({ "taskId": task_id, "status": TaskStatus::PendingUserReview }),
-    )?;
-    emit_board_updated(app, paths)?;
-    Ok(next)
-}
 
-pub(crate) fn fail_task_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    state: &TaskBoardState,
-    agent_id: &str,
-    task_id: &str,
-    error: &str,
-) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    let from = task.status.clone();
-    task.status = TaskStatus::Failed;
-    task.error = Some(error.trim().to_string());
-    task.state_history.push(TaskStateTransition {
-        at: now(),
-        from,
-        to: TaskStatus::Failed,
-        by: Some(normalize_agent(agent_id)),
-    });
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
-    try_recompute_phases(app, paths, &next);
-    let _ = dissolve_binding_inner(app, paths, state, agent_id)?;
-    emit_task_event(
-        app,
-        paths,
-        ExecutionEventType::TaskFailed,
-        json!({ "taskId": task_id, "error": error }),
-    )?;
-    emit_board_updated(app, paths)?;
-    Ok(next)
-}
+
+
 
 #[tauri::command]
 pub fn task_board_remove_task(
@@ -1284,13 +1189,7 @@ pub(crate) fn intake_agentic_plan(
     Ok(outcome)
 }
 
-fn archive_reflected_false(path: &str) -> bool {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-        .and_then(|value| value.get("reflected").and_then(Value::as_bool))
-        == Some(false)
-}
+
 
 #[cfg(test)]
 mod intake_tests {
