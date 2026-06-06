@@ -25,6 +25,7 @@ mod path_resolution;
 mod paths;
 mod permissions;
 mod pulse;
+mod reviewer_lane;
 mod runtime_lanes;
 mod secure_keyring;
 mod sessions;
@@ -40,7 +41,7 @@ mod tools;
 mod tts;
 
 
-use tauri::Manager;
+use tauri::{Listener, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -231,7 +232,19 @@ pub fn run() {
             let autonomous_state = autonomous::AutonomousState::initialize(app.handle(), &paths);
             app.manage(autonomous_state);
             app.manage(paths);
+            let review_wake_handle = app.handle().clone();
+            app.listen(execution_stream::EXECUTION_EVENT_NAME, move |event| {
+                let is_model_loaded = serde_json::from_str::<serde_json::Value>(event.payload())
+                    .ok()
+                    .and_then(|value| value.get("type").and_then(serde_json::Value::as_str).map(str::to_string))
+                    .as_deref()
+                    == Some("modelLoaded");
+                if is_model_loaded {
+                    reviewer_lane::start_reviewer_recovery_sweep(&review_wake_handle);
+                }
+            });
             pulse::start_scheduler(app.handle());
+            reviewer_lane::start_reviewer_recovery_sweep(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!())
