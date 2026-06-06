@@ -1265,6 +1265,7 @@ pub(crate) fn apply_reviewer_verdict_inner(
         &packet.evidence,
     )?;
     task_board::write_tasks(paths, &tasks)?;
+    crate::task_board::try_recompute_phases(app, paths, &outcome.task);
     emit_reviewer_events(app, paths, &outcome.events)?;
     task_board::emit_board_updated(app, paths)?;
     Ok(outcome.task)
@@ -1280,6 +1281,7 @@ pub(crate) fn apply_failure_lane_decision_inner(
     let mut tasks = task_board::read_tasks(paths)?;
     let outcome = apply_failure_lane_decision_to_tasks(&mut tasks, task_id, decision)?;
     task_board::write_tasks(paths, &tasks)?;
+    crate::task_board::try_recompute_phases(app, paths, &outcome.task);
     emit_reviewer_events(app, paths, &outcome.events)?;
     task_board::emit_board_updated(app, paths)?;
     Ok(outcome.task)
@@ -1497,6 +1499,7 @@ fn mark_pending_review_readiness_failure_inner(
     );
     let task = tasks[index].clone();
     task_board::write_tasks(paths, &tasks)?;
+    crate::task_board::try_recompute_phases(app, paths, &task);
     task_board::emit_task_event(
         app,
         paths,
@@ -1532,6 +1535,7 @@ pub(crate) fn handle_reviewer_inference_failure_inner(
         .and_then(|retry| retry.next_retry_ts.as_ref())
         .map(|_| review_retry_delay_ms(retry_count));
     task_board::write_tasks(paths, &tasks)?;
+    crate::task_board::try_recompute_phases(app, paths, &task);
     emit_reviewer_events(app, paths, &events)?;
     task_board::emit_board_updated(app, paths)?;
     if let Some(delay_ms) = retry_delay {
