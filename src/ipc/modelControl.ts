@@ -5,6 +5,7 @@ export const MODEL_CONTROL_COMMANDS = {
   getState: "model_control_get_state",
   searchHuggingFace: "model_control_search_huggingface",
   downloadHuggingFace: "model_control_download_huggingface",
+  planFitPrint: "plan_fit_print",
 } as const;
 
 export interface ModelLibraryEntry {
@@ -142,6 +143,24 @@ export interface ModelDownloadRequest {
   sizeBytes?: number | null;
 }
 
+export interface ModelPlacementDevice {
+  name: string;
+  bufferSizeMiB: number;
+  rawPreLoadUsedMiB?: number | null;
+  rawPostLoadUsedMiB?: number | null;
+  usedVramMiB?: number | null;
+  vramTotalMiB?: number | null;
+  measuredDeltaMiB?: number | null;
+}
+
+export interface MeasuredModelPlacement {
+  modelId: string;
+  source: string;
+  profile: ModelProfile;
+  devices: ModelPlacementDevice[];
+  measuredAt: string;
+}
+
 export interface ModelControlState {
   dataRoot: string;
   models: ModelLibraryEntry[];
@@ -151,6 +170,7 @@ export interface ModelControlState {
   runtime: RuntimeLaneState;
   inferenceStatus: SidecarStatus;
   embeddingStatus: SidecarStatus;
+  measuredPlacements: Record<string, MeasuredModelPlacement[]>;
   explorerResults: HuggingFaceExplorerResult[];
   downloads: ModelDownloadProgress[];
   timestamp: string;
@@ -203,6 +223,17 @@ export async function downloadHuggingFaceModel(request: ModelDownloadRequest): P
       body: JSON.stringify(request),
     });
   }
+}
+
+/**
+ * Run `llama-fit-params --fit-print` for a model + profile to obtain an
+ * allocator-grade pre-load placement before the model is ever loaded. The
+ * backend rejects profiles fit-print cannot plan (mmproj / embedding /
+ * speculative) with a descriptive error the caller can surface as the
+ * metadata-unavailable reason.
+ */
+export async function planFitPrint(modelId: string, profile: ModelProfile): Promise<MeasuredModelPlacement> {
+  return invoke<MeasuredModelPlacement>(MODEL_CONTROL_COMMANDS.planFitPrint, { modelId, profile });
 }
 
 export function defaultModelProfile(): ModelProfile {

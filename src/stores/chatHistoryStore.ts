@@ -151,11 +151,13 @@ interface ChatHistoryStore {
   smartPasteSinkHits: number;
   lastCopiedMessageId: string | null;
   lastCopiedText: string;
+  generationParams: GenerateParams;
   titleInferenceCalls: number;
   verificationSequence: number;
   titleEventSequence: number;
   statusCheckEventSequence: number;
   generationEventSequence: number;
+  updateGenerationParams: (patch: Partial<GenerateParams>) => void;
   sendMessage: (content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   setInteractionMode: (mode: InteractionMode, options?: { persist?: boolean; record?: boolean }) => Promise<InteractionMode>;
   setWorkspaceRootForSession: (root: string | null, options?: { persist?: boolean }) => Promise<void>;
@@ -473,11 +475,15 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   smartPasteSinkHits: 0,
   lastCopiedMessageId: null,
   lastCopiedText: "",
+  generationParams: DEFAULT_CHAT_PARAMS,
   titleInferenceCalls: 0,
   verificationSequence: 0,
   titleEventSequence: 0,
   statusCheckEventSequence: 0,
   generationEventSequence: 0,
+  updateGenerationParams: (patch) => {
+    set((state) => ({ generationParams: { ...state.generationParams, ...patch } }));
+  },
 
   createNewSession: async () => {
     const session = await createSessionCommand();
@@ -931,7 +937,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     try {
       const run = await useInferenceStreamStore
         .getState()
-        .startStream(payloadMessages, options.params ?? DEFAULT_CHAT_PARAMS, requestId, {
+        .startStream(payloadMessages, options.params ?? get().generationParams, requestId, {
           cancelOnFirstToken: options.cancelOnFirstToken,
           onToken: appendToken });
       const stopped = run.done?.finishReason === "abort";

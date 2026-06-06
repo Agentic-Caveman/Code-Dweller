@@ -2,12 +2,13 @@ use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
     runtime_lanes::{self, RuntimeLaneState},
-    sidecar::{self, EmbeddingSidecarState, LlamaSidecarState, SidecarStatus},
+    sidecar::{self, EmbeddingSidecarState, LlamaSidecarState, MeasuredPlacement, SidecarStatus},
 };
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Component, Path},
@@ -31,6 +32,17 @@ pub struct ModelLibraryEntry {
     pub layer_count: u32,
     pub context_length: u32,
     pub metadata_available: bool,
+    pub embedding_length: Option<u32>,
+    pub head_count: Option<u32>,
+    pub head_count_kv: Option<serde_json::Value>,
+    pub n_kv_heads: Option<f64>,
+    pub n_attention_layers: Option<u32>,
+    pub key_length: Option<u32>,
+    pub value_length: Option<u32>,
+    pub key_length_swa: Option<u32>,
+    pub value_length_swa: Option<u32>,
+    pub sliding_window_pattern: Option<Vec<bool>>,
+    pub metadata_unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +134,7 @@ pub struct ModelControlState {
     pub runtime: RuntimeLaneState,
     pub inference_status: SidecarStatus,
     pub embedding_status: SidecarStatus,
+    pub measured_placements: BTreeMap<String, Vec<MeasuredPlacement>>,
     pub explorer_results: Vec<HuggingFaceExplorerResult>,
     pub downloads: Vec<ModelDownloadProgress>,
     pub timestamp: String,
@@ -193,7 +206,11 @@ fn model_control_state(
         .cloned()
         .collect::<Vec<_>>();
     let runtime = runtime_lanes::detection_hardware_summary(app, paths)?;
-    let hardware = hardware_from_runtime(&runtime);
+    let mut hardware = hardware_from_runtime(&runtime);
+    // The runtime detection above is cached for 60s, so its VRAM-used figure is
+    // stale right after a load/unload. Overlay a fresh nvidia-smi reading so the
+    // allocator baseline reflects what the GPU actually holds right now.
+    apply_live_vram_usage(&mut hardware);
     Ok(ModelControlState {
         data_root: paths.data_root.to_string_lossy().to_string(),
         explorer_results: explorer_results("", false, &hardware),
@@ -205,6 +222,7 @@ fn model_control_state(
         runtime,
         inference_status,
         embedding_status,
+        measured_placements: sidecar::read_measured_placements(paths),
         timestamp: now(),
     })
 }
@@ -255,6 +273,53 @@ fn collect_models(
         let lower = id.to_ascii_lowercase();
         let is_mmproj = lower.contains("mmproj") || lower.contains("mm-proj");
         let size_bytes = metadata.len();
+        // Prefer real GGUF header metadata over filename guesses; fall back to
+        // inference only when the header can't be read (mmproj files and the
+        // occasional non-standard GGUF).
+        let gguf = crate::gguf::read_model_info(&path);
+        let context_length = gguf
+            .as_ref()
+            .and_then(|info| info.context_length)
+            .unwrap_or_else(|| infer_context_length(&id));
+        let layer_count = gguf
+            .as_ref()
+            .and_then(|info| info.block_count)
+            .unwrap_or_else(|| infer_layer_count(&id));
+
+        let metadata_unavailable_reason = if gguf.is_none() {
+            Some("Metadata Unavailable: GGUF header parse failed or file is corrupted.".to_string())
+        } else {
+            None
+        };
+
+        let (
+            embedding_length,
+            head_count,
+            head_count_kv,
+            n_kv_heads,
+            n_attention_layers,
+            key_length,
+            value_length,
+            key_length_swa,
+            value_length_swa,
+            sliding_window_pattern,
+        ) = if let Some(ref info) = gguf {
+            (
+                info.embedding_length,
+                info.head_count,
+                info.head_count_kv.clone(),
+                info.n_kv_heads,
+                info.n_attention_layers,
+                info.key_length,
+                info.value_length,
+                info.key_length_swa,
+                info.value_length_swa,
+                info.sliding_window_pattern.clone(),
+            )
+        } else {
+            (None, None, None, None, None, None, None, None, None, None)
+        };
+
         entries.push(ModelLibraryEntry {
             id: id.clone(),
             name,
@@ -270,9 +335,20 @@ fn collect_models(
             family: infer_family(&id),
             is_mmproj,
             is_embedding_candidate: !is_mmproj,
-            layer_count: infer_layer_count(&id),
-            context_length: infer_context_length(&id),
-            metadata_available: false,
+            layer_count,
+            context_length,
+            metadata_available: gguf.is_some(),
+            embedding_length,
+            head_count,
+            head_count_kv,
+            n_kv_heads,
+            n_attention_layers,
+            key_length,
+            value_length,
+            key_length_swa,
+            value_length_swa,
+            sliding_window_pattern,
+            metadata_unavailable_reason,
         });
     }
     Ok(())
@@ -359,6 +435,25 @@ fn hardware_from_runtime(runtime: &RuntimeLaneState) -> ModelHardwareSummary {
         runtime_lane: runtime.resolved.lane.as_str().to_string(),
         recommended_parallel: runtime.recommended_parallel,
     }
+}
+
+fn apply_live_vram_usage(hardware: &mut ModelHardwareSummary) {
+    let live = sidecar::current_vram_usage();
+    if live.is_empty() {
+        return;
+    }
+    for gpu in &mut hardware.gpus {
+        if let Some((_, used_mib, total_mib)) =
+            live.iter().find(|(index, _, _)| *index == gpu.index)
+        {
+            gpu.vram_used_mb = used_mib.round().max(0.0) as u64;
+            if *total_mib > 0.0 {
+                gpu.vram_total_mb = total_mib.round() as u64;
+            }
+            gpu.vram_free_mb = gpu.vram_total_mb.saturating_sub(gpu.vram_used_mb);
+        }
+    }
+    hardware.total_vram_mb = hardware.gpus.iter().map(|gpu| gpu.vram_total_mb).sum();
 }
 
 fn explorer_results(

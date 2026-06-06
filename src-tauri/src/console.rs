@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
     thread,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 pub const CONSOLE_OUTPUT_EVENT_NAME: &str = "console-output";
@@ -417,6 +417,22 @@ fn console_start_inner(
         },
     )?;
     state.snapshot(paths)
+}
+
+/// Kill any live console PTY child on app exit so the spawned shell does not
+/// linger after the window closes. Best-effort and synchronous — the app is on
+/// its way out, so no events are emitted.
+pub fn terminate_console_on_exit(app: &AppHandle) {
+    let state = app.state::<ConsoleState>();
+    let session = {
+        let Ok(mut inner) = state.inner.lock() else {
+            return;
+        };
+        inner.session.take()
+    };
+    if let Some(mut session) = session {
+        let _ = session.child.kill();
+    }
 }
 
 fn console_stop_inner(

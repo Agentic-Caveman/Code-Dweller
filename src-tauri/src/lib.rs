@@ -14,6 +14,7 @@ mod data_portability;
 mod embeddings;
 mod execution_stream;
 mod frontier;
+mod gguf;
 mod hints;
 
 mod inference;
@@ -78,6 +79,7 @@ pub fn run() {
             sidecar::load_model,
             sidecar::unload_model,
             sidecar::sidecar_get_status,
+            sidecar::plan_fit_print,
             sidecar::load_embedding_model,
             sidecar::unload_embedding_model,
             sidecar::embedding_sidecar_get_status,
@@ -247,6 +249,18 @@ pub fn run() {
             reviewer_lane::start_reviewer_recovery_sweep(app.handle());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                // Kill every child we spawned so closing the app never leaves an
+                // orphan holding VRAM (llama-server), a shell (console PTY), or a
+                // headless browser. The debug-bridge connection to the user's own
+                // Chrome is intentionally left alone.
+                sidecar::terminate_sidecars_on_exit(app_handle);
+                console::terminate_console_on_exit(app_handle);
+                browser_controller::terminate_browser_on_exit(app_handle);
+            }
+            _ => {}
+        });
 }

@@ -1,0 +1,216 @@
+import type { ModelControlState, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
+import type { ModelProfile } from "../ipc/sidecar";
+import { modelKvCostPerTokenBytes, BYTES_PER_MIB } from "./vramModel";
+
+type VramState = Pick<ModelControlState, "hardware" | "inferenceStatus"> | null | undefined;
+
+export type VramMeterRow = {
+  gpu: ModelGpuInfo;
+  liveUsedMb: number;
+  estimatedAdditionalMb: number;
+  displayUsedMb: number;
+  displayTotalMb: number;
+  totalMb: number;
+  pct: number;
+  overCapacity: boolean;
+};
+
+export type VramPanelCopy = {
+  title: string;
+  note: string;
+};
+
+export type VramPlacementDevice = {
+  name: string;
+  measuredDeltaMiB?: number | null;
+  residencyMiB?: number | null;
+  bufferSizeMiB?: number | null;
+  rawPreLoadUsedMiB?: number | null;
+  rawPostLoadUsedMiB?: number | null;
+  modelBufferMiB?: number | null;
+  contextBufferMiB?: number | null;
+  computeBufferMiB?: number | null;
+  recurrentBufferMiB?: number | null;
+};
+
+export type VramPlacement = {
+  source: "measured-load" | "fit-print-preload" | "repair-load-min-context" | string;
+  devices: VramPlacementDevice[];
+  contextSize?: number | null;
+  kvPerTokenMiB?: number | null;
+};
+
+function selectedModelIsLoaded(model: ModelLibraryEntry | null, state: VramState): boolean {
+  return Boolean(model && state?.inferenceStatus.loaded && state.inferenceStatus.modelId === model.id);
+}
+
+function estimateComputeBufferMiBForGpus(params: { ctxSize: number; batchSize?: number; ubatchSize?: number }) {
+  const ctxSize = Math.max(1, params.ctxSize);
+  const batchSize = Math.max(1, params.batchSize ?? 2048);
+  const ubatchSize = Math.max(1, params.ubatchSize ?? 512);
+  const attentionMiB = (ubatchSize * ctxSize * 8) / (1024 * 1024);
+  const logitsBatch = Math.min(batchSize, 256);
+  const logitsMiB = (logitsBatch * 128000 * 2 * 1.2) / (1024 * 1024);
+  return Math.ceil(Math.max(640, 128 + attentionMiB + logitsMiB));
+}
+
+export function buildVramMeterRows(
+  model: ModelLibraryEntry | null,
+  profile: Pick<ModelProfile, "nGpuLayers" | "ctxSize" | "cacheTypeK" | "cacheTypeV" | "batchSize" | "ubatchSize" | "tensorSplit">,
+  state: VramState,
+  placement?: VramPlacement | null,
+): VramMeterRow[] {
+  const gpus = state?.hardware.gpus ?? [];
+  const loaded = selectedModelIsLoaded(model, state);
+  const loadedCtxMax = state?.inferenceStatus.contextMax ?? 0;
+
+  // Resolve dynamic context variables
+  const totalLayers = model?.layerCount || 1;
+  const gpuLayers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), totalLayers));
+  const offloadFraction = gpuLayers / totalLayers;
+
+  const sliderCtx = Number(profile.ctxSize ?? model?.contextLength ?? 4096);
+  const cacheTypeK = profile.cacheTypeK ?? "f16";
+  const cacheTypeV = profile.cacheTypeV ?? "f16";
+
+  const analyticKvCostBytes = model
+    ? modelKvCostPerTokenBytes(model, cacheTypeK, cacheTypeV)
+    : 0;
+  const analyticKvPerTokenMiB = analyticKvCostBytes / BYTES_PER_MIB;
+
+  // Parse tensor split to distribute KV analytically when no placement offers it
+  const gpuCount = gpus.length;
+  const rawSplit = profile.tensorSplit;
+  const splitWeights = Array.from({ length: gpuCount }, (_, i) => {
+    const val = Number(rawSplit?.[i] ?? (i === 0 ? 1 : 0));
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  });
+  const totalWeight = splitWeights.reduce((a, b) => a + b, 0) || 1;
+
+  return gpus.map((gpu, index) => {
+    const totalMb = Math.max(1, gpu.vramTotalMb);
+    const liveUsedMb = Math.max(0, gpu.vramUsedMb);
+    let estimatedAdditionalMb = 0;
+
+    if (model) {
+      if (loaded) {
+        // Loaded model rule: same context = actual loaded usage (estimatedAdditionalMb = 0).
+        // Increased context = actual loaded usage + extra KV growth.
+        if (sliderCtx > loadedCtxMax) {
+          let deviceKvPerTokenMiB = 0;
+          const devPlacement = placement?.devices.find((d) => d.name.toUpperCase() === `CUDA${index}`);
+          if (devPlacement && devPlacement.contextBufferMiB !== undefined && devPlacement.contextBufferMiB !== null && placement?.contextSize) {
+            deviceKvPerTokenMiB = devPlacement.contextBufferMiB / placement.contextSize;
+          } else if (placement?.kvPerTokenMiB) {
+            const share = splitWeights[index] / totalWeight;
+            deviceKvPerTokenMiB = placement.kvPerTokenMiB * share;
+          } else {
+            const share = splitWeights[index] / totalWeight;
+            deviceKvPerTokenMiB = analyticKvPerTokenMiB * share;
+          }
+          const extraKvMiB = deviceKvPerTokenMiB * (sliderCtx - loadedCtxMax) * offloadFraction;
+          estimatedAdditionalMb = Math.max(0, Math.round(extraKvMiB));
+        }
+      } else {
+        // Unloaded model projection: base weights + base compute + dynamic KV Token delta.
+        const devPlacement = placement?.devices.find((d) => d.name.toUpperCase() === `CUDA${index}`);
+        if (devPlacement) {
+          let baseWeights = 0;
+          let baseCompute = 0;
+          let deviceKvPerTokenMiB = 0;
+
+          if (
+            devPlacement.modelBufferMiB !== undefined &&
+            devPlacement.modelBufferMiB !== null &&
+            devPlacement.computeBufferMiB !== undefined &&
+            devPlacement.computeBufferMiB !== null
+          ) {
+            baseWeights = devPlacement.modelBufferMiB;
+            baseCompute = devPlacement.computeBufferMiB;
+            if (devPlacement.contextBufferMiB !== undefined && devPlacement.contextBufferMiB !== null && placement?.contextSize) {
+              deviceKvPerTokenMiB = devPlacement.contextBufferMiB / placement.contextSize;
+            } else {
+              const share = splitWeights[index] / totalWeight;
+              deviceKvPerTokenMiB = (placement?.kvPerTokenMiB ?? analyticKvPerTokenMiB) * share;
+            }
+          } else {
+            // Legacy / nvidia-smi total delta fallback
+            const totalDelta = Number(
+              devPlacement.measuredDeltaMiB ??
+              devPlacement.residencyMiB ??
+              devPlacement.bufferSizeMiB ??
+              0
+            );
+            baseWeights = totalDelta;
+            baseCompute = 0;
+            const share = splitWeights[index] / totalWeight;
+            deviceKvPerTokenMiB = analyticKvPerTokenMiB * share;
+          }
+
+          const projectedKvMiB = deviceKvPerTokenMiB * sliderCtx * offloadFraction;
+          estimatedAdditionalMb = Math.round(baseWeights + baseCompute + projectedKvMiB);
+        } else if (model.metadataAvailable) {
+          // GGUF Analytic Estimate fallback
+          const share = splitWeights[index] / totalWeight;
+          const deviceKvPerTokenMiB = analyticKvPerTokenMiB * share;
+          const projectedKvMiB = deviceKvPerTokenMiB * sliderCtx * offloadFraction;
+          
+          const weightsMiB = model.sizeMb * offloadFraction * share;
+          
+          const totalComputeMiB = estimateComputeBufferMiBForGpus({
+            ctxSize: sliderCtx,
+            batchSize: profile.batchSize,
+            ubatchSize: profile.ubatchSize,
+          });
+          const computeMiB = index === 0 ? totalComputeMiB : 0; // GPU0 holds the main compute graph
+
+          estimatedAdditionalMb = Math.round(weightsMiB + computeMiB + projectedKvMiB);
+        }
+      }
+    }
+
+    const displayUsedMb = liveUsedMb + estimatedAdditionalMb;
+    return {
+      gpu,
+      liveUsedMb,
+      estimatedAdditionalMb,
+      displayUsedMb,
+      displayTotalMb: totalMb,
+      totalMb,
+      pct: Math.min(100, Math.round((displayUsedMb / totalMb) * 100)),
+      overCapacity: displayUsedMb > totalMb,
+    };
+  });
+}
+
+export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, placementSource?: string | null, metadataAvailable?: boolean): VramPanelCopy {
+  const hasEstimate = rows.some((row) => row.estimatedAdditionalMb > 0);
+  if (loadedSelected) {
+    return {
+      title: "Detected VRAM Usage",
+      note: "Live usage comes from the latest GPU detection; the loaded model is not added again.",
+    };
+  }
+  if (!hasEstimate) {
+    if (metadataAvailable === false) {
+      return {
+        title: "Detected VRAM Usage",
+        note: "Fit verdict withheld: model metadata is unavailable. Live usage comes from GPU detection.",
+      };
+    }
+    return {
+      title: "Detected VRAM Usage",
+      note: "Fit verdict withheld until Tauri has factual placement data for this profile. Live usage comes from GPU detection.",
+    };
+  }
+  const sourceLabel =
+    placementSource === "measured-load"
+      ? "measured load"
+      : placementSource === "fit-print-preload"
+      ? "pre-load plan"
+      : "analytical estimate";
+  return {
+    title: `VRAM Usage + Load Estimate (${sourceLabel})`,
+    note: "Selected-model estimate is added to live GPU usage for a prospective load; capacity stays the physical VRAM reported by detection.",
+  };
+}

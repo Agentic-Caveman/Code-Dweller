@@ -2,16 +2,20 @@ import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "
 import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Power, QrCode, Search, ShieldCheck, Volume2 } from "lucide-react";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
-import type { HuggingFaceExplorerResult, ModelGpuInfo, ModelLibraryEntry } from "../ipc/modelControl";
+import { planFitPrint } from "../ipc/modelControl";
+import type { HuggingFaceExplorerResult, MeasuredModelPlacement } from "../ipc/modelControl";
 import type { MessagingBridgeCard as MessagingBridge } from "../ipc/messaging";
 import type { ModelProfile } from "../ipc/sidecar";
 import type { TtsProviderCard as TtsProvider } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
 import { useModelControlStore } from "../stores/modelControlStore";
 import { useMessagingStore } from "../stores/messagingStore";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useSubscription } from "../hooks/useSubscription";
 import { useTts } from "../hooks/useTts";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
+import { buildVramMeterRows, vramPanelCopy } from "./modelVramProjection";
+import { MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, SPEC_TYPE_OPTIONS } from "./modelControlSettings";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
@@ -89,10 +93,6 @@ function ModelControlDomProof() {
   const profile = useModelControlStore((store) => store.profile);
   const explorerResults = useModelControlStore((store) => store.explorerResults);
   const selected = state?.models.find((model) => model.id === selectedModelId) ?? state?.models.find((model) => !model.isMmproj) ?? null;
-  const gpus = state?.hardware.gpus ?? [];
-  const currentVramMb = estimateProjectedVram(selected, profile, gpus);
-  const minVramMb = estimateProjectedVram(selected, { ...profile, nGpuLayers: 0 }, gpus);
-  const maxVramMb = estimateProjectedVram(selected, { ...profile, nGpuLayers: selected?.layerCount ?? 0 }, gpus);
 
   return (
     <span
@@ -101,9 +101,9 @@ function ModelControlDomProof() {
       data-library-count={state?.models.length ?? 0}
       data-embedding-count={state?.embeddingModels.length ?? 0}
       data-hf-count={Math.max(explorerResults.length, state?.explorerResults.length ?? 0)}
-      data-vram-projection={currentVramMb}
-      data-vram-min={minVramMb}
-      data-vram-max={maxVramMb}
+      data-vram-projection={0}
+      data-vram-min={0}
+      data-vram-max={0}
       data-tensor-split-ready={Boolean(selected)}
       data-tensor-split-parts={Array.isArray(profile.tensorSplit) ? profile.tensorSplit.length : 0}
       data-runtime-lane={state?.runtime.resolved.lane ?? ""}
@@ -172,19 +172,65 @@ function LocalModelPanel() {
   const loadSelectedModel = useModelControlStore((store) => store.loadSelectedModel);
   const unloadActiveModel = useModelControlStore((store) => store.unloadActiveModel);
   const selectEmbeddingModel = useModelControlStore((store) => store.selectEmbeddingModel);
+  const generationParams = useChatHistoryStore((store) => store.generationParams);
+  const updateGenerationParams = useChatHistoryStore((store) => store.updateGenerationParams);
   const [query, setQuery] = useState("");
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const models = state?.models ?? [];
   const selected = models.find((model) => model.id === selectedModelId) ?? models.find((model) => !model.isMmproj) ?? null;
   const filtered = models.filter((model) => model.id.toLowerCase().includes(query.toLowerCase()));
-  const projectedVramMb = estimateProjectedVram(selected, profile, state?.hardware.gpus ?? []);
   const layerCount = selected?.layerCount ?? 1;
   const offloadLayers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), layerCount));
   const gpuCount = state?.hardware.gpus.length ?? 0;
   const tensorSplit = tensorSplitTextForGpuCount(profile.tensorSplit, gpuCount);
   const splitError = tensorSplitError(profile.tensorSplit, gpuCount);
+  const placementProfile = { ...profile, tensorSplit: validTensorSplitForGpuCount(profile.tensorSplit, gpuCount) };
+  const measuredPlacement = selected ? measuredPlacementForProfile(state?.measuredPlacements?.[selected.id] ?? [], profile) : null;
+  const selectedModelLoaded = Boolean(selected && state?.inferenceStatus.loaded && state.inferenceStatus.modelId === selected.id);
+  const planPreloadUnsupportedReason = fitPrintPreloadUnsupportedReason(profile);
+  // Pre-load planning authority: persisted measured placement (preferred) →
+  // llama.cpp fit-print plan for the current profile. The fit-print plan is
+  // requested live as the profile changes (see effect below) without
+  // re-polling nvidia-smi — the live GPU baseline stays frozen until load.
+  const preloadPlanKey = selected && !selectedModelLoaded && !measuredPlacement && !planPreloadUnsupportedReason
+    ? `${selected.id}::${JSON.stringify(placementProfileKey(profile))}`
+    : "";
+  const [preloadPlans, setPreloadPlans] = useState<Record<string, MeasuredModelPlacement>>({});
+  const [preloadPlanFailures, setPreloadPlanFailures] = useState<Record<string, string>>({});
+  const preloadPlan = preloadPlanKey ? preloadPlans[preloadPlanKey] : undefined;
+
+  useEffect(() => {
+    if (!selected || !preloadPlanKey || gpuCount <= 0) return;
+    if (preloadPlans[preloadPlanKey] || preloadPlanFailures[preloadPlanKey]) return;
+    let cancelled = false;
+    const handle = window.setTimeout(() => {
+      void planFitPrint(selected.id, placementProfile)
+        .then((plan) => {
+          if (cancelled) return;
+          setPreloadPlans((prev) => ({ ...prev, [preloadPlanKey]: plan }));
+        })
+        .catch((error) => {
+          if (cancelled) return;
+          const reason = error instanceof Error ? error.message : "Pre-load planning failed.";
+          setPreloadPlanFailures((prev) => ({ ...prev, [preloadPlanKey]: reason }));
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+    // placementProfile is derived from preloadPlanKey's inputs, so the key is a
+    // sufficient dependency; re-running only when the resolved key changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id, preloadPlanKey, gpuCount]);
+
+  const activePlacement = measuredPlacement ?? preloadPlan ?? null;
+  const vramRows = buildVramMeterRows(selected, placementProfile, state, activePlacement);
+  const vramCopy = vramPanelCopy(vramRows, selectedModelLoaded, activePlacement?.source, selected?.metadataAvailable);
+  const projectedVramMb = vramRows.reduce((sum, row) => sum + row.estimatedAdditionalMb, 0);
 
   const handleSave = async () => {
     setSaving(true);
@@ -268,15 +314,15 @@ function LocalModelPanel() {
               <SmallButton tone="amber" onClick={() => void unloadActiveModel()}>
                 Unload
               </SmallButton>
-              <SmallButton tone="gold" filled onClick={handleLoad} disabled={loading || Boolean(splitError)}>
-                {loading ? "Loading" : "Load Model"}
+              <SmallButton tone="gold" filled onClick={handleLoad} disabled={loading || selectedModelLoaded || Boolean(splitError)}>
+                {loading ? "Loading" : selectedModelLoaded ? "Loaded" : "Load Model"}
               </SmallButton>
             </div>
             <div className="mono mb-5 truncate text-[10px] text-[var(--text-secondary)]">{selected.path}</div>
             <div className="grid max-w-[1720px] grid-cols-[minmax(0,1fr)_560px] gap-5">
               <div className="col-span-full flex min-w-0 flex-col gap-4">
-                <PanelCard title="Projected VRAM Allocation">
-                  <VramMeters projectedVramMb={projectedVramMb} tensorSplit={profile.tensorSplit} />
+                <PanelCard title={vramCopy.title}>
+                  <VramMeters rows={vramRows} copy={vramCopy} />
                 </PanelCard>
                 <PanelCard title="GPU Offload">
                   <div className="mb-3 flex items-center justify-between">
@@ -307,12 +353,9 @@ function LocalModelPanel() {
                 </PanelCard>
               </div>
               <PanelCard title="Context + Placement">
-                <FieldNumber
-                  label="Context Size"
+                <ContextWindowControl
                   value={Number(profile.ctxSize ?? selected.contextLength)}
-                  min={512}
                   max={selected.contextLength}
-                  step={512}
                   onChange={(ctxSize) => updateProfile({ ctxSize })}
                 />
                 <ToggleRow label="Flash Attention" checked={Boolean(profile.flashAttention)} onChange={(flashAttention) => updateProfile({ flashAttention })} />
@@ -344,14 +387,67 @@ function LocalModelPanel() {
                   </p>
                 )}
                 <TensorSplitControls value={tensorSplit} onChange={setTensorSplitText} />
+                <div className="my-1 h-px bg-[rgba(77,184,200,0.08)]" />
+                <CollapsibleRow label="Advanced Settings" open={advancedOpen} onToggle={() => setAdvancedOpen((open) => !open)} />
+                {advancedOpen && (
+                  <div data-advanced-settings-panel className="grid grid-cols-2 gap-5 pt-1">
+                    <div className="flex flex-col gap-3">
+                      <SectionLabel>Performance</SectionLabel>
+                      <FieldNumber label="Parallel" value={Number(profile.parallel ?? 2)} min={1} max={16} step={1} onChange={(parallel) => updateProfile({ parallel: normalizeOptionalInteger(parallel, 1) })} />
+                      <SelectRow
+                        label="MTP"
+                        value={profile.specType ?? "disabled"}
+                        options={[...SPEC_TYPE_OPTIONS]}
+                        labels={["Disabled", "Draft MTP"]}
+                        onChange={(specType) => updateProfile({ specType: specType === "draft-mtp" ? "draft-mtp" : "disabled" })}
+                      />
+                      {profile.specType === "draft-mtp" && (
+                        <FieldNumber
+                          label="MTP Draft Max"
+                          value={Number(profile.specDraftNMax ?? 2)}
+                          min={MIN_SPEC_DRAFT_N_MAX}
+                          max={MAX_SPEC_DRAFT_N_MAX}
+                          step={1}
+                          onChange={(specDraftNMax) => updateProfile({ specDraftNMax: normalizeSpecDraftNMax(specDraftNMax) })}
+                        />
+                      )}
+                      <FieldNumber label="Batch Size" value={Number(profile.batchSize ?? 2048)} min={1} max={8192} step={64} onChange={(batchSize) => updateProfile({ batchSize: normalizeOptionalInteger(batchSize, 1) })} />
+                      <FieldNumber label="Micro Batch Size" value={Number(profile.ubatchSize ?? 512)} min={1} max={4096} step={32} onChange={(ubatchSize) => updateProfile({ ubatchSize: normalizeOptionalInteger(ubatchSize, 1) })} />
+                    </div>
+                    <div className="flex flex-col gap-3">
+                      <SectionLabel>Compute</SectionLabel>
+                      <FieldNumber label="Threads" value={Number(profile.threads ?? 0)} min={0} max={64} step={1} onChange={(threads) => updateProfile({ threads: threads > 0 ? normalizeOptionalInteger(threads, 1) : undefined })} />
+                      <FieldNumber label="Seed" value={Number(profile.seed ?? -1)} min={-1} max={2147483647} step={1} onChange={(seed) => updateProfile({ seed: normalizeOptionalInteger(seed) })} />
+                      <ToggleRow label="Embedding Mode" checked={Boolean(profile.embeddingMode)} onChange={(embeddingMode) => updateProfile({ embeddingMode })} />
+                      <SectionLabel>Memory</SectionLabel>
+                      <ToggleRow label="mmap" checked={Boolean(profile.mmap ?? true)} onChange={(mmap) => updateProfile({ mmap })} />
+                      <ToggleRow label="Keep in memory" checked={Boolean(profile.mlock)} onChange={(mlock) => updateProfile({ mlock })} />
+                    </div>
+                  </div>
+                )}
               </PanelCard>
               <PanelCard title="Generation">
-                <FieldNumber label="Batch Size" value={Number(profile.batchSize ?? 2048)} min={64} max={8192} step={64} onChange={(batchSize) => updateProfile({ batchSize })} />
-                <FieldNumber label="Micro Batch" value={Number(profile.ubatchSize ?? 512)} min={32} max={4096} step={32} onChange={(ubatchSize) => updateProfile({ ubatchSize })} />
-                <FieldNumber label="Threads" value={Number(profile.threads ?? 0)} min={0} max={64} step={1} onChange={(threads) => updateProfile({ threads: threads || undefined })} />
-                <ToggleRow label="mmap" checked={Boolean(profile.mmap ?? true)} onChange={(mmap) => updateProfile({ mmap })} />
-                <ToggleRow label="Keep in memory" checked={Boolean(profile.mlock)} onChange={(mlock) => updateProfile({ mlock })} />
-                <ToggleRow label="Embedding Mode" checked={Boolean(profile.embeddingMode)} onChange={(embeddingMode) => updateProfile({ embeddingMode })} />
+                <RangeNumber
+                  label="Temperature"
+                  value={Number(generationParams.temperature ?? 0.7)}
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  onChange={(temperature) => updateGenerationParams({ temperature })}
+                />
+                <FieldNumber label="Max Tokens" value={Number(generationParams.maxTokens ?? 8192)} min={1} max={Number(profile.ctxSize ?? selected.contextLength)} step={1} onChange={(maxTokens) => updateGenerationParams({ maxTokens: normalizeOptionalInteger(maxTokens, 1) })} />
+                <FieldNumber label="Top K" value={Number(generationParams.topK ?? 40)} min={0} max={500} step={1} onChange={(topK) => updateGenerationParams({ topK: normalizeOptionalInteger(topK, 0) })} />
+                <FieldNumber label="Top P" value={Number(generationParams.topP ?? 0.95)} min={0} max={1} step={0.01} onChange={(topP) => updateGenerationParams({ topP })} />
+                <FieldNumber label="Min P" value={Number(generationParams.minP ?? 0.05)} min={0} max={1} step={0.01} onChange={(minP) => updateGenerationParams({ minP })} />
+                <FieldNumber label="Repeat Penalty" value={Number(generationParams.repeatPenalty ?? 1.1)} min={0} max={4} step={0.05} onChange={(repeatPenalty) => updateGenerationParams({ repeatPenalty })} />
+                <FieldNumber label="Presence Penalty" value={Number(generationParams.presencePenalty ?? 0)} min={-2} max={2} step={0.05} onChange={(presencePenalty) => updateGenerationParams({ presencePenalty })} />
+                <input
+                  data-generation-stop-input
+                  value={(generationParams.stop ?? []).join(", ")}
+                  onChange={(event) => updateGenerationParams({ stop: event.currentTarget.value.split(",").map((item) => item.trim()).filter(Boolean) })}
+                  placeholder="Stop strings, comma separated"
+                  className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                />
               </PanelCard>
             </div>
           </>
@@ -365,12 +461,8 @@ function LocalModelPanel() {
   );
 }
 
-function VramMeters({ projectedVramMb, tensorSplit }: { projectedVramMb: number; tensorSplit?: number[] | null }) {
-  const hardware = useModelControlStore((store) => store.state?.hardware ?? null);
-  const gpus = hardware?.gpus ?? [];
-  const projectedByGpu = splitProjectedVram(projectedVramMb, validTensorSplitForGpuCount(tensorSplit, gpus.length), gpus.length);
-
-  if (gpus.length === 0) {
+function VramMeters({ rows, copy }: { rows: ReturnType<typeof buildVramMeterRows>; copy: ReturnType<typeof vramPanelCopy> }) {
+  if (rows.length === 0) {
     return (
       <p data-vram-cpu-only className="mono m-0 text-[10px] text-[var(--text-muted)]">
         CPU-only mode. No detected GPU VRAM allocation is available.
@@ -380,14 +472,12 @@ function VramMeters({ projectedVramMb, tensorSplit }: { projectedVramMb: number;
 
   return (
     <>
-      {gpus.map((gpu, index) => {
-        const projected = projectedByGpu[index] ?? 0;
-        const total = Math.max(gpu.vramTotalMb, projected, 1);
-        const pct = Math.min(100, Math.round(((gpu.vramUsedMb + projected) / total) * 100));
-        return <Meter key={gpu.index} label={`${gpu.name} · ${formatMb(total)}`} value={`${formatMb(gpu.vramUsedMb + projected)} / ${formatMb(total)}`} pct={pct} />;
+      {rows.map((row) => {
+        const value = `${formatMb(row.liveUsedMb)} live + ${formatMb(row.estimatedAdditionalMb)} selected est / ${formatMb(row.displayTotalMb)}`;
+        return <Meter key={row.gpu.index} label={`${row.gpu.name} · ${formatMb(row.displayTotalMb)}`} value={value} pct={row.pct} tone={row.overCapacity ? "red" : "gold"} />;
       })}
       <p className="mono m-0 pt-1 text-[10px] text-[var(--text-muted)]">
-        Projected total includes weights, KV cache, compute buffers, and recurrent state overhead.
+        {copy.note}
       </p>
     </>
   );
@@ -1024,6 +1114,94 @@ function PanelCard({ title, children }: { title: string; children: ReactNode }) 
   );
 }
 
+function ContextWindowControl({ value, max, onChange }: { value: number; max: number; onChange: (value: number) => void }) {
+  const step = 512;
+  const clampedMax = Math.max(step, Math.floor(max / step) * step);
+  const clampedValue = Math.min(clampedMax, Math.max(step, Math.floor(value / step) * step));
+  const [draft, setDraft] = useState(String(clampedValue));
+
+  useEffect(() => {
+    setDraft(String(clampedValue));
+  }, [clampedValue]);
+
+  const commitDraft = () => {
+    const parsed = Number.parseInt(draft.replace(/,/g, ""), 10);
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(clampedValue));
+      return;
+    }
+    const next = Math.min(clampedMax, Math.max(step, Math.round(parsed / step) * step));
+    onChange(next);
+    setDraft(String(next));
+  };
+
+  return (
+    <div data-context-window-control>
+      <div className="mb-2 flex items-center justify-between gap-3">
+        <span data-context-window-tokens className="mono text-[10px] text-[var(--text-secondary)]">
+          {clampedValue.toLocaleString()} tokens
+        </span>
+        <input
+          data-context-window-input
+          aria-label="Context window tokens"
+          inputMode="numeric"
+          value={draft}
+          onChange={(event) => setDraft(event.currentTarget.value.replace(/[^\d,]/g, ""))}
+          onBlur={commitDraft}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.currentTarget.blur();
+            } else if (event.key === "Escape") {
+              setDraft(String(clampedValue));
+              event.currentTarget.blur();
+            }
+          }}
+          className="h-8 w-[110px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+        />
+      </div>
+      <input
+        data-context-window-slider
+        aria-label="Context window slider"
+        type="range"
+        min={step}
+        max={clampedMax}
+        step={step}
+        value={clampedValue}
+        onChange={(event) => {
+          const next = Number(event.currentTarget.value);
+          onChange(next);
+          setDraft(String(next));
+        }}
+        className="w-full accent-[var(--accent-cyan)]"
+      />
+      <p className="mono m-0 pt-1 text-[10px] text-[var(--text-muted)]">
+        Fit verdict withheld · model context up to {clampedMax.toLocaleString()} tokens
+      </p>
+      <p className="mono m-0 text-[10px] text-[var(--text-muted)]">
+        Shared across all active agents. Each agent can use up to the full pool when others are idle.
+      </p>
+    </div>
+  );
+}
+
+function RangeNumber({ label, value, min, max, step, onChange }: { label: string; value: number; min: number; max: number; step: number; onChange: (value: number) => void }) {
+  return (
+    <div>
+      <FieldNumber label={label} value={value} min={min} max={max} step={step} onChange={onChange} />
+      <input
+        aria-label={`${label} slider`}
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={Number.isFinite(value) ? value : min}
+        onChange={(event) => onChange(Number(event.currentTarget.value))}
+        className="mt-2 w-full accent-[var(--accent-cyan)]"
+      />
+    </div>
+  );
+}
+
 function FieldNumber({ label, value, min, max, step, onChange }: { label: string; value: number; min: number; max: number; step: number; onChange: (value: number) => void }) {
   return (
     <label className="grid grid-cols-[1fr_110px] items-center gap-3">
@@ -1040,6 +1218,21 @@ function FieldNumber({ label, value, min, max, step, onChange }: { label: string
         className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
       />
     </label>
+  );
+}
+
+function CollapsibleRow({ label, open, onToggle }: { label: string; open: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      data-advanced-settings-toggle
+      data-open={open}
+      onClick={onToggle}
+      className="flex items-center gap-2 border-0 bg-transparent p-0 text-left text-[12px] font-semibold text-[var(--text-primary)]"
+    >
+      <span>{label}</span>
+      <span className="mono text-[10px] text-[var(--text-muted)]">{open ? "^" : "v"}</span>
+    </button>
   );
 }
 
@@ -1080,7 +1273,7 @@ function ToggleRow({ label, checked, onChange }: { label: string; checked: boole
   );
 }
 
-function Meter({ label, value, pct }: { label: string; value: string; pct: number }) {
+function Meter({ label, value, pct, tone = "gold" }: { label: string; value: string; pct: number; tone?: "gold" | "red" }) {
   return (
     <div>
       <div className="mono mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
@@ -1088,7 +1281,7 @@ function Meter({ label, value, pct }: { label: string; value: string; pct: numbe
         <span>{value}</span>
       </div>
       <div className="h-1.5 rounded-full bg-[rgba(255,255,255,0.06)]">
-        <div className="h-full rounded-full bg-[var(--accent-gold)] shadow-[0_0_8px_rgba(201,168,76,0.38)]" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
+        <div className="h-full rounded-full shadow-[0_0_8px_rgba(201,168,76,0.38)]" style={{ width: `${Math.max(0, Math.min(100, pct))}%`, background: toneVar[tone] }} />
       </div>
     </div>
   );
@@ -1135,16 +1328,6 @@ function SectionLabel({ children, tone = "cyan" }: { children: ReactNode; tone?:
   return <span className="mono text-[10px] font-semibold uppercase tracking-[1.3px]" style={{ color: toneVar[tone] }}>{children}</span>;
 }
 
-function estimateProjectedVram(model: ModelLibraryEntry | null, profile: Pick<ModelProfile, "nGpuLayers" | "ctxSize">, gpus: ModelGpuInfo[]) {
-  if (!model) return 0;
-  const layers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), model.layerCount || 1));
-  const layerFraction = layers / Math.max(model.layerCount || 1, 1);
-  const weightMb = model.sizeMb * layerFraction;
-  const kvMb = Math.max(1, Math.round((Number(profile.ctxSize ?? model.contextLength) / 1024) * 6));
-  const overhead = gpus.length > 1 ? 512 : 256;
-  return Math.round(weightMb + kvMb + overhead);
-}
-
 function tensorSplitTextForGpuCount(tensorSplit: number[] | null | undefined, gpuCount: number) {
   return gpuCount > 1 && tensorSplit?.length ? tensorSplit.join(", ") : "";
 }
@@ -1168,22 +1351,46 @@ function tensorSplitError(tensorSplit: number[] | null | undefined, gpuCount: nu
   return null;
 }
 
-function splitProjectedVram(projectedVramMb: number, tensorSplit: number[] | null | undefined, gpuCount: number) {
-  if (gpuCount <= 0) return [];
-  if (gpuCount === 1) return [projectedVramMb];
-  const weights = Array.from({ length: gpuCount }, (_, index) => {
-    const value = Number(tensorSplit?.[index] ?? (index === 0 ? 1 : 0));
-    return Number.isFinite(value) && value > 0 ? value : 0;
-  });
-  const total = weights.reduce((sum, value) => sum + value, 0);
-  if (total <= 0) return weights.map((_, index) => (index === 0 ? projectedVramMb : 0));
-  let allocated = 0;
-  return weights.map((weight, index) => {
-    if (index === weights.length - 1) return Math.max(0, projectedVramMb - allocated);
-    const share = Math.round((projectedVramMb * weight) / total);
-    allocated += share;
-    return share;
-  });
+function measuredPlacementForProfile(placements: MeasuredModelPlacement[], profile: ModelProfile): MeasuredModelPlacement | null {
+  return placements.find((placement) => samePlacementProfile(placement.profile, profile)) ?? null;
+}
+
+// Profiles that llama-fit-params cannot plan a pre-load placement for. These
+// mirror the backend guard in plan_fit_print so the UI never issues a request
+// that is guaranteed to fail.
+function fitPrintPreloadUnsupportedReason(profile: ModelProfile): string | null {
+  if (profile.mmproj) {
+    return "Pre-load planning skipped: fit-print does not support local mmproj placement for this profile.";
+  }
+  if (profile.embeddingMode || profile.embeddingModelId) {
+    return "Pre-load planning skipped: fit-print does not support embedding placement for this profile.";
+  }
+  if (profile.specType && profile.specType !== "disabled") {
+    return "Pre-load planning skipped: fit-print does not support speculative placement for this profile.";
+  }
+  return null;
+}
+
+function samePlacementProfile(left: ModelProfile, right: ModelProfile) {
+  return JSON.stringify(placementProfileKey(left)) === JSON.stringify(placementProfileKey(right));
+}
+
+function placementProfileKey(profile: ModelProfile) {
+  return {
+    nGpuLayers: Number(profile.nGpuLayers ?? 0),
+    tensorSplit: profile.tensorSplit ?? null,
+    cacheTypeK: profile.cacheTypeK ?? "f16",
+    cacheTypeV: profile.cacheTypeV ?? "f16",
+    batchSize: Number(profile.batchSize ?? 2048),
+    ubatchSize: Number(profile.ubatchSize ?? 512),
+    parallel: Number(profile.parallel ?? profile.parallelSlots ?? 1),
+    flashAttention: Boolean(profile.flashAttention ?? true),
+    mmproj: profile.mmproj ?? null,
+    embeddingModelId: profile.embeddingModelId ?? null,
+    embeddingMode: Boolean(profile.embeddingMode ?? false),
+    specType: profile.specType ?? "disabled",
+    specDraftNMax: Math.min(20, Math.max(1, Number(profile.specDraftNMax ?? 2))),
+  };
 }
 
 function formatBytes(bytes: number) {
