@@ -791,11 +791,24 @@ fn queue_pulse_task(
     Ok(task_id)
 }
 
-fn finalize_task_run(
+pub(crate) fn finalize_task_run(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     task_id: &str,
 ) -> CommandResult<()> {
+    finalize_task_run_with_emitter(paths, task_id, |event_type, payload| {
+        emit_task_event(app, paths, event_type, payload)
+    })
+}
+
+fn finalize_task_run_with_emitter<F>(
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    mut emit: F,
+) -> CommandResult<()>
+where
+    F: FnMut(ExecutionEventType, serde_json::Value) -> CommandResult<()>,
+{
     let task = read_tasks(paths)?
         .into_iter()
         .find(|task| task.task_id == task_id);
@@ -829,9 +842,7 @@ fn finalize_task_run(
             };
             run.summary = task.agent_summary.clone();
             pulse.consecutive_failures = 0;
-            emit_task_event(
-                app,
-                paths,
+            emit(
                 ExecutionEventType::PulseRunCompleted,
                 json!({ "pulseId": pulse.id, "runId": run.id, "taskId": task_id, "needsReview": pulse.require_user_review }),
             )?;
@@ -840,9 +851,7 @@ fn finalize_task_run(
             run.status = PulseRunStatus::NeedsReview;
             run.summary = task.agent_summary.clone();
             pulse.consecutive_failures = 0;
-            emit_task_event(
-                app,
-                paths,
+            emit(
                 ExecutionEventType::PulseRunCompleted,
                 json!({ "pulseId": pulse.id, "runId": run.id, "taskId": task_id, "needsReview": true }),
             )?;
@@ -857,17 +866,14 @@ fn finalize_task_run(
                 .clone()
                 .or_else(|| Some("Task failed.".to_string()));
             pulse.consecutive_failures += 1;
-            emit_task_event(
-                app,
-                paths,
+            emit(
                 ExecutionEventType::PulseRunFailed,
                 json!({ "pulseId": pulse.id, "runId": run.id, "taskId": task_id, "error": run.error, "consecutiveFailures": pulse.consecutive_failures }),
             )?;
             maybe_auto_pause(
-                app,
-                paths,
                 pulse,
                 run.error.as_deref().unwrap_or("Task failed."),
+                &mut emit,
             )?;
         }
         _ => return Ok(()),
@@ -876,12 +882,14 @@ fn finalize_task_run(
     write_pulses(paths, &pulse_store)
 }
 
-fn maybe_auto_pause(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
+fn maybe_auto_pause<F>(
     pulse: &mut Pulse,
     reason_hint: &str,
-) -> CommandResult<()> {
+    emit: &mut F,
+) -> CommandResult<()>
+where
+    F: FnMut(ExecutionEventType, serde_json::Value) -> CommandResult<()>,
+{
     if pulse.consecutive_failures < pulse.failure_threshold {
         return Ok(());
     }
@@ -891,9 +899,7 @@ fn maybe_auto_pause(
         "Auto-paused after {} consecutive failures: {reason_hint}",
         pulse.consecutive_failures
     ));
-    emit_task_event(
-        app,
-        paths,
+    emit(
         ExecutionEventType::PulsePaused,
         json!({ "pulseId": pulse.id, "reason": pulse.paused_reason, "consecutiveFailures": pulse.consecutive_failures }),
     )
@@ -1346,4 +1352,184 @@ impl<Tz: chrono::TimeZone> LocalDateParts for chrono::DateTime<Tz> {
         chrono::Datelike::day(self)
     }
 
+}
+
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::task_board::{write_tasks, TaskBoardTask, TaskIntakeStatus};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    fn temp_paths() -> (PathBuf, CodeDwellerPaths) {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = format!(
+            "cd-pulse-lifecycle-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let data_root = base.join("data");
+        let source_root = base.join("src");
+        let paths = CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root);
+        fs::create_dir_all(&paths.tasks).unwrap();
+        fs::create_dir_all(&paths.pulse).unwrap();
+        (base, paths)
+    }
+
+    fn finalize_without_tauri(paths: &CodeDwellerPaths, task_id: &str) -> CommandResult<()> {
+        finalize_task_run_with_emitter(paths, task_id, |_event_type, _payload| Ok(()))
+    }
+
+    fn pulse(consecutive_failures: u32) -> Pulse {
+        Pulse {
+            id: "pulse-1".to_string(),
+            title: "Pulse One".to_string(),
+            behavior: PulseBehaviorId::CustomTask,
+            task_description: Some("Do pulse work".to_string()),
+            interval_seconds: 60,
+            interval_count: 1,
+            interval_unit: PulseIntervalUnit::Minutes,
+            start_at_hour: 0,
+            start_at_minute: 0,
+            missed_run_behavior: PulseMissedRunBehavior::Skip,
+            enabled: true,
+            require_user_review: false,
+            notify_on_failure: false,
+            defer_when_busy: true,
+            defer_retry_seconds: PULSE_DEFAULT_DEFER_RETRY_SECONDS,
+            max_deferred_age_ms: None,
+            failure_threshold: 99,
+            last_run_at: None,
+            next_run_at: None,
+            consecutive_failures,
+            paused_reason: None,
+            created_at: now(),
+            updated_at: now(),
+        }
+    }
+
+    fn task(task_id: &str, source: &str, task_type: Option<&str>, status: TaskStatus) -> TaskBoardTask {
+        TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: "task".to_string(),
+            status,
+            created: now(),
+            source: source.to_string(),
+            locked_at: None,
+            assigned_agent: None,
+            priority: None,
+            error: Some("boom".to_string()),
+            task_type: task_type.map(str::to_string),
+            intake_status: Some(TaskIntakeStatus::NotRequired),
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: Some("done".to_string()),
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: None,
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        }
+    }
+
+    fn running_run(task_id: &str) -> PulseRun {
+        PulseRun {
+            id: "run-1".to_string(),
+            pulse_id: "pulse-1".to_string(),
+            tick_id: "tick-1".to_string(),
+            scheduled_at: now(),
+            started_at: Some(now()),
+            finished_at: None,
+            status: PulseRunStatus::Running,
+            task_id: Some(task_id.to_string()),
+            summary: None,
+            error: None,
+            defer_reason: None,
+        }
+    }
+
+    fn seed(paths: &CodeDwellerPaths, task: TaskBoardTask, pulse: Pulse, run: PulseRun) {
+        write_tasks(paths, &[task]).unwrap();
+        write_pulses(paths, &PulseStoreFile {
+            schema_version: PULSE_SCHEMA_VERSION,
+            pulse_seq: 1,
+            pulses: vec![pulse],
+        }).unwrap();
+        write_runs(paths, &PulseRunStoreFile {
+            run_seq: 1,
+            runs: vec![run],
+        }).unwrap();
+    }
+
+    #[test]
+    fn pulse_origin_completed_task_finalizes_unfinished_run() {
+        let (base, paths) = temp_paths();
+        seed(&paths, task("task-1", "pulse", Some("pulse"), TaskStatus::Completed), pulse(2), running_run("task-1"));
+        finalize_without_tauri(&paths, "task-1").unwrap();
+        let runs = read_runs(&paths).unwrap();
+        assert_eq!(runs.runs[0].status, PulseRunStatus::Completed);
+        assert!(runs.runs[0].finished_at.is_some());
+        assert_eq!(runs.runs[0].summary.as_deref(), Some("done"));
+        assert_eq!(read_pulses(&paths).unwrap().pulses[0].consecutive_failures, 0);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pulse_origin_failed_task_finalizes_run_and_increments_failures_once() {
+        let (base, paths) = temp_paths();
+        seed(&paths, task("task-1", "pulse", Some("pulse"), TaskStatus::Failed), pulse(2), running_run("task-1"));
+        finalize_without_tauri(&paths, "task-1").unwrap();
+        finalize_without_tauri(&paths, "task-1").unwrap();
+        let runs = read_runs(&paths).unwrap();
+        assert_eq!(runs.runs[0].status, PulseRunStatus::Failed);
+        assert_eq!(runs.runs[0].error.as_deref(), Some("boom"));
+        assert!(runs.runs[0].finished_at.is_some());
+        assert_eq!(read_pulses(&paths).unwrap().pulses[0].consecutive_failures, 3);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pulse_origin_cancelled_task_finalizes_run_as_cancelled() {
+        let (base, paths) = temp_paths();
+        seed(&paths, task("task-1", "pulse", Some("pulse"), TaskStatus::Cancelled), pulse(0), running_run("task-1"));
+        finalize_without_tauri(&paths, "task-1").unwrap();
+        let runs = read_runs(&paths).unwrap();
+        assert_eq!(runs.runs[0].status, PulseRunStatus::Cancelled);
+        assert!(runs.runs[0].finished_at.is_some());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pulse_origin_pending_user_review_task_finalizes_run_as_needs_review() {
+        let (base, paths) = temp_paths();
+        seed(&paths, task("task-1", "pulse", Some("pulse"), TaskStatus::PendingUserReview), pulse(1), running_run("task-1"));
+        finalize_without_tauri(&paths, "task-1").unwrap();
+        assert_eq!(read_runs(&paths).unwrap().runs[0].status, PulseRunStatus::NeedsReview);
+        assert_eq!(read_pulses(&paths).unwrap().pulses[0].consecutive_failures, 0);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn non_pulse_task_completion_does_not_mutate_pulse_run_history_when_guarded() {
+        let (base, paths) = temp_paths();
+        let non_pulse = task("task-1", "user", None, TaskStatus::Completed);
+        seed(&paths, non_pulse.clone(), pulse(2), running_run("task-1"));
+        assert!(!crate::task_board::should_finalize_pulse_task_run_for_test(&non_pulse));
+        assert_eq!(read_runs(&paths).unwrap().runs[0].status, PulseRunStatus::Running);
+        assert!(read_runs(&paths).unwrap().runs[0].finished_at.is_none());
+        assert_eq!(read_pulses(&paths).unwrap().pulses[0].consecutive_failures, 2);
+        let _ = fs::remove_dir_all(base);
+    }
 }

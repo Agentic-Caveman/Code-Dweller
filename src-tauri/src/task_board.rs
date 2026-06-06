@@ -14,6 +14,7 @@ use crate::{
         resolve_dependency_input, resolve_output_root, resolve_source_input, PathResolutionError,
     },
     paths::CodeDwellerPaths,
+    pulse,
     soul_defaults::worker_soul_allowlist,
 };
 use chrono::Local;
@@ -174,6 +175,37 @@ pub struct TaskArchiveResult {
 }
 
 
+
+fn is_pulse_origin_task(task: &TaskBoardTask) -> bool {
+    task.source == "pulse" || task.task_type.as_deref() == Some("pulse")
+}
+
+fn is_pulse_finalizing_status(status: &TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Completed
+            | TaskStatus::PendingUserReview
+            | TaskStatus::Cancelled
+            | TaskStatus::Failed
+            | TaskStatus::FailedPendingReview
+    )
+}
+
+fn maybe_finalize_pulse_task_run(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    task: &TaskBoardTask,
+) -> CommandResult<()> {
+    if is_pulse_origin_task(task) && is_pulse_finalizing_status(&task.status) {
+        pulse::finalize_task_run(app, paths, &task.task_id)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn should_finalize_pulse_task_run_for_test(task: &TaskBoardTask) -> bool {
+    is_pulse_origin_task(task) && is_pulse_finalizing_status(&task.status)
+}
 
 fn now() -> String {
     Local::now().to_rfc3339()
@@ -429,6 +461,7 @@ pub fn task_board_set_status(
     });
     let next = task.clone();
     write_tasks(&paths, &tasks)?;
+    maybe_finalize_pulse_task_run(&app, &paths, &next)?;
     try_recompute_phases(&app, &paths, &next);
     emit_task_event(
         &app,
@@ -490,6 +523,7 @@ pub fn task_board_reject_task(
     });
     let next = task.clone();
     write_tasks(&paths, &tasks)?;
+    maybe_finalize_pulse_task_run(&app, &paths, &next)?;
     try_recompute_phases(&app, &paths, &next);
     emit_task_event(
         &app,
