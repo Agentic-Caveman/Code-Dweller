@@ -315,6 +315,11 @@ pub(crate) fn try_recompute_phases(app: &AppHandle, paths: &CodeDwellerPaths, ta
     if let Some(agentic) = &task.agentic {
         if let Some(parent_id) = &agentic.parent_task_id {
             let _ = crate::sub_agents::recompute_and_persist_phases(app, paths, parent_id);
+            if let Ok(tasks) = read_tasks(paths) {
+                if crate::sub_agents::parent_ready_for_synthesis(&tasks, parent_id).is_ok() {
+                    crate::agentic_runtime::start_final_synthesis(app.clone(), parent_id.clone());
+                }
+            }
         }
     }
 }

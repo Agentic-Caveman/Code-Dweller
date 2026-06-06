@@ -201,6 +201,15 @@ pub(crate) async fn run_delegated_worker_from_app(
 }
 
 pub(crate) fn start_final_synthesis(app: AppHandle, parent_task_id: String) {
+    // Dedup guard: only one synthesis job may run per parent at a time. Near-
+    // simultaneous final-child completions can each pass
+    // `parent_ready_for_synthesis` (the task board has no global lock), so claim
+    // the parent id before spawning and bail if it is already claimed.
+    if let Some(runtime) = app.try_state::<AgenticRuntimeState>() {
+        if !runtime.try_mark_running(&parent_task_id) {
+            return;
+        }
+    }
     tauri::async_runtime::spawn(async move {
         let _ = run_final_synthesis_from_app(&app, &parent_task_id).await;
         if let Some(runtime) = app.try_state::<AgenticRuntimeState>() {
