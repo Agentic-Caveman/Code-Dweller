@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ButtonHTMLAttributes,
+  type ChangeEvent,
   type CSSProperties,
   type ClipboardEvent,
   type FormEvent,
@@ -84,7 +85,9 @@ import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
 import { ActiveModelIndicator } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
+import { contextRingMetrics } from "./components/chat/contextMetrics";
 import { TokenCounter } from "./components/chat/TokenCounter";
+import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
 import {
   closePanel,
   detachPanel,
@@ -105,6 +108,7 @@ import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/tran
 
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
+import { useStreamingMessageStore } from "./stores/streamingMessageStore";
 
 
 
@@ -121,6 +125,7 @@ import type { PendingDiff } from "./ipc/codeMode";
 import type { MessagingBridgeId } from "./ipc/messaging";
 
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
+import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "./ipc/inference";
 import "./App.css";
 
 type ViewId =
@@ -565,7 +570,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
         onDrawerToggle={(drawer) => setActiveDrawer((current) => (current === drawer ? null : drawer))}
       />
       {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
-      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} />}
+      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} setActiveView={setActiveView} />}
       {chatState === "code" ? (
         <div data-code-dweller-surface="true" data-user-facing-soul="CAVEMAN.md">
           <CodeFilesDrawer />
@@ -1242,50 +1247,66 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
   );
 }
 
-function ToolsDrawer({ onClose }: { onClose: () => void }) {
-  const tools = [
-    { icon: Eye, title: "Viewport", meta: "live diff · preview · logs · terminal", keyHint: "⌘\\", tone: "gold" },
-    { icon: Grid2X2, title: "Task Board", meta: "agentic queue · phases · pulse runs", keyHint: "⌘B", tone: "blue" },
-    { icon: Terminal, title: "Terminal", meta: "wsl bash · pinned to cave dir", keyHint: "⌘`", tone: "cyan" },
-    { icon: History, title: "History", meta: "tool calls · permission grants", keyHint: "⌘H", tone: "muted" },
-  ] as const;
+function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiveView: (view: ViewId) => void }) {
+  const tools = buildToolsDrawerItems(false).map((tool) => ({
+    ...tool,
+    icon:
+      tool.action === "viewport"
+        ? Eye
+        : tool.action === "taskBoard"
+          ? Grid2X2
+          : tool.action === "console"
+            ? Terminal
+            : History,
+  }));
+  const handleToolAction = (action: ToolsDrawerAction) => {
+    onClose();
+    if (action === "sessions") {
+      setActiveView("sessions");
+      return;
+    }
+    void openSoloDockedPanel(action).catch(() => undefined);
+  };
 
   return (
     <motion.aside
       initial={false}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
-      className="absolute left-[76px] top-6 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+      className="absolute left-[76px] top-6 z-40 flex w-[390px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
     >
-      <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
+      <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-4 py-4">
         <Box size={15} className="text-[var(--accent-cyan)]" />
         <span className="mono text-[12px] font-semibold uppercase tracking-[4px] text-[var(--text-secondary)]">Tools</span>
         <button title="Close tools" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
           <X size={18} />
         </button>
       </div>
-      <div className="flex flex-col gap-6 px-8 py-8">
+      <div className="flex flex-col gap-3 px-5 py-5">
         {tools.map((tool) => {
           const Icon = tool.icon;
           return (
-            <button key={tool.title} className="flex items-center gap-5 text-left">
+            <button
+              key={tool.title}
+              type="button"
+              data-tools-drawer-action={tool.action}
+              onClick={() => handleToolAction(tool.action)}
+              className="flex min-w-0 items-center gap-4 rounded-[12px] px-1.5 py-2 text-left transition hover:bg-[rgba(255,255,255,0.035)]"
+            >
               <span
-                className="flex h-12 w-12 shrink-0 items-center justify-center rounded-[13px] border"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] border"
                 style={{ borderColor: toneAlpha(tool.tone as Tone, 0.28), background: toneAlpha(tool.tone as Tone, 0.08), color: toneVar[tool.tone as Tone] }}
               >
-                <Icon size={18} />
+                <Icon size={16} />
               </span>
-              <span className="min-w-0">
-                <span className="block text-[18px] font-extrabold text-[var(--text-primary)]">{tool.title}</span>
-                <span className="mono mt-1 block text-[13px] leading-[1.35] tracking-[1.2px] text-[var(--text-secondary)]">{tool.meta}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[15px] font-extrabold text-[var(--text-primary)]">{tool.title}</span>
+                <span className="mono mt-0.5 block truncate text-[11px] leading-[1.25] tracking-[1px] text-[var(--text-secondary)]">{tool.meta}</span>
               </span>
-              <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">{tool.keyHint}</span>
+              {tool.keyHint && <span className="mono ml-auto shrink-0 text-[10px] text-[var(--text-secondary)]">{tool.keyHint}</span>}
             </button>
           );
         })}
-      </div>
-      <div className="mono border-t border-[var(--glass-border)] px-5 py-4 text-[13px] tracking-[1.4px] text-[var(--text-secondary)]">
-        opens in the right panel · stacks if both
       </div>
     </motion.aside>
   );
@@ -1889,26 +1910,56 @@ function TaskDetailsPanel({
 function ActiveCavemanSession() {
   const messages = useChatHistoryStore((state) => state.messages);
   const visibleMessages = useMemo(() => messages.filter((message) => !isModeSwitchNotice(message)), [messages]);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const previousMessageCount = useRef(visibleMessages.length);
+
+  const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
+    bottomRef.current?.scrollIntoView({ block: "end", behavior });
+  };
+
+  const handleScroll = () => {
+    const element = timelineRef.current;
+    if (!element) return;
+    const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
+    stickToBottomRef.current = distanceFromBottom < 48;
+  };
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+    const nextCount = visibleMessages.length;
+    const addedMessage = nextCount > previousMessageCount.current;
+    previousMessageCount.current = nextCount;
+
+    if (addedMessage) {
+      const lastMessage = visibleMessages[visibleMessages.length - 1];
+      if (lastMessage?.role === "user") {
+        const element = document.querySelector<HTMLElement>(`[data-chat-message-id="${lastMessage.id}"]`);
+        element?.scrollIntoView({ block: "start", behavior: "smooth" });
+        stickToBottomRef.current = false;
+        return;
+      }
+    }
+
+    if (stickToBottomRef.current) scrollToBottom("smooth");
   }, [visibleMessages]);
 
   return (
     <section
       data-chat-timeline
-      className="absolute bottom-[178px] left-[60px] right-0 top-14 z-10 flex justify-center overflow-hidden px-8 pt-6"
+      className="absolute bottom-[178px] left-[60px] right-0 top-14 z-10 overflow-hidden pt-6"
     >
-      <div className="flex w-full max-w-[760px] flex-col gap-5 overflow-y-auto pb-8 pr-2">
-        {visibleMessages.length === 0 ? (
-          <div className="mt-auto rounded-[14px] border border-[rgba(77,184,200,0.22)] bg-[rgba(20,34,54,0.34)] px-4 py-3 text-[13px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
-            CAVEMAN is listening.
-          </div>
-        ) : (
-          visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)
-        )}
-        <div ref={bottomRef} />
+      <div ref={timelineRef} onScroll={handleScroll} className="h-full overflow-y-auto overflow-x-hidden px-8 pb-8">
+        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+          {visibleMessages.length === 0 ? (
+            <div className="mt-auto rounded-[14px] border border-[rgba(77,184,200,0.22)] bg-[rgba(20,34,54,0.34)] px-4 py-3 text-[13px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
+              CAVEMAN is listening.
+            </div>
+          ) : (
+            visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)
+          )}
+          <div ref={bottomRef} />
+        </div>
       </div>
     </section>
   );
@@ -1916,6 +1967,9 @@ function ActiveCavemanSession() {
 
 function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const isUser = message.role === "user";
+  const streamingActiveMessageId = useStreamingMessageStore((state) => state.activeMessageId);
+  const streamingContent = useStreamingMessageStore((state) => state.content);
+  const streamingReasoningContent = useStreamingMessageStore((state) => state.reasoningContent);
   const copyMessage = useChatHistoryStore((state) => state.copyMessage);
   const editUserMessage = useChatHistoryStore((state) => state.editUserMessage);
   const regenerateAssistantMessage = useChatHistoryStore((state) => state.regenerateAssistantMessage);
@@ -1933,6 +1987,11 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           : message.status === "error"
             ? "error"
             : "";
+  const liveContent = streamingActiveMessageId === message.id ? streamingContent || message.content : message.content;
+  const liveReasoningContent =
+    streamingActiveMessageId === message.id
+      ? streamingReasoningContent || message.reasoningContent || ""
+      : message.reasoningContent || "";
 
   useEffect(() => {
     if (!editing) setDraft(message.content);
@@ -1980,6 +2039,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
 
   return (
     <article
+      data-chat-message-id={message.id}
       data-chat-message-role={message.role}
       data-chat-message-status={message.status}
       data-chat-message-no-model={message.noModel ?? false}
@@ -2043,9 +2103,9 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               : "bg-transparent px-0 text-[var(--text-primary)] shadow-none",
         )}
       >
-        {message.reasoningContent && !message.content && (
+        {liveReasoningContent && !liveContent && (
           <div className="mb-2 rounded-[10px] border border-[rgba(77,184,200,0.18)] bg-[rgba(77,184,200,0.06)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
-            {message.reasoningContent}
+            {liveReasoningContent}
           </div>
         )}
         {editing && isUser ? (
@@ -2083,9 +2143,9 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             </div>
           </div>
         ) : isUser || message.noModel ? (
-          <span className="whitespace-pre-wrap">{message.content}</span>
+          <span className="whitespace-pre-wrap">{liveContent}</span>
         ) : (
-          <ChatMarkdown content={message.content || message.reasoningContent || ""} />
+          <ChatMarkdown content={liveContent || liveReasoningContent || ""} />
         )}
         {isUser && message.attachments && message.attachments.length > 0 && (
           <SmartPasteTimelineCards attachments={message.attachments} />
@@ -2360,7 +2420,9 @@ function ChatBubble({
   const [isComposerFocused, setIsComposerFocused] = useState(false);
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<SmartPasteAttachment | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isStreaming = useChatHistoryStore((state) => state.isStreaming);
   const sendMessage = useChatHistoryStore((state) => state.sendMessage);
   const stopActive = useChatHistoryStore((state) => state.stopActive);
@@ -2369,6 +2431,7 @@ function ChatBubble({
   const runCompact = useChatHistoryStore((state) => state.runCompact);
   const smartPasteAttachments = useChatHistoryStore((state) => state.smartPasteAttachments);
   const dismissSmartPasteAttachment = useChatHistoryStore((state) => state.dismissSmartPasteAttachment);
+  const addSmartPasteAttachment = useChatHistoryStore((state) => state.addSmartPasteAttachment);
   const incognito = useChatHistoryStore((state) => state.incognito);
   const toggleIncognito = useChatHistoryStore((state) => state.toggleIncognito);
   const receiveSmartPaste = useChatHistoryStore((state) => state.receiveSmartPaste);
@@ -2510,6 +2573,27 @@ function ChatBubble({
     }
   };
 
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    if (files.length === 0) return;
+    void Promise.all(
+      files.map(async (file) => {
+        const isText =
+          file.type.startsWith("text/") ||
+          /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|html|css|js|jsx|ts|tsx|rs|py|ps1|sh|yaml|yml)$/i.test(file.name);
+        if (isText) {
+          await addSmartPasteAttachment(await file.text(), file.name);
+          return;
+        }
+        await addSmartPasteAttachment(
+          `[ATTACHED FILE]\nName: ${file.name}\nType: ${file.type || "application/octet-stream"}\nSize: ${file.size.toLocaleString()} bytes\nContents were not inlined by this Tauri build.\n[/ATTACHED FILE]`,
+          file.name,
+        );
+      }),
+    ).catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
+  };
+
   return (
     <div
       className={cn(
@@ -2523,6 +2607,7 @@ function ChatBubble({
     >
       {contextOpen && <ContextDetailsPopover />}
       <SmartPasteModal onInsert={insertDraftText} />
+      {previewAttachment && <AttachmentPreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} />}
       {slashMatches.length > 0 && (
         <SlashCommandPopup
           commands={slashMatches}
@@ -2534,6 +2619,13 @@ function ChatBubble({
             }
             void dispatchDraftSlashCommand(`/${command.name}`);
           }}
+        />
+      )}
+      {smartPasteAttachments.length > 0 && (
+        <ComposerSmartPasteCards
+          attachments={smartPasteAttachments}
+          onDismiss={dismissSmartPasteAttachment}
+          onPreview={setPreviewAttachment}
         />
       )}
       <form
@@ -2553,12 +2645,7 @@ function ChatBubble({
           isComposerFocused ? focusGlow : "border-[var(--glass-border-hi)] shadow-[0_12px_48px_rgba(0,0,0,0.5)]",
         )}
       >
-        {smartPasteAttachments.length > 0 && (
-          <ComposerSmartPasteCards
-            attachments={smartPasteAttachments}
-            onDismiss={dismissSmartPasteAttachment}
-          />
-        )}
+        <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileInputChange} />
         <textarea
           ref={composerRef}
           data-chat-composer
@@ -2572,10 +2659,16 @@ function ChatBubble({
           className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
         {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
-        <TokenCounter />
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
-          <BubbleIcon icon={Plus} title="Attach" />
-          <ComposerToggle icon={Brain} title="No-think" active={noThink} onClick={toggleNoThink} dataKey="no-think" />
+          <BubbleIcon icon={Plus} title="Attach files" onClick={() => fileInputRef.current?.click()} />
+          <ComposerToggle
+            icon={Brain}
+            title="No-think backend support is not available in this Tauri build"
+            active={noThink}
+            onClick={toggleNoThink}
+            dataKey="no-think"
+            disabled
+          />
           <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={handleIncognitoToggle} dataKey="incognito" />
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <ActiveModelIndicator compact />
@@ -2639,12 +2732,14 @@ function ContextDetailsPopover() {
 function ComposerSmartPasteCards({
   attachments,
   onDismiss,
+  onPreview,
 }: {
   attachments: SmartPasteAttachment[];
   onDismiss: (attachmentId: string) => boolean;
+  onPreview: (attachment: SmartPasteAttachment) => void;
 }) {
   return (
-    <div data-smart-paste-input-card-list className="mb-2 flex flex-wrap gap-2">
+    <div data-smart-paste-input-card-list className="w-full max-w-[760px] self-center">
       {attachments.map((attachment) => (
         <div
           key={attachment.id}
@@ -2654,12 +2749,17 @@ function ComposerSmartPasteCards({
           data-smart-paste-mode={attachment.mode}
           data-smart-paste-rag={attachment.rag?.status === "ready"}
           data-smart-paste-rag-chunks={attachment.rag?.chunkCount ?? 0}
-          className="flex min-w-0 max-w-full items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 py-1.5"
+          className="mb-1.5 flex min-w-0 max-w-full items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 py-1.5"
         >
           <FileText size={13} className="shrink-0 text-[var(--accent-cyan)]" />
-          <span className="min-w-0 truncate text-[11.5px] font-semibold text-[var(--text-primary)]">
+          <button
+            type="button"
+            title="Preview attached context"
+            onClick={() => onPreview(attachment)}
+            className="min-w-0 flex-1 truncate text-left text-[11.5px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent-cyan)]"
+          >
             {attachment.filename}
-          </span>
+          </button>
           <span className="mono shrink-0 text-[9.5px] font-semibold text-[var(--text-secondary)]">
             {attachment.characterCount.toLocaleString()}
           </span>
@@ -2679,6 +2779,38 @@ function ComposerSmartPasteCards({
           </button>
         </div>
       ))}
+    </div>
+  );
+}
+
+function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAttachment; onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-[75] flex items-end justify-center bg-[rgba(4,8,14,0.34)] px-5 pb-[152px] backdrop-blur-[5px]">
+      <section
+        data-attachment-preview
+        className="w-full max-w-[620px] rounded-[14px] border border-[rgba(77,184,200,0.3)] bg-[rgba(8,14,24,0.96)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
+      >
+        <div className="mb-3 flex min-w-0 items-center gap-3">
+          <FileText size={15} className="shrink-0 text-[var(--accent-cyan)]" />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">{attachment.filename}</div>
+            <div className="mono mt-0.5 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]">
+              {attachment.characterCount.toLocaleString()} chars
+            </div>
+          </div>
+          <button
+            type="button"
+            title="Close preview"
+            onClick={onClose}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
+          >
+            <X size={13} />
+          </button>
+        </div>
+        <pre className="max-h-[340px] overflow-auto whitespace-pre-wrap rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] p-3 text-[12px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
+          {attachment.text}
+        </pre>
+      </section>
     </div>
   );
 }
@@ -2721,12 +2853,21 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           <div className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(77,184,200,0.26)] bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)]">
             <ClipboardPaste size={15} />
           </div>
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="text-[13px] font-semibold text-[var(--text-primary)]">Smart Paste</div>
             <div className="mono mt-0.5 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]">
               {modal.characterCount.toLocaleString()} chars · {modal.source}
             </div>
           </div>
+          <button
+            type="button"
+            title="Close smart paste"
+            data-smart-paste-action="close"
+            onClick={closeSmartPaste}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
+          >
+            <X size={13} />
+          </button>
         </div>
         <div className="max-h-[120px] overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] px-3 py-2 text-[12px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
           {modal.text.slice(0, 360)}
@@ -2742,14 +2883,6 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
           </div>
         )}
         <div className="mt-3 flex flex-wrap justify-end gap-2">
-          <button
-            type="button"
-            data-smart-paste-action="close"
-            onClick={closeSmartPaste}
-            className="h-8 rounded-[7px] border border-[var(--glass-border)] px-3 text-[11px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
-          >
-            Close
-          </button>
           <button
             type="button"
             data-smart-paste-action="paste-as-is"
@@ -2804,12 +2937,14 @@ function ComposerToggle({
   active,
   onClick,
   dataKey,
+  disabled = false,
 }: {
   icon: LucideIcon;
   title: string;
   active: boolean;
   onClick: () => void;
   dataKey: "no-think" | "incognito";
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -2818,9 +2953,11 @@ function ComposerToggle({
       aria-pressed={active}
       data-composer-toggle={dataKey}
       data-active={active}
+      disabled={disabled}
       onClick={onClick}
       className={cn(
         "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full border transition",
+        disabled && "cursor-not-allowed opacity-45",
         active
           ? "border-[rgba(77,184,200,0.32)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)] shadow-[0_0_12px_rgba(77,184,200,0.18)]"
           : "border-transparent bg-transparent text-[var(--text-muted)] hover:border-[var(--glass-border)] hover:text-[var(--text-primary)]",
@@ -2948,6 +3085,41 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
 }
 
 function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: () => void }) {
+  const [tokenData, setTokenData] = useState<TokenCountPayload | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    void inferenceGetStatus()
+      .then((status) => {
+        if (cancelled || status.contextMax <= 0) return;
+        setTokenData({
+          current: status.cumulativeInferredTokens ?? 0,
+          max: status.contextMax,
+          context_size: status.contextUsed,
+          frontier_cost_usd: status.frontierCostUsd ?? 0,
+        });
+      })
+      .catch(() => undefined);
+
+    void listenTokenCount((payload) => {
+      if (!cancelled) setTokenData(payload);
+    })
+      .then((nextUnlisten) => {
+        if (cancelled) nextUnlisten();
+        else unlisten = nextUnlisten;
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const metrics = contextRingMetrics(Number(tokenData?.context_size ?? 0), Number(tokenData?.max ?? 0));
+
   return (
     <button
       type="button"
@@ -2969,13 +3141,13 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
           fill="none"
           stroke="var(--status-green)"
           strokeWidth="2.5"
-          strokeDasharray="67.5"
-          strokeDashoffset="63.6"
+          strokeDasharray={metrics.strokeDasharray}
+          strokeDashoffset={metrics.strokeDashoffset}
           strokeLinecap="round"
           transform="rotate(-90 12 12)"
         />
         <text x="50%" y="50%" textAnchor="middle" dominantBaseline="central" fill="var(--status-green)" fontSize="8" fontFamily="JetBrains Mono" fontWeight="600">
-          6
+          {metrics.label}
         </text>
       </svg>
     </button>
