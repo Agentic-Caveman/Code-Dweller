@@ -90,11 +90,7 @@ impl CodeDwellerPaths {
             ),
         };
 
-        let source_root = env::var(SOURCE_ROOT_ENV)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| PathBuf::from(value.trim()))
-            .unwrap_or(infer_source_root()?);
+        let source_root = resolve_source_root()?;
 
         Ok(Self::from_roots(data_root, source, source_root))
     }
@@ -165,14 +161,159 @@ impl CodeDwellerPaths {
     }
 }
 
+fn resolve_source_root() -> Result<PathBuf, Box<dyn Error>> {
+    if let Ok(value) = env::var(SOURCE_ROOT_ENV) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return normalize_source_root(PathBuf::from(trimmed));
+        }
+    }
+
+    infer_source_root()
+}
+
 fn infer_source_root() -> Result<PathBuf, Box<dyn Error>> {
+    #[cfg(debug_assertions)]
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let manifest_dir = PathBuf::from(manifest_dir);
+        let source_root = if manifest_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "src-tauri")
+        {
+            manifest_dir.parent().unwrap_or(&manifest_dir).to_path_buf()
+        } else {
+            manifest_dir
+        };
+        return normalize_source_root(source_root);
+    }
+
     let current = env::current_dir()?;
     if current
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "src-tauri")
     {
-        return Ok(current.parent().unwrap_or(&current).to_path_buf());
+        return normalize_source_root(current.parent().unwrap_or(&current).to_path_buf());
     }
-    Ok(current)
+    normalize_source_root(current)
+}
+
+fn normalize_source_root(path: PathBuf) -> Result<PathBuf, Box<dyn Error>> {
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        env::current_dir()?.join(path)
+    };
+    let normalized = absolute.canonicalize().unwrap_or(absolute);
+    Ok(strip_windows_verbatim_prefix(normalized))
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{stripped}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::Path,
+        sync::Mutex,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static CURRENT_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("code-dweller-{label}-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn normalized(path: &Path) -> String {
+        path.canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
+    #[test]
+    fn debug_fallback_uses_manifest_parent_when_process_cwd_differs() {
+        let _guard = CURRENT_DIR_LOCK.lock().unwrap();
+        let original_cwd = env::current_dir().unwrap();
+        let unrelated_cwd = temp_dir("source-root-cwd");
+
+        env::set_current_dir(&unrelated_cwd).unwrap();
+        let resolved = infer_source_root();
+        env::set_current_dir(&original_cwd).unwrap();
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let expected = manifest_dir.parent().unwrap_or(&manifest_dir);
+        assert_eq!(normalized(&resolved.unwrap()), normalized(expected));
+
+        let _ = fs::remove_dir_all(unrelated_cwd);
+    }
+
+    #[test]
+    fn source_root_env_override_does_not_move_app_data_layout() {
+        let _guard = CURRENT_DIR_LOCK.lock().unwrap();
+        let previous = env::var(SOURCE_ROOT_ENV).ok();
+        let source_root = temp_dir("source-root-override");
+        let data_root = temp_dir("app-data-root");
+
+        env::set_var(SOURCE_ROOT_ENV, &source_root);
+        let resolved_source_root = resolve_source_root().unwrap();
+        match previous {
+            Some(value) => env::set_var(SOURCE_ROOT_ENV, value),
+            None => env::remove_var(SOURCE_ROOT_ENV),
+        }
+
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            resolved_source_root.clone(),
+        );
+
+        assert_eq!(normalized(&paths.data_root), normalized(&data_root));
+        assert_eq!(
+            normalized(&paths.models),
+            normalized(&data_root.join("models"))
+        );
+        assert_eq!(
+            normalized(&paths.sessions),
+            normalized(&data_root.join("sessions"))
+        );
+        assert_eq!(normalized(&paths.logs), normalized(&data_root.join("logs")));
+        assert_eq!(
+            normalized(&paths.config),
+            normalized(&data_root.join("config"))
+        );
+        assert_eq!(normalized(&paths.boot), normalized(&data_root.join("boot")));
+        assert_eq!(
+            normalized(&paths.the_cave),
+            normalized(&resolved_source_root.join("the_cave"))
+        );
+
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(data_root);
+    }
 }
