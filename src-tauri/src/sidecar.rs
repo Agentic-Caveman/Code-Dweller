@@ -144,6 +144,16 @@ pub struct ModelProfile {
     pub spec_draft_n_max: Option<u32>,
     #[serde(alias = "repair_load")]
     pub repair_load: Option<bool>,
+    #[serde(alias = "tool_transport")]
+    pub tool_transport: Option<String>,
+    #[serde(alias = "tool_transport_policy")]
+    pub tool_transport_policy: Option<String>,
+    #[serde(alias = "last_tool_probe_at")]
+    pub last_tool_probe_at: Option<String>,
+    #[serde(alias = "last_tool_probe_model_id")]
+    pub last_tool_probe_model_id: Option<String>,
+    #[serde(alias = "last_tool_probe_runtime_build")]
+    pub last_tool_probe_runtime_build: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -426,7 +436,10 @@ pub async fn plan_fit_print(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let devices = parse_fit_print_output(&stdout);
-    if !devices.iter().any(|device| is_cuda_device_name(&device.name)) {
+    if !devices
+        .iter()
+        .any(|device| is_cuda_device_name(&device.name))
+    {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         return Err(CommandError::ModelLoadFailed(format!(
@@ -1122,9 +1135,11 @@ fn resolve_fit_print_command_plan(
     app: &AppHandle,
     lane: runtime_lanes::RuntimeLane,
 ) -> Option<RuntimeCommandPlan> {
-    runtime_binaries_dirs(app).into_iter().find_map(|binaries_dir| {
-        runtime_command_plan_for_binaries(lane, "llama-fit-params.exe", &binaries_dir)
-    })
+    runtime_binaries_dirs(app)
+        .into_iter()
+        .find_map(|binaries_dir| {
+            runtime_command_plan_for_binaries(lane, "llama-fit-params.exe", &binaries_dir)
+        })
 }
 
 fn runtime_binaries_dirs(app: &AppHandle) -> Vec<PathBuf> {
@@ -1357,9 +1372,10 @@ fn build_measured_placement(
 ) -> Option<MeasuredPlacement> {
     let mut devices = Vec::new();
 
-    let has_parsed_logs = !pending_devices.is_empty() && pending_devices.iter().any(|d| {
-        d.model_buffer_mi_b.is_some() || d.context_buffer_mi_b.is_some()
-    });
+    let has_parsed_logs = !pending_devices.is_empty()
+        && pending_devices
+            .iter()
+            .any(|d| d.model_buffer_mi_b.is_some() || d.context_buffer_mi_b.is_some());
 
     if has_parsed_logs {
         for device in pending_devices {
@@ -1382,8 +1398,12 @@ fn build_measured_placement(
         }
     } else {
         for post in post_load {
-            let pre = pre_load.iter().find(|snapshot| snapshot.index == post.index);
-            let pre_used = pre.map(|snapshot| snapshot.used_mib).unwrap_or(post.used_mib);
+            let pre = pre_load
+                .iter()
+                .find(|snapshot| snapshot.index == post.index);
+            let pre_used = pre
+                .map(|snapshot| snapshot.used_mib)
+                .unwrap_or(post.used_mib);
             let delta = (post.used_mib - pre_used).max(0.0);
             if delta <= 0.0 {
                 continue;
@@ -1431,7 +1451,9 @@ fn build_measured_placement(
 fn is_cuda_device_name(name: &str) -> bool {
     name.len() > 4
         && name.starts_with("CUDA")
-        && name[4..].chars().all(|character| character.is_ascii_digit())
+        && name[4..]
+            .chars()
+            .all(|character| character.is_ascii_digit())
 }
 
 /// Parse `llama-fit-params --fit-print` stdout rows of the form
@@ -1479,7 +1501,9 @@ fn parse_gpu_index(name: &str) -> Option<u32> {
     }
 }
 
-fn parse_breakdown_line(line: &str) -> Option<(String, f64, f64, f64, f64, Option<f64>, Option<f64>)> {
+fn parse_breakdown_line(
+    line: &str,
+) -> Option<(String, f64, f64, f64, f64, Option<f64>, Option<f64>)> {
     if !line.contains('|') {
         return None;
     }
@@ -1494,7 +1518,9 @@ fn parse_breakdown_line(line: &str) -> Option<(String, f64, f64, f64, f64, Optio
         "Host".to_string()
     } else if let Some(idx) = part2.find("CUDA") {
         let after_cuda = &part2[idx..];
-        let end_idx = after_cuda.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(after_cuda.len());
+        let end_idx = after_cuda
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(after_cuda.len());
         after_cuda[..end_idx].to_string()
     } else {
         return None;
@@ -1511,9 +1537,10 @@ fn parse_breakdown_line(line: &str) -> Option<(String, f64, f64, f64, f64, Optio
                 let model = plus_parts[0].parse::<f64>().ok()?;
                 let context = plus_parts[1].parse::<f64>().ok()?;
                 let compute = plus_parts[2].parse::<f64>().ok()?;
-                
+
                 // Parse total and free from the outer part
-                let outer_eq_parts: Vec<&str> = part3[..start].split('=').map(|s| s.trim()).collect();
+                let outer_eq_parts: Vec<&str> =
+                    part3[..start].split('=').map(|s| s.trim()).collect();
                 let mut total = None;
                 let mut free = None;
                 if !outer_eq_parts.is_empty() {
@@ -1850,20 +1877,66 @@ fn same_placement_profile(left: &ModelProfile, right: &ModelProfile) -> bool {
 
 fn placement_profile_value(profile: &ModelProfile) -> Value {
     let mut value = Map::new();
-    value.insert("nGpuLayers".to_string(), json!(profile.n_gpu_layers.unwrap_or(0)));
+    value.insert(
+        "nGpuLayers".to_string(),
+        json!(profile.n_gpu_layers.unwrap_or(0)),
+    );
     value.insert("tensorSplit".to_string(), json!(profile.tensor_split));
-    value.insert("ctxSize".to_string(), json!(profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)));
-    value.insert("cacheTypeK".to_string(), json!(profile.cache_type_k.as_deref().unwrap_or(DEFAULT_CACHE_TYPE)));
-    value.insert("cacheTypeV".to_string(), json!(profile.cache_type_v.as_deref().unwrap_or(DEFAULT_CACHE_TYPE)));
-    value.insert("batchSize".to_string(), json!(profile.batch_size.unwrap_or(DEFAULT_BATCH_SIZE)));
-    value.insert("ubatchSize".to_string(), json!(profile.ubatch_size.unwrap_or(DEFAULT_UBATCH_SIZE)));
-    value.insert("parallel".to_string(), json!(profile.parallel.or(profile.parallel_slots).unwrap_or(1).max(1)));
-    value.insert("flashAttention".to_string(), json!(profile.flash_attention.unwrap_or(DEFAULT_FLASH_ATTENTION)));
+    value.insert(
+        "ctxSize".to_string(),
+        json!(profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)),
+    );
+    value.insert(
+        "cacheTypeK".to_string(),
+        json!(profile
+            .cache_type_k
+            .as_deref()
+            .unwrap_or(DEFAULT_CACHE_TYPE)),
+    );
+    value.insert(
+        "cacheTypeV".to_string(),
+        json!(profile
+            .cache_type_v
+            .as_deref()
+            .unwrap_or(DEFAULT_CACHE_TYPE)),
+    );
+    value.insert(
+        "batchSize".to_string(),
+        json!(profile.batch_size.unwrap_or(DEFAULT_BATCH_SIZE)),
+    );
+    value.insert(
+        "ubatchSize".to_string(),
+        json!(profile.ubatch_size.unwrap_or(DEFAULT_UBATCH_SIZE)),
+    );
+    value.insert(
+        "parallel".to_string(),
+        json!(profile
+            .parallel
+            .or(profile.parallel_slots)
+            .unwrap_or(1)
+            .max(1)),
+    );
+    value.insert(
+        "flashAttention".to_string(),
+        json!(profile.flash_attention.unwrap_or(DEFAULT_FLASH_ATTENTION)),
+    );
     value.insert("mmproj".to_string(), json!(profile.mmproj));
-    value.insert("embeddingModelId".to_string(), json!(profile.embedding_model_id));
-    value.insert("embeddingMode".to_string(), json!(profile.embedding_mode.unwrap_or(false)));
-    value.insert("specType".to_string(), json!(profile.spec_type.as_deref().unwrap_or("disabled")));
-    value.insert("specDraftNMax".to_string(), json!(profile.spec_draft_n_max.unwrap_or(2).clamp(1, 20)));
+    value.insert(
+        "embeddingModelId".to_string(),
+        json!(profile.embedding_model_id),
+    );
+    value.insert(
+        "embeddingMode".to_string(),
+        json!(profile.embedding_mode.unwrap_or(false)),
+    );
+    value.insert(
+        "specType".to_string(),
+        json!(profile.spec_type.as_deref().unwrap_or("disabled")),
+    );
+    value.insert(
+        "specDraftNMax".to_string(),
+        json!(profile.spec_draft_n_max.unwrap_or(2).clamp(1, 20)),
+    );
     Value::Object(value)
 }
 

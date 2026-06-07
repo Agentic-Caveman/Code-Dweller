@@ -496,6 +496,65 @@ pub(crate) async fn generate_internal(
     .await
 }
 
+#[allow(dead_code)]
+async fn probe_tool_transport_for_profile(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    sidecar: &LlamaSidecarState,
+    inference: &InferenceState,
+    autonomous: &AutonomousState,
+    subscription_state: &SubscriptionState,
+    route: GenerationRoute,
+) -> CommandResult<String> {
+    let _ = route;
+    let request_id = format!("tool-probe-{}", Uuid::new_v4());
+    let nonce = format!("tool-nonce-{}", Uuid::new_v4());
+    let allowed_tools = vec!["echo_test".to_string()];
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": tools::build_tool_transport_instructions(
+                &nonce,
+                &ToolTransportPolicy::NativeOrEnvelope,
+                &allowed_tools,
+            )
+        }),
+        json!({
+            "role": "user",
+            "content": "Call echo_test with {\"value\":\"ok\"}. Use a tool only."
+        }),
+    ];
+    let config = InferenceToolConfig {
+        enabled: true,
+        model_tool_transport_policy: Some(ToolTransportPolicy::NativeOrEnvelope),
+        metadata: None,
+        allowed_tools,
+    };
+    let outcome = generate_internal(
+        app,
+        paths,
+        sidecar,
+        inference,
+        autonomous,
+        subscription_state,
+        None,
+        None,
+        config,
+        messages,
+        GenerateParams {
+            max_tokens: Some(256),
+            ..GenerateParams::default()
+        },
+        request_id,
+    )
+    .await?;
+    Ok(if outcome.done.tool_call_length > 0 {
+        "native".to_string()
+    } else {
+        "unknown".to_string()
+    })
+}
+
 async fn generate_inner_with_options(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2737,8 +2796,14 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty()));
-        assert_eq!(body.get("tool_choice").and_then(Value::as_str), Some("auto"));
-        assert_eq!(body.get("add_generation_prompt").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            body.get("tool_choice").and_then(Value::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            body.get("add_generation_prompt").and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]
@@ -2788,9 +2853,7 @@ mod tests {
             .collect::<Vec<_>>();
         let outputs = items
             .iter()
-            .filter(|item| {
-                item.get("type").and_then(Value::as_str) == Some("function_call_output")
-            })
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
             .collect::<Vec<_>>();
         assert_eq!(calls.len(), 1);
         assert_eq!(outputs.len(), 1);
@@ -2825,9 +2888,7 @@ mod tests {
         let items = subscription_input_items(&messages);
         let matching = items
             .iter()
-            .filter(|item| {
-                item.get("type").and_then(Value::as_str) == Some("function_call_output")
-            })
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
             .filter(|item| item.get("call_id").and_then(Value::as_str) == Some("call_thrown"))
             .count();
         assert_eq!(matching, 1);
