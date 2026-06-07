@@ -866,7 +866,7 @@ function FileRow({
 }
 
 function CodeDwellerSession() {
-  const agentLabel = (usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "CAVEMAN").toUpperCase();
+  const agentLabel = usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "Caveman";
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
   const activeFileContent = useCodeModeStore((state) => state.activeFileContent);
@@ -890,7 +890,7 @@ function CodeDwellerSession() {
             <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
               <StatusDot tone="cyan" size={5} />
             </div>
-            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
+            <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           </div>
           <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.6] text-[var(--text-primary)]">
             <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
@@ -1042,7 +1042,7 @@ function fileName(path: string) {
 }
 
 function ActiveAgenticCavemanSession() {
-  const agentLabel = (usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "CAVEMAN").toUpperCase();
+  const agentLabel = usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "Caveman";
   return (
     <section className="absolute bottom-[178px] left-[60px] right-[360px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5">
       <div className="flex w-full max-w-[720px] flex-col gap-7 overflow-hidden">
@@ -1055,7 +1055,7 @@ function ActiveAgenticCavemanSession() {
             <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
               <StatusDot tone="cyan" size={5} />
             </div>
-            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
+            <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           </div>
           <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
             <p className="m-0">
@@ -2159,7 +2159,7 @@ function ReasoningBlock({ content, streaming }: { content: string; streaming: bo
 function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const isUser = message.role === "user";
   const agentName = usePreferencesStore((state) => state.preferences?.agentName);
-  const agentLabel = (agentName?.trim() || "CAVEMAN").toUpperCase();
+  const agentLabel = agentName?.trim() || "Caveman";
   const streamingActiveMessageId = useStreamingMessageStore((state) => state.activeMessageId);
   const streamingContent = useStreamingMessageStore((state) => state.content);
   const streamingReasoningContent = useStreamingMessageStore((state) => state.reasoningContent);
@@ -2243,7 +2243,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
             <StatusDot tone={message.noModel ? "amber" : "cyan"} size={5} />
           </div>
-          <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
+          <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           {statusText && <span className="mono text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
           <div className="ml-1 flex items-center gap-1">
             <button
