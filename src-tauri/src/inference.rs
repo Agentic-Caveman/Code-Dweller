@@ -1089,14 +1089,9 @@ fn prepare_chat_tool_transport(
     let nonce = envelope_allowed.then(|| format!("tool-nonce-{}", Uuid::new_v4()));
     let mut prepared_messages = messages.to_vec();
     if let Some(nonce) = nonce.as_deref() {
-        prepared_messages.push(json!({
-            "role": "system",
-            "content": tools::build_tool_transport_instructions(
-                nonce,
-                &policy,
-                &tool_config.allowed_tools,
-            ),
-        }));
+        let instruction =
+            tools::build_tool_transport_instructions(nonce, &policy, &tool_config.allowed_tools);
+        merge_tool_transport_instruction(&mut prepared_messages, instruction);
     }
     PreparedChatTransport {
         messages: prepared_messages,
@@ -1105,6 +1100,47 @@ fn prepare_chat_tool_transport(
         tools_enabled,
         native_tools_enabled,
         buffer_visible_content: envelope_allowed,
+    }
+}
+
+fn merge_tool_transport_instruction(messages: &mut Vec<Value>, instruction: String) {
+    const TRANSPORT_MARKER: &str = "Tool transport for this assistant turn:";
+
+    let has_initial_system =
+        messages.first().and_then(|message| message.get("role")).and_then(Value::as_str)
+            == Some("system");
+
+    let content = if has_initial_system {
+        messages[0]
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|content| {
+                content
+                    .find(TRANSPORT_MARKER)
+                    .map(|index| content[..index].trim_end().to_string())
+                    .unwrap_or_else(|| content.to_string())
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let merged_content = if content.trim().is_empty() {
+        instruction
+    } else {
+        format!("{content}\n\n{instruction}")
+    };
+
+    if has_initial_system {
+        messages[0]["content"] = json!(merged_content);
+    } else {
+        messages.insert(
+            0,
+            json!({
+                "role": "system",
+                "content": merged_content,
+            }),
+        );
     }
 }
 
@@ -2716,6 +2752,17 @@ fn error_message(error: &CommandError) -> String {
 mod tests {
     use super::*;
 
+    fn assert_only_first_message_is_system(messages: &[Value]) {
+        assert_eq!(
+            messages[0].get("role").and_then(Value::as_str),
+            Some("system")
+        );
+        assert!(messages
+            .iter()
+            .skip(1)
+            .all(|message| message.get("role").and_then(Value::as_str) != Some("system")));
+    }
+
     #[test]
     fn prepare_chat_transport_mints_nonce_and_injects_instruction() {
         let route = GenerationRoute::Local {
@@ -2737,12 +2784,14 @@ mod tests {
         assert!(prepared.native_tools_enabled);
         assert!(prepared.buffer_visible_content);
         assert_eq!(prepared.messages.len(), 2);
-        let instruction = prepared.messages[1]
+        assert_only_first_message_is_system(&prepared.messages);
+        let instruction = prepared.messages[0]
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or_default();
         assert!(instruction.contains(&nonce));
         assert!(instruction.contains("echo_test"));
+        assert!(instruction.contains("CODE_DWELLER_TOOL_CALLS"));
     }
 
     #[test]
@@ -2767,11 +2816,67 @@ mod tests {
         assert!(prepared.buffer_visible_content);
         assert!(prepared.nonce.is_some());
         assert_eq!(prepared.messages.len(), 2);
-        assert!(prepared.messages[1]
+        assert_only_first_message_is_system(&prepared.messages);
+        assert!(prepared.messages[0]
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .contains("CODE_DWELLER_TOOL_CALLS"));
+    }
+
+    #[test]
+    fn prepare_chat_transport_merges_into_initial_system_message() {
+        let route = GenerationRoute::Local {
+            model_id: "local-model".to_string(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
+            context_max: 4096,
+        };
+        let config = normal_chat_tool_config();
+        let messages = vec![
+            json!({ "role": "system", "content": "Existing system prompt." }),
+            json!({ "role": "user", "content": "List files." }),
+        ];
+
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+
+        assert_eq!(prepared.messages.len(), 2);
+        assert_only_first_message_is_system(&prepared.messages);
+        assert_eq!(
+            prepared.messages[1].get("role").and_then(Value::as_str),
+            Some("user")
+        );
+        let content = prepared.messages[0]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(content.starts_with("Existing system prompt."));
+        assert!(content.contains("CODE_DWELLER_TOOL_CALLS"));
+    }
+
+    #[test]
+    fn prepare_chat_transport_replaces_existing_transport_instruction() {
+        let route = GenerationRoute::Local {
+            model_id: "local-model".to_string(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
+            context_max: 4096,
+        };
+        let config = normal_chat_tool_config();
+        let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
+        let first = prepare_chat_tool_transport(&route, &messages, &config);
+
+        let second = prepare_chat_tool_transport(&route, &first.messages, &config);
+
+        assert_eq!(second.messages.len(), 2);
+        assert_only_first_message_is_system(&second.messages);
+        let content = second.messages[0]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert_eq!(
+            content.matches("Tool transport for this assistant turn:").count(),
+            1
+        );
+        assert!(content.contains("CODE_DWELLER_TOOL_CALLS"));
     }
 
     #[test]
