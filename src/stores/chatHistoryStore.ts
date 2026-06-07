@@ -177,6 +177,7 @@ interface ChatHistoryStore {
   editUserMessage: (messageId: string, content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   regenerateAssistantMessage: (messageId: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   receiveSmartPaste: (text: string, source: SmartPasteSource) => boolean;
+  addSmartPasteAttachment: (text: string, filename?: string) => Promise<SmartPasteAttachment>;
   closeSmartPaste: () => void;
   acceptSmartPaste: () => string | null;
   attachSmartPasteAsContext: () => Promise<SmartPasteAttachment | null>;
@@ -273,10 +274,11 @@ function createSmartPasteAttachment(
   text: string,
   mode: SmartPasteAttachmentMode,
   summary?: string,
+  filename?: string,
 ): SmartPasteAttachment {
   return {
     id: createChatMessageId("smart-paste"),
-    filename: generateSmartPasteFilename(text),
+    filename: filename || generateSmartPasteFilename(text),
     text,
     characterCount: text.length,
     mode,
@@ -1123,6 +1125,19 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       smartPasteError: null,
       smartPasteSinkHits: state.smartPasteSinkHits + 1 }));
     return true;
+  },
+
+  addSmartPasteAttachment: async (text, filename) => {
+    const attachment = createSmartPasteAttachment(text, "context", undefined, filename);
+    set((state) => ({
+      smartPasteError: null,
+      smartPasteAttachments: [...state.smartPasteAttachments, attachment] }));
+    const nextAttachment = await prepareAttachmentRag(attachment);
+    set((state) => ({
+      smartPasteAttachments: state.smartPasteAttachments.map((candidate) =>
+        candidate.id === attachment.id ? nextAttachment : candidate,
+      ) }));
+    return nextAttachment;
   },
 
   closeSmartPaste: () => {

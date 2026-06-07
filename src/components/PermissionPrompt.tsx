@@ -37,13 +37,12 @@ export function PermissionPrompt() {
   };
 
   return (
-    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-[rgba(4,8,16,0.62)] backdrop-blur-[10px]" role="presentation">
+    <div className="fixed bottom-[150px] left-[calc(60px+min(18vw,360px))] right-[min(18vw,360px)] z-[65] flex justify-center max-[759px]:left-[76px] max-[759px]:right-4" role="presentation">
       <section
         data-permission-prompt="true"
         data-permission-action={activeRequest.actionType}
-        className="w-[min(540px,calc(100vw-32px))] rounded-[12px] border border-[rgba(201,168,76,0.36)] bg-[rgba(11,22,38,0.96)] p-5 shadow-[0_24px_70px_rgba(0,0,0,0.55)]"
+        className="w-full max-w-[760px] rounded-[12px] border border-[rgba(201,168,76,0.36)] bg-[rgba(11,22,38,0.96)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.5)] backdrop-blur-[30px]"
         role="dialog"
-        aria-modal="true"
         aria-labelledby="permission-prompt-title"
       >
         <div className="mb-4 flex items-center gap-3">
