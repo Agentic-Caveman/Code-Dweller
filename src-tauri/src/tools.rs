@@ -6,6 +6,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    protected_boundary::{classify_action, ClassifiedAction},
     task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
     tool_permission_gate::{
         await_decision, PendingToolPermissionMeta, PendingToolPermissions, ToolPermissionDecision,
@@ -368,7 +369,17 @@ pub(crate) async fn execute_call(
             } else if let Err(error) = ensure_active_binding_scope(board_state, &metadata) {
                 tool_result_parts_from_run_tool_result(&tool_name, Err(error))
             } else {
-                let action_type = action_class_for_tool(&tool_name, &call.arguments);
+                // SEC-CLASSIFY-001A: classify the precise protected-boundary
+                // meaning of this call before consulting the autonomous gate.
+                let classified = classify_action(&tool_name, &call.arguments, paths);
+                let action_type = classified.action_class.clone();
+                if classified.hard_deny {
+                    // One true hard deny: agent-originated mutation of the
+                    // permission controls. Not configurable, never reaches the
+                    // gate; returns a typed denial distinct from a prompt.
+                    emit_hard_deny_event(app, paths, &tool_name, &tool_call_id, &classified)?;
+                    hard_denied_tool_result_parts(&classified)
+                } else {
                 let explicit_debug_eval_grant = metadata.explicit_permission_granted == Some(true)
                     && action_type == "action:debug-eval";
                 let gate = autonomous.evaluate_action(
@@ -393,14 +404,18 @@ pub(crate) async fn execute_call(
                     false,
                     true,
                 )?;
-                if gate.prompt_required && !explicit_debug_eval_grant {
+                // A protected boundary always prompts by default, even when the
+                // autonomous gate would otherwise allow it silently (e.g. an
+                // unknown shell command must never become reversible-local).
+                let prompt_required = gate.prompt_required || classified.protected_boundary;
+                if prompt_required && !explicit_debug_eval_grant {
                     // PERM-AWAIT-001: pause this exact tool call at the permission
                     // boundary and only resume once the user decides (or we time
                     // out / the generation is cancelled).
                     match await_tool_permission_decision(
                         app,
                         paths,
-                        &gate.action_class,
+                        &classified,
                         gate.reason,
                         &tool_name,
                         &tool_call_id,
@@ -426,6 +441,7 @@ pub(crate) async fn execute_call(
                     let run =
                         run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await;
                     tool_result_parts_from_run_tool_result(&tool_name, run)
+                }
                 }
             }
         }
@@ -526,12 +542,19 @@ enum ToolPermissionGate {
 async fn await_tool_permission_decision(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
-    action_class: &str,
-    reason: &str,
+    classified: &ClassifiedAction,
+    gate_reason: &str,
     tool_name: &str,
     tool_call_id: &str,
     request_id: Option<&str>,
 ) -> ToolPermissionGate {
+    let action_class = classified.action_class.as_str();
+    // Prefer the classifier's plain-language reason; fall back to the gate's.
+    let reason = if classified.reason.is_empty() {
+        gate_reason
+    } else {
+        classified.reason.as_str()
+    };
     let Some(state) = app.try_state::<PendingToolPermissions>() else {
         // Without the registry we cannot await a decision; fail closed.
         return ToolPermissionGate::Denied(denied_tool_result_parts(
@@ -569,6 +592,12 @@ async fn await_tool_permission_decision(
                 "toolCallId": tool_call_id,
                 "source": "tool",
                 "reason": reason,
+                // SEC-CLASSIFY-001A: plain-language metadata for a future
+                // permission UI; canonical class stays above for audit.
+                "userFacingTitle": classified.user_facing_title,
+                "userFacingRisk": classified.user_facing_risk,
+                "protectedBoundary": classified.protected_boundary,
+                "matchedBoundary": classified.matched_boundary,
                 "awaitsDecision": true,
                 "suggestionPayload": {
                     "suggest": true,
@@ -667,6 +696,62 @@ fn denial_reason_message(decision: ToolPermissionDecision, tool_name: &str) -> S
         }
         _ => format!("The user denied permission to run tool '{tool_name}'."),
     }
+}
+
+/// SEC-CLASSIFY-001A: typed denial for the one true hard deny — an
+/// agent-originated mutation of the permission controls. Distinct from an
+/// ordinary permission denial (which is a user decision); this is never
+/// prompted and never configurable.
+fn hard_denied_tool_result_parts(classified: &ClassifiedAction) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "hard-denied",
+            "decision": "hard-deny",
+            "actionClass": classified.action_class,
+            "protectedBoundary": classified.protected_boundary,
+            "matchedBoundary": classified.matched_boundary,
+            "userFacingTitle": classified.user_facing_title,
+            "userFacingRisk": classified.user_facing_risk,
+            "reason": classified.reason,
+            "instruction": "This action is hard-denied and cannot be approved by anyone. Do not retry it.",
+        })),
+        error: Some(classified.reason.clone()),
+        permission: "hard-denied".to_string(),
+        error_kind: Some("permission-hard-denied".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+    }
+}
+
+/// Emit a typed audit event for a hard-denied tool call so the action log /
+/// permission UI can distinguish it from a user-driven denial.
+fn emit_hard_deny_event(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    tool_name: &str,
+    tool_call_id: &str,
+    classified: &ClassifiedAction,
+) -> CommandResult<()> {
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolExecutionDenied,
+            payload: json!({
+                "toolName": tool_name,
+                "toolCallId": tool_call_id,
+                "decision": "hard-deny",
+                "hardDeny": true,
+                "actionClass": classified.action_class,
+                "matchedBoundary": classified.matched_boundary,
+                "reason": classified.reason,
+                "timestamp": Local::now().to_rfc3339(),
+            }),
+        },
+    )
 }
 
 /// Build the typed tool result returned to the model when a call is not
@@ -2867,51 +2952,6 @@ pub(crate) fn emit_tool_transport_diagnostic(
         },
     )?;
     Ok(true)
-}
-
-fn action_class_for_tool(tool_name: &str, args: &BTreeMap<String, Value>) -> String {
-    match tool_name {
-        "read_file"
-        | "read_file_range"
-        | "read_around_match"
-        | "list_directory"
-        | "search_files"
-        | "read_json"
-        | "search_large_file"
-        | "read_large_file_range" => "action:read-file".to_string(),
-        "write_file" | "write_file_chunked" => "action:write-file".to_string(),
-        "knowledge_write" => "action:write-file".to_string(),
-        "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
-        | "browser_snapshot" => "action:browser-read".to_string(),
-        "browser_click" => match args.get("intent").and_then(Value::as_str) {
-            Some("submit" | "post" | "send" | "purchase" | "transfer") => {
-                "action:browser-submit".to_string()
-            }
-            _ => "action:browser-act".to_string(),
-        },
-        "browser_fill" | "browser_select" | "browser_scroll" | "browser_press_key"
-        | "browser_wait_for" => "action:browser-act".to_string(),
-        "debug_attach" | "debug_dom" | "debug_console" | "debug_network" | "debug_screenshot"
-        | "debug_detach" => "action:debug-read".to_string(),
-        "debug_drive" => "action:debug-act".to_string(),
-        "debug_eval" => "action:debug-eval".to_string(),
-        "run_command" => {
-            let command = args
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if command.contains("del ")
-                || command.contains("remove-item")
-                || command.contains("rm ")
-            {
-                "action:destructive-local".to_string()
-            } else {
-                "action:reversible-local".to_string()
-            }
-        }
-        _ => "action:reversible-local".to_string(),
-    }
 }
 
 fn tool_target(tool_name: &str, args: &BTreeMap<String, Value>) -> Option<String> {

@@ -26,6 +26,7 @@ mod model_profiles;
 mod path_resolution;
 mod paths;
 mod permissions;
+mod protected_boundary;
 mod pulse;
 mod reviewer_lane;
 mod runtime_lanes;
