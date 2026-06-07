@@ -321,7 +321,14 @@ pub async fn inference_generate(
 }
 
 #[tauri::command]
-pub fn inference_cancel(inference: State<'_, InferenceState>, request_id: String) -> bool {
+pub fn inference_cancel(
+    inference: State<'_, InferenceState>,
+    pending_tools: State<'_, crate::tool_permission_gate::PendingToolPermissions>,
+    request_id: String,
+) -> bool {
+    // PERM-AWAIT-001: a stopped generation must release any tool call parked at
+    // the permission boundary so the backend never hangs awaiting a decision.
+    pending_tools.inner().cancel_request(&request_id);
     cancel_request(inference.inner(), &request_id)
 }
 

@@ -39,6 +39,7 @@ mod sub_agents;
 mod subscription;
 mod task_board;
 mod task_executor;
+mod tool_permission_gate;
 mod tools;
 mod tts;
 
@@ -61,6 +62,7 @@ pub fn run() {
         .manage(task_executor::TaskExecutorState::default())
         .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
+        .manage(tool_permission_gate::PendingToolPermissions::default())
         .manage(tts::TtsRuntimeState::default())
         .manage(messaging::MessagingRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())

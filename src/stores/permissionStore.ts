@@ -40,7 +40,13 @@ function isPermissionRequestEvent(event: ExecutionEvent): event is PermissionReq
 
 function isPermissionResolutionEvent(event: ExecutionEvent): event is ExecutionEvent & { requestId: string } {
   return (
-    (event.type === "permissionGranted" || event.type === "permissionDenied") &&
+    (event.type === "permissionGranted" ||
+      event.type === "permissionDenied" ||
+      // PERM-AWAIT-001: a paused tool-call prompt can also be resolved by the
+      // backend itself (user decision, timeout, or generation cancel). Clear the
+      // prompt on those resolutions so it never lingers on screen.
+      event.type === "permissionResolved" ||
+      event.type === "permissionTimedOut") &&
     typeof event.requestId === "string"
   );
 }

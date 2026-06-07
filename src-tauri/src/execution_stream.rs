@@ -151,6 +151,10 @@ pub enum ExecutionEventType {
     PermissionGranted,
     #[serde(rename = "permissionRequested")]
     PermissionRequested,
+    #[serde(rename = "permissionResolved")]
+    PermissionResolved,
+    #[serde(rename = "permissionTimedOut")]
+    PermissionTimedOut,
     #[serde(rename = "permissionStandingRevoked")]
     PermissionStandingRevoked,
     #[serde(rename = "permissionStandingSet")]
@@ -305,6 +309,10 @@ pub enum ExecutionEventType {
     ToolCriterionSelfCheck,
     #[serde(rename = "toolExecuted")]
     ToolExecuted,
+    #[serde(rename = "toolExecutionDenied")]
+    ToolExecutionDenied,
+    #[serde(rename = "toolExecutionResumed")]
+    ToolExecutionResumed,
     #[serde(rename = "toolRetrievalRedundancyNudge")]
     ToolRetrievalRedundancyNudge,
     #[serde(rename = "toolTransportDiagnostic")]
