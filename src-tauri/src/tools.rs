@@ -154,12 +154,14 @@ pub struct ToolFormatError {
 pub struct ToolTransportDiagnostics {
     pub selected_policy: ToolTransportPolicy,
     pub nonce_present: bool,
+    pub nonce_prefix: Option<String>,
     pub native_tool_call_count: usize,
     pub text_envelope_detected: bool,
     pub text_envelope_valid: bool,
     pub envelope_parse_failure_reason: Option<String>,
     pub normalized_tool_names: Vec<String>,
     pub rejected_pseudo_call_text_detected: bool,
+    pub rejected_pseudo_call_prefix: Option<String>,
     pub arbitration_result: String,
     pub native_won_over_envelope: bool,
     pub envelope_suppressed_from_display: bool,
@@ -174,6 +176,8 @@ pub struct CollectToolCallsInput {
     pub tools_enabled: bool,
     pub current_tool_nonce: Option<String>,
     pub model_tool_transport_policy: ToolTransportPolicy,
+    #[serde(default)]
+    pub repair_failed_tool_intent: bool,
     #[serde(default)]
     pub responses_path: bool,
 }
@@ -667,18 +671,35 @@ pub(crate) fn collect_tool_calls(
         && !input.responses_path;
     let envelope_detected = input.assistant_content_this_turn.contains(OPEN_PREFIX)
         || input.assistant_content_this_turn.contains(CLOSE_PREFIX);
+    let failed_tool_intent = if input.tools_enabled
+        && input.native_tool_calls.is_empty()
+        && input.repair_failed_tool_intent
+        && !input.responses_path
+    {
+        detect_failed_tool_intent_expression(&input.assistant_content_this_turn)
+    } else {
+        None
+    };
     let mut diagnostics = ToolTransportDiagnostics {
         selected_policy: input.model_tool_transport_policy.clone(),
         nonce_present: input
             .current_tool_nonce
             .as_deref()
             .is_some_and(|nonce| !nonce.is_empty()),
+        nonce_prefix: input
+            .current_tool_nonce
+            .as_deref()
+            .filter(|nonce| !nonce.is_empty())
+            .map(|nonce| nonce.chars().take(8).collect()),
         native_tool_call_count: input.native_tool_calls.len(),
         text_envelope_detected: envelope_detected,
         text_envelope_valid: false,
         envelope_parse_failure_reason: None,
         normalized_tool_names: Vec::new(),
-        rejected_pseudo_call_text_detected: detect_pseudo_call(&input.assistant_content_this_turn),
+        rejected_pseudo_call_text_detected: failed_tool_intent.is_some(),
+        rejected_pseudo_call_prefix: failed_tool_intent
+            .as_ref()
+            .map(|(expression, _)| expression.chars().take(160).collect()),
         arbitration_result: "none".to_string(),
         native_won_over_envelope: false,
         envelope_suppressed_from_display: false,
@@ -694,7 +715,20 @@ pub(crate) fn collect_tool_calls(
         });
     }
     if !input.native_tool_calls.is_empty() && native_allowed {
-        let normalized = normalize_native(input.native_tool_calls)?;
+        let normalized = match normalize_native(input.native_tool_calls) {
+            Ok(normalized) => normalized,
+            Err(error) => {
+                diagnostics.envelope_parse_failure_reason = Some(error.reason.clone());
+                diagnostics.arbitration_result = "none".to_string();
+                return Ok(CollectToolCallsResult {
+                    tool_calls: Vec::new(),
+                    source: "none".to_string(),
+                    diagnostics,
+                    corrective_feedback: Some(build_tool_format_correction(&error)),
+                    format_error: Some(error),
+                });
+            }
+        };
         diagnostics.normalized_tool_names =
             normalized.iter().map(|call| call.name.clone()).collect();
         diagnostics.arbitration_result = "native".to_string();
@@ -727,7 +761,7 @@ pub(crate) fn collect_tool_calls(
                     corrective_feedback: None,
                 });
             }
-            Err(error) if envelope_detected || diagnostics.rejected_pseudo_call_text_detected => {
+            Err(error) if envelope_detected => {
                 diagnostics.envelope_parse_failure_reason = Some(error.reason.clone());
                 let feedback = build_tool_format_correction(&error);
                 return Ok(CollectToolCallsResult {
@@ -740,6 +774,36 @@ pub(crate) fn collect_tool_calls(
             }
             Err(_) => {}
         }
+    }
+    if let Some((expression, tool_name)) = failed_tool_intent {
+        let schema = registry()
+            .into_iter()
+            .find(|tool| tool.name == tool_name)
+            .map(|tool| tool.input_schema);
+        let error = ToolFormatError {
+            reason: "pseudo_tool_call_prose".to_string(),
+            message: format!("Prose function-call text for '{tool_name}' is not executable. Use native tool_calls when available, or emit the nonce-bound Code Dweller envelope exactly."),
+            expected_envelope: expected_envelope_shape(
+                input.current_tool_nonce.as_deref().unwrap_or("{nonce}"),
+            ),
+            tool_name: Some(tool_name.clone()),
+            expected_schema: schema,
+            retry_instruction: "If tool use is still needed, retry using native tool_calls or the corrected nonce envelope only. Do not write prose function calls. Otherwise answer normally without tool metadata.".to_string(),
+        };
+        diagnostics.rejected_pseudo_call_text_detected = true;
+        diagnostics.rejected_pseudo_call_prefix =
+            Some(expression.chars().take(160).collect());
+        diagnostics.normalized_tool_names = vec![tool_name];
+        diagnostics
+            .warnings
+            .push("Top-level prose tool-call expression was rejected; prose function calls are not executable.".to_string());
+        return Ok(CollectToolCallsResult {
+            tool_calls: Vec::new(),
+            source: "none".to_string(),
+            diagnostics,
+            corrective_feedback: Some(build_tool_format_correction(&error)),
+            format_error: Some(error),
+        });
     }
     Ok(CollectToolCallsResult {
         tool_calls: Vec::new(),
@@ -801,7 +865,7 @@ pub(crate) fn build_tool_transport_instructions(
     )
 }
 
-fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<NormalizedToolCall>> {
+fn normalize_native(calls: Vec<NativeToolCallInput>) -> Result<Vec<NormalizedToolCall>, ToolFormatError> {
     let mut normalized = Vec::new();
     for (index, call) in calls.into_iter().enumerate() {
         let name = call
@@ -811,7 +875,11 @@ fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<Normal
             .unwrap_or("")
             .trim();
         if name.is_empty() {
-            return Err(CommandError::ToolFailed("native_missing_name".to_string()));
+            return Err(format_error(
+                "native_missing_name",
+                "Native tool call was missing function.name.",
+                None,
+            ));
         }
         let raw_arguments = call
             .function
@@ -819,7 +887,11 @@ fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<Normal
             .and_then(|function| function.arguments.as_deref())
             .unwrap_or("{}");
         let parsed = parse_argument_object(raw_arguments).map_err(|message| {
-            CommandError::ToolFailed(format!("native_invalid_json: {message}"))
+            format_error(
+                "native_invalid_json",
+                &format!("Native tool call '{name}' had invalid JSON arguments: {message}"),
+                Some(name),
+            )
         })?;
         let normalized_call = NormalizedToolCall {
             id: call
@@ -830,9 +902,7 @@ fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<Normal
             source: ToolTransportSource::Native,
             raw: None,
         };
-        if let Err(error) = validate_call(&normalized_call) {
-            return Err(CommandError::ToolFailed(error.message));
-        }
+        validate_call(&normalized_call)?;
         normalized.push(normalized_call);
     }
     Ok(normalized)
@@ -840,13 +910,6 @@ fn normalize_native(calls: Vec<NativeToolCallInput>) -> CommandResult<Vec<Normal
 
 fn parse_envelope(content: &str, nonce: &str) -> Result<Vec<NormalizedToolCall>, ToolFormatError> {
     if !content.contains(OPEN_PREFIX) && !content.contains(CLOSE_PREFIX) {
-        if detect_pseudo_call(content) {
-            return Err(format_error(
-                "loose_prose",
-                "Function-call-looking prose is not executable transport.",
-                None,
-            ));
-        }
         return Err(format_error("none", "No envelope present.", None));
     }
     if nonce.is_empty() {
@@ -2423,6 +2486,13 @@ fn format_error(reason: &str, message: &str, tool_name: Option<&str>) -> ToolFor
     }
 }
 
+fn expected_envelope_shape(nonce: &str) -> String {
+    envelope(
+        nonce,
+        r#"[{"name":"search_files","arguments":{"path":"src","keyword":"text"}}]"#,
+    )
+}
+
 fn parse_argument_object(raw: &str) -> Result<BTreeMap<String, Value>, String> {
     let value = serde_json::from_str::<Value>(raw).map_err(|error| error.to_string())?;
     let Some(object) = value.as_object() else {
@@ -2445,10 +2515,93 @@ fn matches_json_type(value: &Value, property_type: &str) -> bool {
     }
 }
 
-fn detect_pseudo_call(content: &str) -> bool {
-    registry()
+fn detect_failed_tool_intent_expression(content: &str) -> Option<(String, String)> {
+    let normalized = strip_complete_leading_think_blocks(&normalize_newlines(content))
+        .trim()
+        .to_string();
+    if normalized.is_empty()
+        || normalized.contains("```")
+        || normalized.contains("~~~")
+        || normalized.starts_with('>')
+        || normalized.starts_with('"')
+        || normalized.starts_with('\'')
+        || normalized.starts_with('`')
+    {
+        return None;
+    }
+    let lines = normalized
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    if lines.len() != 1 {
+        return None;
+    }
+    let line = lines[0];
+    let open_index = line.find('(')?;
+    if !line.ends_with(')') || line.len() > 340 {
+        return None;
+    }
+    let name = line[..open_index].trim();
+    if !registry()
+        .iter()
+        .any(|tool| tool.name.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    let canonical = registry()
         .into_iter()
-        .any(|tool| content.contains(&format!("{}(", tool.name)))
+        .find(|tool| tool.name.eq_ignore_ascii_case(name))
+        .map(|tool| tool.name)?;
+    Some((line.to_string(), canonical))
+}
+
+fn normalize_newlines(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn strip_complete_leading_think_blocks(value: &str) -> String {
+    let mut next = value.to_string();
+    loop {
+        let trimmed_start = next.trim_start();
+        if !trimmed_start.to_ascii_lowercase().starts_with("<think>") {
+            return next;
+        }
+        let Some(close_index) = trimmed_start.to_ascii_lowercase().find("</think>") else {
+            return next;
+        };
+        next = trimmed_start[close_index + "</think>".len()..]
+            .trim_start()
+            .to_string();
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn suppress_tool_envelope_text(content: &str, nonce: &str) -> String {
+    if nonce.is_empty() || !content.contains(OPEN_PREFIX) {
+        return content.to_string();
+    }
+    let lines = normalize_newlines(content)
+        .split('\n')
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let open = format!("{OPEN_PREFIX}{nonce}>>>");
+    let close = format!("{CLOSE_PREFIX}{nonce}>>>");
+    let Some(open_index) = lines.iter().position(|line| line.trim() == open) else {
+        return content.to_string();
+    };
+    let Some(close_index) = lines
+        .iter()
+        .enumerate()
+        .find(|(index, line)| *index > open_index && line.trim() == close)
+        .map(|(index, _)| index)
+    else {
+        return content.to_string();
+    };
+    let mut kept = Vec::new();
+    kept.extend_from_slice(&lines[..open_index]);
+    kept.extend_from_slice(&lines[close_index + 1..]);
+    kept.join("\n").trim().to_string()
 }
 
 fn is_inside_fence(lines: &[String], index: usize) -> bool {
@@ -2631,6 +2784,7 @@ mod tests {
             tools_enabled: true,
             current_tool_nonce: Some("nonce-1".to_string()),
             model_tool_transport_policy: policy,
+            repair_failed_tool_intent: false,
             responses_path: false,
         }
     }
@@ -2646,6 +2800,7 @@ mod tests {
             tools_enabled: true,
             current_tool_nonce: Some("nonce-1".to_string()),
             model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            repair_failed_tool_intent: false,
             responses_path: false,
         })
         .unwrap();
@@ -2691,6 +2846,7 @@ mod tests {
             tools_enabled: false,
             current_tool_nonce: Some("nonce-1".to_string()),
             model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            repair_failed_tool_intent: false,
             responses_path: false,
         })
         .unwrap();
@@ -2712,6 +2868,7 @@ mod tests {
             tools_enabled: true,
             current_tool_nonce: Some("nonce-1".to_string()),
             model_tool_transport_policy: ToolTransportPolicy::Native,
+            repair_failed_tool_intent: false,
             responses_path: true,
         })
         .unwrap();
@@ -2720,6 +2877,132 @@ mod tests {
         assert!(result.tool_calls.is_empty());
         assert!(result.corrective_feedback.is_none());
         assert!(result.diagnostics.text_envelope_detected);
+    }
+
+    #[test]
+    fn native_invalid_json_returns_controlled_format_error() {
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: vec![NativeToolCallInput {
+                id: Some("native-1".to_string()),
+                call_type: Some("function".to_string()),
+                function: Some(NativeFunctionCall {
+                    name: Some("search_files".to_string()),
+                    arguments: Some("{".to_string()),
+                }),
+            }],
+            assistant_content_this_turn: String::new(),
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            repair_failed_tool_intent: false,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(
+            result.format_error.as_ref().map(|e| e.reason.as_str()),
+            Some("native_invalid_json")
+        );
+        assert!(result
+            .corrective_feedback
+            .as_deref()
+            .unwrap_or("")
+            .contains("Expected envelope shape"));
+    }
+
+    #[test]
+    fn loose_function_prose_does_not_execute_or_repair_in_normal_turn() {
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn: r#"search_files(path="src", keyword="Tool")"#.to_string(),
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            repair_failed_tool_intent: false,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
+        assert!(result.format_error.is_none());
+    }
+
+    #[test]
+    fn top_level_failed_tool_intent_repairs_only_when_gated() {
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn: r#"list_directory(path="E:\code_dweller")"#.to_string(),
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            repair_failed_tool_intent: true,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(
+            result.format_error.as_ref().map(|e| e.reason.as_str()),
+            Some("pseudo_tool_call_prose")
+        );
+        assert_eq!(
+            result.format_error.as_ref().and_then(|e| e.tool_name.as_deref()),
+            Some("list_directory")
+        );
+        assert!(result
+            .corrective_feedback
+            .as_deref()
+            .unwrap_or("")
+            .contains("Prose function-call text"));
+        assert!(result
+            .corrective_feedback
+            .as_deref()
+            .unwrap_or("")
+            .contains("CODE_DWELLER_TOOL_CALLS:nonce-1"));
+    }
+
+    #[test]
+    fn pseudo_call_examples_logs_and_fences_do_not_repair() {
+        for content in [
+            "For example, list_directory(path=\"x\") is only text.",
+            "Tool output:\nlist_directory(path=\"x\")",
+            "```text\nlist_directory(path=\"x\")\n```",
+            "> list_directory(path=\"x\")",
+        ] {
+            let result = collect_tool_calls(CollectToolCallsInput {
+                native_tool_calls: Vec::new(),
+                assistant_content_this_turn: content.to_string(),
+                tools_enabled: true,
+                current_tool_nonce: Some("nonce-1".to_string()),
+                model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+                repair_failed_tool_intent: true,
+                responses_path: false,
+            })
+            .unwrap();
+            assert!(result.format_error.is_none(), "{content}");
+            assert_eq!(
+                result.diagnostics.rejected_pseudo_call_text_detected, false,
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn suppress_tool_envelope_text_removes_consumed_envelope() {
+        let content = envelope(
+            "nonce-1",
+            r#"[{"name":"read_file","arguments":{"path":"Cargo.toml"}}]"#,
+        );
+
+        assert_eq!(suppress_tool_envelope_text(&content, "nonce-1"), "");
+        assert_eq!(
+            suppress_tool_envelope_text("normal assistant text", "nonce-1"),
+            "normal assistant text"
+        );
     }
 
     #[test]
