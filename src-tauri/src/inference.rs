@@ -868,6 +868,7 @@ async fn stream_chat_completion(
             tools_enabled: prepared.tools_enabled,
             current_tool_nonce: prepared.nonce.clone(),
             model_tool_transport_policy: prepared.policy.clone(),
+            repair_failed_tool_intent: false,
             responses_path: false,
         })?;
         tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
@@ -1555,6 +1556,7 @@ async fn stream_subscription_responses_once(
         tools_enabled: true,
         current_tool_nonce: None,
         model_tool_transport_policy: ToolTransportPolicy::Native,
+        repair_failed_tool_intent: false,
         responses_path: true,
     })?;
     tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
