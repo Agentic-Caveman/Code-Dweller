@@ -601,5 +601,86 @@ fn trail(path: &Path) -> String {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("code-dweller-boot-{label}-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
+    #[test]
+    fn where_section_uses_source_root_for_code_and_data_root_for_app_data() {
+        let data_root = temp_dir("data");
+        let source_root = temp_dir("source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        let prompt_paths = BootPromptPaths::from_paths(&paths);
+
+        let section = build_where_to_find_things(&prompt_paths);
+
+        assert!(section.contains(&format!(
+            "- Project source root: `{}`",
+            trail(&paths.source_root)
+        )));
+        assert!(section.contains(&format!("- The cave: `{}`", trail(&paths.the_cave))));
+        assert!(section.contains(&format!(
+            "- Sessions: `{}`",
+            format!(
+                "{}[session-id]{}",
+                trail(&paths.sessions),
+                std::path::MAIN_SEPARATOR
+            )
+        )));
+        assert!(paths.sessions.starts_with(&paths.data_root));
+        assert!(paths.models.starts_with(&paths.data_root));
+        assert!(paths.logs.starts_with(&paths.data_root));
+        assert!(paths.config.starts_with(&paths.data_root));
+        assert!(paths.the_cave.starts_with(&paths.source_root));
+
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
+
+    #[test]
+    fn caveman_path_repair_replaces_only_generated_where_section() {
+        let data_root = temp_dir("repair-data");
+        let source_root = temp_dir("repair-source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        let prompt_paths = BootPromptPaths::from_paths(&paths);
+        let existing = r#"# Custom intro
+
+Keep this user-authored text.
+
+## Where to find things
+- Project source root: `E:\code_dweller\`
+- The cave: `E:\code_dweller\the_cave\`
+
+## Tools available
+- Custom tool notes stay here.
+"#;
+
+        let repaired = repair_generated_caveman_paths(existing, &prompt_paths).unwrap();
+
+        assert!(repaired.contains("# Custom intro"));
+        assert!(repaired.contains("Keep this user-authored text."));
+        assert!(repaired.contains("- Custom tool notes stay here."));
+        assert!(repaired.contains(&format!(
+            "- Project source root: `{}`",
+            trail(&paths.source_root)
+        )));
+        assert!(repaired.contains(&format!("- The cave: `{}`", trail(&paths.the_cave))));
+        assert!(!repaired.contains(r"E:\code_dweller\the_cave\"));
+
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
+}
