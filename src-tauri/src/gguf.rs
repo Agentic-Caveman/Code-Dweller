@@ -149,16 +149,22 @@ fn read_model_info_from<R: Read + Seek>(mut reader: R) -> Option<GgufModelInfo> 
                 architecture = Some(text.clone());
             }
         }
+        let is_tokenizer_tokens = key == "tokenizer.ggml.tokens";
         key_values.insert(key, value);
 
         // Early exit once the basic configuration keys are found, avoiding the tokenizer arrays.
+        if is_tokenizer_tokens {
+            break;
+        }
         if let Some(arch) = &architecture {
             let have_block = key_values.contains_key(&format!("{arch}.block_count"));
             let have_ctx = key_values.contains_key(&format!("{arch}.context_length"));
             let have_embed = key_values.contains_key(&format!("{arch}.embedding_length"));
             let have_head = key_values.contains_key(&format!("{arch}.attention.head_count"));
             let have_head_kv = key_values.contains_key(&format!("{arch}.attention.head_count_kv"));
-            if have_block && have_ctx && have_embed && have_head && have_head_kv {
+            let have_key_len = key_values.contains_key(&format!("{arch}.attention.key_length"));
+            let have_val_len = key_values.contains_key(&format!("{arch}.attention.value_length"));
+            if have_block && have_ctx && have_embed && have_head && have_head_kv && have_key_len && have_val_len {
                 break;
             }
         }

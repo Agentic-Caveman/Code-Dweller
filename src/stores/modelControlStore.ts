@@ -28,7 +28,7 @@ interface ModelControlStore {
   activeDownload: ModelDownloadProgress | null;
   statusMessage: string | null;
   error: string | null;
-  refresh: () => Promise<ModelControlState>;
+  refresh: (pollNvidia?: boolean) => Promise<ModelControlState>;
   selectModel: (modelId: string) => Promise<void>;
   updateProfile: (patch: Partial<ModelProfile>) => void;
   setOffloadLayers: (layers: number) => void;
@@ -105,8 +105,8 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   statusMessage: null,
   error: null,
 
-  refresh: async () => {
-    const nextState = await getModelControlState();
+  refresh: async (pollNvidia?: boolean) => {
+    const nextState = await getModelControlState(pollNvidia);
     const existingSelected = get().selectedModelId;
     const selected = existingSelected && nextState.models.some((model) => model.id === existingSelected)
       ? existingSelected
@@ -157,7 +157,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     const profile = profileForDetectedHardware(get().profile, detectedGpuCount(get().state));
     const result = await saveModelProfile(selected, profile);
     set({ profile: result.profile, statusMessage: "Profile saved", error: null });
-    await get().refresh();
+    await get().refresh(false);
     return result;
   },
 
@@ -180,14 +180,14 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     } finally {
       // Re-poll nvidia after every load attempt (pass or fail) so the allocator
       // baseline reflects what the GPU actually holds once the load resolves.
-      await get().refresh();
+      await get().refresh(true);
     }
   },
 
   unloadActiveModel: async () => {
     await unloadModel();
     set({ statusMessage: "Model unloaded", error: null });
-    await get().refresh();
+    await get().refresh(true);
   },
 
   selectEmbeddingModel: async (modelId) => {
@@ -199,12 +199,12 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     const selected = get().selectedModelId;
     if (selected) await saveModelProfile(selected, nextProfile).catch(() => undefined);
     if (!modelId) {
-      await get().refresh();
+      await get().refresh(false);
       return null;
     }
     const status = await loadEmbeddingModel(modelId, nextProfile);
     set({ statusMessage: "Embedding model loaded", error: null });
-    await get().refresh();
+    await get().refresh(true);
     return status;
   },
 
@@ -232,7 +232,7 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       filename: model.filename,
       sizeBytes: model.sizeBytes });
     set({ activeDownload: progress, statusMessage: "Download complete", error: null });
-    await get().refresh();
+    await get().refresh(false);
     return progress;
   },
 

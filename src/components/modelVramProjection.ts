@@ -41,7 +41,12 @@ export type VramPlacement = {
 };
 
 function selectedModelIsLoaded(model: ModelLibraryEntry | null, state: VramState): boolean {
-  return Boolean(model && state?.inferenceStatus.loaded && state.inferenceStatus.modelId === model.id);
+  if (!model || !state?.inferenceStatus.loaded) {
+    return false;
+  }
+  const statusId = state.inferenceStatus.modelId.replace(/\\/g, "/");
+  const modelId = model.id.replace(/\\/g, "/");
+  return statusId === modelId;
 }
 
 function estimateComputeBufferMiBForGpus(params: { ctxSize: number; batchSize?: number; ubatchSize?: number }) {
@@ -52,6 +57,24 @@ function estimateComputeBufferMiBForGpus(params: { ctxSize: number; batchSize?: 
   const logitsBatch = Math.min(batchSize, 256);
   const logitsMiB = (logitsBatch * 128000 * 2 * 1.2) / (1024 * 1024);
   return Math.ceil(Math.max(640, 128 + attentionMiB + logitsMiB));
+}
+
+export function isComponentizedPlacement(placement: VramPlacement | null | undefined): boolean {
+  if (!placement) return false;
+  if (placement.contextSize === null || placement.contextSize === undefined) return false;
+  
+  const hasModelBuffer = placement.devices.some(d => d.modelBufferMiB !== null && d.modelBufferMiB !== undefined);
+  const hasContextBufferOrKvToken = (placement.kvPerTokenMiB !== null && placement.kvPerTokenMiB !== undefined) || 
+                                    placement.devices.some(d => d.contextBufferMiB !== null && d.contextBufferMiB !== undefined);
+                                    
+  const allComponentBuffersNull = placement.devices.every(d => 
+    (d.modelBufferMiB === null || d.modelBufferMiB === undefined) &&
+    (d.contextBufferMiB === null || d.contextBufferMiB === undefined) &&
+    (d.computeBufferMiB === null || d.computeBufferMiB === undefined) &&
+    (d.recurrentBufferMiB === null || d.recurrentBufferMiB === undefined)
+  );
+
+  return hasModelBuffer && hasContextBufferOrKvToken && !allComponentBuffersNull;
 }
 
 export function buildVramMeterRows(
@@ -118,6 +141,7 @@ export function buildVramMeterRows(
           let baseWeights = 0;
           let baseCompute = 0;
           let deviceKvPerTokenMiB = 0;
+          let skipDefaultProjection = false;
 
           if (
             devPlacement.modelBufferMiB !== undefined &&
@@ -141,14 +165,27 @@ export function buildVramMeterRows(
               devPlacement.bufferSizeMiB ??
               0
             );
-            baseWeights = totalDelta;
-            baseCompute = 0;
             const share = splitWeights[index] / totalWeight;
-            deviceKvPerTokenMiB = analyticKvPerTokenMiB * share;
+            deviceKvPerTokenMiB = (placement?.kvPerTokenMiB ?? analyticKvPerTokenMiB) * share;
+
+            if (placement?.contextSize) {
+              if (sliderCtx <= placement.contextSize) {
+                estimatedAdditionalMb = Math.round(totalDelta);
+              } else {
+                const extraKv = deviceKvPerTokenMiB * (sliderCtx - placement.contextSize) * offloadFraction;
+                estimatedAdditionalMb = Math.round(totalDelta + extraKv);
+              }
+              skipDefaultProjection = true;
+            } else {
+              baseWeights = totalDelta;
+              baseCompute = 0;
+            }
           }
 
-          const projectedKvMiB = deviceKvPerTokenMiB * sliderCtx * offloadFraction;
-          estimatedAdditionalMb = Math.round(baseWeights + baseCompute + projectedKvMiB);
+          if (!skipDefaultProjection) {
+            const projectedKvMiB = deviceKvPerTokenMiB * sliderCtx * offloadFraction;
+            estimatedAdditionalMb = Math.round(baseWeights + baseCompute + projectedKvMiB);
+          }
         } else if (model.metadataAvailable) {
           // GGUF Analytic Estimate fallback
           const share = splitWeights[index] / totalWeight;
@@ -183,15 +220,30 @@ export function buildVramMeterRows(
   });
 }
 
-export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, placementSource?: string | null, metadataAvailable?: boolean): VramPanelCopy {
-  const hasEstimate = rows.some((row) => row.estimatedAdditionalMb > 0);
+export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, placementOrSource?: string | VramPlacement | null, metadataAvailable?: boolean): VramPanelCopy {
   if (loadedSelected) {
+    const hasExtraKv = rows.some((row) => row.estimatedAdditionalMb > 0);
+    if (hasExtraKv) {
+      return {
+        title: "VRAM Usage + Extra KV Estimate",
+        note: "Model is loaded; only extra KV cache growth for the increased context is added to live usage.",
+      };
+    }
     return {
       title: "Detected VRAM Usage",
       note: "Live usage comes from the latest GPU detection; the loaded model is not added again.",
     };
   }
-  if (!hasEstimate) {
+
+  const placementSource = typeof placementOrSource === "string" ? placementOrSource : placementOrSource?.source;
+
+  const hasFactualSource =
+    placementSource === "measured-load" ||
+    placementSource === "fit-print-preload" ||
+    placementSource === "repair-load-min-context" ||
+    metadataAvailable === true;
+
+  if (!hasFactualSource) {
     if (metadataAvailable === false) {
       return {
         title: "Detected VRAM Usage",
@@ -203,12 +255,22 @@ export function vramPanelCopy(rows: VramMeterRow[], loadedSelected: boolean, pla
       note: "Fit verdict withheld until Tauri has factual placement data for this profile. Live usage comes from GPU detection.",
     };
   }
-  const sourceLabel =
-    placementSource === "measured-load"
-      ? "measured load"
-      : placementSource === "fit-print-preload"
-      ? "pre-load plan"
-      : "analytical estimate";
+
+  const placementObj = typeof placementOrSource === "object" ? placementOrSource : null;
+  let sourceLabel = "analytic estimate";
+
+  if (placementSource === "measured-load") {
+    sourceLabel = isComponentizedPlacement(placementObj)
+      ? "measured placement"
+      : "startup delta";
+  } else if (placementSource === "fit-print-preload") {
+    sourceLabel = "pre-load plan";
+  } else if (placementSource === "repair-load-min-context") {
+    sourceLabel = isComponentizedPlacement(placementObj)
+      ? "measured placement"
+      : "startup delta";
+  }
+
   return {
     title: `VRAM Usage + Load Estimate (${sourceLabel})`,
     note: "Selected-model estimate is added to live GPU usage for a prospective load; capacity stays the physical VRAM reported by detection.",

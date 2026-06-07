@@ -84,7 +84,7 @@ describe("buildVramMeterRows", () => {
       ubatchSize: 512,
     };
 
-    const rows = buildVramMeterRows(model, profile, stateFor({ loaded: false }), {
+    const placement = {
       source: "measured-load",
       devices: [
         {
@@ -94,11 +94,13 @@ describe("buildVramMeterRows", () => {
           rawPostLoadUsedMiB: 4608,
         },
       ],
-    });
+    };
+
+    const rows = buildVramMeterRows(model, profile, stateFor({ loaded: false }), placement);
 
     expect(rows[0].estimatedAdditionalMb).toBe(512);
     expect(rows[0].displayUsedMb).toBe(gpu.vramUsedMb + 512);
-    expect(vramPanelCopy(rows, false, "measured-load", true).title).toBe("VRAM Usage + Load Estimate (measured load)");
+    expect(vramPanelCopy(rows, false, placement, true).title).toBe("VRAM Usage + Load Estimate (startup delta)");
   });
 
   test("adds a fit-print pre-load plan residency to current live usage", () => {
@@ -222,5 +224,91 @@ describe("buildVramMeterRows", () => {
     const rowsLarger = buildVramMeterRows(model, profileLarger, state, placement);
     // extra KV growth = (100 / 4096) * (8192 - 4096) = 100 MiB
     expect(rowsLarger[0].estimatedAdditionalMb).toBe(100);
+  });
+
+  test("measured loaded model does not show withheld verdict", () => {
+    const profile: ModelProfile = { nGpuLayers: 48, ctxSize: 4096 };
+    const placement = {
+      source: "measured-load",
+      contextSize: 4096,
+      devices: [{
+        name: "CUDA0",
+        modelBufferMiB: 5000,
+        contextBufferMiB: 100,
+        computeBufferMiB: 500,
+      }],
+    };
+    const state = stateFor({ loaded: true, modelId: model.id, contextMax: 4096 });
+    const rows = buildVramMeterRows(model, profile, state, placement);
+    const copy = vramPanelCopy(rows, true, placement.source, true);
+    expect(copy.title).not.toContain("withheld");
+    expect(copy.note).not.toContain("withheld");
+  });
+
+  test("unloaded measured/fit-print/analytic uses baseline + allocation", () => {
+    const profile: ModelProfile = { nGpuLayers: 48, ctxSize: 4096 };
+    const placement = {
+      source: "measured-load",
+      contextSize: 4096,
+      devices: [{
+        name: "CUDA0",
+        modelBufferMiB: 5000,
+        contextBufferMiB: 100,
+        computeBufferMiB: 500,
+      }],
+    };
+    const state = stateFor({ loaded: false });
+    const rows = buildVramMeterRows(model, profile, state, placement);
+    // baseWeights (5000) + baseCompute (500) + KV (100) = 5600
+    expect(rows[0].estimatedAdditionalMb).toBe(5600);
+  });
+
+  test("UI copy source label matches the active authority", () => {
+    const profile: ModelProfile = { nGpuLayers: 48, ctxSize: 4096 };
+    const state = stateFor({ loaded: false });
+    
+    // 1. measured-load
+    const placement1 = { source: "measured-load", contextSize: 4096, devices: [{ name: "CUDA0", modelBufferMiB: 100, contextBufferMiB: 10, computeBufferMiB: 10 }] };
+    const rows1 = buildVramMeterRows(model, profile, state, placement1);
+    const copy1 = vramPanelCopy(rows1, false, placement1, true);
+    expect(copy1.title).toContain("(measured placement)");
+
+    // 2. fit-print-preload
+    const placement2 = { source: "fit-print-preload", contextSize: 4096, devices: [{ name: "CUDA0", modelBufferMiB: 100, computeBufferMiB: 10 }] };
+    const rows2 = buildVramMeterRows(model, profile, state, placement2);
+    const copy2 = vramPanelCopy(rows2, false, placement2, true);
+    expect(copy2.title).toContain("(pre-load plan)");
+
+    // 3. repair-load-min-context
+    const placement3 = { source: "repair-load-min-context", contextSize: 4096, devices: [{ name: "CUDA0", modelBufferMiB: 100, contextBufferMiB: 10, computeBufferMiB: 10 }] };
+    const rows3 = buildVramMeterRows(model, profile, state, placement3);
+    const copy3 = vramPanelCopy(rows3, false, placement3, true);
+    expect(copy3.title).toContain("(measured placement)");
+
+    // 4. analytic estimate
+    const rows4 = buildVramMeterRows(model, profile, state, null);
+    const copy4 = vramPanelCopy(rows4, false, null, true);
+    expect(copy4.title).toContain("(analytic estimate)");
+  });
+
+  test("Fit verdict withheld appears only when no factual source exists", () => {
+    const profile: ModelProfile = { nGpuLayers: 48, ctxSize: 4096 };
+    const state = stateFor({ loaded: false });
+    
+    // Case A: metadata unavailable, no placements => withheld
+    const rowsA = buildVramMeterRows(model, profile, state, null);
+    const copyA = vramPanelCopy(rowsA, false, null, false);
+    expect(copyA.note).toContain("Fit verdict withheld");
+
+    // Case B: metadata available => NOT withheld
+    const rowsB = buildVramMeterRows(model, profile, state, null);
+    const copyB = vramPanelCopy(rowsB, false, null, true);
+    expect(copyB.note).not.toContain("Fit verdict withheld");
+
+    // Case C: metadata unavailable but placement exists => NOT withheld
+    const placement = { source: "measured-load", contextSize: 4096, devices: [{ name: "CUDA0", modelBufferMiB: 100, computeBufferMiB: 10 }] };
+    const rowsC = buildVramMeterRows(model, profile, state, placement);
+    const copyC = vramPanelCopy(rowsC, false, "measured-load", false);
+    expect(copyC.note).not.toContain("Fit verdict withheld");
   });
 });

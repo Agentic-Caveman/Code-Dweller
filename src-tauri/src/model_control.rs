@@ -12,6 +12,7 @@ use std::{
     fs,
     io::Write,
     path::{Component, Path},
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 use tauri::{AppHandle, State};
@@ -140,14 +141,27 @@ pub struct ModelControlState {
     pub timestamp: String,
 }
 
+static LIVE_VRAM_CACHE: OnceLock<Mutex<Vec<(u32, f64, f64)>>> = OnceLock::new();
+
+fn get_live_vram_cache() -> &'static Mutex<Vec<(u32, f64, f64)>> {
+    LIVE_VRAM_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 #[tauri::command]
 pub fn model_control_get_state(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     sidecar: State<'_, LlamaSidecarState>,
     embedding: State<'_, EmbeddingSidecarState>,
+    poll_nvidia: Option<bool>,
 ) -> CommandResult<ModelControlState> {
-    model_control_state(&app, paths.inner(), sidecar.inner(), embedding.inner().inner())
+    model_control_state(
+        &app,
+        paths.inner(),
+        sidecar.inner(),
+        embedding.inner().inner(),
+        poll_nvidia.unwrap_or(true),
+    )
 }
 
 #[tauri::command]
@@ -188,6 +202,7 @@ fn model_control_state(
     paths: &CodeDwellerPaths,
     sidecar: &LlamaSidecarState,
     embedding: &LlamaSidecarState,
+    poll_nvidia: bool,
 ) -> CommandResult<ModelControlState> {
     let mut models = list_models(paths)?;
     let inference_status = sidecar::sidecar_status_snapshot(sidecar);
@@ -210,7 +225,7 @@ fn model_control_state(
     // The runtime detection above is cached for 60s, so its VRAM-used figure is
     // stale right after a load/unload. Overlay a fresh nvidia-smi reading so the
     // allocator baseline reflects what the GPU actually holds right now.
-    apply_live_vram_usage(&mut hardware);
+    apply_live_vram_usage(&mut hardware, poll_nvidia);
     Ok(ModelControlState {
         data_root: paths.data_root.to_string_lossy().to_string(),
         explorer_results: explorer_results("", false, &hardware),
@@ -437,8 +452,20 @@ fn hardware_from_runtime(runtime: &RuntimeLaneState) -> ModelHardwareSummary {
     }
 }
 
-fn apply_live_vram_usage(hardware: &mut ModelHardwareSummary) {
-    let live = sidecar::current_vram_usage();
+fn apply_live_vram_usage(hardware: &mut ModelHardwareSummary, poll_nvidia: bool) {
+    let cache = get_live_vram_cache();
+    let mut cache_guard = cache.lock().unwrap();
+
+    let live = if poll_nvidia || cache_guard.is_empty() {
+        let fresh = sidecar::current_vram_usage();
+        if !fresh.is_empty() {
+            *cache_guard = fresh.clone();
+        }
+        fresh
+    } else {
+        cache_guard.clone()
+    };
+
     if live.is_empty() {
         return;
     }

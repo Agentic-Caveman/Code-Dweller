@@ -14,7 +14,7 @@ import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useSubscription } from "../hooks/useSubscription";
 import { useTts } from "../hooks/useTts";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
-import { buildVramMeterRows, vramPanelCopy } from "./modelVramProjection";
+import { buildVramMeterRows, vramPanelCopy, isComponentizedPlacement } from "./modelVramProjection";
 import { MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, SPEC_TYPE_OPTIONS } from "./modelControlSettings";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
@@ -49,7 +49,7 @@ export function ModelControlCenter() {
   const error = useModelControlStore((state) => state.error);
 
   useEffect(() => {
-    void refresh();
+    void refresh(true);
   }, [refresh]);
 
   useEffect(() => {
@@ -188,8 +188,13 @@ function LocalModelPanel() {
   const tensorSplit = tensorSplitTextForGpuCount(profile.tensorSplit, gpuCount);
   const splitError = tensorSplitError(profile.tensorSplit, gpuCount);
   const placementProfile = { ...profile, tensorSplit: validTensorSplitForGpuCount(profile.tensorSplit, gpuCount) };
-  const measuredPlacement = selected ? measuredPlacementForProfile(state?.measuredPlacements?.[selected.id] ?? [], profile) : null;
-  const selectedModelLoaded = Boolean(selected && state?.inferenceStatus.loaded && state.inferenceStatus.modelId === selected.id);
+  const rawMeasuredPlacement = selected ? measuredPlacementForProfile(state?.measuredPlacements?.[selected.id] ?? [], profile) : null;
+  const selectedModelLoaded = Boolean(
+    selected &&
+    state?.inferenceStatus.loaded &&
+    state.inferenceStatus.modelId.replace(/\\/g, "/") === selected.id.replace(/\\/g, "/")
+  );
+  const measuredPlacement = selectedModelLoaded ? rawMeasuredPlacement : (isComponentizedPlacement(rawMeasuredPlacement) ? rawMeasuredPlacement : null);
   const planPreloadUnsupportedReason = fitPrintPreloadUnsupportedReason(profile);
   // Pre-load planning authority: persisted measured placement (preferred) →
   // llama.cpp fit-print plan for the current profile. The fit-print plan is
@@ -201,6 +206,12 @@ function LocalModelPanel() {
   const [preloadPlans, setPreloadPlans] = useState<Record<string, MeasuredModelPlacement>>({});
   const [preloadPlanFailures, setPreloadPlanFailures] = useState<Record<string, string>>({});
   const preloadPlan = preloadPlanKey ? preloadPlans[preloadPlanKey] : undefined;
+
+  const hasFactualSource =
+    Boolean(measuredPlacement) ||
+    Boolean(preloadPlan) ||
+    selected?.metadataAvailable === true;
+  const withheld = !hasFactualSource && !selectedModelLoaded;
 
   useEffect(() => {
     if (!selected || !preloadPlanKey || gpuCount <= 0) return;
@@ -229,7 +240,7 @@ function LocalModelPanel() {
 
   const activePlacement = measuredPlacement ?? preloadPlan ?? null;
   const vramRows = buildVramMeterRows(selected, placementProfile, state, activePlacement);
-  const vramCopy = vramPanelCopy(vramRows, selectedModelLoaded, activePlacement?.source, selected?.metadataAvailable);
+  const vramCopy = vramPanelCopy(vramRows, selectedModelLoaded, activePlacement, selected?.metadataAvailable);
   const projectedVramMb = vramRows.reduce((sum, row) => sum + row.estimatedAdditionalMb, 0);
 
   const handleSave = async () => {
@@ -285,7 +296,10 @@ function LocalModelPanel() {
                 }`}
               >
                 <div className="flex items-center gap-2">
-                  <StatusDot tone={model.id === state?.inferenceStatus.modelId ? "green" : "muted"} pulse={model.id === state?.inferenceStatus.modelId} />
+                  <StatusDot
+                    tone={state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/") ? "green" : "muted"}
+                    pulse={state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/")}
+                  />
                   <span className="mono min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--text-primary)]">{model.name}</span>
                   <Badge tone={model.isMmproj ? "amber" : "blue"}>{model.isMmproj ? "MMPROJ" : model.quant}</Badge>
                 </div>
@@ -357,6 +371,7 @@ function LocalModelPanel() {
                   value={Number(profile.ctxSize ?? selected.contextLength)}
                   max={selected.contextLength}
                   onChange={(ctxSize) => updateProfile({ ctxSize })}
+                  withheld={withheld}
                 />
                 <ToggleRow label="Flash Attention" checked={Boolean(profile.flashAttention)} onChange={(flashAttention) => updateProfile({ flashAttention })} />
                 <div className="grid grid-cols-2 gap-3">
@@ -1114,7 +1129,7 @@ function PanelCard({ title, children }: { title: string; children: ReactNode }) 
   );
 }
 
-function ContextWindowControl({ value, max, onChange }: { value: number; max: number; onChange: (value: number) => void }) {
+function ContextWindowControl({ value, max, onChange, withheld }: { value: number; max: number; onChange: (value: number) => void; withheld?: boolean }) {
   const step = 512;
   const clampedMax = Math.max(step, Math.floor(max / step) * step);
   const clampedValue = Math.min(clampedMax, Math.max(step, Math.floor(value / step) * step));
@@ -1175,7 +1190,7 @@ function ContextWindowControl({ value, max, onChange }: { value: number; max: nu
         className="w-full accent-[var(--accent-cyan)]"
       />
       <p className="mono m-0 pt-1 text-[10px] text-[var(--text-muted)]">
-        Fit verdict withheld · model context up to {clampedMax.toLocaleString()} tokens
+        {withheld ? "Fit verdict withheld · " : ""}model context up to {clampedMax.toLocaleString()} tokens
       </p>
       <p className="mono m-0 text-[10px] text-[var(--text-muted)]">
         Shared across all active agents. Each agent can use up to the full pool when others are idle.
