@@ -2,6 +2,7 @@ mod agentic_evidence;
 mod agentic_plan;
 mod agentic_runtime;
 mod agentic_types;
+mod assistant_output_markup;
 mod autonomous;
 mod boot;
 mod bootstrap;
