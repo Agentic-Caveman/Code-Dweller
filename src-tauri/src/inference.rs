@@ -1,4 +1,5 @@
 use crate::{
+    assistant_output_markup::AssistantOutputMarkupParser,
     autonomous::{AutonomousMode, AutonomousState},
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
@@ -786,6 +787,13 @@ fn recovery_directive_message(failure: &CommandFailureContext) -> Value {
     })
 }
 
+fn tool_format_correction_message(error: &tools::ToolFormatError) -> Value {
+    json!({
+        "role": "user",
+        "content": tools::build_tool_format_correction(error),
+    })
+}
+
 fn command_failure_no_recovery_error(failure: &CommandFailureContext) -> String {
     if let Some(executable) = failure.failed_executable.as_deref() {
         return format!(
@@ -868,7 +876,7 @@ async fn stream_chat_completion(
             tools_enabled: prepared.tools_enabled,
             current_tool_nonce: prepared.nonce.clone(),
             model_tool_transport_policy: prepared.policy.clone(),
-            repair_failed_tool_intent: false,
+            repair_failed_tool_intent: true,
             responses_path: false,
         })?;
         tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
@@ -910,23 +918,21 @@ async fn stream_chat_completion(
             });
         }
 
-        if let Some(feedback) = arbitration.corrective_feedback.as_ref() {
-            emit_corrective_feedback(app, &request_id, feedback)?;
-            clear_active_transport_state(inference, &request_id);
-            let mut done = pass.done;
-            done.finish_reason = Some(
-                arbitration
-                    .format_error
-                    .as_ref()
-                    .map(|error| format!("tool_format_error:{}", error.reason))
-                    .unwrap_or_else(|| "tool_format_error".to_string()),
-            );
-            done.tool_call_length = accumulated_tool_call_length;
-            done.reasoning_length = accumulated_reasoning_length;
-            return Ok(InternalInferenceOutcome {
-                done,
-                generated_content: pass.generated_content,
-            });
+        if let Some(error) = arbitration.format_error.as_ref() {
+            update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+            if tool_loop_no_progress_exhausted(&tool_loop_safety) {
+                clear_active_transport_state(inference, &request_id);
+                let mut done = pass.done;
+                done.finish_reason = Some("tool_loop_tool_format_error".to_string());
+                done.tool_call_length = accumulated_tool_call_length;
+                done.reasoning_length = accumulated_reasoning_length;
+                return Ok(InternalInferenceOutcome {
+                    done,
+                    generated_content: "Tool loop stopped because repeated malformed tool calls were not producing executable progress.".to_string(),
+                });
+            }
+            working_messages.push(tool_format_correction_message(error));
+            continue;
         }
 
         let tool_messages = execute_normalized_tool_calls(
@@ -942,7 +948,11 @@ async fn stream_chat_completion(
         )
         .await?;
         let assistant_content = if arbitration.diagnostics.envelope_suppressed_from_display {
-            String::new()
+            prepared
+                .nonce
+                .as_deref()
+                .map(|nonce| tools::suppress_tool_envelope_text(&pass.generated_content, nonce))
+                .unwrap_or_default()
         } else {
             pass.generated_content.clone()
         };
@@ -1100,6 +1110,7 @@ async fn stream_chat_completion_once(
     let mut generated_reasoning = String::new();
     let mut generated_tool_calls = String::new();
     let mut native_tool_calls = ChatToolCallAccumulator::default();
+    let mut assistant_output_markup = AssistantOutputMarkupParser::default();
     let mut finish_reason = None;
     let mut completed = false;
 
@@ -1138,6 +1149,7 @@ async fn stream_chat_completion_once(
                 &mut generated_reasoning,
                 &mut generated_tool_calls,
                 &mut native_tool_calls,
+                &mut assistant_output_markup,
                 &mut finish_reason,
                 !buffer_visible_content,
             )? {
@@ -1156,6 +1168,37 @@ async fn stream_chat_completion_once(
             break;
         }
     }
+    let parsed_remainder = assistant_output_markup.finish();
+    if !parsed_remainder.visible.is_empty() {
+        generated_content.push_str(&parsed_remainder.visible);
+        apply_stream_token_accounting(
+            app,
+            paths,
+            inference,
+            estimate_text_tokens(&parsed_remainder.visible),
+            estimate_text_tokens(&parsed_remainder.visible),
+            route.context_max(),
+        )?;
+        if !buffer_visible_content {
+            emit_token(
+                app,
+                &InferenceTokenPayload {
+                    request_id: request_id.clone(),
+                    token: parsed_remainder.visible,
+                    kind: "content".to_string(),
+                },
+            )?;
+        }
+    }
+    emit_reasoning_delta(
+        app,
+        paths,
+        inference,
+        &request_id,
+        route,
+        &mut generated_reasoning,
+        &parsed_remainder.reasoning,
+    )?;
 
     Ok(ChatCompletionPassResult {
         done: InferenceDonePayload {
@@ -1998,6 +2041,50 @@ fn message_text_content(message: &Value) -> String {
     serialize_message_content(message.get("content")).0
 }
 
+fn emit_reasoning_delta(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    request_id: &str,
+    route: &GenerationRoute,
+    generated_reasoning: &mut String,
+    reasoning: &str,
+) -> CommandResult<()> {
+    if reasoning.is_empty() {
+        return Ok(());
+    }
+    generated_reasoning.push_str(reasoning);
+    apply_stream_token_accounting(
+        app,
+        paths,
+        inference,
+        estimate_text_tokens(reasoning),
+        0,
+        route.context_max(),
+    )?;
+    emit_token(
+        app,
+        &InferenceTokenPayload {
+            request_id: request_id.to_string(),
+            token: reasoning.to_string(),
+            kind: "reasoning".to_string(),
+        },
+    )?;
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ReasoningStep,
+            payload: json!({
+                "requestId": request_id,
+                "content": reasoning,
+                "route": route.name(),
+            }),
+        },
+    )?;
+    Ok(())
+}
+
 fn process_sse_line(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2010,6 +2097,7 @@ fn process_sse_line(
     generated_reasoning: &mut String,
     generated_tool_calls: &mut String,
     native_tool_calls: &mut ChatToolCallAccumulator,
+    assistant_output_markup: &mut AssistantOutputMarkupParser,
     finish_reason: &mut Option<String>,
     emit_content_immediately: bool,
 ) -> CommandResult<bool> {
@@ -2065,57 +2153,49 @@ fn process_sse_line(
         .or_else(|| delta.get("reasoning"))
         .and_then(Value::as_str)
     {
-        generated_reasoning.push_str(reasoning);
-        apply_stream_token_accounting(
+        emit_reasoning_delta(
             app,
             paths,
             inference,
-            estimate_text_tokens(reasoning),
-            0,
-            route.context_max(),
-        )?;
-        emit_token(
-            app,
-            &InferenceTokenPayload {
-                request_id: request_id.to_string(),
-                token: reasoning.to_string(),
-                kind: "reasoning".to_string(),
-            },
-        )?;
-        emit_execution_event(
-            app,
-            paths,
-            &ExecutionEvent {
-                event_type: ExecutionEventType::ReasoningStep,
-                payload: json!({
-                    "requestId": request_id,
-                    "content": reasoning,
-                    "route": route.name(),
-                }),
-            },
+            request_id,
+            route,
+            generated_reasoning,
+            reasoning,
         )?;
     }
     if let Some(token) = delta.get("content").and_then(Value::as_str) {
         if !token.is_empty() {
-            generated_content.push_str(token);
-            apply_stream_token_accounting(
+            let parsed = assistant_output_markup.consume(token);
+            if !parsed.visible.is_empty() {
+                generated_content.push_str(&parsed.visible);
+                apply_stream_token_accounting(
+                    app,
+                    paths,
+                    inference,
+                    estimate_text_tokens(&parsed.visible),
+                    estimate_text_tokens(&parsed.visible),
+                    route.context_max(),
+                )?;
+                if emit_content_immediately {
+                    emit_token(
+                        app,
+                        &InferenceTokenPayload {
+                            request_id: request_id.to_string(),
+                            token: parsed.visible,
+                            kind: "content".to_string(),
+                        },
+                    )?;
+                }
+            }
+            emit_reasoning_delta(
                 app,
                 paths,
                 inference,
-                estimate_text_tokens(token),
-                estimate_text_tokens(token),
-                route.context_max(),
+                request_id,
+                route,
+                generated_reasoning,
+                &parsed.reasoning,
             )?;
-            if emit_content_immediately {
-                emit_token(
-                    app,
-                    &InferenceTokenPayload {
-                        request_id: request_id.to_string(),
-                        token: token.to_string(),
-                        kind: "content".to_string(),
-                    },
-                )?;
-            }
             if route.context_max() > 0
                 && inference.inner.lock().unwrap().authoritative_context_used >= route.context_max()
             {
@@ -2138,24 +2218,6 @@ fn emit_buffered_content(app: &AppHandle, request_id: &str, content: &str) -> Co
             request_id: request_id.to_string(),
             token: content.to_string(),
             kind: "content".to_string(),
-        },
-    )
-}
-
-fn emit_corrective_feedback(
-    app: &AppHandle,
-    request_id: &str,
-    feedback: &str,
-) -> CommandResult<()> {
-    if feedback.trim().is_empty() {
-        return Ok(());
-    }
-    emit_token(
-        app,
-        &InferenceTokenPayload {
-            request_id: request_id.to_string(),
-            token: feedback.to_string(),
-            kind: "toolCall".to_string(),
         },
     )
 }
@@ -2658,6 +2720,24 @@ mod tests {
             .is_some_and(|tools| !tools.is_empty()));
         assert_eq!(body.get("tool_choice").and_then(Value::as_str), Some("auto"));
         assert_eq!(body.get("add_generation_prompt").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn tool_format_feedback_message_is_internal_user_turn() {
+        let error = tools::ToolFormatError {
+            reason: "pseudo_tool_call_prose".to_string(),
+            message: "Prose function-call text for 'list_directory' is not executable."
+                .to_string(),
+            expected_envelope: "<<<CODE_DWELLER_TOOL_CALLS:nonce-1>>>\n[]\n<<<END_CODE_DWELLER_TOOL_CALLS:nonce-1>>>".to_string(),
+            tool_name: Some("list_directory".to_string()),
+            expected_schema: None,
+            retry_instruction: "If tool use is still needed, retry using native tool_calls or the corrected nonce envelope only.".to_string(),
+        };
+        let message = tool_format_correction_message(&error);
+
+        assert_eq!(message.get("role").and_then(Value::as_str), Some("user"));
+        assert!(message_text_content(&message).contains("Prose function-call text"));
+        assert!(message_text_content(&message).contains("CODE_DWELLER_TOOL_CALLS:nonce-1"));
     }
 
     #[test]
