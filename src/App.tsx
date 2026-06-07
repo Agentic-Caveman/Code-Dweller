@@ -2736,18 +2736,6 @@ function ChatBubble({
     if (receiveSmartPaste(text, "native")) event.preventDefault();
   };
 
-  const handleContextMenu = (event: MouseEvent<HTMLTextAreaElement>) => {
-    if (!navigator.clipboard?.readText) return;
-    event.preventDefault();
-    void navigator.clipboard
-      .readText()
-      .then((text) => {
-        if (!text) return;
-        if (!receiveSmartPaste(text, "context-menu")) insertDraftText(text);
-      })
-      .catch(() => undefined);
-  };
-
   const handleIncognitoToggle = () => {
     const active = toggleIncognito();
     if (active) void useSessionUiStore.getState().triggerHint("incognito_enabled", "surface:incognito");
@@ -2845,7 +2833,6 @@ function ChatBubble({
           onChange={(event) => setDraft(event.currentTarget.value)}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          onContextMenu={handleContextMenu}
           placeholder={isEmpty ? "what are we breaking today" : ""}
           className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { contextRingMetrics } from "../src/components/chat/contextMetrics";
 import { buildToolsDrawerItems } from "../src/components/toolsDrawerModel";
 
@@ -33,5 +34,16 @@ describe("buildToolsDrawerItems", () => {
     const items = buildToolsDrawerItems(true);
 
     expect(items.map((item) => item.keyHint)).toEqual(["Ctrl+\\", "Ctrl+B", "Ctrl+`", "Ctrl+Shift+S"]);
+  });
+});
+
+describe("chat composer clipboard interactions", () => {
+  test("does not wire a context menu clipboard probe on the composer", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const pasteHandlerMatch = appSource.match(/const handlePaste = \(event: ClipboardEvent<HTMLTextAreaElement>\) => \{[\s\S]*?\n  \};/);
+
+    expect(appSource).not.toContain("onContextMenu={");
+    expect(appSource).not.toContain("handleContextMenu");
+    expect(pasteHandlerMatch?.[0]).toContain('event.clipboardData.getData("text/plain")');
   });
 });
