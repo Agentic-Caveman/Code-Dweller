@@ -34,8 +34,6 @@ pub struct ModelProfileSaveResult {
     pub timestamp: String,
 }
 
-
-
 #[tauri::command]
 pub fn load_model_profile(
     paths: State<'_, CodeDwellerPaths>,
@@ -54,8 +52,6 @@ pub async fn save_model_profile(
     let paths = paths.inner().clone();
     run_profile_blocking(move || save_model_profile_sync(&app, &paths, model_id, profile)).await
 }
-
-
 
 pub(crate) fn load_model_profile_sync(
     paths: &CodeDwellerPaths,
@@ -147,7 +143,32 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         ),
         spec_draft_n_max: Some(profile.spec_draft_n_max.unwrap_or(2).clamp(1, 20)),
         repair_load: profile.repair_load,
+        tool_transport: normalize_tool_transport_probe(profile.tool_transport),
+        tool_transport_policy: normalize_tool_transport_policy_string(
+            profile.tool_transport_policy,
+        ),
+        last_tool_probe_at: non_empty(profile.last_tool_probe_at),
+        last_tool_probe_model_id: non_empty(profile.last_tool_probe_model_id),
+        last_tool_probe_runtime_build: non_empty(profile.last_tool_probe_runtime_build),
     }
+}
+
+fn normalize_tool_transport_probe(value: Option<String>) -> Option<String> {
+    non_empty(value).filter(|value| {
+        matches!(
+            value.as_str(),
+            "native" | "text-envelope" | "unsupported" | "unknown"
+        )
+    })
+}
+
+fn normalize_tool_transport_policy_string(value: Option<String>) -> Option<String> {
+    non_empty(value).filter(|value| {
+        matches!(
+            value.as_str(),
+            "native" | "text-envelope" | "native-or-envelope" | "unsupported" | "unknown"
+        )
+    })
 }
 
 fn read_profiles(paths: &CodeDwellerPaths) -> CommandResult<Map<String, Value>> {
@@ -283,4 +304,31 @@ where
         .map_err(|error| {
             CommandError::ModelProfileFailed(format!("profile task failed: {error}"))
         })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_profile_preserves_valid_tool_transport_fields() {
+        let profile = normalize_profile(ModelProfile {
+            tool_transport: Some("text-envelope".to_string()),
+            tool_transport_policy: Some("native-or-envelope".to_string()),
+            last_tool_probe_at: Some("2026-06-07T00:00:00Z".to_string()),
+            last_tool_probe_model_id: Some("models/local.gguf".to_string()),
+            last_tool_probe_runtime_build: Some("llama.cpp-test".to_string()),
+            ..ModelProfile::default()
+        });
+
+        assert_eq!(profile.tool_transport.as_deref(), Some("text-envelope"));
+        assert_eq!(
+            profile.tool_transport_policy.as_deref(),
+            Some("native-or-envelope")
+        );
+        assert_eq!(
+            profile.last_tool_probe_model_id.as_deref(),
+            Some("models/local.gguf")
+        );
+    }
 }
