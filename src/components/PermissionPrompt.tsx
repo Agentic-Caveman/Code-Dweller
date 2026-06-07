@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Shield, X } from "lucide-react";
+import { Shield } from "lucide-react";
 import { ensurePermissionSubscription, usePermissionStore } from "../stores/permissionStore";
 import type { PermissionDecision } from "../ipc/permissions";
 
@@ -10,7 +10,6 @@ function actionLabel(actionType: string): string {
 export function PermissionPrompt() {
   const requests = usePermissionStore((state) => state.requests);
   const respondToPermission = usePermissionStore((state) => state.respond);
-  const dismiss = usePermissionStore((state) => state.dismiss);
   const [scope, setScope] = useState<Exclude<PermissionDecision, "deny">>("allow");
   const [context, setContext] = useState("");
   const activeRequest = requests[0] ?? null;
@@ -55,14 +54,6 @@ export function PermissionPrompt() {
               {label}
             </h2>
           </div>
-          <button
-            type="button"
-            className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[var(--border)] bg-transparent text-[var(--text-muted)]"
-            onClick={() => dismiss(activeRequest.requestId)}
-            title="Dismiss"
-          >
-            <X size={14} />
-          </button>
         </div>
 
         <p className="mb-4 whitespace-pre-wrap text-[12.5px] leading-[1.55] text-[var(--text-secondary)]">{activeRequest.description}</p>

@@ -147,7 +147,15 @@ fn longest_suffix_prefix_len(value: &str, prefix: &str) -> usize {
     let target = prefix.to_ascii_lowercase();
     let max = lower.len().min(target.len().saturating_sub(1));
     for len in (1..=max).rev() {
-        if target.starts_with(&lower[lower.len() - len..]) {
+        let start = lower.len() - len;
+        // Streamed chunks can end inside a multibyte character (e.g. `…`, `’`,
+        // emoji). Slicing on a non-char-boundary panics, so skip those offsets.
+        // `to_ascii_lowercase` only rewrites ASCII bytes, so boundaries in
+        // `lower` line up with the original `value`.
+        if !lower.is_char_boundary(start) {
+            continue;
+        }
+        if target.starts_with(&lower[start..]) {
             return len;
         }
     }
