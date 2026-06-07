@@ -27,6 +27,7 @@ mod path_resolution;
 mod paths;
 mod permissions;
 mod protected_boundary;
+mod protected_policy;
 mod pulse;
 mod reviewer_lane;
 mod runtime_lanes;
@@ -139,6 +140,9 @@ pub fn run() {
             permissions::permission_revoke_standing,
             permissions::autonomous_get_pre_approval,
             permissions::autonomous_set_pre_approval,
+            protected_policy::protected_policy_get_state,
+            protected_policy::protected_policy_set_builtin,
+            protected_policy::protected_policy_set_custom_entries,
             autonomous::autonomous_get_state,
             autonomous::autonomous_set_state,
             autonomous::autonomous_evaluate_action,

@@ -53,7 +53,7 @@ pub enum AutonomousMode {
 }
 
 impl AutonomousMode {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Manual => "manual",
             Self::Autonomous => "autonomous",
@@ -99,6 +99,10 @@ pub struct AutonomousEvaluationResult {
     pub silent: bool,
     pub reason: &'static str,
     pub request_id: Option<String>,
+    /// The effective mode this evaluation resolved to (after applying the
+    /// backend state when the caller did not pin one). The protected-boundary
+    /// policy layer (SEC-POLICY-001B) needs this to route protected actions.
+    pub mode: AutonomousMode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -451,6 +455,7 @@ impl AutonomousState {
             silent,
             reason,
             request_id,
+            mode,
         })
     }
 
