@@ -128,6 +128,7 @@ import type { MessagingBridgeId } from "./ipc/messaging";
 
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "./ipc/inference";
+import { autonomousGetState, autonomousSetState, type AutonomousStateSnapshot } from "./ipc/autonomous";
 import "./App.css";
 
 type ViewId =
@@ -4488,9 +4489,7 @@ function SettingsBody() {
         <ProtectedBoundaryPolicyPanel />
       </SettingsCard>
       <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
-        <SettingsRow label="Autonomous Mode" desc="Removes per-action confirmations. Lisa acts on her own judgement inside the cave.">
-          <DangerButton data-autonomous-mode-target>Configure...</DangerButton>
-        </SettingsRow>
+        <AutonomousModeRows />
         <SettingsRow label="Clear all sessions" desc="Wipes session history. The knowledge graph is unaffected.">
           <DangerButton filled>Wipe</DangerButton>
         </SettingsRow>
@@ -5018,6 +5017,64 @@ function SettingsCard({ title, sub, danger = false, children }: { title: string;
       </div>
       <div className="flex flex-col">{children}</div>
     </section>
+  );
+}
+
+function AutonomousModeRows() {
+  const [state, setState] = useState<AutonomousStateSnapshot | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void autonomousGetState()
+      .then((next) => {
+        if (active) setState(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const enabled = state?.enabled ?? false;
+  const fafo = state?.fafo ?? false;
+
+  const update = async (patch: { enabled?: boolean; fafo?: boolean }) => {
+    try {
+      setState(await autonomousSetState(patch));
+    } catch {
+      // Ignore in the non-Tauri dev shell where setState has no fallback.
+    }
+  };
+
+  return (
+    <>
+      <SettingsRow
+        label="Autonomous Mode"
+        desc="Removes per-action confirmations. Lisa acts on her own judgement inside the cave."
+      >
+        <span data-autonomous-mode-target className="inline-flex">
+          <Toggle
+            on={enabled}
+            dataKey="autonomous-mode"
+            label="Autonomous Mode"
+            onClick={() => void update({ enabled: !enabled })}
+          />
+        </span>
+      </SettingsRow>
+      {enabled && (
+        <SettingsRow
+          label="FAFO Mode"
+          desc="Skips permission prompts for ordinary actions. Protected-boundary policy still applies."
+        >
+          <Toggle
+            on={fafo}
+            dataKey="fafo-mode"
+            label="FAFO Mode"
+            onClick={() => void update({ fafo: !fafo })}
+          />
+        </SettingsRow>
+      )}
+    </>
   );
 }
 

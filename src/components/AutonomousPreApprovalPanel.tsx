@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Lock, Shield } from "lucide-react";
+import { Shield } from "lucide-react";
 import { autonomousGetPreApproval, autonomousSetPreApproval } from "../ipc/permissions";
 
 const CLASS_LABELS: Record<string, string> = {
@@ -22,7 +22,6 @@ function label(actionClass: string): string {
 
 export function AutonomousPreApprovalPanel() {
   const [preApprovable, setPreApprovable] = useState<string[]>([]);
-  const [hardBoundary, setHardBoundary] = useState<string[]>([]);
   const [preApproved, setPreApproved] = useState<Set<string>>(new Set());
   const [loaded, setLoaded] = useState(false);
 
@@ -31,7 +30,6 @@ export function AutonomousPreApprovalPanel() {
     void autonomousGetPreApproval().then((state) => {
       if (!active) return;
       setPreApprovable(state.preApprovable);
-      setHardBoundary(state.hardBoundary);
       setPreApproved(new Set(state.preApproved));
       setLoaded(true);
     });
@@ -69,14 +67,6 @@ export function AutonomousPreApprovalPanel() {
             />
             <span>{label(actionClass)}</span>
           </label>
-        ))}
-      </div>
-      <div className="mt-3 grid grid-cols-2 gap-2">
-        {hardBoundary.map((actionClass) => (
-          <div key={actionClass} data-hard-boundary-class={actionClass} className="flex items-center gap-2 text-[11px] font-semibold text-[var(--text-muted)]">
-            <Lock size={11} />
-            <span>{label(actionClass)}</span>
-          </div>
         ))}
       </div>
     </div>
