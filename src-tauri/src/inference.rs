@@ -1863,7 +1863,7 @@ async fn execute_normalized_tool_calls(
         {
             metadata.allowed_tools = Some(tool_config.allowed_tools.clone());
         }
-        let result: crate::tools::ToolExecutionResult = tools::execute_call(
+        let result: crate::tools::ToolExecutionResult = match tools::execute_call(
             app,
             paths,
             autonomous,
@@ -1874,7 +1874,26 @@ async fn execute_normalized_tool_calls(
                 metadata: Some(metadata),
             },
         )
-        .await?;
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => ToolExecutionResult {
+                ok: false,
+                tool_name: call.name.clone(),
+                tool_call_id: call.id.clone(),
+                permission: "blocked".to_string(),
+                output: Some(json!({ "reason": "execution-error" })),
+                error: Some(error_message(&error)),
+                content_role: "tool".to_string(),
+                instruction_boundary: "tool-output-not-user-instruction".to_string(),
+                error_kind: Some("execution-error".to_string()),
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: Some(false),
+                timestamp: chrono::Local::now().to_rfc3339(),
+            },
+        };
         let content = serde_json::to_string(&result).map_err(|error| {
             CommandError::InferenceFailed(format!("serialize tool execution result: {error}"))
         })?;
@@ -2738,6 +2757,80 @@ mod tests {
         assert_eq!(message.get("role").and_then(Value::as_str), Some("user"));
         assert!(message_text_content(&message).contains("Prose function-call text"));
         assert!(message_text_content(&message).contains("CODE_DWELLER_TOOL_CALLS:nonce-1"));
+    }
+
+    #[test]
+    fn subscription_input_items_include_output_for_blocked_function_call() {
+        let messages = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_blocked",
+                    "type": "function",
+                    "function": {
+                        "name": "run_command",
+                        "arguments": "{\"command\":\"echo should-not-run\"}"
+                    }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_blocked",
+                "content": "{\"ok\":false,\"toolName\":\"run_command\",\"toolCallId\":\"call_blocked\",\"permission\":\"blocked\",\"output\":{\"blocked\":true,\"reason\":\"runtime-bypass\"},\"error\":\"Blocked runtime-bypass\"}"
+            }),
+        ];
+
+        let items = subscription_input_items(&messages);
+        let calls = items
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+            .collect::<Vec<_>>();
+        let outputs = items
+            .iter()
+            .filter(|item| {
+                item.get("type").and_then(Value::as_str) == Some("function_call_output")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            outputs[0].get("call_id").and_then(Value::as_str),
+            Some("call_blocked")
+        );
+    }
+
+    #[test]
+    fn subscription_input_items_include_output_for_thrown_function_call() {
+        let messages = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_thrown",
+                    "type": "function",
+                    "function": {
+                        "name": "run_command",
+                        "arguments": "{\"command\":\"echo boom\"}"
+                    }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_thrown",
+                "content": "{\"ok\":false,\"toolName\":\"run_command\",\"toolCallId\":\"call_thrown\",\"permission\":\"blocked\",\"output\":{\"reason\":\"execution-error\"},\"error\":\"simulated tool explosion\"}"
+            }),
+        ];
+
+        let items = subscription_input_items(&messages);
+        let matching = items
+            .iter()
+            .filter(|item| {
+                item.get("type").and_then(Value::as_str) == Some("function_call_output")
+            })
+            .filter(|item| item.get("call_id").and_then(Value::as_str) == Some("call_thrown"))
+            .count();
+        assert_eq!(matching, 1);
     }
 
     #[test]
