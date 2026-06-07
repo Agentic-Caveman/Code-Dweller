@@ -7,6 +7,10 @@ use crate::{
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
+    tool_permission_gate::{
+        await_decision, PendingToolPermissionMeta, PendingToolPermissions, ToolPermissionDecision,
+        DEFAULT_TOOL_PERMISSION_TIMEOUT_SECS,
+    },
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -15,8 +19,10 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
+use uuid::Uuid;
 use tauri_plugin_shell::ShellExt;
 
 const OPEN_PREFIX: &str = "<<<CODE_DWELLER_TOOL_CALLS:";
@@ -355,12 +361,12 @@ pub(crate) async fn execute_call(
     let tool_name = call.name.clone();
     let tool_call_id = call.id.clone();
     let metadata = request.metadata.unwrap_or_default();
-    let result = match validate_call(&call) {
+    let parts = match validate_call(&call) {
         Ok(()) => {
             if let Err(error) = ensure_scoped_tool_allowed(&call, &metadata) {
-                Err(error)
+                tool_result_parts_from_run_tool_result(&tool_name, Err(error))
             } else if let Err(error) = ensure_active_binding_scope(board_state, &metadata) {
-                Err(error)
+                tool_result_parts_from_run_tool_result(&tool_name, Err(error))
             } else {
                 let action_type = action_class_for_tool(&tool_name, &call.arguments);
                 let explicit_debug_eval_grant = metadata.explicit_permission_granted == Some(true)
@@ -381,20 +387,50 @@ pub(crate) async fn execute_call(
                             .map(|task| format!("tool-snapshot:{task}")),
                     },
                     None,
-                    !explicit_debug_eval_grant,
+                    // The resume-capable prompt is emitted from
+                    // await_tool_permission_decision once the waiter is
+                    // registered, so the gate must not emit its own prompt here.
+                    false,
                     true,
                 )?;
                 if gate.prompt_required && !explicit_debug_eval_grant {
-                    Err(format!("Tool call requires prompt: {}", gate.reason))
+                    // PERM-AWAIT-001: pause this exact tool call at the permission
+                    // boundary and only resume once the user decides (or we time
+                    // out / the generation is cancelled).
+                    match await_tool_permission_decision(
+                        app,
+                        paths,
+                        &gate.action_class,
+                        gate.reason,
+                        &tool_name,
+                        &tool_call_id,
+                        metadata.request_id.as_deref(),
+                    )
+                    .await
+                    {
+                        ToolPermissionGate::Allowed => {
+                            let run = run_tool(
+                                app,
+                                paths,
+                                browser,
+                                &tool_name,
+                                &call.arguments,
+                                &metadata,
+                            )
+                            .await;
+                            tool_result_parts_from_run_tool_result(&tool_name, run)
+                        }
+                        ToolPermissionGate::Denied(parts) => parts,
+                    }
                 } else {
-                    run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await
+                    let run =
+                        run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await;
+                    tool_result_parts_from_run_tool_result(&tool_name, run)
                 }
             }
         }
-        Err(error) => Err(error.message),
+        Err(error) => tool_result_parts_from_run_tool_result(&tool_name, Err(error.message)),
     };
-
-    let parts = tool_result_parts_from_run_tool_result(&tool_name, result);
 
     if let Some(task_id) = &metadata.task_id {
         if tool_name == "run_command" {
@@ -474,6 +510,194 @@ pub(crate) async fn execute_call(
         recoverable: parts.recoverable,
         timestamp,
     })
+}
+
+/// Outcome of awaiting the user's permission decision for a paused tool call.
+enum ToolPermissionGate {
+    /// The user approved the call; execute the same pending tool call.
+    Allowed,
+    /// The call was denied/timed out/cancelled; return this typed tool result.
+    Denied(ToolResultParts),
+}
+
+/// PERM-AWAIT-001: register a pending permission request for this tool call,
+/// surface the prompt, and block until the user (or a timeout/cancel) resolves
+/// it. The model only continues once a terminal decision is produced.
+async fn await_tool_permission_decision(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    action_class: &str,
+    reason: &str,
+    tool_name: &str,
+    tool_call_id: &str,
+    request_id: Option<&str>,
+) -> ToolPermissionGate {
+    let Some(state) = app.try_state::<PendingToolPermissions>() else {
+        // Without the registry we cannot await a decision; fail closed.
+        return ToolPermissionGate::Denied(denied_tool_result_parts(
+            ToolPermissionDecision::Deny,
+            action_class,
+            "Tool permission registry unavailable; the tool call was not approved.",
+        ));
+    };
+    let registry = state.inner();
+
+    let permission_id = format!("toolperm-{}", Uuid::new_v4());
+    let receiver = registry.register(PendingToolPermissionMeta {
+        permission_id: permission_id.clone(),
+        request_id: request_id.map(str::to_string),
+        tool_call_id: tool_call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        action_class: action_class.to_string(),
+        created_at: Local::now().to_rfc3339(),
+    });
+
+    // Surface the prompt only after the waiter is registered so a fast response
+    // can never race ahead of the pending entry.
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::PermissionRequested,
+            payload: json!({
+                "requestId": permission_id,
+                "permissionId": permission_id,
+                "actionType": action_class,
+                "actionClass": action_class,
+                "description": format!("Tool call: {tool_name}"),
+                "toolName": tool_name,
+                "toolCallId": tool_call_id,
+                "source": "tool",
+                "reason": reason,
+                "awaitsDecision": true,
+                "suggestionPayload": {
+                    "suggest": true,
+                    "actionType": action_class,
+                },
+                "timestamp": Local::now().to_rfc3339(),
+            }),
+        },
+    );
+
+    let decision = await_decision(
+        registry,
+        &permission_id,
+        receiver,
+        Duration::from_secs(DEFAULT_TOOL_PERMISSION_TIMEOUT_SECS),
+    )
+    .await;
+
+    // Resolution event (single source of truth for this tool call): clears the
+    // prompt on every terminal decision, including timeout and generation-cancel
+    // where no explicit user response arrives.
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::PermissionResolved,
+            payload: json!({
+                "requestId": permission_id,
+                "permissionId": permission_id,
+                "toolCallId": tool_call_id,
+                "actionClass": action_class,
+                "decision": decision.as_str(),
+                "allowed": decision.is_allow(),
+                "source": "tool",
+                "timestamp": Local::now().to_rfc3339(),
+            }),
+        },
+    );
+
+    if decision == ToolPermissionDecision::Timeout {
+        let _ = emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::PermissionTimedOut,
+                payload: json!({
+                    "permissionId": permission_id,
+                    "requestId": permission_id,
+                    "toolCallId": tool_call_id,
+                    "actionClass": action_class,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            },
+        );
+    }
+
+    let event_type = if decision.is_allow() {
+        ExecutionEventType::ToolExecutionResumed
+    } else {
+        ExecutionEventType::ToolExecutionDenied
+    };
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type,
+            payload: json!({
+                "permissionId": permission_id,
+                "toolCallId": tool_call_id,
+                "toolName": tool_name,
+                "actionClass": action_class,
+                "decision": decision.as_str(),
+                "timestamp": Local::now().to_rfc3339(),
+            }),
+        },
+    );
+
+    if decision.is_allow() {
+        ToolPermissionGate::Allowed
+    } else {
+        ToolPermissionGate::Denied(denied_tool_result_parts(
+            decision,
+            action_class,
+            &denial_reason_message(decision, tool_name),
+        ))
+    }
+}
+
+fn denial_reason_message(decision: ToolPermissionDecision, tool_name: &str) -> String {
+    match decision {
+        ToolPermissionDecision::Timeout => {
+            format!("Permission for tool '{tool_name}' timed out before the user responded.")
+        }
+        ToolPermissionDecision::Cancelled => {
+            format!("Permission for tool '{tool_name}' was cancelled before the user responded.")
+        }
+        _ => format!("The user denied permission to run tool '{tool_name}'."),
+    }
+}
+
+/// Build the typed tool result returned to the model when a call is not
+/// approved. The original `tool_call_id` is preserved by the caller.
+fn denied_tool_result_parts(
+    decision: ToolPermissionDecision,
+    action_class: &str,
+    reason: &str,
+) -> ToolResultParts {
+    let permission = match decision {
+        ToolPermissionDecision::Timeout => "permission_timeout",
+        ToolPermissionDecision::Cancelled => "permission_cancelled",
+        _ => "denied",
+    };
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": permission,
+            "decision": decision.as_str(),
+            "actionClass": action_class,
+            "reason": reason,
+            "instruction": "The user did not approve this action. Do not retry the same tool call unless the user explicitly grants permission.",
+        })),
+        error: Some(reason.to_string()),
+        permission: permission.to_string(),
+        error_kind: Some("permission-denied".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+    }
 }
 
 fn tool_result_parts_from_run_tool_result(

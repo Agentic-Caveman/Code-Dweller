@@ -3,6 +3,9 @@ use crate::{
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     secure_keyring,
+    tool_permission_gate::{
+        PendingToolPermissions, RespondOutcome, ToolPermissionDecision,
+    },
 };
 use chrono::Local;
 use hmac::{Hmac, Mac};
@@ -71,7 +74,7 @@ pub struct PermissionRespondInput {
     pub context: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionResponseDecision {
     Allow,
@@ -875,9 +878,64 @@ pub fn permission_respond(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     broker: State<'_, PermissionBrokerState>,
+    pending_tools: State<'_, PendingToolPermissions>,
     response: PermissionRespondInput,
 ) -> CommandResult<PermissionRespondResult> {
+    // PERM-AWAIT-001: a chat tool call that is paused at the permission boundary
+    // registers a pending waiter keyed by the same id used in the prompt event.
+    // Resolve that waiter first so the blocked tool call resumes (or is denied)
+    // instead of leaving the broker path to no-op on an unknown request id.
+    if let Some(result) = resolve_pending_tool_permission(pending_tools.inner(), &response)? {
+        return Ok(result);
+    }
     broker.respond_permission(&app, paths.inner(), response)
+}
+
+/// Resolve a paused chat tool call if `response.request_id` matches a pending
+/// permission waiter. Returns `Ok(None)` when no waiter matched so the caller
+/// can fall through to the standing-permission broker path.
+fn resolve_pending_tool_permission(
+    pending_tools: &PendingToolPermissions,
+    response: &PermissionRespondInput,
+) -> CommandResult<Option<PermissionRespondResult>> {
+    if !pending_tools.contains(&response.request_id) {
+        return Ok(None);
+    }
+    let Some(decision) = ToolPermissionDecision::from_response_decision(decision_str(response.decision))
+    else {
+        return Ok(None);
+    };
+    // The resume-capable `permissionResolved` event is emitted by the awaiting
+    // tool call once it wakes (so timeout/cancel resolutions are covered by the
+    // same path); here we only deliver the decision to the waiter.
+    match pending_tools.respond(&response.request_id, decision) {
+        RespondOutcome::Resolved { tool_call_id: _, decision } => {
+            Ok(Some(PermissionRespondResult {
+                success: true,
+                degraded: false,
+                reason: None,
+                decision: Some(decision.as_str().to_string()),
+            }))
+        }
+        // The waiter disappeared between the contains() check and respond()
+        // (timeout/cancel raced the user). Report a typed stale response rather
+        // than silently accepting it.
+        RespondOutcome::AlreadyResolved | RespondOutcome::Unknown => Ok(Some(PermissionRespondResult {
+            success: false,
+            degraded: false,
+            reason: Some("stale-permission".to_string()),
+            decision: None,
+        })),
+    }
+}
+
+fn decision_str(decision: PermissionResponseDecision) -> &'static str {
+    match decision {
+        PermissionResponseDecision::Allow => "allow",
+        PermissionResponseDecision::Session => "session",
+        PermissionResponseDecision::Standing => "standing",
+        PermissionResponseDecision::Deny => "deny",
+    }
 }
 
 #[tauri::command]
