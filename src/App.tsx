@@ -77,6 +77,7 @@ import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
 import { HintEngine } from "./components/HintEngine";
 import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
+import { ProtectedBoundaryPolicyPanel } from "./components/ProtectedBoundaryPolicyPanel";
 import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
 import { AgentViewportPanel } from "./components/AgentViewportPanel";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
@@ -4484,6 +4485,7 @@ function SettingsBody() {
       <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
         <PermsList />
         <AutonomousPreApprovalPanel />
+        <ProtectedBoundaryPolicyPanel />
       </SettingsCard>
       <SettingsCard title="Danger Zone" danger sub="Confirmations required. Effects are real.">
         <SettingsRow label="Autonomous Mode" desc="Removes per-action confirmations. Lisa acts on her own judgement inside the cave.">
