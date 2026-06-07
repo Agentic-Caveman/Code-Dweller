@@ -355,8 +355,11 @@ function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessag
 }
 
 function messageText(message: ChatTimelineMessage | undefined): string {
+  // Visible response text only. Reasoning lives in its own collapsible block and
+  // must not leak into copy/TTS/regenerate/compact as normal content (matches
+  // Electron, where copy/previous-response use message.content only).
   if (!message) return "";
-  return message.content || message.reasoningContent || "";
+  return message.content || "";
 }
 
 function updateAssistantMessage(
