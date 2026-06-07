@@ -26,7 +26,7 @@ import { taskBoardCreateTask } from "../ipc/taskBoard";
 import {
   compactRun,
   type CompactRunResult } from "../ipc/compact";
-import { useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
+import { formatError, useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
 import { useSessionUiStore } from "./sessionUiStore";
 import { useTaskBoardStore } from "./taskBoardStore";
 import { ttsSpeak } from "../ipc/tts";
@@ -973,7 +973,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         contentLength: finalMessage?.content.length ?? run.content.length,
         reasoningLength: finalMessage?.reasoningContent?.length ?? run.reasoningContent.length };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatError(error);
       set((state) => ({
         messages: updateAssistantMessage(state.messages, assistantMessage.id, (chatMessage) => ({
           ...chatMessage,
