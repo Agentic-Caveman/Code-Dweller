@@ -1,6 +1,7 @@
 import { motion } from "framer-motion";
 import clsx, { type ClassValue } from "clsx";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -1909,11 +1910,27 @@ function TaskDetailsPanel({
 
 function ActiveCavemanSession() {
   const messages = useChatHistoryStore((state) => state.messages);
+  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
+  const activeAssistantMessageId = useChatHistoryStore((state) => state.activeAssistantMessageId);
   const visibleMessages = useMemo(() => messages.filter((message) => !isModeSwitchNotice(message)), [messages]);
+
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  // Near-bottom threshold matches Electron (distance < 48px counts as "stuck").
   const stickToBottomRef = useRef(true);
-  const previousMessageCount = useRef(visibleMessages.length);
+  // Once the streaming response reaches the bottom edge we lock and follow it.
+  const followStreamingBottomRef = useRef(false);
+  // While set, the timeline is positioning a freshly-sent user message near the
+  // top; normal bottom-snapping is suppressed until the anchor is released.
+  const pendingScrollTargetIdRef = useRef<string | null>(null);
+  const activeAssistantIdRef = useRef<string | null>(null);
+  const prevStreamingRef = useRef(false);
+  const [scrollSpacerHeight, setScrollSpacerHeight] = useState(0);
+  // Stays true while a user message is anchored near the top, including after a
+  // short response completes — the spacer must not vanish just because inference
+  // finished. Released only when the response fills the viewport or the user
+  // manually returns to the bottom.
+  const [spacerActive, setSpacerActive] = useState(false);
 
   const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
     bottomRef.current?.scrollIntoView({ block: "end", behavior });
@@ -1924,25 +1941,149 @@ function ActiveCavemanSession() {
     if (!element) return;
     const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
     stickToBottomRef.current = distanceFromBottom < 48;
+    // User manually returned to the bottom — release the anchor and the spacer.
+    if (stickToBottomRef.current && pendingScrollTargetIdRef.current) {
+      pendingScrollTargetIdRef.current = null;
+      followStreamingBottomRef.current = false;
+      setSpacerActive(false);
+    }
   };
 
-  useEffect(() => {
-    const nextCount = visibleMessages.length;
-    const addedMessage = nextCount > previousMessageCount.current;
-    previousMessageCount.current = nextCount;
-
-    if (addedMessage) {
-      const lastMessage = visibleMessages[visibleMessages.length - 1];
-      if (lastMessage?.role === "user") {
-        const element = document.querySelector<HTMLElement>(`[data-chat-message-id="${lastMessage.id}"]`);
-        element?.scrollIntoView({ block: "start", behavior: "smooth" });
-        stickToBottomRef.current = false;
+  // Streaming scroll: while the sent user message is pinned near the top, the
+  // response grows downward into the spacer slack below it. Once the response
+  // bottom reaches the timeline's bottom edge — and only if the user is still
+  // near the bottom — lock to the bottom and follow it from there.
+  const streamingScrollTick = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const assistantId = activeAssistantIdRef.current;
+    const aEl = assistantId
+      ? el.querySelector<HTMLElement>(`[data-chat-message-id="${assistantId}"]`)
+      : null;
+    if (!aEl) {
+      if (followStreamingBottomRef.current) el.scrollTop = el.scrollHeight;
+      return;
+    }
+    const elRect = el.getBoundingClientRect();
+    const aRect = aEl.getBoundingClientRect();
+    const overflowPast = aRect.bottom - elRect.bottom;
+    if (followStreamingBottomRef.current) {
+      // Stop following if the user scrolled away.
+      if (!stickToBottomRef.current) {
+        followStreamingBottomRef.current = false;
         return;
       }
+      if (overflowPast > 0) el.scrollTop += overflowPast;
+      return;
     }
+    // Not yet following: the moment the response bottom reaches/passes the
+    // visible bottom edge, lock and follow — but only if the user is still near
+    // the bottom (hasn't manually scrolled up to read the pinned message).
+    if (overflowPast >= 0 && stickToBottomRef.current) {
+      followStreamingBottomRef.current = true;
+      pendingScrollTargetIdRef.current = null;
+      setSpacerActive(false);
+      if (overflowPast > 0) el.scrollTop += overflowPast;
+    }
+  }, []);
 
-    if (stickToBottomRef.current) scrollToBottom("smooth");
-  }, [visibleMessages]);
+  const scrollUserMessageToTop = useCallback((userId: string) => {
+    followStreamingBottomRef.current = false;
+    stickToBottomRef.current = false;
+    pendingScrollTargetIdRef.current = userId;
+    // Give the spacer a full viewport of slack so the user message can reach the
+    // top. Without this the scroll target clamps to the bottom (looks like the
+    // response is anchored to the bottom from the moment of send).
+    const timelineEl = timelineRef.current;
+    if (timelineEl) setScrollSpacerHeight(timelineEl.clientHeight);
+    setSpacerActive(true);
+    // Wait two frames so the assistant placeholder + scroll spacer are laid out.
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        const el = timelineRef.current;
+        if (!el) return;
+        const node = el.querySelector<HTMLElement>(`[data-chat-message-id="${userId}"]`);
+        if (!node) return;
+        const elRect = el.getBoundingClientRect();
+        const nodeRect = node.getBoundingClientRect();
+        el.scrollTop += nodeRect.top - elRect.top - 16;
+      }),
+    );
+  }, []);
+
+  // When a new streaming assistant message becomes active, anchor the user
+  // message that precedes it near the top — by explicit id, never inferred from
+  // "the last message is a user message" (the assistant placeholder is appended
+  // in the same update, so the last message is always the assistant).
+  useEffect(() => {
+    activeAssistantIdRef.current = activeAssistantMessageId;
+    if (!isStreaming || !activeAssistantMessageId) return;
+    const index = visibleMessages.findIndex((message) => message.id === activeAssistantMessageId);
+    if (index <= 0) return;
+    let userId: string | null = null;
+    for (let i = index - 1; i >= 0; i -= 1) {
+      if (visibleMessages[i].role === "user") {
+        userId = visibleMessages[i].id;
+        break;
+      }
+    }
+    if (userId) scrollUserMessageToTop(userId);
+  }, [activeAssistantMessageId, isStreaming, visibleMessages, scrollUserMessageToTop]);
+
+  // Streaming tokens live in useStreamingMessageStore, not messages[]; subscribe
+  // imperatively so the follow tick runs per token without re-rendering the
+  // whole timeline.
+  useEffect(() => {
+    if (!isStreaming) return undefined;
+    return useStreamingMessageStore.subscribe(() => {
+      streamingScrollTick();
+    });
+  }, [isStreaming, streamingScrollTick]);
+
+  // Generic auto-scroll: only when not generating, not anchoring, and the user
+  // is already near the bottom.
+  useEffect(() => {
+    if (isStreaming) return;
+    if (pendingScrollTargetIdRef.current) return;
+    if (!stickToBottomRef.current) return;
+    scrollToBottom("smooth");
+  }, [visibleMessages, isStreaming]);
+
+  // When streaming finishes, only snap to the bottom if the anchor was already
+  // released, the user is near the bottom, or the response grew enough to reach
+  // the viewport bottom. For a short response that never filled the viewport,
+  // keep the anchored layout and the spacer — completion alone must not yank the
+  // chat back down.
+  useEffect(() => {
+    if (prevStreamingRef.current && !isStreaming) {
+      const el = timelineRef.current;
+      let responseReachedBottom = false;
+      if (el) {
+        const nodes = el.querySelectorAll<HTMLElement>("[data-chat-message-id]");
+        const lastNode = nodes[nodes.length - 1] ?? null;
+        if (lastNode) {
+          const overflowPast = lastNode.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom;
+          responseReachedBottom = overflowPast >= 0;
+        }
+      }
+      const anchorHeld = pendingScrollTargetIdRef.current !== null;
+      const shouldSnap =
+        followStreamingBottomRef.current || stickToBottomRef.current || !anchorHeld || responseReachedBottom;
+      if (shouldSnap) {
+        pendingScrollTargetIdRef.current = null;
+        followStreamingBottomRef.current = false;
+        stickToBottomRef.current = true;
+        setSpacerActive(false);
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            const element = timelineRef.current;
+            if (element) element.scrollTop = element.scrollHeight;
+          }),
+        );
+      }
+    }
+    prevStreamingRef.current = isStreaming;
+  }, [isStreaming]);
 
   return (
     <section
@@ -1958,10 +2099,53 @@ function ActiveCavemanSession() {
           ) : (
             visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)
           )}
+          {spacerActive && scrollSpacerHeight > 0 && (
+            <div data-chat-scroll-spacer aria-hidden className="shrink-0" style={{ minHeight: scrollSpacerHeight }} />
+          )}
           <div ref={bottomRef} />
         </div>
       </div>
     </section>
+  );
+}
+
+function ReasoningBlock({ content, streaming }: { content: string; streaming: boolean }) {
+  // Auto-expand while streaming, auto-collapse once on completion, then leave it
+  // user-toggleable — mirrors Electron's persistent reasoning block.
+  const [open, setOpen] = useState(streaming);
+  const wasStreamingRef = useRef(streaming);
+  useEffect(() => {
+    if (streaming) {
+      wasStreamingRef.current = true;
+      setOpen(true);
+    } else if (wasStreamingRef.current) {
+      wasStreamingRef.current = false;
+      setOpen(false);
+    }
+  }, [streaming]);
+
+  return (
+    <div
+      data-chat-reasoning-block
+      className="mb-2 overflow-hidden rounded-[10px] border border-[rgba(77,184,200,0.18)] bg-[rgba(77,184,200,0.06)]"
+    >
+      <button
+        type="button"
+        data-chat-reasoning-toggle
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="mono flex w-full items-center gap-2 px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]"
+      >
+        <ChevronDown size={11} className={cn("transition-transform", !open && "-rotate-90")} />
+        <span>Reasoning</span>
+        {streaming && <span className="text-[var(--text-muted)]">thinking…</span>}
+      </button>
+      {open && (
+        <div className="max-h-[260px] overflow-auto whitespace-pre-wrap border-t border-[rgba(77,184,200,0.14)] px-3 py-2 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
+          {content}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -2103,10 +2287,8 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               : "bg-transparent px-0 text-[var(--text-primary)] shadow-none",
         )}
       >
-        {liveReasoningContent && !liveContent && (
-          <div className="mb-2 rounded-[10px] border border-[rgba(77,184,200,0.18)] bg-[rgba(77,184,200,0.06)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
-            {liveReasoningContent}
-          </div>
+        {!isUser && liveReasoningContent && (
+          <ReasoningBlock content={liveReasoningContent} streaming={message.status === "streaming"} />
         )}
         {editing && isUser ? (
           <div className="flex min-w-[min(560px,74vw)] flex-col gap-2">
@@ -2145,7 +2327,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         ) : isUser || message.noModel ? (
           <span className="whitespace-pre-wrap">{liveContent}</span>
         ) : (
-          <ChatMarkdown content={liveContent || liveReasoningContent || ""} />
+          <ChatMarkdown content={liveContent} />
         )}
         {isUser && message.attachments && message.attachments.length > 0 && (
           <SmartPasteTimelineCards attachments={message.attachments} />
