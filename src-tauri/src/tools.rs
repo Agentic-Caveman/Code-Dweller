@@ -7,6 +7,7 @@ use crate::{
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
     protected_boundary::{classify_action, ClassifiedAction},
+    protected_policy::{self, PolicyDecision, PolicyRouting},
     task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
     tool_permission_gate::{
         await_decision, PendingToolPermissionMeta, PendingToolPermissions, ToolPermissionDecision,
@@ -404,43 +405,76 @@ pub(crate) async fn execute_call(
                     false,
                     true,
                 )?;
-                // A protected boundary always prompts by default, even when the
-                // autonomous gate would otherwise allow it silently (e.g. an
-                // unknown shell command must never become reversible-local).
-                let prompt_required = gate.prompt_required || classified.protected_boundary;
-                if prompt_required && !explicit_debug_eval_grant {
-                    // PERM-AWAIT-001: pause this exact tool call at the permission
-                    // boundary and only resume once the user decides (or we time
-                    // out / the generation is cancelled).
-                    match await_tool_permission_decision(
-                        app,
-                        paths,
-                        &classified,
-                        gate.reason,
-                        &tool_name,
-                        &tool_call_id,
-                        metadata.request_id.as_deref(),
-                    )
-                    .await
-                    {
-                        ToolPermissionGate::Allowed => {
-                            let run = run_tool(
-                                app,
-                                paths,
-                                browser,
-                                &tool_name,
-                                &call.arguments,
-                                &metadata,
-                            )
-                            .await;
-                            tool_result_parts_from_run_tool_result(&tool_name, run)
-                        }
-                        ToolPermissionGate::Denied(parts) => parts,
-                    }
+                // SEC-POLICY-001B: the autonomous gate decides ordinary,
+                // non-protected actions (normal pre-approval / FAFO). Protected
+                // boundaries and custom path entries ignore that decision and
+                // route through the user's protected-boundary policy instead.
+                let ordinary_decision = if gate.prompt_required {
+                    PolicyDecision::Prompt
                 } else {
-                    let run =
-                        run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata).await;
-                    tool_result_parts_from_run_tool_result(&tool_name, run)
+                    PolicyDecision::Allow
+                };
+                let policy_config = protected_policy::read_config(paths);
+                let routing = protected_policy::route_action(
+                    &classified,
+                    &tool_name,
+                    &call.arguments,
+                    gate.mode,
+                    &policy_config,
+                    paths,
+                    ordinary_decision,
+                );
+                match routing.policy_decision {
+                    PolicyDecision::Allow => {
+                        let run =
+                            run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata)
+                                .await;
+                        tool_result_parts_from_run_tool_result(&tool_name, run)
+                    }
+                    // always_deny on a protected boundary: a typed denial that is
+                    // never prompted (distinct from the hard deny, which cannot
+                    // be configured at all).
+                    PolicyDecision::Deny => {
+                        emit_policy_denied_event(app, paths, &tool_name, &tool_call_id, &routing)?;
+                        policy_denied_tool_result_parts(&routing)
+                    }
+                    PolicyDecision::Prompt if explicit_debug_eval_grant => {
+                        let run =
+                            run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata)
+                                .await;
+                        tool_result_parts_from_run_tool_result(&tool_name, run)
+                    }
+                    PolicyDecision::Prompt => {
+                        // PERM-AWAIT-001: pause this exact tool call at the
+                        // permission boundary and only resume once the user
+                        // decides (or we time out / the generation is cancelled).
+                        match await_tool_permission_decision(
+                            app,
+                            paths,
+                            &classified,
+                            gate.reason,
+                            &tool_name,
+                            &tool_call_id,
+                            metadata.request_id.as_deref(),
+                            &routing,
+                        )
+                        .await
+                        {
+                            ToolPermissionGate::Allowed => {
+                                let run = run_tool(
+                                    app,
+                                    paths,
+                                    browser,
+                                    &tool_name,
+                                    &call.arguments,
+                                    &metadata,
+                                )
+                                .await;
+                                tool_result_parts_from_run_tool_result(&tool_name, run)
+                            }
+                            ToolPermissionGate::Denied(parts) => parts,
+                        }
+                    }
                 }
                 }
             }
@@ -547,6 +581,7 @@ async fn await_tool_permission_decision(
     tool_name: &str,
     tool_call_id: &str,
     request_id: Option<&str>,
+    routing: &PolicyRouting,
 ) -> ToolPermissionGate {
     let action_class = classified.action_class.as_str();
     // Prefer the classifier's plain-language reason; fall back to the gate's.
@@ -596,8 +631,13 @@ async fn await_tool_permission_decision(
                 // permission UI; canonical class stays above for audit.
                 "userFacingTitle": classified.user_facing_title,
                 "userFacingRisk": classified.user_facing_risk,
-                "protectedBoundary": classified.protected_boundary,
-                "matchedBoundary": classified.matched_boundary,
+                "protectedBoundary": routing.protected_boundary,
+                "matchedBoundary": routing.matched_boundary,
+                // SEC-POLICY-001B: the policy state that produced this prompt and
+                // the effective mode, so the action log / UI can explain it.
+                "protectedPolicy": routing.protected_policy,
+                "policyDecision": routing.policy_decision,
+                "mode": routing.mode,
                 "awaitsDecision": true,
                 "suggestionPayload": {
                     "suggest": true,
@@ -724,6 +764,65 @@ fn hard_denied_tool_result_parts(classified: &ClassifiedAction) -> ToolResultPar
         stderr: None,
         recoverable: Some(false),
     }
+}
+
+/// SEC-POLICY-001B: typed denial for a protected boundary whose policy is
+/// `always_deny`. Unlike the hard deny this is a *configurable* user choice, so
+/// it is reported as a policy denial (the user could relax it), but like the
+/// hard deny it is never prompted.
+fn policy_denied_tool_result_parts(routing: &PolicyRouting) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "policy-denied",
+            "decision": "deny",
+            "actionClass": routing.action_class,
+            "protectedBoundary": routing.protected_boundary,
+            "protectedPolicy": routing.protected_policy,
+            "matchedBoundary": routing.matched_boundary,
+            "userFacingTitle": routing.user_facing_title,
+            "userFacingRisk": routing.user_facing_risk,
+            "reason": "This action is denied by the protected-boundary policy (always deny).",
+            "instruction": "Do not retry this action. The user has set this protected boundary to always deny.",
+        })),
+        error: Some("Denied by protected-boundary policy (always deny).".to_string()),
+        permission: "policy-denied".to_string(),
+        error_kind: Some("permission-policy-denied".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+    }
+}
+
+/// Emit a typed audit event for a policy-denied (always_deny) tool call.
+fn emit_policy_denied_event(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    tool_name: &str,
+    tool_call_id: &str,
+    routing: &PolicyRouting,
+) -> CommandResult<()> {
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolExecutionDenied,
+            payload: json!({
+                "toolName": tool_name,
+                "toolCallId": tool_call_id,
+                "decision": "deny",
+                "hardDeny": false,
+                "protectedBoundary": routing.protected_boundary,
+                "protectedPolicy": routing.protected_policy,
+                "policyDecision": routing.policy_decision,
+                "mode": routing.mode,
+                "actionClass": routing.action_class,
+                "matchedBoundary": routing.matched_boundary,
+                "timestamp": Local::now().to_rfc3339(),
+            }),
+        },
+    )
 }
 
 /// Emit a typed audit event for a hard-denied tool call so the action log /
