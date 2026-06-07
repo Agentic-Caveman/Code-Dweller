@@ -863,6 +863,8 @@ fn resolve_launch(
         "--kv-unified".to_string(),
         "--cache-idle-slots".to_string(),
         "--no-warmup".to_string(),
+        "--log-verbosity".to_string(),
+        "4".to_string(),
     ];
 
     args.extend([

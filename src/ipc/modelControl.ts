@@ -190,9 +190,9 @@ async function fetchDevModelControlJson<T>(path: string, init?: RequestInit): Pr
   return response.json() as Promise<T>;
 }
 
-export async function getModelControlState(): Promise<ModelControlState> {
+export async function getModelControlState(pollNvidia?: boolean): Promise<ModelControlState> {
   try {
-    return await invoke<ModelControlState>(MODEL_CONTROL_COMMANDS.getState);
+    return await invoke<ModelControlState>(MODEL_CONTROL_COMMANDS.getState, { pollNvidia });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevModelControlJson<ModelControlState>("/__codedweller/model-control-state");
