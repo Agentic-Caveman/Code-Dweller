@@ -15,6 +15,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
@@ -865,6 +866,7 @@ function FileRow({
 }
 
 function CodeDwellerSession() {
+  const agentLabel = (usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "CAVEMAN").toUpperCase();
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
   const activeFileContent = useCodeModeStore((state) => state.activeFileContent);
@@ -888,7 +890,7 @@ function CodeDwellerSession() {
             <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
               <StatusDot tone="cyan" size={5} />
             </div>
-            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Lisa</span>
+            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           </div>
           <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.6] text-[var(--text-primary)]">
             <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
@@ -1040,6 +1042,7 @@ function fileName(path: string) {
 }
 
 function ActiveAgenticCavemanSession() {
+  const agentLabel = (usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "CAVEMAN").toUpperCase();
   return (
     <section className="absolute bottom-[178px] left-[60px] right-[360px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5">
       <div className="flex w-full max-w-[720px] flex-col gap-7 overflow-hidden">
@@ -1052,7 +1055,7 @@ function ActiveAgenticCavemanSession() {
             <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
               <StatusDot tone="cyan" size={5} />
             </div>
-            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Lisa</span>
+            <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           </div>
           <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
             <p className="m-0">
@@ -3475,6 +3478,9 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
 }
 
 function Dashboard() {
+  const preferences = usePreferencesStore((store) => store.preferences);
+  const userName = preferences?.userName?.trim() ?? "";
+  const agentName = preferences?.agentName?.trim() || "Caveman";
   return (
     <div
       className="contents"
@@ -3486,8 +3492,8 @@ function Dashboard() {
       }
     >
       <TopStrip
-        title="Good evening, Adam"
-        subtitle="· Lisa is idle · 4 tasks queued"
+        title={userName ? `Good evening, ${userName}` : "Good evening"}
+        subtitle={`· ${agentName} is idle · 4 tasks queued`}
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
         <div className="flex min-w-0 flex-col gap-5 overflow-hidden">
@@ -4453,7 +4459,7 @@ function soulBody(soul: Soul) {
   if (soul.id === "caveman") {
     return `# CAVEMAN.md
 
-You are Lisa. You live in the cave.
+You are ${soul.name}. You live in the cave.
 The cave is your home, your workshop, and your boundary.
 Outside the cave you have no hands.
 
@@ -4586,14 +4592,15 @@ function SettingsNav() {
 }
 
 function SettingsBody() {
+  const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
   return (
     <div className="overflow-auto p-6">
       <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
         <SettingsRow label="Agent name" desc="Updates sidebar label, dashboard greeting, chat header.">
-          <SettingsTextInput label="Agent name" value="Lisa" />
+          <PreferenceNameInput field="agentName" label="Agent name" placeholder="Name your agent" />
         </SettingsRow>
         <SettingsRow label="Your name" desc="How the agent addresses you.">
-          <SettingsTextInput label="Your name" value="Adam" />
+          <PreferenceNameInput field="userName" label="Your name" placeholder="Your name" />
         </SettingsRow>
         <SettingsRow label="Theme">
           <Segmented options={["Dark", "Light"]} active="Dark" />
@@ -4619,7 +4626,7 @@ function SettingsBody() {
       <SessionTrashSettingsCard />
       <DataPortabilitySettingsCard />
       <KnowledgeGraphPanel />
-      <SettingsCard title="Permissions" sub="Standing permissions Lisa has been granted.">
+      <SettingsCard title="Permissions" sub={`Standing permissions ${agentName} has been granted.`}>
         <PermsList />
         <AutonomousPreApprovalPanel />
         <ProtectedBoundaryPolicyPanel />
@@ -4636,6 +4643,7 @@ function SettingsBody() {
 
 function TtsSettingsCard() {
   const tts = useTts();
+  const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
   const {
     state,
     lastVoiceCheck,
@@ -4668,7 +4676,7 @@ function TtsSettingsCard() {
       snrDb: 30,
     });
     if (result.passed) {
-      const sample = await preview("This is Lisa's cloned voice preview.");
+      const sample = await preview(`This is ${agentName}'s cloned voice preview.`);
       await saveVoice(sample.audioPath, result.refText ?? "");
     }
   };
@@ -4687,7 +4695,7 @@ function TtsSettingsCard() {
         data-preview-audio={settings?.previewAudioPath ?? ""}
         data-ffmpeg-available={state?.ffmpegAvailable ?? false}
       />
-      <SettingsRow label="Chat TTS" desc="Lisa reads chat responses when this is enabled.">
+      <SettingsRow label="Chat TTS" desc={`${agentName} reads chat responses when this is enabled.`}>
         <Toggle
           on={settings?.chatTtsEnabled ?? false}
           dataKey="tts-chat"
@@ -4695,7 +4703,7 @@ function TtsSettingsCard() {
           onClick={() => void setChatTts(!(settings?.chatTtsEnabled ?? false))}
         />
       </SettingsRow>
-      <SettingsRow label="System voice" desc="Notifications and completion events use Lisa's voice.">
+      <SettingsRow label="System voice" desc={`Notifications and completion events use ${agentName}'s voice.`}>
         <Toggle
           on={settings?.systemVoiceEnabled ?? false}
           dataKey="tts-system"
@@ -5229,10 +5237,12 @@ function FafoConfirmModal({
 }) {
   // Intentionally no backdrop-click or Escape dismissal: a FAFO opt-in must be
   // an explicit choice (Dance with the Devil / Cancel), never an accidental
-  // click-away.
-  return (
+  // click-away. Rendered through a portal to document.body so it is centred on
+  // the viewport and blurs the whole screen, regardless of any ancestor with a
+  // backdrop-filter (e.g. the composer) that would otherwise trap `fixed`.
+  return createPortal(
     <div
-      className="fixed inset-0 z-[80] flex items-center justify-center bg-[rgba(4,9,18,0.62)] p-4 backdrop-blur-[3px]"
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-[rgba(4,9,18,0.66)] p-4 backdrop-blur-[10px]"
       role="presentation"
     >
       <section
@@ -5275,7 +5285,8 @@ function FafoConfirmModal({
           </button>
         </div>
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -5291,13 +5302,53 @@ function SettingsRow({ label, desc, children }: { label: string; desc?: string; 
   );
 }
 
-function SettingsTextInput({ label, value }: { label: string; value: string }) {
+/// A name field bound to the persisted preferences store. Edits save on blur or
+/// Enter via `updatePreferences`, so the value survives screen changes instead
+/// of reverting to a hardcoded placeholder.
+function PreferenceNameInput({
+  field,
+  label,
+  placeholder,
+}: {
+  field: "agentName" | "userName";
+  label: string;
+  placeholder: string;
+}) {
+  const preferences = usePreferencesStore((store) => store.preferences);
+  const loadPreferences = usePreferencesStore((store) => store.loadPreferences);
+  const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
+  const storeValue = preferences?.[field] ?? "";
+  const [value, setValue] = useState(storeValue);
+
+  useEffect(() => {
+    if (!preferences) void loadPreferences().catch(() => undefined);
+  }, [preferences, loadPreferences]);
+
+  // Adopt the persisted value once it loads / changes elsewhere.
+  useEffect(() => {
+    setValue(storeValue);
+  }, [storeValue]);
+
+  const persist = () => {
+    const next = value.trim();
+    if (next === storeValue.trim()) return;
+    const patch = field === "agentName" ? { agentName: next } : { userName: next };
+    void updatePreferences(patch).catch(() => undefined);
+  };
+
   return (
     <input
       aria-label={label}
       data-help={`Edit ${label}.`}
-      defaultValue={value}
-      className="w-[200px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.5)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+      data-preference-field={field}
+      value={value}
+      placeholder={placeholder}
+      onChange={(event) => setValue(event.currentTarget.value)}
+      onBlur={persist}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") event.currentTarget.blur();
+      }}
+      className="w-[200px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.5)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
     />
   );
 }
