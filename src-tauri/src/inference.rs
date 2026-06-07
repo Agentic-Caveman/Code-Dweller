@@ -69,15 +69,6 @@ pub(crate) struct InferenceToolConfig {
 }
 
 impl InferenceToolConfig {
-    pub(crate) fn disabled() -> Self {
-        Self {
-            enabled: false,
-            model_tool_transport_policy: None,
-            metadata: None,
-            allowed_tools: Vec::new(),
-        }
-    }
-
     fn subscription_default() -> Self {
         Self {
             enabled: true,
@@ -85,6 +76,15 @@ impl InferenceToolConfig {
             metadata: None,
             allowed_tools: Vec::new(),
         }
+    }
+}
+
+fn normal_chat_tool_config() -> InferenceToolConfig {
+    InferenceToolConfig {
+        enabled: true,
+        model_tool_transport_policy: Some(ToolTransportPolicy::NativeOrEnvelope),
+        metadata: None,
+        allowed_tools: Vec::new(),
     }
 }
 
@@ -454,7 +454,7 @@ async fn generate_inner(
         subscription_state,
         None,
         None,
-        InferenceToolConfig::disabled(),
+        normal_chat_tool_config(),
         messages,
         params,
         request_id,
@@ -1067,38 +1067,13 @@ async fn stream_chat_completion_once(
     allowed_tools: Vec<String>,
 ) -> CommandResult<ChatCompletionPassResult> {
     let client = reqwest::Client::new();
-    let mut body = json!({
-        "model": route.model_id(),
-        "messages": messages,
-        "stream": true,
-        "temperature": params.temperature.unwrap_or(0.7),
-        "top_p": params.top_p.unwrap_or(1.0),
-    });
-    if matches!(route, GenerationRoute::Local { .. }) {
-        body["add_generation_prompt"] = json!(true);
-    }
-    if let Some(max_tokens) = params.max_tokens {
-        body["max_tokens"] = json!(max_tokens);
-    }
-    if let Some(top_k) = params.top_k {
-        body["top_k"] = json!(top_k);
-    }
-    if let Some(min_p) = params.min_p {
-        body["min_p"] = json!(min_p);
-    }
-    if let Some(repeat_penalty) = params.repeat_penalty {
-        body["repeat_penalty"] = json!(repeat_penalty);
-    }
-    if let Some(presence_penalty) = params.presence_penalty {
-        body["presence_penalty"] = json!(presence_penalty);
-    }
-    if let Some(stop) = params.stop {
-        body["stop"] = json!(stop);
-    }
-    if native_tools_enabled {
-        body["tools"] = json!(chat_completion_tools(&allowed_tools));
-        body["tool_choice"] = json!("auto");
-    }
+    let body = chat_completion_request_body(
+        route,
+        &messages,
+        &params,
+        native_tools_enabled,
+        &allowed_tools,
+    );
 
     let mut response = client
         .post(route.endpoint())
@@ -1194,6 +1169,48 @@ async fn stream_chat_completion_once(
         generated_content,
         native_tool_calls: native_tool_calls.complete(),
     })
+}
+
+fn chat_completion_request_body(
+    route: &GenerationRoute,
+    messages: &[Value],
+    params: &GenerateParams,
+    native_tools_enabled: bool,
+    allowed_tools: &[String],
+) -> Value {
+    let mut body = json!({
+        "model": route.model_id(),
+        "messages": messages,
+        "stream": true,
+        "temperature": params.temperature.unwrap_or(0.7),
+        "top_p": params.top_p.unwrap_or(1.0),
+    });
+    if matches!(route, GenerationRoute::Local { .. }) {
+        body["add_generation_prompt"] = json!(true);
+    }
+    if let Some(max_tokens) = params.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(top_k) = params.top_k {
+        body["top_k"] = json!(top_k);
+    }
+    if let Some(min_p) = params.min_p {
+        body["min_p"] = json!(min_p);
+    }
+    if let Some(repeat_penalty) = params.repeat_penalty {
+        body["repeat_penalty"] = json!(repeat_penalty);
+    }
+    if let Some(presence_penalty) = params.presence_penalty {
+        body["presence_penalty"] = json!(presence_penalty);
+    }
+    if let Some(stop) = params.stop.as_ref() {
+        body["stop"] = json!(stop);
+    }
+    if native_tools_enabled {
+        body["tools"] = json!(chat_completion_tools(allowed_tools));
+        body["tool_choice"] = json!("auto");
+    }
+    body
 }
 
 #[derive(Default)]
@@ -2584,6 +2601,61 @@ mod tests {
             .unwrap_or_default();
         assert!(instruction.contains(&nonce));
         assert!(instruction.contains("echo_test"));
+    }
+
+    #[test]
+    fn normal_chat_tool_config_enables_transport() {
+        let config = normal_chat_tool_config();
+        assert!(config.enabled);
+        assert!(matches!(
+            config.model_tool_transport_policy,
+            Some(ToolTransportPolicy::NativeOrEnvelope)
+        ));
+
+        let route = GenerationRoute::Local {
+            model_id: "local-model".to_string(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
+            context_max: 4096,
+        };
+        let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+
+        assert!(prepared.tools_enabled);
+        assert!(prepared.native_tools_enabled);
+        assert!(prepared.buffer_visible_content);
+        assert!(prepared.nonce.is_some());
+        assert_eq!(prepared.messages.len(), 2);
+        assert!(prepared.messages[1]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("CODE_DWELLER_TOOL_CALLS"));
+    }
+
+    #[test]
+    fn normal_chat_prepared_request_sends_tools_array() {
+        let route = GenerationRoute::Local {
+            model_id: "local-model".to_string(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
+            context_max: 4096,
+        };
+        let config = normal_chat_tool_config();
+        let messages = vec![json!({ "role": "user", "content": "List files." })];
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+        let body = chat_completion_request_body(
+            &route,
+            &prepared.messages,
+            &GenerateParams::default(),
+            prepared.native_tools_enabled,
+            &config.allowed_tools,
+        );
+
+        assert!(body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty()));
+        assert_eq!(body.get("tool_choice").and_then(Value::as_str), Some("auto"));
+        assert_eq!(body.get("add_generation_prompt").and_then(Value::as_bool), Some(true));
     }
 
     #[test]

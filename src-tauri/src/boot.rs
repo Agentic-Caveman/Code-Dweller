@@ -650,6 +650,23 @@ mod tests {
     }
 
     #[test]
+    fn caveman_tool_advertising_requires_normal_chat_transport() {
+        let data_root = temp_dir("tool-advertising-data");
+        let source_root = temp_dir("tool-advertising-source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        let prompt_paths = BootPromptPaths::from_paths(&paths);
+        let caveman = build_caveman_md(&prompt_paths);
+
+        assert!(caveman.contains("## Tools available"));
+        assert!(caveman.contains("search_files"));
+        assert!(caveman.contains("run_command"));
+
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
+
+    #[test]
     fn caveman_path_repair_replaces_only_generated_where_section() {
         let data_root = temp_dir("repair-data");
         let source_root = temp_dir("repair-source");
