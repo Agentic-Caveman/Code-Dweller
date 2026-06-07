@@ -1,4 +1,4 @@
-import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Power, QrCode, Search, ShieldCheck, Volume2 } from "lucide-react";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
@@ -207,9 +207,29 @@ function LocalModelPanel() {
   const [preloadPlanFailures, setPreloadPlanFailures] = useState<Record<string, string>>({});
   const preloadPlan = preloadPlanKey ? preloadPlans[preloadPlanKey] : undefined;
 
+  // While a structural parameter (e.g. GPU offload/layers) is being dragged, the
+  // preloadPlanKey changes faster than the debounced fit-print can answer, so
+  // `preloadPlan` is briefly undefined for the new key. Retain the last resolved
+  // plan for this model and keep showing it (marked updating) instead of dropping
+  // to the analytic GGUF estimate, which would spike the projection to 20+ GB.
+  // Context drags never change the key, so they keep using the live plan with
+  // pure-math KV scaling.
+  const lastPreloadPlanRef = useRef<{ modelId: string; plan: MeasuredModelPlacement } | null>(null);
+  useEffect(() => {
+    if (selected && preloadPlan) {
+      lastPreloadPlanRef.current = { modelId: selected.id, plan: preloadPlan };
+    }
+  }, [selected?.id, preloadPlan]);
+  const stalePreloadPlan =
+    preloadPlanKey && !preloadPlan && selected && lastPreloadPlanRef.current?.modelId === selected.id
+      ? lastPreloadPlanRef.current.plan
+      : null;
+  const effectivePreloadPlan = preloadPlan ?? stalePreloadPlan ?? undefined;
+  const preloadPlanUpdating = Boolean(stalePreloadPlan);
+
   const hasFactualSource =
     Boolean(measuredPlacement) ||
-    Boolean(preloadPlan) ||
+    Boolean(effectivePreloadPlan) ||
     selected?.metadataAvailable === true;
   const withheld = !hasFactualSource && !selectedModelLoaded;
 
@@ -238,9 +258,12 @@ function LocalModelPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id, preloadPlanKey, gpuCount]);
 
-  const activePlacement = measuredPlacement ?? preloadPlan ?? null;
+  const activePlacement = measuredPlacement ?? effectivePreloadPlan ?? null;
   const vramRows = buildVramMeterRows(selected, placementProfile, state, activePlacement);
-  const vramCopy = vramPanelCopy(vramRows, selectedModelLoaded, activePlacement, selected?.metadataAvailable);
+  const baseVramCopy = vramPanelCopy(vramRows, selectedModelLoaded, activePlacement, selected?.metadataAvailable);
+  const vramCopy = preloadPlanUpdating && !selectedModelLoaded
+    ? { ...baseVramCopy, note: `${baseVramCopy.note} Re-planning for the new profile…` }
+    : baseVramCopy;
   const projectedVramMb = vramRows.reduce((sum, row) => sum + row.estimatedAdditionalMb, 0);
 
   const handleSave = async () => {
