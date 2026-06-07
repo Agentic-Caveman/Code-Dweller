@@ -2462,7 +2462,7 @@ fn envelope(nonce: &str, body: &str) -> String {
     format!("{OPEN_PREFIX}{nonce}>>>\n{body}\n{CLOSE_PREFIX}{nonce}>>>")
 }
 
-fn build_tool_format_correction(error: &ToolFormatError) -> String {
+pub(crate) fn build_tool_format_correction(error: &ToolFormatError) -> String {
     format!(
         "[Tool format error]\n{}\n\nExpected envelope shape:\n{}\n\n{}",
         error.message, error.expected_envelope, error.retry_instruction
@@ -2576,7 +2576,6 @@ fn strip_complete_leading_think_blocks(value: &str) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn suppress_tool_envelope_text(content: &str, nonce: &str) -> String {
     if nonce.is_empty() || !content.contains(OPEN_PREFIX) {
         return content.to_string();
