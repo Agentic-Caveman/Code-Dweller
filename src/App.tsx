@@ -105,6 +105,7 @@ import {
 } from "./lib/slashCommands";
 
 import { usePermissionStore } from "./stores/permissionStore";
+import { usePreferencesStore } from "./stores/preferencesStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
 import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
 
@@ -5022,6 +5023,9 @@ function SettingsCard({ title, sub, danger = false, children }: { title: string;
 
 function AutonomousModeRows() {
   const [state, setState] = useState<AutonomousStateSnapshot | null>(null);
+  const [confirmFafo, setConfirmFafo] = useState(false);
+  const preferences = usePreferencesStore((store) => store.preferences);
+  const agentName = preferences?.agentName?.trim() || "The agent";
 
   useEffect(() => {
     let active = true;
@@ -5046,11 +5050,25 @@ function AutonomousModeRows() {
     }
   };
 
+  const onFafoToggle = () => {
+    if (fafo) {
+      // Turning FAFO off needs no confirmation.
+      void update({ fafo: false });
+    } else {
+      setConfirmFafo(true);
+    }
+  };
+
+  const confirmFafoOn = async () => {
+    setConfirmFafo(false);
+    await update({ fafo: true });
+  };
+
   return (
     <>
       <SettingsRow
         label="Autonomous Mode"
-        desc="Removes per-action confirmations. Lisa acts on her own judgement inside the cave."
+        desc={`Removes per-action confirmations. ${agentName} acts on its own judgement inside the cave.`}
       >
         <span data-autonomous-mode-target className="inline-flex">
           <Toggle
@@ -5066,15 +5084,85 @@ function AutonomousModeRows() {
           label="FAFO Mode"
           desc="Skips permission prompts for ordinary actions. Protected-boundary policy still applies."
         >
-          <Toggle
-            on={fafo}
-            dataKey="fafo-mode"
-            label="FAFO Mode"
-            onClick={() => void update({ fafo: !fafo })}
-          />
+          <Toggle on={fafo} dataKey="fafo-mode" label="FAFO Mode" onClick={onFafoToggle} />
         </SettingsRow>
       )}
+      {confirmFafo && (
+        <FafoConfirmModal
+          agentName={agentName}
+          onConfirm={() => void confirmFafoOn()}
+          onCancel={() => setConfirmFafo(false)}
+        />
+      )}
     </>
+  );
+}
+
+function FafoConfirmModal({
+  agentName,
+  onConfirm,
+  onCancel,
+}: {
+  agentName: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+
+  return (
+    <div
+      className="fixed inset-0 z-[80] flex items-center justify-center bg-[rgba(4,9,18,0.62)] p-4 backdrop-blur-[3px]"
+      role="presentation"
+      onClick={onCancel}
+    >
+      <section
+        data-fafo-confirm="true"
+        role="dialog"
+        aria-labelledby="fafo-confirm-title"
+        onClick={(event) => event.stopPropagation()}
+        className="w-full max-w-[520px] rounded-[12px] border border-[rgba(217,85,85,0.42)] bg-[rgba(11,22,38,0.97)] p-5 shadow-[0_22px_60px_rgba(0,0,0,0.55)] backdrop-blur-[30px]"
+      >
+        <div className="mb-3 mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-red)]">
+          FAFO Mode
+        </div>
+        <h2
+          id="fafo-confirm-title"
+          className="m-0 mb-2 text-[16px] font-semibold text-[var(--text-primary)]"
+        >
+          Let {agentName} run without prompts?
+        </h2>
+        <p className="mb-5 text-[12.5px] leading-[1.55] text-[var(--text-secondary)]">
+          FAFO runs ordinary actions immediately — no permission prompt and no pre-approval list.
+          Protected boundaries still follow your protected-boundary policy, and any attempt to change
+          permission, classifier, or gate authority stays hard-denied. You are responsible for
+          everything {agentName} does.
+        </p>
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            data-fafo-cancel
+            onClick={onCancel}
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            data-fafo-confirm
+            onClick={onConfirm}
+            className="rounded-[8px] border border-[rgba(217,85,85,0.5)] bg-[rgba(217,85,85,0.12)] px-4 py-2 text-[12px] font-semibold text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.2)]"
+          >
+            Dance with the Devil
+          </button>
+        </div>
+      </section>
+    </div>
   );
 }
 
