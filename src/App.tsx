@@ -2793,7 +2793,7 @@ function ChatBubble({
             : "left-[380px] right-[540px]",
       )}
     >
-      {contextOpen && <ContextDetailsPopover />}
+      {contextOpen && <ContextDetailsPopover onClose={() => onContextToggle?.()} />}
       <SmartPasteModal onInsert={insertDraftText} />
       {previewAttachment && <AttachmentPreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} />}
       {slashMatches.length > 0 && (
@@ -2897,9 +2897,14 @@ function ChatBubble({
   );
 }
 
-function ContextDetailsPopover() {
+function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
+  // Clicking the context ring itself is excluded so its own toggle handles it.
+  const ref = useDismissableMenu<HTMLDivElement>(true, onClose, "[data-context-ring]");
   return (
-    <div className="mb-[-2px] w-[280px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[30px]">
+    <div
+      ref={ref}
+      className="mb-[-2px] w-[280px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[30px]"
+    >
       <div className="mono flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px] text-[var(--text-secondary)]">
         <span>Context</span>
         <span className="text-[var(--text-primary)]">Live</span>
@@ -3182,6 +3187,7 @@ function PermissionsChip() {
   const [isOpen, setIsOpen] = useState(false);
   const [confirmFafo, setConfirmFafo] = useState(false);
   const mode = deriveMode(snapshot);
+  const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
 
   useEffect(() => {
     void load();
@@ -3204,7 +3210,7 @@ function PermissionsChip() {
   };
 
   return (
-    <div className="relative">
+    <div className="relative" ref={menuRef}>
       <button
         type="button"
         data-permissions-chip="true"
@@ -3278,8 +3284,43 @@ function PermissionsChip() {
   );
 }
 
+/// Close a floating menu/popover when the user clicks outside it or presses
+/// Escape. The returned ref must wrap a container that includes BOTH the trigger
+/// and the menu so toggling the trigger is treated as "inside". `ignoreSelector`
+/// lets an external trigger (rendered outside the ref) be excluded from the
+/// outside-click test. Deliberately NOT used for permission allow/deny prompts
+/// or the FAFO confirmation, which must only close via an explicit choice.
+function useDismissableMenu<T extends HTMLElement>(
+  isOpen: boolean,
+  onClose: () => void,
+  ignoreSelector?: string,
+) {
+  const ref = useRef<T | null>(null);
+  useEffect(() => {
+    if (!isOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (ignoreSelector && target.closest(ignoreSelector)) return;
+      const node = ref.current;
+      if (node && !node.contains(target)) onClose();
+    };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [isOpen, onClose, ignoreSelector]);
+  return ref;
+}
+
 function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeChange?: (mode: ChatMode) => void }) {
   const [isOpen, setIsOpen] = useState(false);
+  const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
   const options = [
     { mode: "caveman", label: "Caveman", description: "chat + simple tools", icon: MessageCircle, tone: "cyan" },
     { mode: "agentic", label: "Agentic Caveman", description: "agentic tool calling", icon: Grid2X2, tone: "blue" },
@@ -3294,7 +3335,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
   };
 
   return (
-    <div className="relative">
+    <div className="relative" ref={menuRef}>
       <button
         data-mode-picker="true"
         data-current-mode={mode}
@@ -3404,6 +3445,7 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
       title="Context, cost, session tokens"
       aria-expanded={active}
       data-compact-behavior-target="true"
+      data-context-ring="true"
       onClick={onClick}
       className={cn(
         "relative flex h-[30px] w-[30px] items-center justify-center rounded-full transition",
@@ -5185,25 +5227,18 @@ function FafoConfirmModal({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") onCancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
-
+  // Intentionally no backdrop-click or Escape dismissal: a FAFO opt-in must be
+  // an explicit choice (Dance with the Devil / Cancel), never an accidental
+  // click-away.
   return (
     <div
       className="fixed inset-0 z-[80] flex items-center justify-center bg-[rgba(4,9,18,0.62)] p-4 backdrop-blur-[3px]"
       role="presentation"
-      onClick={onCancel}
     >
       <section
         data-fafo-confirm="true"
         role="dialog"
         aria-labelledby="fafo-confirm-title"
-        onClick={(event) => event.stopPropagation()}
         className="w-full max-w-[520px] rounded-[12px] border border-[rgba(217,85,85,0.42)] bg-[rgba(11,22,38,0.97)] p-5 shadow-[0_22px_60px_rgba(0,0,0,0.55)] backdrop-blur-[30px]"
       >
         <div className="mb-3 mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-red)]">
