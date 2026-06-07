@@ -129,7 +129,7 @@ import type { MessagingBridgeId } from "./ipc/messaging";
 
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "./ipc/inference";
-import { autonomousGetState, autonomousSetState, type AutonomousStateSnapshot } from "./ipc/autonomous";
+import { useAutonomousModeStore, deriveMode, type PermissionMode } from "./stores/autonomousModeStore";
 import "./App.css";
 
 type ViewId =
@@ -448,7 +448,7 @@ function ViewContent({
   );
 }
 
-function StatusDot({ tone = "green", pulse = false, size = 6 }: { tone?: Tone; pulse?: boolean; size?: number }) {
+function StatusDot({ tone = "green", pulse = false, size = 6, dim = false }: { tone?: Tone; pulse?: boolean; size?: number; dim?: boolean }) {
   return (
     <motion.span
       className="inline-block shrink-0 rounded-full"
@@ -458,7 +458,8 @@ function StatusDot({ tone = "green", pulse = false, size = 6 }: { tone?: Tone; p
         width: size,
         height: size,
         background: toneVar[tone],
-        boxShadow: `0 0 ${size}px ${toneVar[tone]}`,
+        boxShadow: dim ? "none" : `0 0 ${size}px ${toneVar[tone]}`,
+        opacity: dim ? 0.22 : 1,
       }}
     />
   );
@@ -2154,6 +2155,8 @@ function ReasoningBlock({ content, streaming }: { content: string; streaming: bo
 
 function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const isUser = message.role === "user";
+  const agentName = usePreferencesStore((state) => state.preferences?.agentName);
+  const agentLabel = (agentName?.trim() || "CAVEMAN").toUpperCase();
   const streamingActiveMessageId = useStreamingMessageStore((state) => state.activeMessageId);
   const streamingContent = useStreamingMessageStore((state) => state.content);
   const streamingReasoningContent = useStreamingMessageStore((state) => state.reasoningContent);
@@ -2237,7 +2240,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
             <StatusDot tone={message.noModel ? "amber" : "cyan"} size={5} />
           </div>
-          <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">CAVEMAN</span>
+          <span className="mono text-[9.5px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           {statusText && <span className="mono text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
           <div className="ml-1 flex items-center gap-1">
             <button
@@ -2840,7 +2843,7 @@ function ChatBubble({
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           onContextMenu={handleContextMenu}
-          placeholder={isEmpty ? "what are we breaking today" : "message CAVEMAN"}
+          placeholder={isEmpty ? "what are we breaking today" : ""}
           className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
         {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
@@ -3171,17 +3174,107 @@ function WorkspaceRootChip({ root }: { root: string | null }) {
 }
 
 function PermissionsChip() {
+  const snapshot = useAutonomousModeStore((store) => store.snapshot);
+  const load = useAutonomousModeStore((store) => store.load);
+  const setMode = useAutonomousModeStore((store) => store.setMode);
+  const setFafo = useAutonomousModeStore((store) => store.setFafo);
+  const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "The agent";
+  const [isOpen, setIsOpen] = useState(false);
+  const [confirmFafo, setConfirmFafo] = useState(false);
+  const mode = deriveMode(snapshot);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const options = [
+    { mode: "ask", label: "Ask Permissions", description: "prompt before each action", tone: "green" },
+    { mode: "autonomous", label: "Autonomous", description: "pre-approved actions run", tone: "amber" },
+    { mode: "fafo", label: "FAFO", description: "no prompts for ordinary actions", tone: "red" },
+  ] as const;
+
+  const choose = (next: PermissionMode) => {
+    setIsOpen(false);
+    if (next === "fafo") {
+      // FAFO always requires the same explicit confirmation as Settings.
+      if (mode !== "fafo") setConfirmFafo(true);
+      return;
+    }
+    void setMode(next);
+  };
+
   return (
-    <button className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[var(--border)] bg-[rgba(255,255,255,0.04)] px-1.5 py-1 text-[10.5px] text-[var(--text-primary)]">
-      <Shield size={11} className="text-[var(--text-secondary)]" />
-      <span className="flex gap-0.5">
-        <StatusDot tone="green" size={5} />
-        <StatusDot tone="amber" size={5} />
-        <StatusDot tone="red" size={5} />
-      </span>
-      <span className="text-[9.5px] tracking-[0.4px] text-[var(--text-muted)]">2·2·1</span>
-      <ChevronDown size={9} className="text-[var(--text-muted)]" />
-    </button>
+    <div className="relative">
+      <button
+        type="button"
+        data-permissions-chip="true"
+        data-permission-mode={mode}
+        aria-expanded={isOpen}
+        aria-haspopup="menu"
+        title="Permission mode"
+        onClick={() => setIsOpen((value) => !value)}
+        className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[var(--border)] bg-[rgba(255,255,255,0.04)] px-1.5 py-1 text-[10.5px] text-[var(--text-primary)]"
+      >
+        <Shield size={11} className="text-[var(--text-secondary)]" />
+        <span className="flex gap-0.5">
+          <StatusDot tone="green" size={5} dim={mode !== "ask"} />
+          <StatusDot tone="amber" size={5} dim={mode !== "autonomous"} />
+          <StatusDot tone="red" size={5} dim={mode !== "fafo"} />
+        </span>
+        <ChevronDown size={9} className={cn("text-[var(--text-muted)] transition-transform", isOpen && "rotate-180")} />
+      </button>
+      {isOpen && (
+        <div
+          role="menu"
+          className="absolute bottom-[calc(100%+8px)] left-0 z-50 w-[232px] overflow-hidden rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48)] backdrop-blur-[28px]"
+        >
+          {options.map((option) => {
+            const selected = option.mode === mode;
+            return (
+              <button
+                type="button"
+                key={option.mode}
+                role="menuitemradio"
+                aria-checked={selected}
+                data-permission-option={option.mode}
+                onClick={() => choose(option.mode)}
+                className={cn(
+                  "flex w-full items-center gap-3 rounded-[10px] px-3 py-2.5 text-left transition hover:bg-[rgba(255,255,255,0.04)]",
+                  selected && "bg-[rgba(255,255,255,0.045)]",
+                )}
+              >
+                <span
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] border"
+                  style={{
+                    borderColor: toneAlpha(option.tone as Tone, selected ? 0.42 : 0.24),
+                    background: toneAlpha(option.tone as Tone, selected ? 0.12 : 0.06),
+                  }}
+                >
+                  <StatusDot tone={option.tone as Tone} size={7} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[12px] font-extrabold text-[var(--text-primary)]">{option.label}</span>
+                  <span className="mono mt-0.5 block truncate text-[9.5px] tracking-[0.6px] text-[var(--text-secondary)]">
+                    {option.description}
+                  </span>
+                </span>
+                {selected && <StatusDot tone={option.tone as Tone} size={6} />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {confirmFafo && (
+        <FafoConfirmModal
+          agentName={agentName}
+          onConfirm={() => {
+            setConfirmFafo(false);
+            void setFafo(true);
+          }}
+          onCancel={() => setConfirmFafo(false)}
+        />
+      )}
+    </div>
   );
 }
 
@@ -5022,46 +5115,28 @@ function SettingsCard({ title, sub, danger = false, children }: { title: string;
 }
 
 function AutonomousModeRows() {
-  const [state, setState] = useState<AutonomousStateSnapshot | null>(null);
+  const snapshot = useAutonomousModeStore((store) => store.snapshot);
+  const load = useAutonomousModeStore((store) => store.load);
+  const setEnabled = useAutonomousModeStore((store) => store.setEnabled);
+  const setFafo = useAutonomousModeStore((store) => store.setFafo);
   const [confirmFafo, setConfirmFafo] = useState(false);
   const preferences = usePreferencesStore((store) => store.preferences);
   const agentName = preferences?.agentName?.trim() || "The agent";
 
   useEffect(() => {
-    let active = true;
-    void autonomousGetState()
-      .then((next) => {
-        if (active) setState(next);
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, []);
+    void load();
+  }, [load]);
 
-  const enabled = state?.enabled ?? false;
-  const fafo = state?.fafo ?? false;
-
-  const update = async (patch: { enabled?: boolean; fafo?: boolean }) => {
-    try {
-      setState(await autonomousSetState(patch));
-    } catch {
-      // Ignore in the non-Tauri dev shell where setState has no fallback.
-    }
-  };
+  const enabled = snapshot?.enabled ?? false;
+  const fafo = snapshot?.fafo ?? false;
 
   const onFafoToggle = () => {
     if (fafo) {
       // Turning FAFO off needs no confirmation.
-      void update({ fafo: false });
+      void setFafo(false);
     } else {
       setConfirmFafo(true);
     }
-  };
-
-  const confirmFafoOn = async () => {
-    setConfirmFafo(false);
-    await update({ fafo: true });
   };
 
   return (
@@ -5075,7 +5150,7 @@ function AutonomousModeRows() {
             on={enabled}
             dataKey="autonomous-mode"
             label="Autonomous Mode"
-            onClick={() => void update({ enabled: !enabled })}
+            onClick={() => void setEnabled(!enabled)}
           />
         </span>
       </SettingsRow>
@@ -5090,7 +5165,10 @@ function AutonomousModeRows() {
       {confirmFafo && (
         <FafoConfirmModal
           agentName={agentName}
-          onConfirm={() => void confirmFafoOn()}
+          onConfirm={() => {
+            setConfirmFafo(false);
+            void setFafo(true);
+          }}
           onCancel={() => setConfirmFafo(false)}
         />
       )}
