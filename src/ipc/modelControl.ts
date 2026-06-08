@@ -1,12 +1,21 @@
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../diagnostics/transitionInstrumentation";
 import type { ModelProfile, SidecarStatus } from "./sidecar";
 
 export const MODEL_CONTROL_COMMANDS = {
   getState: "model_control_get_state",
   searchHuggingFace: "model_control_search_huggingface",
-  downloadHuggingFace: "model_control_download_huggingface",
+  getRecommended: "model_control_get_recommended",
+  listGgufFiles: "model_control_list_gguf_files",
+  getLogo: "model_control_get_logo",
+  downloadStart: "model_download_start",
+  downloadPause: "model_download_pause",
+  downloadResume: "model_download_resume",
+  downloadCancel: "model_download_cancel",
   planFitPrint: "plan_fit_print",
 } as const;
+
+export const MODEL_DOWNLOAD_PROGRESS_EVENT = "model-download:progress";
 
 export interface ModelLibraryEntry {
   id: string;
@@ -103,11 +112,25 @@ export interface ModelHardwareSummary {
   recommendedParallel: number;
 }
 
+export interface ExplorerQuant {
+  name: string;
+  vramGb: number;
+  recommended: boolean;
+}
+
+export interface ExplorerGgufFile {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  quantization: string;
+}
+
 export interface HuggingFaceExplorerResult {
   id: string;
   name: string;
   family: string;
   provider: string;
+  hfOrg: string;
   hfRepo: string;
   filename: string;
   description: string;
@@ -120,26 +143,40 @@ export interface HuggingFaceExplorerResult {
   reasoning: boolean;
   fitsDetectedVram: boolean;
   source: string;
+  quantizations: ExplorerQuant[];
 }
+
+export type ModelDownloadStatus =
+  | "resolving"
+  | "downloading"
+  | "paused"
+  | "complete"
+  | "error"
+  | "cancelled"
+  | string;
 
 export interface ModelDownloadProgress {
   downloadId: string;
-  status: "resolving" | "downloading" | "complete" | "error" | "cancelled" | string;
+  status: ModelDownloadStatus;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
+  etaSeconds?: number | null;
   modelId?: string | null;
   filePath?: string | null;
   error?: string | null;
   modelName: string;
   filename: string;
+  quantization?: string | null;
+  hfRepo?: string | null;
 }
 
 export interface ModelDownloadRequest {
   downloadId: string;
   hfRepo: string;
   modelName: string;
-  filename: string;
+  quantization?: string | null;
+  filename?: string | null;
   sizeBytes?: number | null;
 }
 
@@ -212,17 +249,57 @@ export async function searchHuggingFaceModels(query: string, fitVramOnly: boolea
   }
 }
 
-export async function downloadHuggingFaceModel(request: ModelDownloadRequest): Promise<ModelDownloadProgress> {
+export async function getRecommendedModels(): Promise<HuggingFaceExplorerResult[]> {
   try {
-    return await invoke<ModelDownloadProgress>(MODEL_CONTROL_COMMANDS.downloadHuggingFace, { request });
+    return await invoke<HuggingFaceExplorerResult[]>(MODEL_CONTROL_COMMANDS.getRecommended);
   } catch (error) {
     if (hasTauriRuntime()) throw error;
-    return fetchDevModelControlJson<ModelDownloadProgress>("/__codedweller/model-control-hf-download", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(request),
-    });
+    return fetchDevModelControlJson<HuggingFaceExplorerResult[]>("/__codedweller/model-control-recommended").catch(() => []);
   }
+}
+
+export async function listGgufFiles(hfRepo: string): Promise<ExplorerGgufFile[]> {
+  try {
+    return await invoke<ExplorerGgufFile[]>(MODEL_CONTROL_COMMANDS.listGgufFiles, { hfRepo });
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    return [];
+  }
+}
+
+export async function getModelLogo(
+  org: string,
+  provider?: string,
+  family?: string,
+): Promise<string | null> {
+  try {
+    return await invoke<string | null>(MODEL_CONTROL_COMMANDS.getLogo, { org, provider, family });
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    return null;
+  }
+}
+
+export async function startModelDownload(request: ModelDownloadRequest): Promise<ModelDownloadProgress> {
+  return invoke<ModelDownloadProgress>(MODEL_CONTROL_COMMANDS.downloadStart, { request });
+}
+
+export async function pauseModelDownload(downloadId: string): Promise<void> {
+  await invoke(MODEL_CONTROL_COMMANDS.downloadPause, { downloadId });
+}
+
+export async function resumeModelDownload(downloadId: string): Promise<void> {
+  await invoke(MODEL_CONTROL_COMMANDS.downloadResume, { downloadId });
+}
+
+export async function cancelModelDownload(downloadId: string): Promise<void> {
+  await invoke(MODEL_CONTROL_COMMANDS.downloadCancel, { downloadId });
+}
+
+export async function listenModelDownloadProgress(
+  handler: (payload: ModelDownloadProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<ModelDownloadProgress>(MODEL_DOWNLOAD_PROGRESS_EVENT, (event) => handler(event.payload));
 }
 
 /**

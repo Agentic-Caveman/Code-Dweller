@@ -6,16 +6,26 @@ export const BOOT_COMMANDS = {
   preferencesSet: "preferences_set",
 } as const;
 
+export type ChatGptSubscriptionReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh";
+
 export interface AppPreferences {
   agentName: string;
   userName: string;
   firstRun: boolean;
+  chatgptSubscriptionReasoningEffort: ChatGptSubscriptionReasoningEffort;
 }
 
 export interface PreferencePatch {
   agentName?: string;
   userName?: string;
   firstRun?: boolean;
+  chatgptSubscriptionReasoningEffort?: ChatGptSubscriptionReasoningEffort;
 }
 
 export interface BootContext {

@@ -77,11 +77,13 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
   setEnabled: async (provider, enabled) => {
     try {
       const next = await setFrontierProviderEnabled(provider, enabled);
+      // The command returns the freshly persisted card, so patch it in directly.
+      // A full refresh() here re-reads every provider's keyring state on the UI
+      // thread and froze the app on each toggle — the optimistic patch is enough.
       set((state) => ({
         providers: replaceProvider(state.providers, next),
         statusMessage: `${next.label} ${enabled ? "enabled" : "disabled"}`,
         error: null }));
-      void get().refresh().catch(() => undefined);
       return next;
     } catch (error) {
       set({ error: errorMessage(error) });

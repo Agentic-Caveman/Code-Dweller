@@ -13,6 +13,26 @@ use tauri::State;
 
 const DEFAULT_AGENT_NAME: &str = "Agent";
 const DEFAULT_USER_NAME: &str = "User";
+const DEFAULT_REASONING_EFFORT: &str = "medium";
+const REASONING_EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+
+fn normalize_reasoning_effort(value: &str) -> String {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if REASONING_EFFORTS.contains(&trimmed.as_str()) {
+        trimmed
+    } else {
+        DEFAULT_REASONING_EFFORT.to_string()
+    }
+}
+
+/// The ChatGPT subscription reasoning effort the user selected in the Frontier
+/// tab, applied to reasoning-capable subscription models on the chat path.
+pub(crate) fn subscription_reasoning_effort(paths: &CodeDwellerPaths) -> String {
+    read_preference_document(paths)
+        .ok()
+        .map(|document| preferences_from_document(&document).chatgpt_subscription_reasoning_effort)
+        .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +40,7 @@ pub struct AppPreferences {
     pub agent_name: String,
     pub user_name: String,
     pub first_run: bool,
+    pub chatgpt_subscription_reasoning_effort: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -28,6 +49,7 @@ pub struct PreferencePatch {
     pub agent_name: Option<String>,
     pub user_name: Option<String>,
     pub first_run: Option<bool>,
+    pub chatgpt_subscription_reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +156,7 @@ pub(crate) fn boot_context_for_paths(paths: &CodeDwellerPaths) -> CommandResult<
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
+        chatgpt_subscription_reasoning_effort: preferences.chatgpt_subscription_reasoning_effort.clone(),
     };
     let rendered_caveman = render_identity(&caveman_content, &identity);
 
@@ -182,6 +205,7 @@ pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResul
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
+        chatgpt_subscription_reasoning_effort: preferences.chatgpt_subscription_reasoning_effort.clone(),
     };
     Ok(render_identity(&caveman_content, &identity))
 }
@@ -250,6 +274,13 @@ fn preferences_set_inner(
     if let Some(first_run) = patch.first_run {
         document.insert("firstRun".to_string(), Value::Bool(first_run));
     }
+    if let Some(effort) = patch.chatgpt_subscription_reasoning_effort {
+        set_string(
+            &mut document,
+            "chatgptSubscriptionReasoningEffort",
+            &normalize_reasoning_effort(&effort),
+        );
+    }
     write_preference_document(paths, &document)?;
     Ok(preferences_from_document(&document))
 }
@@ -309,6 +340,16 @@ fn ensure_preference_defaults(document: &mut Map<String, Value>) {
     if !document.get("firstRun").is_some_and(Value::is_boolean) {
         document.insert("firstRun".to_string(), Value::Bool(true));
     }
+    if !document
+        .get("chatgptSubscriptionReasoningEffort")
+        .is_some_and(Value::is_string)
+    {
+        set_string(
+            document,
+            "chatgptSubscriptionReasoningEffort",
+            DEFAULT_REASONING_EFFORT,
+        );
+    }
 }
 
 fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
@@ -331,6 +372,12 @@ fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
             .get("firstRun")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        chatgpt_subscription_reasoning_effort: normalize_reasoning_effort(
+            document
+                .get("chatgptSubscriptionReasoningEffort")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_REASONING_EFFORT),
+        ),
     }
 }
 

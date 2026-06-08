@@ -15,6 +15,8 @@ export const INFERENCE_COMMANDS = {
   setContextUsed: "inference_set_context_used",
   rebaseTokenCounter: "inference_rebase_token_counter",
   guardGenerate: "guard_inference_generate",
+  activateSubscriptionModel: "inference_activate_subscription_model",
+  clearRoute: "inference_clear_route",
 } as const;
 
 export interface ChatMessage {
@@ -118,6 +120,18 @@ export async function inferenceCancel(requestId: string): Promise<boolean> {
 
 export async function inferenceGetStatus(): Promise<InferenceStatus> {
   return invoke<InferenceStatus>(INFERENCE_COMMANDS.getStatus);
+}
+
+// Activate a connected ChatGPT Subscription model as the active chat route.
+// Pass an empty modelId to use the subscription's default model.
+export async function inferenceActivateSubscriptionModel(modelId: string): Promise<InferenceStatus> {
+  return invoke<InferenceStatus>(INFERENCE_COMMANDS.activateSubscriptionModel, { modelId });
+}
+
+// Drop any active frontier/subscription route so inference falls back to the
+// local sidecar (used when selecting a local model).
+export async function inferenceClearRoute(): Promise<InferenceStatus> {
+  return invoke<InferenceStatus>(INFERENCE_COMMANDS.clearRoute);
 }
 
 export async function inferenceSetContextUsed(tokens: number): Promise<InferenceStatus> {

@@ -1,12 +1,20 @@
 import { create } from "zustand";
 import {
+  cancelModelDownload,
   defaultModelProfile,
-  downloadHuggingFaceModel,
   getModelControlState,
+  listGgufFiles,
+  getModelLogo,
+  listenModelDownloadProgress,
+  pauseModelDownload,
+  resumeModelDownload,
   searchHuggingFaceModels,
+  startModelDownload,
+  type ExplorerGgufFile,
   type HuggingFaceExplorerResult,
   type ModelControlState,
   type ModelDownloadProgress,
+  type ModelDownloadRequest,
   type ModelLibraryEntry,
 } from "../ipc/modelControl";
 import { loadModelProfile, saveModelProfile, type ModelProfileSaveResult } from "../ipc/modelProfiles";
@@ -25,7 +33,11 @@ interface ModelControlStore {
   explorerQuery: string;
   fitVramOnly: boolean;
   explorerResults: HuggingFaceExplorerResult[];
-  activeDownload: ModelDownloadProgress | null;
+  explorerFiles: Record<string, ExplorerGgufFile[]>;
+  explorerFileLoading: Record<string, boolean>;
+  explorerFileErrors: Record<string, string | null>;
+  logos: Record<string, string | null>;
+  downloads: Record<string, ModelDownloadProgress>;
   statusMessage: string | null;
   error: string | null;
   refresh: (pollNvidia?: boolean) => Promise<ModelControlState>;
@@ -38,7 +50,13 @@ interface ModelControlStore {
   unloadActiveModel: () => Promise<void>;
   selectEmbeddingModel: (modelId: string | null) => Promise<SidecarStatus | null>;
   searchExplorer: (query?: string, fitVramOnly?: boolean) => Promise<HuggingFaceExplorerResult[]>;
-  downloadExplorerModel: (model: HuggingFaceExplorerResult) => Promise<ModelDownloadProgress>;
+  loadGgufFiles: (modelId: string, hfRepo: string) => Promise<void>;
+  loadLogo: (key: string, org: string, provider?: string, family?: string) => Promise<void>;
+  startDownload: (request: ModelDownloadRequest) => Promise<void>;
+  pauseDownload: (downloadId: string) => Promise<void>;
+  resumeDownload: (downloadId: string) => Promise<void>;
+  cancelDownload: (downloadId: string) => Promise<void>;
+  initDownloadProgress: () => void;
   selectedModel: () => ModelLibraryEntry | null;
   projectedVramMb: () => number;
   tensorSplitValues: () => number[] | null;
@@ -94,6 +112,10 @@ function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile
   return { ...profile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
 }
 
+// Guards a single app-lifetime subscription to the download-progress event so
+// re-mounting the Explorer tab does not stack duplicate listeners.
+let downloadListenerStarted = false;
+
 export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   state: null,
   selectedModelId: null,
@@ -101,7 +123,11 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   explorerQuery: "",
   fitVramOnly: false,
   explorerResults: [],
-  activeDownload: null,
+  explorerFiles: {},
+  explorerFileLoading: {},
+  explorerFileErrors: {},
+  logos: {},
+  downloads: {},
   statusMessage: null,
   error: null,
 
@@ -214,26 +240,82 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
     return results;
   },
 
-  downloadExplorerModel: async (model) => {
-    const downloadId = `download-${Date.now()}`;
-    set({
-      activeDownload: {
-        downloadId,
-        status: "resolving",
-        downloadedBytes: 0,
-        totalBytes: model.sizeBytes,
-        percent: 0,
-        modelName: model.name,
-        filename: model.filename } });
-    const progress = await downloadHuggingFaceModel({
-      downloadId,
-      hfRepo: model.hfRepo,
-      modelName: model.name,
-      filename: model.filename,
-      sizeBytes: model.sizeBytes });
-    set({ activeDownload: progress, statusMessage: "Download complete", error: null });
-    await get().refresh(false);
-    return progress;
+  loadGgufFiles: async (modelId, hfRepo) => {
+    if (get().explorerFiles[modelId] || get().explorerFileLoading[modelId]) return;
+    set((state) => ({
+      explorerFileLoading: { ...state.explorerFileLoading, [modelId]: true },
+      explorerFileErrors: { ...state.explorerFileErrors, [modelId]: null } }));
+    try {
+      const files = await listGgufFiles(hfRepo);
+      set((state) => ({
+        explorerFiles: { ...state.explorerFiles, [modelId]: files },
+        explorerFileLoading: { ...state.explorerFileLoading, [modelId]: false } }));
+    } catch (error) {
+      set((state) => ({
+        explorerFileLoading: { ...state.explorerFileLoading, [modelId]: false },
+        explorerFileErrors: {
+          ...state.explorerFileErrors,
+          [modelId]: error instanceof Error ? error.message : "Failed to list GGUF files." } }));
+    }
+  },
+
+  loadLogo: async (key, org, provider, family) => {
+    if (Object.prototype.hasOwnProperty.call(get().logos, key)) return;
+    set((state) => ({ logos: { ...state.logos, [key]: null } }));
+    try {
+      const logo = await getModelLogo(org, provider, family);
+      set((state) => ({ logos: { ...state.logos, [key]: logo } }));
+    } catch {
+      // Leave the null fallback in place; the card renders provider initials.
+    }
+  },
+
+  startDownload: async (request) => {
+    const initial = await startModelDownload(request);
+    set((state) => ({
+      downloads: { ...state.downloads, [request.downloadId]: initial },
+      statusMessage: `Downloading ${initial.filename || request.modelName}`,
+      error: null }));
+  },
+
+  pauseDownload: async (downloadId) => {
+    await pauseModelDownload(downloadId);
+  },
+
+  resumeDownload: async (downloadId) => {
+    await resumeModelDownload(downloadId);
+  },
+
+  cancelDownload: async (downloadId) => {
+    await cancelModelDownload(downloadId);
+    set((state) => {
+      const downloads = { ...state.downloads };
+      delete downloads[downloadId];
+      return { downloads };
+    });
+  },
+
+  initDownloadProgress: () => {
+    if (downloadListenerStarted) return;
+    downloadListenerStarted = true;
+    void listenModelDownloadProgress((progress) => {
+      const isTerminal = progress.status === "complete" || progress.status === "cancelled";
+      useModelControlStore.setState((state) => {
+        const downloads = { ...state.downloads };
+        if (progress.status === "cancelled") {
+          delete downloads[progress.downloadId];
+        } else {
+          downloads[progress.downloadId] = progress;
+        }
+        return { downloads };
+      });
+      if (progress.status === "complete") {
+        void useModelControlStore.getState().refresh(false);
+      }
+      void isTerminal;
+    }).catch(() => {
+      downloadListenerStarted = false;
+    });
   },
 
   selectedModel: () => {

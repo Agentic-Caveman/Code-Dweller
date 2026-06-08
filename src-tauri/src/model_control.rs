@@ -4,18 +4,39 @@ use crate::{
     runtime_lanes::{self, RuntimeLaneState},
     sidecar::{self, EmbeddingSidecarState, LlamaSidecarState, MeasuredPlacement, SidecarStatus},
 };
+use base64::{engine::general_purpose, Engine as _};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Write,
     path::{Component, Path},
-    sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime},
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Browser-style User-Agent. HuggingFace / its CDN edge rejects or throttles
+/// requests with a missing or default User-Agent, which made the Explorer look
+/// "not connected" (live search silently fell back to the curated list).
+const HF_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const BUNDLED_RECOMMENDED_MODELS: &str = include_str!("../resources/recommended-models.json");
+
+const DOWNLOAD_PROGRESS_EVENT: &str = "model-download:progress";
+
+fn hf_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(HF_USER_AGENT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +97,7 @@ pub struct HuggingFaceExplorerResult {
     pub name: String,
     pub family: String,
     pub provider: String,
+    pub hf_org: String,
     pub hf_repo: String,
     pub filename: String,
     pub description: String,
@@ -88,6 +110,63 @@ pub struct HuggingFaceExplorerResult {
     pub reasoning: bool,
     pub fits_detected_vram: bool,
     pub source: String,
+    /// Curated quantization options (recommended models only); empty for live
+    /// HuggingFace search results, which expose their files via list-gguf-files.
+    pub quantizations: Vec<ExplorerQuant>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerQuant {
+    pub name: String,
+    pub vram_gb: f64,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerGgufFile {
+    pub path: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub quantization: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RecommendedModelRaw {
+    id: String,
+    name: String,
+    family: String,
+    provider: String,
+    hf_org: String,
+    hf_repo: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    capabilities: RecommendedCapsRaw,
+    #[serde(default)]
+    context_window: u32,
+    #[serde(default)]
+    quantizations: Vec<RecommendedQuantRaw>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RecommendedCapsRaw {
+    #[serde(default)]
+    vision: bool,
+    #[serde(default)]
+    tools: bool,
+    #[serde(default)]
+    reasoning: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RecommendedQuantRaw {
+    name: String,
+    #[serde(default)]
+    vram_gb: f64,
+    #[serde(default)]
+    recommended: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -98,11 +177,17 @@ pub struct ModelDownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub percent: f64,
+    #[serde(default)]
+    pub eta_seconds: Option<u64>,
     pub model_id: Option<String>,
     pub file_path: Option<String>,
     pub error: Option<String>,
     pub model_name: String,
     pub filename: String,
+    #[serde(default)]
+    pub quantization: Option<String>,
+    #[serde(default)]
+    pub hf_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -111,7 +196,11 @@ pub struct ModelDownloadRequest {
     pub download_id: String,
     pub hf_repo: String,
     pub model_name: String,
-    pub filename: String,
+    #[serde(default)]
+    pub quantization: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
     pub size_bytes: Option<u64>,
 }
 
@@ -188,11 +277,107 @@ pub async fn model_control_search_huggingface(
 }
 
 #[tauri::command]
-pub async fn model_control_download_huggingface(
+pub fn model_control_get_recommended(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<Vec<HuggingFaceExplorerResult>> {
+    let total_vram_gb = runtime_lanes::detection_hardware_summary(&app, paths.inner())
+        .map(|runtime| (hardware_from_runtime(&runtime).total_vram_mb as f64) / 1024.0)
+        .unwrap_or(0.0);
+    Ok(curated_explorer_results(total_vram_gb))
+}
+
+#[tauri::command]
+pub async fn model_control_list_gguf_files(
+    hf_repo: String,
+) -> CommandResult<Vec<ExplorerGgufFile>> {
+    let client = hf_client();
+    let files = get_huggingface_gguf_files(&client, &hf_repo).await?;
+    Ok(files
+        .into_iter()
+        .map(|file| ExplorerGgufFile {
+            quantization: infer_quant(&file.name),
+            path: file.path,
+            name: file.name,
+            size_bytes: file.size_bytes,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn model_control_get_logo(
+    paths: State<'_, CodeDwellerPaths>,
+    org: String,
+    provider: Option<String>,
+    family: Option<String>,
+) -> CommandResult<Option<String>> {
+    let paths = paths.inner().clone();
+    Ok(fetch_provider_logo(&paths, &org, provider.as_deref(), family.as_deref()).await)
+}
+
+#[tauri::command]
+pub async fn model_download_start(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    manager: State<'_, ModelDownloadManager>,
     request: ModelDownloadRequest,
 ) -> CommandResult<ModelDownloadProgress> {
-    download_huggingface(paths.inner(), request).await
+    let paths = paths.inner().clone();
+    let job = manager.insert(request.clone());
+    let initial = ModelDownloadProgress::resolving(&request);
+    write_active_download(&paths, &initial);
+    let task_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_download_job(task_app, paths, job).await;
+    });
+    Ok(initial)
+}
+
+#[tauri::command]
+pub fn model_download_pause(
+    manager: State<'_, ModelDownloadManager>,
+    download_id: String,
+) -> CommandResult<()> {
+    if let Some(job) = manager.handle(&download_id) {
+        job.pause.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn model_download_resume(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    manager: State<'_, ModelDownloadManager>,
+    download_id: String,
+) -> CommandResult<()> {
+    let paths = paths.inner().clone();
+    if let Some(job) = manager.handle(&download_id) {
+        job.pause.store(false, Ordering::SeqCst);
+        job.cancel.store(false, Ordering::SeqCst);
+        let task_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            run_download_job(task_app, paths, job).await;
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn model_download_cancel(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    manager: State<'_, ModelDownloadManager>,
+    download_id: String,
+) -> CommandResult<()> {
+    if let Some(job) = manager.handle(&download_id) {
+        job.cancel.store(true, Ordering::SeqCst);
+        // If no streaming loop is active (e.g. a paused download), clean up here.
+        if !job.active.load(Ordering::SeqCst) {
+            cancel_cleanup(&app, paths.inner(), manager.inner(), &job);
+        }
+    }
+    Ok(())
 }
 
 
@@ -525,7 +710,7 @@ async fn search_huggingface_api(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let client = reqwest::Client::new();
+    let client = hf_client();
     let response = client
         .get("https://huggingface.co/api/models")
         .query(&[
@@ -756,7 +941,8 @@ fn hf_result_from_api_model(
         id: stable_hf_id(repo, &file.path),
         name,
         family,
-        provider,
+        provider: provider.clone(),
+        hf_org: provider,
         hf_repo: repo.to_string(),
         filename: file.path.clone(),
         description: if downloads > 0 {
@@ -782,6 +968,7 @@ fn hf_result_from_api_model(
             || lower_repo.contains("reasoning"),
         fits_detected_vram: total_vram_gb <= 0.0 || required_vram_gb <= total_vram_gb,
         source: "search".to_string(),
+        quantizations: Vec::new(),
     }
 }
 
@@ -824,177 +1011,601 @@ fn posix_basename(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
+fn load_recommended_models_raw() -> Vec<RecommendedModelRaw> {
+    serde_json::from_str::<Vec<RecommendedModelRaw>>(BUNDLED_RECOMMENDED_MODELS).unwrap_or_default()
+}
+
+fn recommended_result(raw: &RecommendedModelRaw, total_vram_gb: f64) -> HuggingFaceExplorerResult {
+    // Prefer the curated "recommended" quant, else the first listed quant.
+    let chosen = raw
+        .quantizations
+        .iter()
+        .find(|quant| quant.recommended)
+        .or_else(|| raw.quantizations.first());
+    let required_vram_gb = chosen.map(|quant| quant.vram_gb).unwrap_or(0.0);
+    let quantization = chosen
+        .map(|quant| quant.name.clone())
+        .unwrap_or_else(|| "Q4_K_M".to_string());
+    HuggingFaceExplorerResult {
+        id: raw.id.clone(),
+        name: raw.name.clone(),
+        family: raw.family.clone(),
+        provider: raw.provider.clone(),
+        hf_org: raw.hf_org.clone(),
+        hf_repo: raw.hf_repo.clone(),
+        // The concrete GGUF filename is resolved from the repo's file list at
+        // download time (quant names don't map 1:1 to filenames across repos).
+        filename: String::new(),
+        description: raw.description.clone(),
+        quantization,
+        size_bytes: 0,
+        required_vram_gb,
+        context_window: raw.context_window,
+        vision: raw.capabilities.vision,
+        tools: raw.capabilities.tools,
+        reasoning: raw.capabilities.reasoning,
+        fits_detected_vram: total_vram_gb <= 0.0 || required_vram_gb <= total_vram_gb,
+        source: "recommended".to_string(),
+        quantizations: raw
+            .quantizations
+            .iter()
+            .map(|quant| ExplorerQuant {
+                name: quant.name.clone(),
+                vram_gb: quant.vram_gb,
+                recommended: quant.recommended,
+            })
+            .collect(),
+    }
+}
+
 fn curated_explorer_results(total_vram_gb: f64) -> Vec<HuggingFaceExplorerResult> {
-    let specs = [
-        (
-            "qwen-coder-30b-a3b",
-            "Qwen3 Coder 30B-A3B",
-            "Qwen",
-            "Qwen",
-            "Qwen/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-            "qwen3-coder-30b-a3b-instruct-q4_k_m.gguf",
-            "Agentic coding model with strong tool-use behavior and long-context repository reasoning.",
-            "Q4_K_M",
-            18_000_000_000,
-            18.0,
-            131_072,
-            true,
-            true,
-            true,
-        ),
-        (
-            "llama-3.1-8b-instruct",
-            "Llama 3.1 8B Instruct",
-            "Llama",
-            "Meta",
-            "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
-            "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
-            "Balanced local chat model for smaller GPUs and CPU fallback testing.",
-            "Q4_K_M",
-            4_900_000_000,
-            6.0,
-            131_072,
-            false,
-            true,
-            false,
-        ),
-        (
-            "nomic-embed-text",
-            "Nomic Embed Text",
-            "Nomic",
-            "Nomic",
-            "nomic-ai/nomic-embed-text-v1.5-GGUF",
-            "nomic-embed-text-v1.5.Q4_K_M.gguf",
-            "Embedding-focused GGUF for local retrieval and smart paste RAG.",
-            "Q4_K_M",
-            600_000_000,
-            2.0,
-            8192,
-            false,
-            false,
-            false,
-        ),
-    ];
-    specs
-        .into_iter()
-        .map(
-            |(
-                id,
-                name,
-                family,
-                provider,
-                hf_repo,
-                filename,
-                description,
-                quantization,
-                size_bytes,
-                required_vram_gb,
-                context_window,
-                vision,
-                tools,
-                reasoning,
-            )| HuggingFaceExplorerResult {
-                id: id.to_string(),
-                name: name.to_string(),
-                family: family.to_string(),
-                provider: provider.to_string(),
-                hf_repo: hf_repo.to_string(),
-                filename: filename.to_string(),
-                description: description.to_string(),
-                quantization: quantization.to_string(),
-                size_bytes,
-                required_vram_gb,
-                context_window,
-                vision,
-                tools,
-                reasoning,
-                fits_detected_vram: total_vram_gb <= 0.0 || required_vram_gb <= total_vram_gb,
-                source: "recommended".to_string(),
-            },
-        )
+    load_recommended_models_raw()
+        .iter()
+        .map(|raw| recommended_result(raw, total_vram_gb))
         .collect()
 }
 
-async fn download_huggingface(
-    paths: &CodeDwellerPaths,
+/// Background download job registry. Each entry is a streaming HuggingFace
+/// download that can be paused (keeps its `.part`), resumed (HTTP Range), or
+/// cancelled (drops its `.part`). Progress streams to the renderer via the
+/// `model-download:progress` event. Mirrors the Electron modelDownloadManager.
+#[derive(Default)]
+pub struct ModelDownloadManager {
+    jobs: Mutex<HashMap<String, Arc<DownloadJob>>>,
+}
+
+struct DownloadJob {
     request: ModelDownloadRequest,
-) -> CommandResult<ModelDownloadProgress> {
-    let filename = safe_filename(&request.filename)?;
+    cancel: AtomicBool,
+    pause: AtomicBool,
+    active: AtomicBool,
+}
+
+enum DownloadOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+}
+
+impl ModelDownloadManager {
+    fn insert(&self, request: ModelDownloadRequest) -> Arc<DownloadJob> {
+        let id = request.download_id.clone();
+        let job = Arc::new(DownloadJob {
+            request,
+            cancel: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+        });
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.insert(id, job.clone());
+        }
+        job
+    }
+
+    fn handle(&self, id: &str) -> Option<Arc<DownloadJob>> {
+        self.jobs.lock().ok()?.get(id).cloned()
+    }
+
+    fn remove(&self, id: &str) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.remove(id);
+        }
+    }
+}
+
+impl ModelDownloadProgress {
+    fn resolving(request: &ModelDownloadRequest) -> Self {
+        ModelDownloadProgress {
+            download_id: request.download_id.clone(),
+            status: "resolving".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: request.size_bytes.unwrap_or(0),
+            percent: 0.0,
+            eta_seconds: None,
+            model_id: None,
+            file_path: None,
+            error: None,
+            model_name: request.model_name.clone(),
+            filename: request.filename.clone().unwrap_or_default(),
+            quantization: request.quantization.clone(),
+            hf_repo: Some(request.hf_repo.clone()),
+        }
+    }
+}
+
+fn download_progress(
+    request: &ModelDownloadRequest,
+    filename: &str,
+    quant_fallback: &str,
+    downloaded: u64,
+    total: u64,
+) -> ModelDownloadProgress {
+    let percent = if total > 0 {
+        ((downloaded as f64 / total as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    ModelDownloadProgress {
+        download_id: request.download_id.clone(),
+        status: "downloading".to_string(),
+        downloaded_bytes: downloaded,
+        total_bytes: total,
+        percent,
+        eta_seconds: None,
+        model_id: None,
+        file_path: None,
+        error: None,
+        model_name: request.model_name.clone(),
+        filename: filename.to_string(),
+        quantization: request
+            .quantization
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Some(quant_fallback.to_string())),
+        hf_repo: Some(request.hf_repo.clone()),
+    }
+}
+
+fn emit_download_progress(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    progress: &ModelDownloadProgress,
+) {
+    write_active_download(paths, progress);
+    let _ = app.emit(DOWNLOAD_PROGRESS_EVENT, progress);
+}
+
+fn write_active_download(paths: &CodeDwellerPaths, progress: &ModelDownloadProgress) {
+    let mut list = read_downloads(paths);
+    list.retain(|item| item.download_id != progress.download_id);
+    if !matches!(progress.status.as_str(), "complete" | "cancelled") {
+        list.push(progress.clone());
+    }
+    let _ = write_downloads(paths, &list);
+}
+
+fn readable_download_error(error: &CommandError, model_name: &str) -> String {
+    let detail = format!("{error:?}");
+    let trimmed = detail.split(['\n', '\r']).next().unwrap_or("").trim();
+    if trimmed.is_empty() {
+        format!("Download failed for {model_name}.")
+    } else {
+        format!("Download failed for {model_name}: {trimmed}")
+    }
+}
+
+async fn resolve_download_file(
+    client: &reqwest::Client,
+    repo: &str,
+    request: &ModelDownloadRequest,
+) -> CommandResult<HuggingFaceGgufFile> {
+    if let Some(filename) = request
+        .filename
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(HuggingFaceGgufFile {
+            path: filename.to_string(),
+            name: posix_basename(filename),
+            size_bytes: request.size_bytes.unwrap_or(0),
+        });
+    }
+    let files = get_huggingface_gguf_files(client, repo).await?;
+    if files.is_empty() {
+        return Err(CommandError::ModelControlFailed(
+            "No GGUF file found for this model.".to_string(),
+        ));
+    }
+    if let Some(quant) = request.quantization.as_ref() {
+        let needle = quant.to_ascii_lowercase();
+        if let Some(found) = files
+            .iter()
+            .find(|file| file.name.to_ascii_lowercase().contains(&needle))
+        {
+            return Ok(found.clone());
+        }
+    }
+    pick_preferred_gguf_file(&files).cloned().ok_or_else(|| {
+        CommandError::ModelControlFailed("No GGUF file found for this model.".to_string())
+    })
+}
+
+fn cancel_cleanup(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    manager: &ModelDownloadManager,
+    job: &DownloadJob,
+) {
+    if let Some(filename) = job.request.filename.as_deref() {
+        if let Ok(filename) = safe_filename(filename) {
+            let part = paths.models.join(format!("{filename}.part"));
+            let _ = fs::remove_file(part);
+        }
+    }
+    let mut progress = ModelDownloadProgress::resolving(&job.request);
+    progress.status = "cancelled".to_string();
+    emit_download_progress(app, paths, &progress);
+    manager.remove(&job.request.download_id);
+}
+
+async fn run_download_job(app: AppHandle, paths: CodeDwellerPaths, job: Arc<DownloadJob>) {
+    job.active.store(true, Ordering::SeqCst);
+    let outcome = stream_download(&app, &paths, &job).await;
+    job.active.store(false, Ordering::SeqCst);
+    let manager = app.state::<ModelDownloadManager>();
+    match outcome {
+        Ok(DownloadOutcome::Completed) | Ok(DownloadOutcome::Cancelled) => {
+            manager.remove(&job.request.download_id);
+        }
+        Ok(DownloadOutcome::Paused) => {}
+        Err(error) => {
+            let mut progress = ModelDownloadProgress::resolving(&job.request);
+            progress.status = "error".to_string();
+            progress.error = Some(readable_download_error(&error, &job.request.model_name));
+            emit_download_progress(&app, &paths, &progress);
+            manager.remove(&job.request.download_id);
+        }
+    }
+}
+
+async fn stream_download(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    job: &DownloadJob,
+) -> CommandResult<DownloadOutcome> {
+    let request = &job.request;
     let repo = safe_hf_repo(&request.hf_repo)?;
     fs::create_dir_all(&paths.models)
         .map_err(|error| CommandError::ModelControlFailed(format!("create models dir: {error}")))?;
+
+    emit_download_progress(app, paths, &ModelDownloadProgress::resolving(request));
+
+    let client = hf_client();
+    let file = resolve_download_file(&client, &repo, request).await?;
+    let filename = safe_filename(&file.path)?;
+    let quant_fallback = infer_quant(&file.name);
     let target = paths.models.join(&filename);
     let part = paths.models.join(format!("{filename}.part"));
-    let url = hf_resolve_url(&repo, &request.filename)?;
-    let mut response = reqwest::Client::new()
-        .get(&url)
+
+    let mut downloaded = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+    let url = hf_resolve_url(&repo, &file.path)?;
+    let mut builder = client.get(&url);
+    if downloaded > 0 {
+        builder = builder.header("Range", format!("bytes={downloaded}-"));
+    }
+    let mut response = builder
         .send()
         .await
         .map_err(|error| CommandError::ModelControlFailed(format!("download {url}: {error}")))?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if !status.is_success() && status.as_u16() != 206 {
         return Err(CommandError::ModelControlFailed(format!(
-            "download {url}: HTTP {}",
-            response.status()
+            "download {url}: HTTP {status}"
         )));
     }
-    let total_bytes = request
-        .size_bytes
-        .or_else(|| response.content_length())
-        .unwrap_or(0);
-    let mut progress = ModelDownloadProgress {
-        download_id: request.download_id.clone(),
-        status: "downloading".to_string(),
-        downloaded_bytes: 0,
-        total_bytes,
-        percent: 0.0,
-        model_id: None,
-        file_path: Some(part.to_string_lossy().to_string()),
-        error: None,
-        model_name: request.model_name.clone(),
-        filename: filename.clone(),
+    let content_length = response.content_length().unwrap_or(0);
+    let resume = status.as_u16() == 206 && downloaded > 0;
+    if !resume {
+        downloaded = 0;
+    }
+    let total_bytes = if resume {
+        downloaded + content_length
+    } else {
+        request
+            .size_bytes
+            .filter(|value| *value > 0)
+            .or(Some(file.size_bytes))
+            .filter(|value| *value > 0)
+            .unwrap_or(content_length)
     };
-    write_downloads(paths, &[progress.clone()])?;
-    let mut file = fs::File::create(&part).map_err(|error| {
-        CommandError::ModelControlFailed(format!("write {}: {error}", part.display()))
-    })?;
+
+    let mut out = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(resume)
+        .truncate(!resume)
+        .open(&part)
+        .map_err(|error| {
+            CommandError::ModelControlFailed(format!("write {}: {error}", part.display()))
+        })?;
+
+    let started = Instant::now();
+    let resume_base = downloaded;
+    let mut last_emit = Instant::now();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|error| CommandError::ModelControlFailed(format!("read download body: {error}")))?
     {
-        file.write_all(&chunk).map_err(|error| {
+        if job.cancel.load(Ordering::SeqCst) {
+            drop(out);
+            let _ = fs::remove_file(&part);
+            let mut progress = download_progress(request, &filename, &quant_fallback, 0, total_bytes);
+            progress.status = "cancelled".to_string();
+            progress.percent = 0.0;
+            emit_download_progress(app, paths, &progress);
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        if job.pause.load(Ordering::SeqCst) {
+            let _ = out.flush();
+            drop(out);
+            let mut progress =
+                download_progress(request, &filename, &quant_fallback, downloaded, total_bytes);
+            progress.status = "paused".to_string();
+            emit_download_progress(app, paths, &progress);
+            return Ok(DownloadOutcome::Paused);
+        }
+        out.write_all(&chunk).map_err(|error| {
             CommandError::ModelControlFailed(format!("write {}: {error}", part.display()))
         })?;
-        progress.downloaded_bytes = progress.downloaded_bytes.saturating_add(chunk.len() as u64);
-        progress.percent = if progress.total_bytes > 0 {
-            ((progress.downloaded_bytes as f64 / progress.total_bytes as f64) * 100.0).min(99.0)
-        } else {
-            0.0
-        };
-        write_downloads(paths, &[progress.clone()])?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            last_emit = Instant::now();
+            let mut progress =
+                download_progress(request, &filename, &quant_fallback, downloaded, total_bytes);
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let speed = (downloaded.saturating_sub(resume_base) as f64) / elapsed;
+            let remaining = total_bytes.saturating_sub(downloaded);
+            progress.eta_seconds = if speed > 0.0 && remaining > 0 {
+                Some((remaining as f64 / speed) as u64)
+            } else {
+                None
+            };
+            emit_download_progress(app, paths, &progress);
+        }
     }
-    drop(file);
+    drop(out);
+
+    if job.cancel.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&part);
+        let mut progress = download_progress(request, &filename, &quant_fallback, 0, total_bytes);
+        progress.status = "cancelled".to_string();
+        progress.percent = 0.0;
+        emit_download_progress(app, paths, &progress);
+        return Ok(DownloadOutcome::Cancelled);
+    }
+
     fs::rename(&part, &target).map_err(|error| {
         CommandError::ModelControlFailed(format!("commit {}: {error}", target.display()))
     })?;
-    progress = ModelDownloadProgress {
-        download_id: request.download_id,
-        status: "complete".to_string(),
-        downloaded_bytes: progress.downloaded_bytes,
-        total_bytes: if progress.total_bytes > 0 {
-            progress.total_bytes
-        } else {
-            progress.downloaded_bytes
-        },
-        percent: 100.0,
-        model_id: Some(filename.clone()),
-        file_path: Some(target.to_string_lossy().to_string()),
-        error: None,
-        model_name: request.model_name,
-        filename,
-    };
-    write_downloads(paths, &[progress.clone()])?;
-    Ok(progress)
+    let final_total = if total_bytes > 0 { total_bytes } else { downloaded };
+    let mut progress =
+        download_progress(request, &filename, &quant_fallback, downloaded, final_total);
+    progress.status = "complete".to_string();
+    progress.percent = 100.0;
+    progress.eta_seconds = Some(0);
+    progress.model_id = Some(filename.clone());
+    progress.file_path = Some(target.to_string_lossy().to_string());
+    emit_download_progress(app, paths, &progress);
+    Ok(DownloadOutcome::Completed)
+}
+
+// ---------------------------------------------------------------------------
+// Provider / family logos — fetched from the lobehub icon CDN (with a
+// HuggingFace org-avatar fallback) and cached on disk as PNG, returned to the
+// renderer as a data: URL. Ported from the Electron modelDownloadManager.
+// ---------------------------------------------------------------------------
+
+// Brand logos bundled with the app so provider / family icons resolve offline
+// and instantly, instead of depending on a live CDN round-trip that silently
+// fell back to letter placeholders when the network or disk cache was cold.
+// Mirrors the curated CDN map in `provider_logo_url` one-for-one.
+fn bundled_provider_logo(name: &str) -> Option<&'static [u8]> {
+    match name.to_ascii_lowercase().as_str() {
+        "nvidia" | "nemotron" => Some(include_bytes!("../resources/logos/nvidia-color.png")),
+        "alibaba" | "qwen" => Some(include_bytes!("../resources/logos/qwen-color.png")),
+        "google deepmind" | "google" | "gemma" => {
+            Some(include_bytes!("../resources/logos/gemma-color.png"))
+        }
+        "zhipu ai" => Some(include_bytes!("../resources/logos/zhipu-color.png")),
+        "glm" => Some(include_bytes!("../resources/logos/zai.png")),
+        "liquid ai" | "liquidai" => Some(include_bytes!("../resources/logos/liquid.png")),
+        "anthropic" | "claude" => Some(include_bytes!("../resources/logos/claude-color.png")),
+        // The ChatGPT Subscription card reuses the OpenAI logo.
+        "openai" | "chatgpt" => Some(include_bytes!("../resources/logos/openai.png")),
+        "googleai" => Some(include_bytes!("../resources/logos/google-color.png")),
+        "openrouter" => Some(include_bytes!("../resources/logos/openrouter.png")),
+        _ => None,
+    }
+}
+
+fn data_url_from_bytes(bytes: &[u8]) -> Option<String> {
+    let mime = detect_image_mime(bytes)?;
+    Some(format!(
+        "data:{mime};base64,{}",
+        general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+fn provider_logo_url(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "nvidia" | "nemotron" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/nvidia-color.png")
+        }
+        "alibaba" | "qwen" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/qwen-color.png")
+        }
+        "google deepmind" | "google" | "gemma" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/gemma-color.png")
+        }
+        "zhipu ai" => Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/zhipu-color.png"),
+        "glm" => Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/zai.png"),
+        "liquid ai" | "liquidai" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/liquid.png")
+        }
+        "anthropic" | "claude" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/claude-color.png")
+        }
+        "openai" => Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/openai.png"),
+        "googleai" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/google-color.png")
+        }
+        "openrouter" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/openrouter.png")
+        }
+        _ => None,
+    }
+}
+
+fn sanitize_logo_key(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(256)])
+        .trim_start()
+        .to_ascii_lowercase();
+    if prefix.starts_with("<svg") || prefix.starts_with("<?xml") {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+fn read_logo_data_url(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mime = detect_image_mime(&bytes)?;
+    Some(format!(
+        "data:{mime};base64,{}",
+        general_purpose::STANDARD.encode(&bytes)
+    ))
+}
+
+async fn fetch_and_cache_logo(
+    client: &reqwest::Client,
+    url: &str,
+    logo_path: &Path,
+) -> Option<String> {
+    let response = client
+        .get(url)
+        .header(
+            "Accept",
+            "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,image/*",
+        )
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.starts_with("image/") {
+        return None;
+    }
+    let bytes = response.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    fs::write(logo_path, &bytes).ok()?;
+    read_logo_data_url(logo_path)
+}
+
+async fn fetch_provider_logo(
+    paths: &CodeDwellerPaths,
+    org: &str,
+    provider: Option<&str>,
+    family: Option<&str>,
+) -> Option<String> {
+    let key_source = [family, provider, Some(org)]
+        .into_iter()
+        .flatten()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("-");
+    let key = sanitize_logo_key(&format!("v1-{key_source}"));
+    let dir = paths.cache.join("logos");
+    let logo_path = dir.join(format!("{key}.png"));
+    if logo_path.exists() {
+        if let Some(data_url) = read_logo_data_url(&logo_path) {
+            return Some(data_url);
+        }
+    }
+    let _ = fs::create_dir_all(&dir);
+
+    // Prefer a bundled brand logo (offline, instant) before any network fetch.
+    for candidate in [family, provider, Some(org)].into_iter().flatten() {
+        if let Some(bytes) = bundled_provider_logo(candidate) {
+            let _ = fs::write(&logo_path, bytes);
+            if let Some(data_url) = data_url_from_bytes(bytes) {
+                return Some(data_url);
+            }
+        }
+    }
+
+    let curated = [
+        family.and_then(provider_logo_url),
+        provider.and_then(provider_logo_url),
+        provider_logo_url(org),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+
+    let is_provider_card = family.map(|value| value.eq_ignore_ascii_case("provider")).unwrap_or(false);
+    let encoded_org = percent_encode_path_segment(org);
+    let avatar = format!("https://huggingface.co/{encoded_org}/avatar");
+
+    let mut urls = Vec::new();
+    if is_provider_card {
+        urls.extend(curated);
+        urls.push(avatar);
+    } else {
+        urls.push(avatar);
+        urls.extend(curated);
+    }
+
+    let client = hf_client();
+    for url in urls {
+        if let Some(data_url) = fetch_and_cache_logo(&client, &url, &logo_path).await {
+            return Some(data_url);
+        }
+    }
+    None
 }
 
 fn read_downloads(paths: &CodeDwellerPaths) -> Vec<ModelDownloadProgress> {

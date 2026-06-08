@@ -266,12 +266,20 @@ pub struct TtsTranscribeResult {
 
 
 #[tauri::command]
-pub fn tts_get_state(
+pub async fn tts_get_state(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     runtime: State<'_, TtsRuntimeState>,
 ) -> CommandResult<TtsState> {
-    tts_state(&app, paths.inner(), runtime.inner())
+    // `tts_get_state` runs on every Integrations-tab visit. Hardware detection
+    // (nvidia-smi) and venv bootstrapping are disk/subprocess work that would
+    // freeze the UI if executed on the main thread of a synchronous command, so
+    // we offload to the blocking pool and only render once it resolves.
+    let paths = paths.inner().clone();
+    let spawn_count = runtime.spawn_count();
+    tauri::async_runtime::spawn_blocking(move || tts_state(&app, &paths, spawn_count))
+        .await
+        .map_err(|error| CommandError::ModelControlFailed(format!("tts state task failed: {error}")))?
 }
 
 #[tauri::command]
@@ -464,22 +472,19 @@ pub(crate) fn tts_transcribe_inner(
 fn tts_state(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
-    runtime: &TtsRuntimeState,
+    spawn_count: u64,
 ) -> CommandResult<TtsState> {
+    // Kokoro is the single managed CPU voice engine. Its venv is created once
+    // (idempotently) so the card reports "connected"; the other engines were
+    // placeholder cards that only added render churn and lag.
     ensure_managed_venv(paths, TtsEngineId::Kokoro)?;
     let settings = load_settings(paths)?;
     let runtime_state = runtime_lanes::detection_hardware_summary(app, paths)?;
-    let recommended = recommendation_from_runtime(&runtime_state);
-    let providers = [
-        TtsEngineId::FasterQwen,
-        TtsEngineId::Orpheus,
-        TtsEngineId::Kokoro,
-        TtsEngineId::ElevenLabs,
-        TtsEngineId::OpenAi,
-    ]
-    .into_iter()
-    .map(|engine| provider_card(paths, engine, &settings, "state", recommended))
-    .collect::<CommandResult<Vec<_>>>()?;
+    let recommended = TtsEngineId::Kokoro;
+    let providers = [TtsEngineId::Kokoro]
+        .into_iter()
+        .map(|engine| provider_card(paths, engine, &settings, "state", recommended))
+        .collect::<CommandResult<Vec<_>>>()?;
     Ok(TtsState {
         chunk: "T-29",
         data_root: paths.data_root.to_string_lossy().to_string(),
@@ -487,12 +492,12 @@ fn tts_state(
         voice_root: voice_root(paths).to_string_lossy().to_string(),
         ffmpeg_available: runtime_state.ffmpeg_available,
         ffmpeg_path: runtime_state.detection.ffmpeg_path.clone(),
-        hardware_recommendation: hardware_recommendation(&runtime_state),
+        hardware_recommendation: "Kokoro recommended: CPU-safe preset voice path.".to_string(),
         recommended_engine: recommended,
         inference_slots_saturated: false,
         settings,
         providers,
-        managed_spawn_count: runtime.spawn_count(),
+        managed_spawn_count: spawn_count,
         timestamp: now(),
     })
 }
@@ -651,24 +656,6 @@ fn recommended_engine(paths: &CodeDwellerPaths) -> CommandResult<TtsEngineId> {
     Ok(TtsEngineId::FasterQwen)
 }
 
-fn recommendation_from_runtime(state: &runtime_lanes::RuntimeLaneState) -> TtsEngineId {
-    if state.detection.gpus.iter().any(|gpu| gpu.vram_free_mb >= 6_144) {
-        TtsEngineId::FasterQwen
-    } else if state.detection.gpus.iter().any(|gpu| gpu.vram_free_mb >= 2_048) {
-        TtsEngineId::Orpheus
-    } else {
-        TtsEngineId::Kokoro
-    }
-}
-
-fn hardware_recommendation(state: &runtime_lanes::RuntimeLaneState) -> String {
-    match recommendation_from_runtime(state) {
-        TtsEngineId::FasterQwen => "FasterQwen3TTS recommended: enough free VRAM for full ICL voice cloning.".to_string(),
-        TtsEngineId::Orpheus => "Orpheus recommended: balanced path for limited GPU headroom.".to_string(),
-        _ => "Kokoro recommended: CPU-safe preset voice path.".to_string(),
-    }
-}
-
 fn voices_for_engine(engine: TtsEngineId) -> Vec<String> {
     match engine {
         TtsEngineId::FasterQwen => vec!["clone".to_string(), "fasterqwen-preset".to_string()],
@@ -702,11 +689,17 @@ fn ensure_managed_venv(paths: &CodeDwellerPaths, engine: TtsEngineId) -> Command
         return Ok(());
     }
     let path = managed_venv_path(paths, engine);
+    let manifest = path.join("codedweller-tts-manifest.json");
+    // Idempotent: once the managed venv manifest exists, status reads must not
+    // re-create the directory or rewrite the manifest on every call.
+    if manifest.exists() {
+        return Ok(());
+    }
     fs::create_dir_all(path.join("Scripts")).map_err(|error| {
         CommandError::ModelControlFailed(format!("create managed TTS venv: {error}"))
     })?;
     write_json(
-        path.join("codedweller-tts-manifest.json"),
+        manifest,
         &json!({
             "engine": engine.as_str(),
             "managedBy": "Code Dweller",

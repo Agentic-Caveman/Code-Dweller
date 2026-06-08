@@ -714,6 +714,12 @@ async fn load_model_inner(
         },
     )?;
 
+    // A local inference model is now live — drop any active frontier/subscription
+    // route so it can never shadow the local sidecar in resolve_route.
+    if matches!(kind, SidecarKind::Inference) {
+        crate::inference::clear_generation_routes_for_app(app);
+    }
+
     Ok(sidecar_status(sidecar))
 }
 
