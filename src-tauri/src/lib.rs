@@ -70,6 +70,7 @@ pub fn run() {
         .manage(browser_controller::BrowserControllerState::default())
         .manage(console::ConsoleState::default())
         .manage(code_mode::CodeModeState::default())
+        .manage(model_control::ModelDownloadManager::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
 
@@ -92,12 +93,20 @@ pub fn run() {
             inference::inference_generate,
             inference::inference_cancel,
             inference::inference_get_status,
+            inference::inference_activate_subscription_model,
+            inference::inference_clear_route,
             inference::inference_set_context_used,
             inference::inference_rebase_token_counter,
             inference::guard_inference_generate,
             model_control::model_control_get_state,
             model_control::model_control_search_huggingface,
-            model_control::model_control_download_huggingface,
+            model_control::model_control_get_recommended,
+            model_control::model_control_list_gguf_files,
+            model_control::model_control_get_logo,
+            model_control::model_download_start,
+            model_control::model_download_pause,
+            model_control::model_download_resume,
+            model_control::model_download_cancel,
             runtime_lanes::runtime_lane_get_state,
             tts::tts_get_state,
             tts::tts_set_toggles,

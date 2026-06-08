@@ -31,19 +31,28 @@ function errorMessage(error: unknown) {
 }
 
 let refreshInFlight: Promise<TtsState> | null = null;
+// Last resolved state cached at module scope so re-mounting the Integrations tab
+// paints the previous engine list immediately instead of flashing empty while the
+// backend status call resolves (the "3 then 5 after lag" symptom).
+let cachedState: TtsState | null = null;
 
 function refreshTtsState(): Promise<TtsState> {
   if (!refreshInFlight) {
-    refreshInFlight = ttsGetState().finally(() => {
-      refreshInFlight = null;
-    });
+    refreshInFlight = ttsGetState()
+      .then((next) => {
+        cachedState = next;
+        return next;
+      })
+      .finally(() => {
+        refreshInFlight = null;
+      });
   }
   return refreshInFlight;
 }
 
 export function useTts() {
-  const [state, setState] = useState<TtsState | null>(null);
-  const [providers, setProviders] = useState<TtsProviderCard[]>([]);
+  const [state, setState] = useState<TtsState | null>(cachedState);
+  const [providers, setProviders] = useState<TtsProviderCard[]>(cachedState?.providers ?? []);
   const [lastVoiceCheck, setLastVoiceCheck] = useState<TtsVoiceCheckResult | null>(null);
   const [lastPreview, setLastPreview] = useState<TtsPreviewResult | null>(null);
   const [lastSpeak, setLastSpeak] = useState<TtsSpeakResult | null>(null);

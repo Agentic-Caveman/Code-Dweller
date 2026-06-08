@@ -1,92 +1,28 @@
-import { useState, useCallback, useEffect } from "react";
-import {
-  cancelSubscriptionDeviceFlow,
-  disconnectSubscription,
-  getSubscriptionStatus,
-  listSubscriptionModels,
-  startSubscriptionDeviceFlow,
-  type ChatGptSubscriptionModel,
-  type SubscriptionStatus,
-} from "../ipc/subscription";
+import { useEffect } from "react";
+import { useSubscriptionStore } from "../stores/subscriptionStore";
 
-function errorMessage(error: unknown) {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error && "message" in error) return String((error as { message?: unknown }).message);
-  return "Subscription command failed.";
-}
+// Guards the one-time initial fetch so the many components that read
+// subscription state (every Frontier provider card + the panel) share a single
+// status/model load instead of each firing their own keyring + file reads.
+let initialFetchStarted = false;
 
 export function useSubscription() {
-  const [status, setStatus] = useState<SubscriptionStatus | null>(null);
-  const [models, setModels] = useState<ChatGptSubscriptionModel[]>([]);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const refresh = useCallback(async () => {
-    try {
-      const s = await getSubscriptionStatus();
-      setStatus(s);
-      setError(null);
-      return s;
-    } catch (e) {
-      return null;
-    }
-  }, []);
-
-  const refreshModels = useCallback(async () => {
-    try {
-      const m = await listSubscriptionModels();
-      setModels(m);
-      setError(null);
-      return m;
-    } catch (e) {
-      return [];
-    }
-  }, []);
+  const status = useSubscriptionStore((state) => state.status);
+  const models = useSubscriptionStore((state) => state.models);
+  const statusMessage = useSubscriptionStore((state) => state.statusMessage);
+  const error = useSubscriptionStore((state) => state.error);
+  const refresh = useSubscriptionStore((state) => state.refresh);
+  const refreshModels = useSubscriptionStore((state) => state.refreshModels);
+  const startDeviceFlow = useSubscriptionStore((state) => state.startDeviceFlow);
+  const cancelDeviceFlow = useSubscriptionStore((state) => state.cancelDeviceFlow);
+  const disconnect = useSubscriptionStore((state) => state.disconnect);
 
   useEffect(() => {
+    if (initialFetchStarted) return;
+    initialFetchStarted = true;
     void refresh();
     void refreshModels();
   }, [refresh, refreshModels]);
-
-  const startDeviceFlow = useCallback(async () => {
-    try {
-      const s = await startSubscriptionDeviceFlow();
-      setStatus(s);
-      setStatusMessage(s.pendingAuth ? "Device flow pending" : "Subscription updated");
-      setError(null);
-      void refreshModels();
-      return s;
-    } catch (e) {
-      setError(errorMessage(e));
-      throw e;
-    }
-  }, [refreshModels]);
-
-  const cancelDeviceFlow = useCallback(async () => {
-    try {
-      const s = await cancelSubscriptionDeviceFlow();
-      setStatus(s);
-      setStatusMessage("Device flow canceled");
-      setError(null);
-      return s;
-    } catch (e) {
-      setError(errorMessage(e));
-      throw e;
-    }
-  }, []);
-
-  const disconnect = useCallback(async () => {
-    try {
-      const s = await disconnectSubscription();
-      setStatus(s);
-      setStatusMessage("Subscription disconnected");
-      setError(null);
-      return s;
-    } catch (e) {
-      setError(errorMessage(e));
-      throw e;
-    }
-  }, []);
 
   return {
     status,

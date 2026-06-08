@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { Cpu, Download, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Power, QrCode, Search, ShieldCheck, Volume2 } from "lucide-react";
+import { Brain, Cpu, Download, Eye, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Pause, Play, Power, QrCode, Search, ShieldCheck, Volume2, Wrench, X } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
 import { planFitPrint } from "../ipc/modelControl";
-import type { HuggingFaceExplorerResult, MeasuredModelPlacement } from "../ipc/modelControl";
+import type { HuggingFaceExplorerResult, MeasuredModelPlacement, ModelDownloadProgress } from "../ipc/modelControl";
 import type { MessagingBridgeCard as MessagingBridge } from "../ipc/messaging";
 import type { ModelProfile } from "../ipc/sidecar";
 import type { TtsProviderCard as TtsProvider } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
-import { useModelControlStore } from "../stores/modelControlStore";
+import { usePreferencesStore } from "../stores/preferencesStore";
+import type { ChatGptSubscriptionReasoningEffort } from "../ipc/boot";
+import { useModelControlStore, useModelPoller } from "../stores/modelControlStore";
 import { useMessagingStore } from "../stores/messagingStore";
 import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useSubscription } from "../hooks/useSubscription";
@@ -44,6 +47,9 @@ const toneAlpha = (tone: Tone, alpha: number) => `rgba(${toneRgb[tone]}, ${alpha
 
 export function ModelControlCenter() {
   useTransitionLifecycle("ModelControlCenter");
+  // Keeps the local sidecar status (library status dots, Loaded badge) live
+  // while the MCC is open — previously driven by the header model indicator.
+  useModelPoller();
   const [activeTab, setActiveTab] = useState<ModelControlTab>("Local");
   const refresh = useModelControlStore((state) => state.refresh);
   const error = useModelControlStore((state) => state.error);
@@ -595,23 +601,36 @@ function ExplorerPanel() {
   const query = useModelControlStore((store) => store.explorerQuery);
   const fitVramOnly = useModelControlStore((store) => store.fitVramOnly);
   const results = useModelControlStore((store) => store.explorerResults);
-  const activeDownload = useModelControlStore((store) => store.activeDownload);
+  const downloads = useModelControlStore((store) => store.downloads);
   const searchExplorer = useModelControlStore((store) => store.searchExplorer);
-  const downloadExplorerModel = useModelControlStore((store) => store.downloadExplorerModel);
+  const initDownloadProgress = useModelControlStore((store) => store.initDownloadProgress);
   const totalVramMb = useModelControlStore((store) => store.state?.hardware.totalVramMb ?? 0);
   const [draft, setDraft] = useState(query);
 
   useEffect(() => {
+    initDownloadProgress();
+  }, [initDownloadProgress]);
+
+  useEffect(() => {
     void searchExplorer(query, fitVramOnly);
   }, [fitVramOnly, query, searchExplorer]);
+
+  const activeDownloads = Object.values(downloads).filter(
+    (download) =>
+      download.status === "downloading" ||
+      download.status === "resolving" ||
+      download.status === "paused" ||
+      download.status === "error",
+  );
 
   return (
     <section className="min-h-0 flex-1 overflow-auto px-6 py-5" data-model-control-explorer>
       <div className="mb-4 flex items-center gap-3 rounded-[10px] border border-[rgba(58,123,213,0.22)] bg-[rgba(58,123,213,0.05)] px-4 py-3">
         <Cpu size={13} className="text-[var(--accent-blue)]" />
         <SectionLabel tone="blue">Detected VRAM · {formatMb(totalVramMb)}</SectionLabel>
-        <span data-hf-result-count={results.length} className="ml-auto mono text-[10px] text-[var(--text-muted)]">
-          HuggingFace GGUF explorer
+        <span data-hf-result-count={results.length} className="ml-auto inline-flex items-center gap-1.5 mono text-[10px] text-[var(--text-muted)]">
+          <StatusDot tone="green" pulse />
+          HuggingFace GGUF explorer · connected
         </span>
       </div>
       <div className="mb-4 grid grid-cols-[minmax(0,1fr)_180px] gap-3">
@@ -631,70 +650,302 @@ function ExplorerPanel() {
           type="button"
           data-fit-vram-filter={fitVramOnly}
           onClick={() => void searchExplorer(draft, !fitVramOnly)}
-          className="rounded-[9px] border border-[var(--border)] bg-[rgba(13,27,46,0.6)] px-3 text-[12px] font-semibold text-[var(--text-secondary)]"
+          className={`rounded-[9px] border px-3 text-[12px] font-semibold transition ${
+            fitVramOnly
+              ? "border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
+              : "border-[var(--border)] bg-[rgba(13,27,46,0.6)] text-[var(--text-secondary)]"
+          }`}
         >
           Fits VRAM
         </button>
       </div>
-      <div className="grid grid-cols-[minmax(0,1fr)_300px] gap-5">
+      <div className="grid grid-cols-[minmax(0,1fr)_320px] gap-5">
         <div className="flex min-w-0 flex-col gap-3">
           {results.map((model) => (
-            <ExplorerModelCard key={model.id} model={model} onDownload={() => void downloadExplorerModel(model)} />
+            <ExplorerModelCard key={model.id} model={model} />
           ))}
         </div>
-        <aside className="sticky top-0 h-fit rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.62)] p-4">
-          <SectionLabel tone="gold">Download Queue</SectionLabel>
-          <div className="mt-3 rounded-[10px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.06)] p-3" data-download-queue>
-            {activeDownload ? (
-              <>
-                <div className="text-[12px] font-semibold text-[var(--text-primary)]">{activeDownload.modelName}</div>
-                <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">{activeDownload.filename}</div>
-                <Meter label={activeDownload.status} value={`${Math.round(activeDownload.percent)}%`} pct={activeDownload.percent} />
-              </>
-            ) : (
-              <div className="mono text-[10px] text-[var(--text-muted)]">No active downloads</div>
-            )}
-          </div>
-        </aside>
+        <DownloadViewer downloads={activeDownloads} />
       </div>
     </section>
   );
 }
 
-function ExplorerModelCard({ model, onDownload }: { model: HuggingFaceExplorerResult; onDownload: () => void }) {
-  const caps = [
-    model.vision ? "vision" : null,
-    model.tools ? "tools" : null,
-    model.reasoning ? "reasoning" : null,
-  ].filter((cap): cap is string => Boolean(cap));
+function CapabilityIcon({ icon: Icon, active, label }: { icon: typeof Eye; active: boolean; label: string }) {
   return (
-    <article data-hf-result-row={model.id} className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-start gap-4 rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.52)] p-4">
-      <div className="flex h-10 w-10 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha("blue", 0.45), background: toneAlpha("blue", 0.14), color: toneVar.blue }}>
-        {model.family.slice(0, 1)}
-      </div>
-      <div className="min-w-0">
-        <div className="mb-1 flex flex-wrap items-center gap-2">
-          <h2 className="m-0 text-[14px] font-semibold text-[var(--text-primary)]">{model.name}</h2>
-          <Badge tone={model.fitsDetectedVram ? "green" : "amber"}>{model.fitsDetectedVram ? "Fits" : "Large"}</Badge>
+    <span
+      title={`${label}${active ? "" : " (not supported)"}`}
+      data-capability={label.toLowerCase()}
+      data-capability-active={active}
+      className="flex h-6 w-6 items-center justify-center rounded-[6px] border"
+      style={{
+        borderColor: toneAlpha(active ? "gold" : "muted", active ? 0.42 : 0.2),
+        background: toneAlpha(active ? "gold" : "muted", active ? 0.12 : 0.05),
+        color: active ? toneVar.gold : toneVar.muted,
+        opacity: active ? 1 : 0.5,
+      }}
+    >
+      <Icon size={12} />
+    </span>
+  );
+}
+
+function ggufDescriptor(quantization?: string | null, name?: string) {
+  if (quantization && quantization.trim() && quantization.toUpperCase() !== "GGUF") return quantization;
+  return name ?? "GGUF";
+}
+
+function ExplorerModelCard({ model }: { model: HuggingFaceExplorerResult }) {
+  const logos = useModelControlStore((store) => store.logos);
+  const loadLogo = useModelControlStore((store) => store.loadLogo);
+  const explorerFiles = useModelControlStore((store) => store.explorerFiles);
+  const fileLoading = useModelControlStore((store) => Boolean(store.explorerFileLoading[model.id]));
+  const fileError = useModelControlStore((store) => store.explorerFileErrors[model.id]);
+  const loadGgufFiles = useModelControlStore((store) => store.loadGgufFiles);
+  const startDownload = useModelControlStore((store) => store.startDownload);
+  const downloads = useModelControlStore((store) => store.downloads);
+
+  const logoKey = `${model.hfOrg}:${model.provider}:${model.family}`;
+  const [logoFailed, setLogoFailed] = useState(false);
+  const logo = logos[logoKey];
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [downloadOpen, setDownloadOpen] = useState(false);
+  const [selectedPath, setSelectedPath] = useState("");
+
+  const files = explorerFiles[model.id] ?? [];
+  const isRecommended = model.source === "recommended";
+
+  useEffect(() => {
+    void loadLogo(logoKey, model.hfOrg || model.provider, model.provider, model.family);
+  }, [loadLogo, logoKey, model.hfOrg, model.provider, model.family]);
+
+  useEffect(() => {
+    if (files.length === 0 || selectedPath) return;
+    const needle = model.quantization?.toLowerCase();
+    const match = needle ? files.find((file) => file.name.toLowerCase().includes(needle)) : undefined;
+    setSelectedPath((match ?? files[0]).path);
+  }, [files, selectedPath, model.quantization]);
+
+  const selectedFile = files.find((file) => file.path === selectedPath);
+  const downloadId = `${model.id}:${selectedFile?.path ?? model.quantization ?? "gguf"}`;
+  const progress = downloads[downloadId];
+  const isDownloading =
+    Boolean(progress) &&
+    (progress.status === "downloading" || progress.status === "resolving" || progress.status === "paused");
+
+  const openFiles = () => {
+    setFilesOpen((open) => !open);
+    void loadGgufFiles(model.id, model.hfRepo);
+  };
+
+  const openDownload = () => {
+    setDownloadOpen((open) => !open);
+    void loadGgufFiles(model.id, model.hfRepo);
+  };
+
+  const handleDownload = () => {
+    void startDownload({
+      downloadId,
+      hfRepo: model.hfRepo,
+      modelName: model.name,
+      quantization: selectedFile ? selectedFile.quantization : model.quantization,
+      filename: selectedFile?.path ?? null,
+      sizeBytes: selectedFile?.sizeBytes ?? null,
+    });
+  };
+
+  return (
+    <article data-hf-result-row={model.id} className="rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.52)] p-4">
+      <div className="grid grid-cols-[44px_minmax(0,1fr)_auto] items-start gap-4">
+        {logo && !logoFailed ? (
+          <img
+            src={logo}
+            alt=""
+            onError={() => setLogoFailed(true)}
+            className="h-11 w-11 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.4)] object-contain p-1.5"
+          />
+        ) : (
+          <div className="flex h-11 w-11 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha("blue", 0.45), background: toneAlpha("blue", 0.14), color: toneVar.blue }}>
+            {(model.provider || model.family).slice(0, 1).toUpperCase()}
+          </div>
+        )}
+        <div className="min-w-0">
+          <div className="mb-1 flex flex-wrap items-center gap-2">
+            <h2 className="m-0 text-[14px] font-semibold text-[var(--text-primary)]">{model.name}</h2>
+            <Badge tone="blue">{model.family}</Badge>
+            <Badge tone={model.fitsDetectedVram ? "green" : "amber"}>{model.fitsDetectedVram ? "Fits" : "Large"}</Badge>
+          </div>
+          <p className="m-0 text-[12px] leading-5 text-[var(--text-secondary)]">{model.description}</p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {isRecommended && (
+              <span className="flex items-center gap-1.5" data-capability-row>
+                <CapabilityIcon icon={Eye} active={model.vision} label="Vision" />
+                <CapabilityIcon icon={Wrench} active={model.tools} label="Tools" />
+                <CapabilityIcon icon={Brain} active={model.reasoning} label="Reasoning" />
+              </span>
+            )}
+            {selectedFile ? (
+              <span className="mono text-[10.5px] text-[var(--text-secondary)]" title={selectedFile.name}>
+                {ggufDescriptor(selectedFile.quantization, selectedFile.name)} · {formatBytes(selectedFile.sizeBytes)}
+              </span>
+            ) : (
+              <>
+                <Badge tone="blue">{model.quantization}</Badge>
+                <span className="mono text-[10.5px] text-[var(--text-secondary)]">{model.requiredVramGb.toFixed(1)} GB VRAM</span>
+              </>
+            )}
+          </div>
         </div>
-        <p className="m-0 text-[12px] leading-5 text-[var(--text-secondary)]">{model.description}</p>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          {caps.map((cap) => (
-            <Badge key={cap} tone="gold">{cap}</Badge>
-          ))}
-          <Badge tone="blue">{model.quantization}</Badge>
-          <span className="mono text-[10.5px] text-[var(--text-secondary)]">{model.requiredVramGb.toFixed(1)} GB VRAM</span>
+        <div className="flex flex-col items-end gap-2">
+          <SmallButton tone="blue" onClick={() => void openUrl(`https://huggingface.co/${model.hfRepo}`).catch(() => undefined)}>
+            <span className="inline-flex items-center gap-1.5"><ExternalLink size={10} /> Model Card</span>
+          </SmallButton>
+          <SmallButton tone="gold" filled onClick={openDownload}>
+            <span className="inline-flex items-center gap-1.5"><Download size={10} /> {isDownloading ? "Downloading…" : "Download"}</span>
+          </SmallButton>
         </div>
       </div>
-      <div className="flex flex-col items-end gap-2">
-        <SmallButton tone="blue">
-          <span className="inline-flex items-center gap-1.5"><ExternalLink size={10} /> Card</span>
-        </SmallButton>
-        <SmallButton tone="gold" filled onClick={onDownload}>
-          <span className="inline-flex items-center gap-1.5"><Download size={10} /> Download</span>
-        </SmallButton>
-      </div>
+
+      {(model.quantizations.length > 0 || files.length > 0 || fileLoading) && (
+        <button
+          type="button"
+          onClick={openFiles}
+          className="mt-3 text-[11px] font-semibold text-[var(--accent-cyan)] hover:underline"
+        >
+          {filesOpen ? "Hide GGUF files" : "Show GGUF files"}
+        </button>
+      )}
+
+      {filesOpen && (
+        <div className="mt-2 flex flex-col gap-1.5 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.35)] p-3" data-gguf-file-list>
+          {fileLoading && <div className="mono text-[10.5px] text-[var(--text-muted)]">Loading GGUF files…</div>}
+          {fileError && <div className="mono text-[10.5px] text-[var(--status-red)]">{fileError}</div>}
+          {!fileLoading && files.length > 0
+            ? files.map((file) => (
+                <div key={file.path} className="flex items-center justify-between gap-3" title={file.name}>
+                  <span className="mono min-w-0 flex-1 truncate text-[10.5px] text-[var(--text-secondary)]">{ggufDescriptor(file.quantization, file.name)}</span>
+                  <span className="mono text-[10.5px] text-[var(--text-muted)]">{formatBytes(file.sizeBytes)}</span>
+                </div>
+              ))
+            : !fileLoading &&
+              model.quantizations.map((quant) => (
+                <div key={quant.name} className="flex items-center justify-between gap-3">
+                  <span className="mono text-[10.5px] text-[var(--text-secondary)]">{quant.name}{quant.recommended ? " · recommended" : ""}</span>
+                  <span className="mono text-[10.5px] text-[var(--text-muted)]">{quant.vramGb.toFixed(1)} GB</span>
+                </div>
+              ))}
+        </div>
+      )}
+
+      {downloadOpen && (
+        <div className="mt-2 flex flex-wrap items-center gap-3 rounded-[8px] border border-[rgba(201,168,76,0.2)] bg-[rgba(201,168,76,0.05)] p-3" data-download-panel>
+          {files.length > 0 ? (
+            <select
+              value={selectedFile?.path ?? ""}
+              onChange={(event) => setSelectedPath(event.currentTarget.value)}
+              aria-label="Choose quantization"
+              className="h-8 min-w-[260px] flex-1 rounded-[7px] border border-[var(--border)] bg-[#16243b] px-2 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none"
+            >
+              <option value="" className="bg-[#16243b] text-[var(--text-primary)]">Choose a quantization…</option>
+              {files.map((file) => (
+                <option key={file.path} value={file.path} className="bg-[#16243b] text-[var(--text-primary)]">
+                  {ggufDescriptor(file.quantization, file.name)} · {formatBytes(file.sizeBytes)}
+                </option>
+              ))}
+            </select>
+          ) : fileLoading ? (
+            <span className="mono text-[10.5px] text-[var(--text-muted)]">Loading GGUF file list…</span>
+          ) : (
+            <span className="mono text-[10.5px] text-[var(--text-secondary)]">Recommended quant: {model.quantization} · {model.requiredVramGb.toFixed(1)} GB</span>
+          )}
+          <SmallButton tone="gold" filled disabled={fileLoading || isDownloading} onClick={handleDownload}>
+            <span className="inline-flex items-center gap-1.5"><Download size={10} /> {isDownloading ? "Downloading…" : "Download"}</span>
+          </SmallButton>
+        </div>
+      )}
     </article>
+  );
+}
+
+function formatEta(seconds?: number | null) {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const total = Math.round(seconds);
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  if (minutes >= 60) {
+    const hours = Math.floor(minutes / 60);
+    return `${hours}h ${minutes % 60}m left`;
+  }
+  return minutes > 0 ? `${minutes}m ${secs}s left` : `${secs}s left`;
+}
+
+function DownloadViewer({ downloads }: { downloads: ModelDownloadProgress[] }) {
+  const pauseDownload = useModelControlStore((store) => store.pauseDownload);
+  const resumeDownload = useModelControlStore((store) => store.resumeDownload);
+  const cancelDownload = useModelControlStore((store) => store.cancelDownload);
+
+  return (
+    <aside className="sticky top-0 h-fit rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.62)] p-4">
+      <SectionLabel tone="gold">Download Viewer</SectionLabel>
+      <div className="mt-3 flex flex-col gap-2" data-download-queue>
+        {downloads.length === 0 ? (
+          <div className="rounded-[10px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.06)] p-3 mono text-[10px] text-[var(--text-muted)]">
+            No active downloads
+          </div>
+        ) : (
+          downloads.map((download) => {
+            const downloading = download.status === "downloading" || download.status === "resolving";
+            const eta = formatEta(download.etaSeconds);
+            return (
+              <div key={download.downloadId} data-download-row={download.downloadId} className="rounded-[10px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.06)] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]" title={download.filename}>
+                    {download.filename || download.modelName}
+                  </span>
+                  <span className="mono text-[10px] text-[var(--text-muted)]">
+                    {download.totalBytes > 0 ? formatBytes(download.totalBytes) : "—"}
+                  </span>
+                </div>
+                <Meter label={download.status} value={`${Math.round(download.percent)}%`} pct={download.percent} tone={download.status === "error" ? "red" : "gold"} />
+                <div className="mt-1 flex items-center justify-between gap-2">
+                  <span className="mono text-[9.5px] text-[var(--text-muted)]">
+                    {formatBytes(download.downloadedBytes)} / {download.totalBytes > 0 ? formatBytes(download.totalBytes) : "—"}
+                    {downloading && eta ? ` · ${eta}` : ""}
+                    {download.status === "paused" ? " · paused" : ""}
+                    {download.status === "error" ? " · failed" : ""}
+                  </span>
+                  <span className="flex items-center gap-1">
+                    {downloading ? (
+                      <IconButton title="Pause" onClick={() => void pauseDownload(download.downloadId)}><Pause size={11} /></IconButton>
+                    ) : (
+                      <IconButton title={download.status === "error" ? "Retry" : "Resume"} onClick={() => void resumeDownload(download.downloadId)}><Play size={11} /></IconButton>
+                    )}
+                    <IconButton title="Cancel" onClick={() => void cancelDownload(download.downloadId)}><X size={11} /></IconButton>
+                  </span>
+                </div>
+                {download.status === "error" && download.error && (
+                  <div className="mono mt-1 text-[9.5px] text-[var(--status-red)]">{download.error}</div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function IconButton({ title, onClick, children }: { title: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onClick={onClick}
+      className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--border)] bg-[rgba(20,34,54,0.6)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+    >
+      {children}
+    </button>
   );
 }
 
@@ -975,12 +1226,42 @@ const frontierLetter: Record<FrontierProviderId, string> = {
   openrouter: "R",
 };
 
+// Brand-logo lookup key per frontier provider. The ChatGPT Subscription card
+// reuses the OpenAI logo; Google uses the Google AI (Gemini) mark.
+const frontierLogoOrg: Record<FrontierProviderId, string> = {
+  openai: "openai",
+  chatgpt: "openai",
+  anthropic: "anthropic",
+  google: "googleai",
+  openrouter: "openrouter",
+};
+
+const REASONING_EFFORT_OPTIONS: { value: ChatGptSubscriptionReasoningEffort; label: string }[] = [
+  { value: "none", label: "None" },
+  { value: "minimal", label: "Minimal" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "xHigh" },
+];
+
 function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState(false);
+  const logos = useModelControlStore((state) => state.logos);
+  const loadLogo = useModelControlStore((state) => state.loadLogo);
+  const logoOrg = frontierLogoOrg[provider.id];
+  const logoKey = `frontier:${logoOrg}`;
+  const logo = logos[logoKey];
+  const [logoFailed, setLogoFailed] = useState(false);
+  useEffect(() => {
+    void loadLogo(logoKey, logoOrg, logoOrg, "provider");
+  }, [loadLogo, logoKey, logoOrg]);
   const connect = useFrontierStore((state) => state.connect);
   const disconnect = useFrontierStore((state) => state.disconnect);
   const setEnabled = useFrontierStore((state) => state.setEnabled);
+  const reasoningEffort = usePreferencesStore((state) => state.preferences?.chatgptSubscriptionReasoningEffort ?? "medium");
+  const updatePreferences = usePreferencesStore((state) => state.updatePreferences);
   const { status: subscriptionStatus, startDeviceFlow: startSubscriptionDeviceFlow, cancelDeviceFlow: cancelSubscriptionDeviceFlow, disconnect: disconnectSubscription } = useSubscription();
   const tone = frontierTone[provider.id];
   const isSubscription = provider.kind === "subscription" && provider.id === "chatgpt";
@@ -1051,14 +1332,24 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
       style={{ borderColor: connected || subscriptionPending ? toneAlpha(statusTone, 0.32) : "var(--border)", background: connected || subscriptionPending ? toneAlpha(statusTone, 0.06) : "rgba(13,27,46,0.5)" }}
     >
       <div className="flex items-start gap-3">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(tone, 0.45), background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
-          {frontierLetter[provider.id]}
-        </div>
+        {logo && !logoFailed ? (
+          <img
+            src={logo}
+            alt=""
+            onError={() => setLogoFailed(true)}
+            className="h-9 w-9 shrink-0 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.4)] object-contain p-1"
+          />
+        ) : (
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(tone, 0.45), background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
+            {frontierLetter[provider.id]}
+          </div>
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">{provider.label}</h2>
             <Badge tone={provider.kind === "subscription" ? "cyan" : tone}>{provider.kind === "subscription" ? "subscription" : "api key"}</Badge>
             <Badge tone={provider.enabled ? "green" : "muted"}>{provider.enabled ? "enabled" : "disabled"}</Badge>
+            {isSubscription && <Badge tone="muted">Expert Setup</Badge>}
           </div>
           <p className="m-0 mt-1 text-[11.5px] leading-5 text-[var(--text-muted)]">{provider.description}</p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1073,14 +1364,34 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
               data-subscription-pending-code={subscriptionStatus.pending.userCode}
             >
               <span className="mono text-[11px] font-semibold text-[var(--status-amber)]">{subscriptionStatus.pending.userCode}</span>
-              <a
-                href={subscriptionStatus.pending.verificationUriComplete}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+              <button
+                type="button"
+                onClick={() => void openUrl(subscriptionStatus.pending!.verificationUriComplete).catch(() => undefined)}
+                className="inline-flex items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--accent-cyan)] hover:underline"
               >
                 <ExternalLink size={10} /> Open
-              </a>
+              </button>
+            </div>
+          )}
+          {isSubscription && (
+            <div className="mt-3 flex flex-wrap items-center gap-2" data-subscription-reasoning>
+              <span className="mono text-[10.5px] text-[var(--text-secondary)]">Reasoning</span>
+              <select
+                data-subscription-reasoning-effort={reasoningEffort}
+                aria-label="ChatGPT subscription reasoning effort"
+                value={reasoningEffort}
+                onChange={(event) =>
+                  void updatePreferences({
+                    chatgptSubscriptionReasoningEffort: event.currentTarget.value as ChatGptSubscriptionReasoningEffort,
+                  }).catch(() => undefined)
+                }
+                className="h-8 rounded-[7px] border border-[var(--border)] bg-[#16243b] px-2 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none"
+              >
+                {REASONING_EFFORT_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value} className="bg-[#16243b] text-[var(--text-primary)]">{option.label}</option>
+                ))}
+              </select>
+              <span className="mono text-[9.5px] text-[var(--text-muted)]">applied to reasoning-capable subscription models</span>
             </div>
           )}
           {provider.error && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{provider.error}</div>}
@@ -1134,7 +1445,7 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
           >
             <span className="inline-flex items-center gap-1.5">
               {subscriptionPending || connected ? <Power size={11} /> : <LogIn size={11} />}
-              {subscriptionPending ? "Cancel" : connected ? "Disconnect" : "Connect"}
+              {subscriptionPending ? "Cancel" : connected ? "Disconnect" : subscriptionNeedsReauth ? "Re-authorize" : "Connect"}
             </span>
           </SmallButton>
         )}
@@ -1282,10 +1593,10 @@ function SelectRow({ label, value, options, labels, onChange, dataKey }: { label
         data-model-control-select={dataKey ?? label}
         value={value}
         onChange={(event) => onChange(event.currentTarget.value)}
-        className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+        className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[#16243b] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none"
       >
         {options.map((option, index) => (
-          <option key={`${label}-${option || "none"}`} value={option}>
+          <option key={`${label}-${option || "none"}`} value={option} className="bg-[#16243b] text-[var(--text-primary)]">
             {labels?.[index] ?? option}
           </option>
         ))}

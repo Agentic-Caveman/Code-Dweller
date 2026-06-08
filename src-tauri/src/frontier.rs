@@ -198,11 +198,16 @@ struct OAuthConfigLoad {
 
 
 
+// Async so the per-provider keyring + OAuth-config reads run on a worker thread
+// instead of freezing the UI thread every time the Frontier tab is opened.
 #[tauri::command]
-pub fn frontier_list_providers(
+pub async fn frontier_list_providers(
     paths: State<'_, CodeDwellerPaths>,
 ) -> CommandResult<FrontierProviderList> {
-    build_provider_list(paths.inner())
+    let paths = paths.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || build_provider_list(&paths))
+        .await
+        .map_err(|error| CommandError::FrontierProviderFailed(format!("list providers task: {error}")))?
 }
 
 #[tauri::command]

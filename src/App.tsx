@@ -86,7 +86,7 @@ import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
-import { ActiveModelIndicator } from "./components/ActiveModelIndicator";
+import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
 import { contextRingMetrics } from "./components/chat/contextMetrics";
 import { TokenCounter } from "./components/chat/TokenCounter";
@@ -131,6 +131,9 @@ import type { MessagingBridgeId } from "./ipc/messaging";
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "./ipc/inference";
 import { useAutonomousModeStore, deriveMode, type PermissionMode } from "./stores/autonomousModeStore";
+import { useModelControlStore } from "./stores/modelControlStore";
+import { useActiveModelStore, useActiveModelPoller } from "./stores/activeModelStore";
+import { useSubscriptionStore } from "./stores/subscriptionStore";
 import "./App.css";
 
 type ViewId =
@@ -2245,45 +2248,6 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           </div>
           <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           {statusText && <span className="mono text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
-          <div className="ml-1 flex items-center gap-1">
-            <button
-              type="button"
-              title="Copy"
-              data-chat-copy-button
-              disabled={message.status === "streaming"}
-              onClick={() => void handleCopy()}
-              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Copy size={12} />
-            </button>
-            <button
-              type="button"
-              title="Regenerate"
-              data-chat-regenerate-button
-              disabled={isStreaming || message.noModel}
-              onClick={() => void handleRegenerate()}
-              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <RefreshCw size={12} />
-            </button>
-          </div>
-        </div>
-      )}
-      {isUser && (
-        <div className="mb-1 flex items-center justify-end gap-1">
-          <button
-            type="button"
-            title="Edit"
-            data-chat-edit-button
-            disabled={isStreaming}
-            onClick={() => {
-              setDraft(message.content);
-              setEditing(true);
-            }}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <Pencil size={12} />
-          </button>
         </div>
       )}
       <div
@@ -2352,6 +2316,57 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         )}
         {actionError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{actionError}</div>}
       </div>
+      {!editing && !isUser && (
+        <div className="mt-2 flex items-center gap-1">
+          <button
+            type="button"
+            title="Copy"
+            data-chat-copy-button
+            disabled={message.status === "streaming"}
+            onClick={() => void handleCopy()}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Copy size={12} />
+          </button>
+          <button
+            type="button"
+            title="Regenerate"
+            data-chat-regenerate-button
+            disabled={isStreaming || message.noModel}
+            onClick={() => void handleRegenerate()}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <RefreshCw size={12} />
+          </button>
+        </div>
+      )}
+      {!editing && isUser && (
+        <div className="mt-1.5 flex items-center justify-end gap-1">
+          <button
+            type="button"
+            title="Copy"
+            data-chat-copy-button
+            disabled={message.status === "streaming"}
+            onClick={() => void handleCopy()}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Copy size={12} />
+          </button>
+          <button
+            type="button"
+            title="Edit"
+            data-chat-edit-button
+            disabled={isStreaming}
+            onClick={() => {
+              setDraft(message.content);
+              setEditing(true);
+            }}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Pencil size={12} />
+          </button>
+        </div>
+      )}
     </article>
   );
 }
@@ -2849,7 +2864,7 @@ function ChatBubble({
           />
           <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={handleIncognitoToggle} dataKey="incognito" />
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
-          <ActiveModelIndicator compact />
+          <ModelPicker />
           <PermissionsChip />
           {variant === "code" && <WorkspaceRootChip root={workspaceRoot} />}
           <div className="flex-1" />
@@ -3184,9 +3199,9 @@ function PermissionsChip() {
   }, [load]);
 
   const options = [
-    { mode: "ask", label: "Ask Permissions", description: "prompt before each action", tone: "green" },
-    { mode: "autonomous", label: "Autonomous", description: "pre-approved actions run", tone: "amber" },
-    { mode: "fafo", label: "FAFO", description: "no prompts for ordinary actions", tone: "red" },
+    { mode: "ask", label: "Ask Permission", description: "prompt before each action", tone: "green" },
+    { mode: "autonomous", label: "Allowlist", description: "pre-approved actions run", tone: "amber" },
+    { mode: "fafo", label: "Welcome Home", description: "no prompts for ordinary actions", tone: "red" },
   ] as const;
 
   const choose = (next: PermissionMode) => {
@@ -3387,6 +3402,185 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
               </button>
             );
           })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Composer model picker: the active chat model (local sidecar or an activated
+// frontier/subscription route) plus a popover to switch between local GGUF
+// models and connected ChatGPT Subscription models. Selecting a subscription
+// model sets the inference route so chat stops reporting "no model loaded".
+function ModelPicker() {
+  const [isOpen, setIsOpen] = useState(false);
+  const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
+  useActiveModelPoller();
+
+  const status = useActiveModelStore((state) => state.status);
+  const activateSubscriptionModel = useActiveModelStore((state) => state.activateSubscriptionModel);
+  const refreshActive = useActiveModelStore((state) => state.refresh);
+
+  const models = useModelControlStore((state) => state.state?.models) ?? [];
+  const refreshModels = useModelControlStore((state) => state.refresh);
+  const selectModel = useModelControlStore((state) => state.selectModel);
+  const loadSelectedModel = useModelControlStore((state) => state.loadSelectedModel);
+
+  const subStatus = useSubscriptionStore((state) => state.status);
+  const subModels = useSubscriptionStore((state) => state.models);
+  const refreshSub = useSubscriptionStore((state) => state.refresh);
+  const refreshSubModels = useSubscriptionStore((state) => state.refreshModels);
+
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const localModels = models.filter((model) => !model.isMmproj);
+  const subscriptionConnected = Boolean(subStatus?.connected);
+  const loaded = Boolean(status?.loaded);
+  const activeId = status?.modelId ?? "";
+  const activeRoute = status?.route ?? "local";
+  const label = loaded ? shortModelId(activeId) : "No model";
+  const tone = loaded ? "var(--status-green)" : "var(--text-muted)";
+
+  const toggle = () => {
+    const next = !isOpen;
+    setIsOpen(next);
+    if (next) {
+      setError(null);
+      if (models.length === 0) void refreshModels(false).catch(() => undefined);
+      void refreshSub();
+      void refreshSubModels();
+      void refreshActive();
+    }
+  };
+
+  const selectLocal = async (id: string) => {
+    setBusy(id);
+    setError(null);
+    try {
+      await selectModel(id);
+      await loadSelectedModel();
+      await refreshActive();
+      setIsOpen(false);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Failed to load model.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const selectSubscription = async (id: string) => {
+    setBusy(`sub:${id}`);
+    setError(null);
+    try {
+      await activateSubscriptionModel(id);
+      setIsOpen(false);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Failed to activate subscription model.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="relative" ref={menuRef}>
+      <button
+        type="button"
+        data-model-picker="true"
+        data-active-model-id={activeId}
+        data-active-model-route={activeRoute}
+        aria-expanded={isOpen}
+        aria-haspopup="menu"
+        onClick={toggle}
+        title={loaded ? activeId : "No model loaded — pick one"}
+        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-[rgba(77,184,200,0.22)] bg-[rgba(77,184,200,0.07)] px-2 hover:border-[rgba(77,184,200,0.5)]"
+      >
+        <Cpu size={12} className="shrink-0" style={{ color: tone }} />
+        <span className="mono min-w-0 truncate text-[10.5px] font-semibold" style={{ color: tone }}>
+          {label}
+        </span>
+        <ChevronDown size={10} className={cn("shrink-0 text-[var(--text-secondary)] transition-transform", isOpen && "rotate-180")} />
+      </button>
+      {isOpen && (
+        <div
+          role="menu"
+          className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-h-[360px] w-[280px] overflow-auto rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[28px]"
+        >
+          {error && <div className="px-3 py-2 text-[10.5px] font-semibold text-[var(--status-red)]">{error}</div>}
+
+          <div className="mono px-3 pb-1 pt-2 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+            Local Models
+          </div>
+          {localModels.length === 0 ? (
+            <div className="px-3 pb-2 text-[10.5px] text-[var(--text-muted)]">No local GGUF models found.</div>
+          ) : (
+            localModels.map((model) => {
+              const selected = activeRoute === "local" && loaded && activeId.replace(/\\/g, "/") === model.id.replace(/\\/g, "/");
+              const isBusy = busy === model.id;
+              return (
+                <button
+                  type="button"
+                  key={model.id}
+                  data-model-picker-local={model.id}
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  disabled={Boolean(busy)}
+                  onClick={() => void selectLocal(model.id)}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                    selected && "bg-[rgba(255,255,255,0.045)]",
+                  )}
+                >
+                  <Cpu size={13} className="shrink-0" style={{ color: toneVar.gold }} />
+                  <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.name}</span>
+                  {isBusy ? (
+                    <span className="mono text-[9px] text-[var(--text-muted)]">loading…</span>
+                  ) : (
+                    selected && <StatusDot tone="green" size={6} />
+                  )}
+                </button>
+              );
+            })
+          )}
+
+          {subscriptionConnected && (
+            <>
+              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+                ChatGPT Subscription
+              </div>
+              {subModels.length === 0 ? (
+                <div className="px-3 pb-2 text-[10.5px] text-[var(--text-muted)]">No subscription models available.</div>
+              ) : (
+                subModels.map((model) => {
+                  const selected = activeRoute === "subscription" && loaded && activeId === model.id;
+                  const isBusy = busy === `sub:${model.id}`;
+                  return (
+                    <button
+                      type="button"
+                      key={model.id}
+                      data-model-picker-subscription={model.id}
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      disabled={Boolean(busy)}
+                      onClick={() => void selectSubscription(model.id)}
+                      className={cn(
+                        "flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                        selected && "bg-[rgba(255,255,255,0.045)]",
+                      )}
+                    >
+                      <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.cyan }} />
+                      <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.label}</span>
+                      {isBusy ? (
+                        <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
+                      ) : (
+                        selected && <StatusDot tone="cyan" size={6} />
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </>
+          )}
         </div>
       )}
     </div>
@@ -5179,24 +5373,24 @@ function AutonomousModeRows() {
   return (
     <>
       <SettingsRow
-        label="Autonomous Mode"
+        label="Allowlist Mode"
         desc={`Removes per-action confirmations. ${agentName} acts on its own judgement inside the cave.`}
       >
         <span data-autonomous-mode-target className="inline-flex">
           <Toggle
             on={enabled}
             dataKey="autonomous-mode"
-            label="Autonomous Mode"
+            label="Allowlist Mode"
             onClick={() => void setEnabled(!enabled)}
           />
         </span>
       </SettingsRow>
       {enabled && (
         <SettingsRow
-          label="FAFO Mode"
+          label="Welcome Home Mode"
           desc="Skips permission prompts for ordinary actions. Protected-boundary policy still applies."
         >
-          <Toggle on={fafo} dataKey="fafo-mode" label="FAFO Mode" onClick={onFafoToggle} />
+          <Toggle on={fafo} dataKey="fafo-mode" label="Welcome Home Mode" onClick={onFafoToggle} />
         </SettingsRow>
       )}
       {confirmFafo && (
@@ -5239,7 +5433,7 @@ function FafoConfirmModal({
         className="w-full max-w-[520px] rounded-[12px] border border-[rgba(217,85,85,0.42)] bg-[rgba(11,22,38,0.97)] p-5 shadow-[0_22px_60px_rgba(0,0,0,0.55)] backdrop-blur-[30px]"
       >
         <div className="mb-3 mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-red)]">
-          FAFO Mode
+          Welcome Home Mode
         </div>
         <h2
           id="fafo-confirm-title"
@@ -5248,7 +5442,7 @@ function FafoConfirmModal({
           Let {agentName} run without prompts?
         </h2>
         <p className="mb-5 text-[12.5px] leading-[1.55] text-[var(--text-secondary)]">
-          FAFO runs ordinary actions immediately — no permission prompt and no pre-approval list.
+          Welcome Home runs ordinary actions immediately — no permission prompt and no pre-approval list.
           Protected boundaries still follow your protected-boundary policy, and any attempt to change
           permission, classifier, or gate authority stays hard-denied. You are responsible for
           everything {agentName} does.

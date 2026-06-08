@@ -180,10 +180,44 @@ impl SubscriptionState {
         Ok(status_from_inner(paths, &inner, config.as_ref()))
     }
 
+    /// Whether a usable refresh token is present (volatile or in the keyring).
+    pub fn is_connected(&self, paths: &CodeDwellerPaths) -> bool {
+        self.snapshot(paths).map(|status| status.connected).unwrap_or(false)
+    }
 }
 
+/// Responses-API endpoint for the ChatGPT subscription, used to build the
+/// active subscription generation route.
+pub fn subscription_responses_endpoint(paths: &CodeDwellerPaths) -> CommandResult<String> {
+    Ok(load_subscription_config(paths)?.chatgpt.responses_endpoint)
+}
+
+/// Resolve a subscription model id (empty → the configured default) to its
+/// concrete model id and context window for route activation.
+pub fn subscription_model_target(
+    paths: &CodeDwellerPaths,
+    model_id: &str,
+) -> CommandResult<(String, u32)> {
+    let config = load_subscription_config(paths)?;
+    let resolved = if model_id.trim().is_empty() {
+        config.chatgpt.default_model.clone()
+    } else {
+        model_id.to_string()
+    };
+    let context_window = config
+        .chatgpt
+        .available_models
+        .iter()
+        .find(|model| model.id == resolved)
+        .map(|model| model.context_window)
+        .unwrap_or(0);
+    Ok((resolved, context_window))
+}
+
+// Async so the keyring read + config file load run off the UI thread. These are
+// fetched on every Frontier-tab open and were a visible source of stutter.
 #[tauri::command]
-pub fn subscription_get_status(
+pub async fn subscription_get_status(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, SubscriptionState>,
 ) -> CommandResult<SubscriptionStatus> {
@@ -191,7 +225,7 @@ pub fn subscription_get_status(
 }
 
 #[tauri::command]
-pub fn subscription_list_models(
+pub async fn subscription_list_models(
     paths: State<'_, CodeDwellerPaths>,
 ) -> CommandResult<Vec<ChatGptSubscriptionModel>> {
     Ok(load_subscription_config(paths.inner())?

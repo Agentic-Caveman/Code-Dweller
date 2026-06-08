@@ -340,6 +340,50 @@ pub fn inference_get_status(
     inference_status(sidecar.inner(), inference.inner())
 }
 
+/// Make a connected ChatGPT Subscription model the active chat route so the
+/// composer reports a loaded model and generation streams via the Responses
+/// API. Mirrors the Electron `loadSubscriptionModel` selection path. An empty
+/// `model_id` selects the subscription's configured default model.
+#[tauri::command]
+pub fn inference_activate_subscription_model(
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+    subscription_state: State<'_, SubscriptionState>,
+    model_id: String,
+) -> CommandResult<InferenceStatus> {
+    let paths = paths.inner();
+    if !subscription_state.inner().is_connected(paths) {
+        return Err(CommandError::SubscriptionFailed(
+            "ChatGPT Subscription is not connected. Sign in from the Frontier Models panel before selecting it.".to_string(),
+        ));
+    }
+    let endpoint = subscription::subscription_responses_endpoint(paths)?;
+    let (resolved_model, context_window) = subscription::subscription_model_target(paths, &model_id)?;
+    {
+        let mut inner = inference.inner().inner.lock().unwrap();
+        inner.subscription_route = Some(SubscriptionRoute {
+            model_id: resolved_model,
+            endpoint,
+            context_max: if context_window > 0 { context_window } else { 128_000 },
+            probe: false,
+        });
+        inner.frontier_route = None;
+    }
+    Ok(inference_status(sidecar.inner(), inference.inner()))
+}
+
+/// Drop any active frontier/subscription route so inference resolves against the
+/// local llama sidecar again. Invoked when a local model is selected.
+#[tauri::command]
+pub fn inference_clear_route(
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+) -> InferenceStatus {
+    clear_generation_routes(inference.inner());
+    inference_status(sidecar.inner(), inference.inner())
+}
+
 #[tauri::command]
 pub fn inference_set_context_used(
     app: AppHandle,
@@ -404,6 +448,21 @@ pub(crate) fn reset_tool_transport_state(inference: &InferenceState) {
 pub(crate) fn reset_tool_transport_state_for_app(app: &AppHandle) {
     if let Some(inference) = app.try_state::<InferenceState>() {
         reset_tool_transport_state(inference.inner());
+    }
+}
+
+pub(crate) fn clear_generation_routes(inference: &InferenceState) {
+    let mut inner = inference.inner.lock().unwrap();
+    inner.subscription_route = None;
+    inner.frontier_route = None;
+}
+
+/// Clear any active frontier/subscription route. Called when a local model is
+/// (un)loaded so a stale subscription route can never shadow the local sidecar
+/// in `resolve_route`.
+pub(crate) fn clear_generation_routes_for_app(app: &AppHandle) {
+    if let Some(inference) = app.try_state::<InferenceState>() {
+        clear_generation_routes(inference.inner());
     }
 }
 
@@ -1568,7 +1627,8 @@ async fn stream_subscription_responses_once(
     allowed_tools: &[String],
 ) -> CommandResult<SubscriptionPassResult> {
     let client = reqwest::Client::new();
-    let body = subscription_responses_body(&route, &messages, allowed_tools);
+    let reasoning_effort = crate::boot::subscription_reasoning_effort(paths);
+    let body = subscription_responses_body(&route, &messages, allowed_tools, &reasoning_effort);
     let probe = matches!(route, GenerationRoute::Subscription { probe: true, .. });
     let mut response = send_subscription_responses_request(
         app,
@@ -2076,10 +2136,17 @@ fn chat_completion_tools(allowed_tools: &[String]) -> Vec<Value> {
         .collect()
 }
 
+fn supports_subscription_reasoning(model_id: &str) -> bool {
+    // Mirrors the Electron build: reasoning effort applies to gpt-5* and o-series
+    // subscription models (Responses API). Other models reject the field.
+    model_id.starts_with("gpt-5") || model_id.starts_with('o')
+}
+
 fn subscription_responses_body(
     route: &GenerationRoute,
     messages: &[Value],
     allowed_tools: &[String],
+    reasoning_effort: &str,
 ) -> Value {
     let instructions = messages
         .iter()
@@ -2089,14 +2156,18 @@ fn subscription_responses_body(
         .collect::<Vec<_>>()
         .join("\n\n");
     let input = subscription_input_items(messages);
-    json!({
+    let mut body = json!({
         "model": route.model_id(),
         "instructions": if instructions.trim().is_empty() { "You are a helpful assistant." } else { instructions.as_str() },
         "input": input,
         "stream": true,
         "store": false,
         "tools": subscription_response_tools(allowed_tools),
-    })
+    });
+    if supports_subscription_reasoning(route.model_id()) && reasoning_effort != "none" {
+        body["reasoning"] = json!({ "effort": reasoning_effort });
+    }
+    body
 }
 
 fn subscription_input_items(messages: &[Value]) -> Vec<Value> {
