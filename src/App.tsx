@@ -34,7 +34,6 @@ import {
   Code2,
   Copy,
   Cpu,
-  Diff,
   Download,
   Eye,
   ExternalLink,
@@ -92,6 +91,7 @@ import { contextRingMetrics } from "./components/chat/contextMetrics";
 import { ToolTimelineBlock } from "./components/chat/ToolTimelineBlock";
 import { TokenCounter } from "./components/chat/TokenCounter";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
+import { buildWorkspaceTreeNodes, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import {
   closePanel,
   detachPanel,
@@ -126,7 +126,6 @@ import {
   type ChatTimelineMessage,
   type SmartPasteAttachment,
 } from "./stores/chatHistoryStore";
-import type { PendingDiff } from "./ipc/codeMode";
 import type { MessagingBridgeId } from "./ipc/messaging";
 
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
@@ -249,21 +248,18 @@ function useConsoleShortcut(panelRoute: PanelId | null) {
       if (event.key !== "`" && event.code !== "Backquote") return;
       event.preventDefault();
       const mode = useSessionUiStore.getState().panels.console.mode;
-      void (mode === "closed" ? openSoloDockedPanel("console") : closePanel("console"));
+      void (mode === "closed" ? openPanelDocked("console") : closePanel("console"));
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [panelRoute]);
 }
 
-async function openSoloDockedPanel(panelId: PanelId): Promise<void> {
-  const panels = useSessionUiStore.getState().panels;
-  await Promise.all(
-    PANEL_IDS.filter((id) => id !== panelId && panels[id].mode === "docked").map((id) =>
-      closePanel(id).catch(() => undefined),
-    ),
-  );
-  await openPanelDocked(panelId);
+// Panels are independent open/closed states: opening one never closes another.
+// Clicking a panel control toggles only that panel.
+async function togglePanelDocked(panelId: PanelId): Promise<void> {
+  const mode = useSessionUiStore.getState().panels[panelId].mode;
+  await (mode === "closed" ? openPanelDocked(panelId) : closePanel(panelId));
 }
 
 function Frame({
@@ -534,24 +530,29 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
   const sessionTitle = useChatHistoryStore((state) => state.sessionTitle);
   const incognito = useChatHistoryStore((state) => state.incognito);
-  const messages = useChatHistoryStore((state) => state.messages);
   const interactionMode = useChatHistoryStore((state) => state.interactionMode);
   const setInteractionMode = useChatHistoryStore((state) => state.setInteractionMode);
-  const chatState = interactionMode === "code" ? "code" : interactionMode === "agentic" ? "agentic" : messages.length === 0 ? "empty" : "active";
+  const messages = useChatHistoryStore((state) => state.messages);
+  const projectRootOpen = useSessionUiStore((state) => state.panels.projectRoot.mode === "docked");
   const handleModeChange = (mode: ChatMode) => {
     void setInteractionMode(mode).catch(() => undefined);
   };
 
+  // Mode changes only ever OPEN the panels that mode needs; panels that are
+  // already open stay open regardless of which mode the user switches to.
   useEffect(() => {
-    if (chatState === "code") void openSoloDockedPanel("viewport");
-    if (chatState === "agentic") void openSoloDockedPanel("taskBoard");
-  }, [chatState]);
+    if (interactionMode === "code") {
+      void openPanelDocked("viewport");
+      void openPanelDocked("projectRoot");
+    }
+    if (interactionMode === "agentic") void openPanelDocked("taskBoard");
+  }, [interactionMode]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let active = true;
     void listenForPanelDockRequests((panelId) => {
-      void openSoloDockedPanel(panelId);
+      void openPanelDocked(panelId);
     }).then((nextUnlisten) => {
       if (!active) {
         nextUnlisten();
@@ -581,31 +582,10 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
       />
       {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
       {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} setActiveView={setActiveView} />}
-      {chatState === "code" ? (
-        <div data-code-dweller-surface="true" data-user-facing-soul="CAVEMAN.md">
-          <CodeFilesDrawer />
-          <CodeDwellerSession />
-          <ChatBubble
-            variant="code"
-            contextOpen={showContextDetails}
-            onContextToggle={() => setShowContextDetails((value) => !value)}
-            onModeChange={handleModeChange}
-            onOpenModelCenter={() => setActiveView("models")}
-          />
-        </div>
-      ) : chatState === "agentic" ? (
-        <>
-          <TopStrip title="wire the agentic toggle" subtitle="· 2 hours ago" showActiveModel={false} />
-          <ActiveAgenticCavemanSession />
-          <ChatBubble
-            variant="agentic"
-            contextOpen={showContextDetails}
-            onContextToggle={() => setShowContextDetails((value) => !value)}
-            onModeChange={handleModeChange}
-            onOpenModelCenter={() => setActiveView("models")}
-          />
-        </>
-      ) : chatState === "active" ? (
+      {projectRootOpen && <CodeFilesDrawer />}
+      {messages.length === 0 ? (
+        <NewSessionEmptyState />
+      ) : (
         <>
           <TopStrip
             title={sessionTitle || "New session"}
@@ -614,20 +594,16 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
             showActiveModel={false}
           />
           <ActiveCavemanSession />
-          <ChatBubble
-            variant="active"
-            contextOpen={showContextDetails}
-            onContextToggle={() => setShowContextDetails((value) => !value)}
-            onModeChange={handleModeChange}
-            onOpenModelCenter={() => setActiveView("models")}
-          />
-        </>
-      ) : (
-        <>
-          <NewSessionEmptyState />
-          <ChatBubble variant="empty" onModeChange={handleModeChange} onOpenModelCenter={() => setActiveView("models")} />
         </>
       )}
+      <ChatBubble
+        mode={interactionMode}
+        isEmptySession={messages.length === 0}
+        contextOpen={showContextDetails}
+        onContextToggle={() => setShowContextDetails((value) => !value)}
+        onModeChange={handleModeChange}
+        onOpenModelCenter={() => setActiveView("models")}
+      />
       <PanelDockLayer />
     </div>
   );
@@ -636,12 +612,23 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
 function PanelDockLayer() {
   useTransitionLifecycle("PanelDockLayer");
   const panels = useSessionUiStore((state) => state.panels);
+  const dockOrder = useSessionUiStore((state) => state.dockOrder);
+  // Project Root docks on the left edge (rendered by ChatSurface); every other
+  // docked panel stacks against the right edge. The most recently opened panel
+  // takes the rightmost slot and earlier ones shift left, so e.g. Task Board
+  // and Viewport sit side by side.
+  const ordered = [...dockOrder];
+  for (const panelId of PANEL_IDS) {
+    if (panels[panelId].mode === "docked" && !ordered.includes(panelId)) ordered.push(panelId);
+  }
+  const rightDocked = ordered
+    .reverse()
+    .filter((panelId) => panelId !== "projectRoot" && panels[panelId].mode === "docked");
   let rightOffset = 0;
 
   return (
     <>
-      {PANEL_IDS.map((panelId) => {
-        if (panels[panelId].mode !== "docked") return null;
+      {rightDocked.map((panelId) => {
         const currentOffset = rightOffset;
         rightOffset += PANEL_CONFIG[panelId].width;
         return <DockedPanel key={panelId} panelId={panelId} rightOffset={currentOffset} />;
@@ -691,7 +678,9 @@ function PanelChrome({
   const showViewportCodePath = panelId === "viewport" && interactionMode === "code" && Boolean(codeActiveFilePath);
   const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: config.width } : undefined;
   const dockedInset =
-    panelId === "taskBoard" ? "absolute bottom-4 top-4 rounded-[18px]" : "absolute bottom-6 top-[60px] rounded-[18px]";
+    panelId === "taskBoard" || panelId === "viewport"
+      ? "absolute bottom-4 top-4 rounded-[18px]"
+      : "absolute bottom-6 top-[60px] rounded-[18px]";
 
   return (
     <motion.aside
@@ -760,12 +749,33 @@ function CodeFilesDrawer() {
   const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
   const loadWorkspace = useCodeModeStore((state) => state.loadWorkspace);
   const selectFile = useCodeModeStore((state) => state.selectFile);
+  const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
+  const pickWorkspaceRoot = useCodeModeStore((state) => state.pickWorkspaceRoot);
   const lastError = useCodeModeStore((state) => state.lastError);
   const files = tree?.files ?? [];
+  const nodes = useMemo(() => buildWorkspaceTreeNodes(files), [files]);
+  const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(new Set());
 
   useEffect(() => {
     void loadWorkspace(sessionWorkspaceRoot);
   }, [loadWorkspace, sessionWorkspaceRoot]);
+
+  const handleFolderClick = (path: string) => {
+    setCollapsedFolders((current) => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+    // Selecting a folder scopes the diff area to the combined diffs of every
+    // changed file beneath it; selecting a file narrows to that file alone.
+    setDiffScope({ path, kind: "folder" });
+  };
+
+  const handleFileClick = (path: string) => {
+    setDiffScope({ path, kind: "file" });
+    void selectFile(path);
+  };
 
   return (
     <motion.aside
@@ -773,6 +783,7 @@ function CodeFilesDrawer() {
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.22, ease: "easeOut" }}
       data-code-files-drawer="true"
+      data-panel-id="projectRoot"
       data-workspace-root={workspaceRoot ?? ""}
       data-branch={tree?.branch ?? ""}
       data-aggregate-added={tree?.aggregateAdded ?? 0}
@@ -782,33 +793,60 @@ function CodeFilesDrawer() {
       <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
         <Folder size={12} className="text-[var(--accent-cyan)]" />
         <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
-          {workspaceRoot ? rootLabel(workspaceRoot) : "select root"}
+          Project Root
         </span>
-        <Search size={13} className="ml-auto text-[var(--text-secondary)]" />
+        <button
+          data-panel-close="projectRoot"
+          title="Close Project Root"
+          onClick={() => void closePanel("projectRoot")}
+          className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+        >
+          <X size={11} />
+        </button>
       </div>
+      {workspaceRoot && (
+        <div
+          data-project-root-path={workspaceRoot}
+          title={workspaceRoot}
+          className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-2 text-[10.5px] text-[var(--accent-gold)]"
+        >
+          <Folder size={11} style={{ color: toneVar.gold }} />
+          <span className="min-w-0 flex-1 truncate font-semibold">{rootLabel(workspaceRoot)}</span>
+        </div>
+      )}
       <div className="flex-1 overflow-auto px-3 py-3">
         {lastError && (
           <div className="mb-2 rounded-[7px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[10px] font-semibold text-[var(--status-red)]">
             {lastError}
           </div>
         )}
-        <TreeFolder label={workspaceRoot ? rootLabel(workspaceRoot) : "workspace"} />
-        {files.length === 0 ? (
+        {!workspaceRoot ? (
+          <div data-project-root-empty-state="true" className="flex flex-col gap-2.5 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-3 py-3">
+            <span className="text-[11.5px] font-semibold leading-[1.5] text-[var(--text-secondary)]">
+              Select a project root folder to begin.
+            </span>
+            <button
+              type="button"
+              data-project-root-select="true"
+              onClick={() => void pickWorkspaceRoot().catch(() => undefined)}
+              className="mono self-start rounded-[8px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.5px] text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)]"
+            >
+              Select root
+            </button>
+          </div>
+        ) : nodes.length === 0 ? (
           <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
-            No workspace files loaded
+            This folder has no files to show.
           </div>
         ) : (
-          files.map((file) => (
-            <FileRow
-              key={file.path}
-              path={file.path}
-              added={file.added}
-              removed={file.removed}
-              pending={file.pending}
-              active={activeFilePath === file.path}
-              onSelect={() => void selectFile(file.path)}
-            />
-          ))
+          <WorkspaceTreeRows
+            nodes={nodes}
+            depth={0}
+            collapsedFolders={collapsedFolders}
+            activeFilePath={activeFilePath}
+            onFolderClick={handleFolderClick}
+            onFileClick={handleFileClick}
+          />
         )}
       </div>
       <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-[10px] text-[var(--text-secondary)]">
@@ -821,270 +859,109 @@ function CodeFilesDrawer() {
   );
 }
 
-function TreeFolder({ label, indent = 0 }: { label: string; indent?: number }) {
+function WorkspaceTreeRows({
+  nodes,
+  depth,
+  collapsedFolders,
+  activeFilePath,
+  onFolderClick,
+  onFileClick,
+}: {
+  nodes: WorkspaceTreeNode[];
+  depth: number;
+  collapsedFolders: ReadonlySet<string>;
+  activeFilePath: string | null;
+  onFolderClick: (path: string) => void;
+  onFileClick: (path: string) => void;
+}) {
   return (
-    <div className="mono flex h-7 items-center gap-2 text-[11px] font-semibold text-[var(--text-secondary)]" style={{ paddingLeft: indent * 18 }}>
-      <Folder size={11} className="text-[var(--accent-cyan)]" />
-      {label}
-    </div>
+    <>
+      {nodes.map((node) =>
+        node.kind === "folder" ? (
+          <div key={node.path}>
+            <button
+              type="button"
+              data-code-mode-folder={node.path}
+              data-folder-collapsed={collapsedFolders.has(node.path)}
+              onClick={() => onFolderClick(node.path)}
+              className="mono flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              style={{ paddingLeft: 8 + depth * 14 }}
+            >
+              <ChevronDown
+                size={9}
+                className={cn("shrink-0 text-[var(--text-muted)] transition-transform", collapsedFolders.has(node.path) && "-rotate-90")}
+              />
+              <Folder size={11} className="shrink-0 text-[var(--accent-cyan)]" />
+              <span className="min-w-0 flex-1 truncate">{node.name}</span>
+              {(node.added > 0 || node.removed > 0) && collapsedFolders.has(node.path) && (
+                <span className="shrink-0 text-[10px]">
+                  <span className="text-[var(--status-green)]">+{node.added}</span>{" "}
+                  <span className="text-[var(--status-red)]">-{node.removed}</span>
+                </span>
+              )}
+            </button>
+            {!collapsedFolders.has(node.path) && (
+              <WorkspaceTreeRows
+                nodes={node.children}
+                depth={depth + 1}
+                collapsedFolders={collapsedFolders}
+                activeFilePath={activeFilePath}
+                onFolderClick={onFolderClick}
+                onFileClick={onFileClick}
+              />
+            )}
+          </div>
+        ) : (
+          <FileRow
+            key={node.path}
+            node={node}
+            depth={depth}
+            active={activeFilePath === node.path}
+            onSelect={() => onFileClick(node.path)}
+          />
+        ),
+      )}
+    </>
   );
 }
 
 function FileRow({
-  path,
-  added,
-  removed,
-  pending,
+  node,
+  depth,
   active = false,
   onSelect,
 }: {
-  path: string;
-  added: number;
-  removed: number;
-  pending: boolean;
+  node: WorkspaceTreeFileNode;
+  depth: number;
   active?: boolean;
   onSelect?: () => void;
 }) {
-  const indent = Math.max(0, path.split("/").length - 1);
-  const tone: Tone = pending ? "gold" : added > 0 || removed > 0 ? "green" : "muted";
-  const delta = added || removed ? `+${added} -${removed}` : "";
+  const tone: Tone = node.pending ? "gold" : node.added > 0 || node.removed > 0 ? "green" : "muted";
+  const delta = node.added || node.removed ? `+${node.added} -${node.removed}` : "";
   return (
     <button
       type="button"
-      data-code-mode-file={path}
-      data-pending={pending}
-      data-added={added}
-      data-removed={removed}
+      data-code-mode-file={node.path}
+      data-pending={node.pending}
+      data-added={node.added}
+      data-removed={node.removed}
       className={cn(
         "mono flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[11px] font-semibold",
         active ? "bg-[rgba(77,184,200,0.08)] text-[var(--text-primary)]" : "text-[var(--text-secondary)]",
       )}
-      style={{ paddingLeft: 8 + indent * 18 }}
+      style={{ paddingLeft: 8 + (depth + 1) * 14 }}
       onClick={onSelect}
     >
       <FileText size={10} style={{ color: toneVar[tone] }} />
-      <span className="min-w-0 flex-1 truncate">{fileName(path)}</span>
+      <span className="min-w-0 flex-1 truncate">{node.name}</span>
       {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
     </button>
   );
 }
 
-function CodeDwellerSession() {
-  const agentLabel = usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "Caveman";
-  const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
-  const activeFilePath = useCodeModeStore((state) => state.activeFilePath);
-  const activeFileContent = useCodeModeStore((state) => state.activeFileContent);
-  const pendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
-  const pendingDiff = pendingDiffs.find((diff) => diff.path === activeFilePath) ?? pendingDiffs[0] ?? null;
-  return (
-    <section
-      data-code-dweller-session="true"
-      data-workspace-root={workspaceRoot ?? ""}
-      data-active-file={activeFilePath ?? ""}
-      data-pending-diff-count={pendingDiffs.length}
-      data-agentic-phase-path="true"
-      className="absolute bottom-[178px] left-[360px] right-[520px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5"
-    >
-      <div className="flex w-full max-w-[720px] flex-col gap-5 overflow-hidden">
-        <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.5] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
-          review the pending workspace edit, keep it gated until I accept it, and leave CAVEMAN.md as the user-facing soul.
-        </div>
-        <div className="self-stretch overflow-hidden">
-          <div className="mb-3 flex items-center gap-2">
-            <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
-              <StatusDot tone="cyan" size={5} />
-            </div>
-            <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
-          </div>
-          <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.6] text-[var(--text-primary)]">
-            <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
-              <span className="font-extrabold">STEP 1:</span> inspect the selected workspace file through the Code Dweller read path before proposing an edit.
-            </div>
-            <CodeToolReadBlock path={activeFilePath ?? pendingDiff?.path ?? "no file"} content={activeFileContent || pendingDiff?.oldContent || ""} />
-            <div data-reasoning-block="true" className="rounded-[10px] border border-[rgba(201,168,76,0.16)] bg-[rgba(201,168,76,0.035)] p-3">
-              <div className="mono mb-2 text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--accent-gold)]">
-                &gt; Reasoning · review gate
-              </div>
-              <p className="m-0 text-[12.5px] italic leading-[1.65] text-[var(--text-primary)]">
-                Code mode treats writes as proposals first. The pending diff is visible inline and in the Live Diff tab;
-                accepting it goes through the native write path with a snapshot marker, while rejecting leaves disk alone.
-              </p>
-            </div>
-            <p className="m-0">Here&apos;s the proposed edit. It is not on disk until accepted.</p>
-            <InlineCodeDiff diff={pendingDiff} />
-          </div>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function CodeToolReadBlock({ path, content }: { path: string; content: string }) {
-  const codeLines = content ? content.split(/\r?\n/).slice(0, 12) : ["No file body loaded"];
-  return (
-    <div data-tool-card="read_file" className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
-      <div className="mono flex items-center gap-2 px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
-        <ChevronDown size={10} className="text-[var(--text-secondary)]" />
-        Read 1 file
-      </div>
-      <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
-        <div className="mono mb-2 flex items-center gap-2 text-[10px]">
-          <span className="min-w-0 truncate text-[var(--text-secondary)]">&gt; {path}</span>
-          <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
-        </div>
-        <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
-          Tool: <span className="text-[var(--accent-cyan)]">read_file</span>
-          <span className="mx-2">Permission:</span>
-          <span className="text-[var(--status-green)]">allowed</span>
-        </div>
-        <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
-          &quot;path&quot;: &quot;{path}&quot;
-        </div>
-        <pre className="mono m-0 max-h-[128px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
-          {codeLines.join("\n")}
-        </pre>
-      </div>
-      <div className="mono flex items-center justify-between border-t border-[var(--glass-border)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
-        <span>&gt; Audit metadata</span>
-        <span className="text-[var(--status-green)]">Success</span>
-      </div>
-    </div>
-  );
-}
-
-function InlineCodeDiff({ diff }: { diff: PendingDiff | null }) {
-  const acceptDiff = useCodeModeStore((state) => state.acceptDiff);
-  const rejectDiff = useCodeModeStore((state) => state.rejectDiff);
-  if (!diff) {
-    return (
-      <div
-        data-inline-code-diff="true"
-        data-pending-path=""
-        data-added="0"
-        className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)] p-3 text-[12px] text-[var(--text-secondary)]"
-      >
-        No pending diff is waiting for review.
-      </div>
-    );
-  }
-  return (
-    <div
-      data-inline-code-diff="true"
-      data-pending-path={diff.path}
-      data-added={diff.added}
-      data-removed={diff.removed}
-      className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]"
-    >
-      <div className="mono flex items-center gap-2 border-b border-[var(--glass-border)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-primary)]">
-        <Diff size={11} className="text-[var(--accent-gold)]" />
-        <span className="min-w-0 flex-1 truncate">{diff.path}</span>
-        <span className="text-[var(--status-green)]">+{diff.added}</span>
-        <span className="text-[var(--status-red)]">-{diff.removed}</span>
-        <button
-          type="button"
-          data-code-mode-accept-diff={diff.path}
-          onClick={() => void acceptDiff(diff.path)}
-          className="rounded-[6px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 py-0.5 text-[var(--accent-gold)]"
-        >
-          Accept
-        </button>
-        <button
-          type="button"
-          data-code-mode-reject-diff={diff.path}
-          onClick={() => void rejectDiff(diff.path)}
-          className="rounded-[6px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-0.5 text-[var(--status-red)]"
-        >
-          Reject
-        </button>
-      </div>
-      <DiffLines diff={diff} compact />
-    </div>
-  );
-}
-
-function DiffLines({ diff, compact = false }: { diff: PendingDiff; compact?: boolean }) {
-  const rows = diffRows(diff);
-  return (
-    <div className={cn("mono overflow-hidden text-[10.5px] leading-[1.65]", compact ? "max-h-[128px]" : "h-full overflow-auto py-2")}>
-      {rows.map((row, index) => (
-        <div
-          key={`${row.line}-${index}`}
-          className={cn(
-            "grid grid-cols-[42px_1fr] gap-2 px-3",
-            row.kind === "add" && "bg-[rgba(61,186,110,0.12)] text-[rgba(184,235,204,0.86)]",
-            row.kind === "rem" && "bg-[rgba(217,85,85,0.12)] text-[rgba(244,177,177,0.86)]",
-          )}
-        >
-          <span className="select-none text-right text-[var(--text-muted)]">{row.line}</span>
-          <span className="min-w-0 truncate">
-            {row.kind === "add" ? "+ " : row.kind === "rem" ? "- " : "  "}
-            {row.text}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function diffRows(diff: PendingDiff) {
-  const oldLines = diff.oldContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
-  const newLines = diff.newContent.split(/\r?\n/).filter((line, index, lines) => line || index < lines.length - 1);
-  return [
-    ...oldLines.map((text, index) => ({ line: String(index + 1), kind: "rem" as const, text })),
-    ...newLines.map((text, index) => ({ line: String(index + 1), kind: "add" as const, text })),
-  ];
-}
-
 function rootLabel(path: string) {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : path;
-}
-
-function fileName(path: string) {
-  const parts = path.split("/").filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : path;
-}
-
-function ActiveAgenticCavemanSession() {
-  const agentLabel = usePreferencesStore((state) => state.preferences?.agentName)?.trim() || "Caveman";
-  return (
-    <section className="absolute bottom-[178px] left-[60px] right-[360px] top-14 z-10 flex justify-center overflow-hidden px-8 pt-5">
-      <div className="flex w-full max-w-[720px] flex-col gap-7 overflow-hidden">
-        <div className="max-w-[460px] self-end rounded-[14px] bg-[rgba(20,34,54,0.62)] px-4 py-3 text-[13.5px] font-semibold leading-[1.5] text-[var(--text-primary)] shadow-[0_10px_28px_rgba(0,0,0,0.14)]">
-          ok this is getting tangled. break it into actual tasks so i can follow along - the agentic toggle, the planning
-          skill gate, then verify on disk.
-        </div>
-        <div className="self-stretch">
-          <div className="mb-3 flex items-center gap-2">
-            <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
-              <StatusDot tone="cyan" size={5} />
-            </div>
-            <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
-          </div>
-          <div className="flex flex-col gap-3 text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
-            <p className="m-0">
-              Three discrete tasks on the board. Phase 1 is the gate on send-path. Before I patch anything I want to
-              walk the command registration graph so I know exactly what touches the Tauri backend.
-            </p>
-            <div className="border-l-2 border-[var(--accent-cyan)] py-2 pl-3">
-              Now <span className="font-extrabold">STEP 3:</span> searching for registered Tauri commands across all files. Let me
-              search each backend module individually since command handlers define the app boundary.
-            </div>
-            <AgenticToolReadBlock />
-            <div className="border-l-2 border-[rgba(201,168,76,0.42)] py-2 pl-3 text-[var(--text-secondary)]">
-              File too large for one read per methodology rules. Let me use `search_files` instead since we&apos;re
-              searching for a pattern.
-            </div>
-            <div className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.42)] px-3 py-2">
-              <span className="mono text-[11px] text-[var(--text-primary)]">&gt; Searched 1 location</span>
-              <span className="mono ml-2 text-[10px] text-[var(--text-secondary)]">- &quot;generate_handler&quot;</span>
-            </div>
-            <p className="m-0">Truncated - let me collect the remaining Tauri command registrations from each module file.</p>
-          </div>
-        </div>
-      </div>
-    </section>
-  );
 }
 
 function filterSessions(sessions: SessionMetadata[], query: string): SessionMetadata[] {
@@ -1269,15 +1146,19 @@ function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiv
           ? Grid2X2
           : tool.action === "console"
             ? Terminal
-            : History,
+            : tool.action === "projectRoot"
+              ? Folder
+              : History,
   }));
+  // Each tool toggles only its own panel: opening one never closes the others,
+  // and clicking an already-open panel closes just that panel.
   const handleToolAction = (action: ToolsDrawerAction) => {
     onClose();
     if (action === "sessions") {
       setActiveView("sessions");
       return;
     }
-    void openSoloDockedPanel(action).catch(() => undefined);
+    void togglePanelDocked(action).catch(() => undefined);
   };
 
   return (
@@ -1321,49 +1202,6 @@ function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiv
         })}
       </div>
     </motion.aside>
-  );
-}
-
-function AgenticToolReadBlock() {
-  const codeLines = [
-    "mod paths;",
-    "",
-    "use tauri::Manager;",
-    "",
-    "pub fn run() {",
-    "    tauri::Builder::default()",
-    "        .plugin(tauri_plugin_fs::init())",
-    "        .plugin(tauri_plugin_shell::init())",
-  ];
-
-  return (
-    <div className="overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.45)]">
-      <div className="mono flex items-center gap-2 px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
-        <ChevronDown size={10} className="text-[var(--text-secondary)]" />
-        Read 1 file
-      </div>
-      <div className="mx-3 mb-3 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.42)] p-3">
-        <div className="mono mb-2 flex items-center gap-2 text-[10px]">
-          <span className="text-[var(--text-secondary)]">&gt; src-tauri\src\lib.rs</span>
-          <span className="ml-auto font-semibold uppercase text-[var(--status-green)]">success</span>
-        </div>
-        <div className="mono mb-2 text-[9.5px] text-[var(--text-secondary)]">
-          Tool: <span className="text-[var(--accent-cyan)]">read_file</span>
-          <span className="mx-2">Permission:</span>
-          <span className="text-[var(--status-green)]">allowed</span>
-        </div>
-        <div className="mono mb-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2 text-[10px] text-[var(--accent-gold)]">
-          &quot;path&quot;: &quot;src-tauri\\src\\lib.rs&quot;
-        </div>
-        <pre className="mono m-0 max-h-[178px] overflow-hidden rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
-          {codeLines.join("\n")}
-        </pre>
-      </div>
-      <div className="mono flex items-center justify-between border-t border-[var(--glass-border)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
-        <span>&gt; Audit metadata</span>
-        <span className="text-[var(--status-green)]">Success</span>
-      </div>
-    </div>
   );
 }
 
@@ -2096,6 +1934,8 @@ function ActiveCavemanSession() {
     prevStreamingRef.current = isStreaming;
   }, [isStreaming]);
 
+  if (visibleMessages.length === 0) return null;
+
   return (
     <section
       data-chat-timeline
@@ -2103,13 +1943,7 @@ function ActiveCavemanSession() {
     >
       <div ref={timelineRef} onScroll={handleScroll} className="h-full overflow-y-auto overflow-x-hidden px-8 pb-8">
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
-          {visibleMessages.length === 0 ? (
-            <div className="mt-auto rounded-[14px] border border-[rgba(77,184,200,0.22)] bg-[rgba(20,34,54,0.34)] px-4 py-3 text-[13px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
-              CAVEMAN is listening.
-            </div>
-          ) : (
-            visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)
-          )}
+          {visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)}
           {spacerActive && scrollSpacerHeight > 0 && (
             <div data-chat-scroll-spacer aria-hidden className="shrink-0" style={{ minHeight: scrollSpacerHeight }} />
           )}
@@ -2157,6 +1991,77 @@ function ReasoningBlock({ content, streaming }: { content: string; streaming: bo
         </div>
       )}
     </div>
+  );
+}
+
+function NewSessionEmptyState() {
+  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
+  const listSessions = useChatHistoryStore((state) => state.listSessions);
+  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSessions().then((nextSessions) => {
+      if (!cancelled) setSessions(nextSessions);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [listSessions, refreshToken]);
+
+  const recentSessions = sessions.slice(0, 3);
+
+  return (
+    <section className="absolute inset-y-0 left-[60px] right-0 z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]">
+      <div className="flex w-full max-w-[760px] flex-col items-center">
+        <img
+          src="/code-dweller-logo.png"
+          alt=""
+          className="h-[260px] w-[260px] translate-y-[-58px] object-contain brightness-110 drop-shadow-[0_0_34px_rgba(77,184,200,0.28)] max-[700px]:h-[190px] max-[700px]:w-[190px] max-[700px]:translate-y-[-38px]"
+        />
+        <h1 className="m-0 mt-[-10px] text-center text-[44px] font-extrabold leading-none tracking-normal text-[var(--text-primary)] max-[700px]:text-[34px]">
+          Code Dweller
+        </h1>
+        <p className="mono m-0 mt-3 text-center text-[14px] tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-[11px] max-[700px]:tracking-[0.6px]">
+          Build shit. Break shit. Build it again.
+        </p>
+        <div className="mono mt-7 text-center text-[10px] font-semibold uppercase tracking-[3px] text-[var(--text-secondary)] max-[700px]:tracking-[1.4px]">
+          -- continue where you left off --
+        </div>
+        <div className="mt-4 grid w-full grid-cols-[repeat(3,minmax(0,1fr))_120px] gap-2.5 max-[860px]:grid-cols-2 max-[560px]:grid-cols-1">
+          {recentSessions.map((session) => (
+            <RecentSessionChip
+              key={session.sessionId}
+              session={session}
+              onLoad={() => void loadSessionById(session.sessionId)}
+            />
+          ))}
+          <button className="mono flex min-h-[64px] items-center justify-center rounded-[10px] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.2)] px-4 text-[11px] tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.06)] hover:text-[var(--accent-cyan)]">
+            <History size={12} className="mr-2" />
+            all {sessions.length} -&gt;
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function RecentSessionChip({ session, onLoad }: { session: SessionMetadata; onLoad: () => void }) {
+  return (
+    <button
+      onClick={onLoad}
+      data-session-row
+      data-session-id={session.sessionId}
+      data-session-updated-at={session.updatedAt}
+      className="group min-h-[64px] rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.52)] px-3.5 py-3 text-left shadow-[0_12px_24px_rgba(0,0,0,0.16)] transition hover:border-[rgba(77,184,200,0.32)] hover:bg-[rgba(20,34,54,0.68)]"
+    >
+      <StatusDot tone="cyan" size={5} />
+      <div className="mt-2 truncate text-[13px] font-semibold text-[var(--text-primary)]">{session.title}</div>
+      <div className="mono mt-1 truncate text-[10px] tracking-[0.6px] text-[var(--text-secondary)]">
+        {formatSessionTimestamp(session.updatedAt)} · {session.messageCount} msgs
+      </div>
+    </button>
   );
 }
 
@@ -2495,77 +2400,6 @@ function ChatMarkdown({ content }: { content: string }) {
   );
 }
 
-function NewSessionEmptyState() {
-  const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
-  const listSessions = useChatHistoryStore((state) => state.listSessions);
-  const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
-  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void listSessions().then((nextSessions) => {
-      if (!cancelled) setSessions(nextSessions);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [listSessions, refreshToken]);
-
-  const recentSessions = sessions.slice(0, 3);
-
-  return (
-    <section className="absolute inset-y-0 left-[60px] right-0 z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]">
-      <div className="flex w-full max-w-[760px] flex-col items-center">
-        <img
-          src="/code-dweller-logo.png"
-          alt=""
-          className="h-[260px] w-[260px] translate-y-[-58px] object-contain brightness-110 drop-shadow-[0_0_34px_rgba(77,184,200,0.28)] max-[700px]:h-[190px] max-[700px]:w-[190px] max-[700px]:translate-y-[-38px]"
-        />
-        <h1 className="m-0 mt-[-10px] text-center text-[44px] font-extrabold leading-none tracking-normal text-[var(--text-primary)] max-[700px]:text-[34px]">
-          Code Dweller
-        </h1>
-        <p className="mono m-0 mt-3 text-center text-[14px] tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-[11px] max-[700px]:tracking-[0.6px]">
-          Build shit. Break shit. Build it again.
-        </p>
-        <div className="mono mt-7 text-center text-[10px] font-semibold uppercase tracking-[3px] text-[var(--text-secondary)] max-[700px]:tracking-[1.4px]">
-          -- continue where you left off --
-        </div>
-        <div className="mt-4 grid w-full grid-cols-[repeat(3,minmax(0,1fr))_120px] gap-2.5 max-[860px]:grid-cols-2 max-[560px]:grid-cols-1">
-          {recentSessions.map((session) => (
-            <RecentSessionChip
-              key={session.sessionId}
-              session={session}
-              onLoad={() => void loadSessionById(session.sessionId)}
-            />
-          ))}
-          <button className="mono flex min-h-[64px] items-center justify-center rounded-[10px] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.2)] px-4 text-[11px] tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.06)] hover:text-[var(--accent-cyan)]">
-            <History size={12} className="mr-2" />
-            all {sessions.length} -&gt;
-          </button>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function RecentSessionChip({ session, onLoad }: { session: SessionMetadata; onLoad: () => void }) {
-  return (
-    <button
-      onClick={onLoad}
-      data-session-row
-      data-session-id={session.sessionId}
-      data-session-updated-at={session.updatedAt}
-      className="group min-h-[64px] rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.52)] px-3.5 py-3 text-left shadow-[0_12px_24px_rgba(0,0,0,0.16)] transition hover:border-[rgba(77,184,200,0.32)] hover:bg-[rgba(20,34,54,0.68)]"
-    >
-      <StatusDot tone="cyan" size={5} />
-      <div className="mt-2 truncate text-[13px] font-semibold text-[var(--text-primary)]">{session.title}</div>
-      <div className="mono mt-1 truncate text-[10px] tracking-[0.6px] text-[var(--text-secondary)]">
-        {formatSessionTimestamp(session.updatedAt)} · {session.messageCount} msgs
-      </div>
-    </button>
-  );
-}
-
 function SlashCommandPopup({
   commands,
   selectedIndex,
@@ -2612,21 +2446,20 @@ function SlashCommandPopup({
 }
 
 function ChatBubble({
-  variant = "active",
+  mode = "caveman",
+  isEmptySession = false,
   contextOpen = false,
   onContextToggle,
   onModeChange,
   onOpenModelCenter,
 }: {
-  variant?: "agentic" | "active" | "empty" | "code";
+  mode?: ChatMode;
+  isEmptySession?: boolean;
   contextOpen?: boolean;
   onContextToggle?: () => void;
   onModeChange?: (mode: ChatMode) => void;
   onOpenModelCenter?: () => void;
 }) {
-  const isEmpty = variant === "empty";
-  const isAgentic = variant === "agentic";
-  const isCaveman = variant === "agentic" || variant === "active" || variant === "empty";
   const [isComposerFocused, setIsComposerFocused] = useState(false);
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
@@ -2652,11 +2485,12 @@ function ChatBubble({
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const noThink = useSessionUiStore((state) => state.noThink);
   const toggleNoThink = useSessionUiStore((state) => state.toggleNoThink);
-  const focusGlow = isAgentic
-    ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
-      : isCaveman
-      ? "border-[rgba(77,184,200,0.52)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.16),0_0_28px_rgba(77,184,200,0.16)]"
-      : "border-[rgba(201,168,76,0.5)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(201,168,76,0.15),0_0_28px_rgba(201,168,76,0.14)]";
+  const focusGlow =
+    mode === "agentic"
+      ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
+      : mode === "code"
+        ? "border-[rgba(201,168,76,0.5)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(201,168,76,0.15),0_0_28px_rgba(201,168,76,0.14)]"
+        : "border-[rgba(77,184,200,0.52)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.16),0_0_28px_rgba(77,184,200,0.16)]";
   const canSend = draft.trim().length > 0 || smartPasteAttachments.length > 0;
   const slashPrefix = draft.startsWith("/") && !draft.includes("\n") ? draft.slice(1).split(/\s+/)[0] : "";
   const slashMatches = draft.startsWith("/") && !draft.includes("\n") ? filterSlashCommands(slashPrefix) : [];
@@ -2794,14 +2628,7 @@ function ChatBubble({
 
   return (
     <div
-      className={cn(
-        "absolute bottom-6 z-30 flex flex-col items-center gap-2.5",
-        isAgentic
-          ? "left-[300px] right-[520px] max-[1100px]:left-[76px] max-[1100px]:right-[330px]"
-          : isCaveman
-            ? "left-[calc(60px+min(18vw,360px))] right-[min(18vw,360px)] max-[759px]:left-[76px] max-[759px]:right-4"
-            : "left-[380px] right-[540px]",
-      )}
+      className="absolute bottom-6 z-30 flex flex-col items-center gap-2.5 left-[calc(60px+min(18vw,360px))] right-[min(18vw,360px)] max-[759px]:left-[76px] max-[759px]:right-4"
     >
       {contextOpen && <ContextDetailsPopover onClose={() => onContextToggle?.()} />}
       <SmartPasteModal onInsert={insertDraftText} />
@@ -2828,9 +2655,9 @@ function ChatBubble({
       )}
       <form
         data-chat-bubble="true"
-        data-chat-mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"}
+        data-chat-mode={mode}
         data-user-facing-soul="CAVEMAN.md"
-        data-agentic-controls-enabled={isAgentic || !isCaveman}
+        data-agentic-controls-enabled={mode !== "caveman"}
         data-code-dweller-placeholder={false}
         onSubmit={(event) => void handleSubmit(event)}
         onBlur={(event) => {
@@ -2852,7 +2679,7 @@ function ChatBubble({
           onChange={(event) => setDraft(event.currentTarget.value)}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder={isEmpty ? "what are we breaking today" : ""}
+          placeholder={isEmptySession ? "what are we breaking today" : ""}
           className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
         {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
@@ -2870,9 +2697,9 @@ function ChatBubble({
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <ModelPicker />
           <PermissionsChip />
-          {variant === "code" && <WorkspaceRootChip root={workspaceRoot} />}
+          <WorkspaceRootChip root={workspaceRoot} />
           <div className="flex-1" />
-          <ModePicker mode={isAgentic ? "agentic" : isCaveman ? "caveman" : "code"} onModeChange={onModeChange} />
+          <ModePicker mode={mode} onModeChange={onModeChange} />
           <ContextRing active={contextOpen} onClick={onContextToggle} />
           <BubbleIcon
             icon={Mic}
@@ -2891,11 +2718,11 @@ function ChatBubble({
             className={cn(
               "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)]",
               !isStreaming && !canSend && "cursor-not-allowed opacity-45",
-              isAgentic
+              mode === "agentic"
                 ? "bg-[var(--accent-blue)] shadow-[0_0_18px_rgba(58,123,213,0.45)] text-[var(--text-primary)]"
-                : isCaveman
-                ? "bg-[var(--accent-cyan)] shadow-[0_0_18px_rgba(77,184,200,0.45)]"
-                : "bg-[var(--accent-gold)] shadow-[0_0_16px_rgba(201,168,76,0.33)]",
+                : mode === "code"
+                  ? "bg-[var(--accent-gold)] shadow-[0_0_16px_rgba(201,168,76,0.33)]"
+                  : "bg-[var(--accent-cyan)] shadow-[0_0_18px_rgba(77,184,200,0.45)]",
             )}
           >
             {isStreaming ? <X size={14} strokeWidth={2.2} /> : <ArrowUp size={14} strokeWidth={2.2} />}
@@ -3171,13 +2998,21 @@ function ComposerToggle({
 }
 
 function WorkspaceRootChip({ root }: { root: string | null }) {
+  const pickWorkspaceRoot = useCodeModeStore((state) => state.pickWorkspaceRoot);
   const label = root ? rootLabel(root) : "select root";
+  const handleClick = async () => {
+    // Picking a folder makes it the active project root: the Project Root
+    // panel and workspace tree follow this selection.
+    const picked = await pickWorkspaceRoot().catch(() => null);
+    if (picked) await openPanelDocked("projectRoot").catch(() => undefined);
+  };
   return (
     <button
       type="button"
       data-workspace-root-chip="true"
       data-workspace-root={root ?? ""}
-      title={root ?? "Select workspace root"}
+      title={root ?? "Select project root folder"}
+      onClick={() => void handleClick()}
       className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[rgba(201,168,76,0.25)] bg-[rgba(201,168,76,0.07)] px-1.5 py-1 text-[10.5px] text-[var(--accent-gold)]"
     >
       <Folder size={11} style={{ color: toneVar.gold }} />

@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { invoke } from "../diagnostics/transitionInstrumentation";
+import type { DiffScope } from "../lib/workspaceTreeModel";
 import {
   codeModeAcceptAllDiffs,
   codeModeAcceptDiff,
@@ -21,9 +23,12 @@ interface CodeModeStore {
   pendingDiffs: PendingDiff[];
   activeFilePath: string | null;
   activeFileContent: string;
+  diffScope: DiffScope;
   loading: boolean;
   lastError: string | null;
+  setDiffScope: (scope: DiffScope) => void;
   loadWorkspace: (preferredRoot?: string | null) => Promise<void>;
+  pickWorkspaceRoot: () => Promise<string | null>;
   setWorkspaceRoot: (path: string, options?: { persistSession?: boolean }) => Promise<void>;
   refresh: () => Promise<void>;
   selectFile: (path: string) => Promise<void>;
@@ -36,6 +41,10 @@ interface CodeModeStore {
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (error && typeof error === "object") {
+    // Backend command errors arrive as { code, message }; surface only the
+    // human-readable message instead of raw JSON.
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
     try {
       return JSON.stringify(error);
     } catch {
@@ -60,25 +69,49 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   pendingDiffs: [],
   activeFilePath: null,
   activeFileContent: "",
+  diffScope: null,
   loading: false,
   lastError: null,
+
+  setDiffScope: (scope) => set({ diffScope: scope }),
 
   loadWorkspace: async (preferredRoot) => {
     set({ loading: true, lastError: null });
     try {
       if (preferredRoot && hasTauriRuntime()) {
         await get().setWorkspaceRoot(preferredRoot, { persistSession: false });
-      } else {
-        const rootState = await codeModeGetWorkspaceRoot();
-        set({
-          workspaceRoot: rootState.root ?? null,
-          dialogAvailable: rootState.dialogAvailable });
+        set({ loading: false, lastError: null });
+        return;
+      }
+      const rootState = await codeModeGetWorkspaceRoot();
+      const workspaceRoot = rootState.root ?? null;
+      set({
+        workspaceRoot,
+        dialogAvailable: rootState.dialogAvailable });
+      if (!workspaceRoot) {
+        // No root selected is a normal empty state, not an error: the panel
+        // renders its own "select a project root" copy.
+        set({ tree: null, pendingDiffs: [], activeFilePath: null, activeFileContent: "", diffScope: null, loading: false, lastError: null });
+        return;
       }
       await get().refresh();
       set({ loading: false, lastError: null });
     } catch (error) {
       set({ loading: false, lastError: errorText(error) });
     }
+  },
+
+  pickWorkspaceRoot: async () => {
+    if (!hasTauriRuntime()) {
+      set({ lastError: "Folder selection needs the desktop app." });
+      return null;
+    }
+    const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
+      options: { directory: true, multiple: false, title: "Select project root" } });
+    const path = Array.isArray(picked) ? picked[0] ?? null : picked;
+    if (!path) return null;
+    await get().setWorkspaceRoot(path);
+    return get().workspaceRoot;
   },
 
   setWorkspaceRoot: async (path, options = {}) => {
@@ -88,7 +121,10 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
       const workspaceRoot = rootState.root ?? null;
       set({
         workspaceRoot,
-        dialogAvailable: rootState.dialogAvailable });
+        dialogAvailable: rootState.dialogAvailable,
+        diffScope: null,
+        activeFilePath: null,
+        activeFileContent: "" });
       if (options.persistSession !== false) {
         await useChatHistoryStore.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
       }
