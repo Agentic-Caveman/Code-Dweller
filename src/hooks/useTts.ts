@@ -20,6 +20,8 @@ import {
   type TtsTranscribeResult
 } from "../ipc/tts";
 
+const TTS_REFRESH_STALE_MS = 30_000;
+
 function replaceProvider(providers: TtsProviderCard[], next: TtsProviderCard) {
   return providers.map((provider) => (provider.id === next.id ? next : provider));
 }
@@ -35,12 +37,18 @@ let refreshInFlight: Promise<TtsState> | null = null;
 // paints the previous engine list immediately instead of flashing empty while the
 // backend status call resolves (the "3 then 5 after lag" symptom).
 let cachedState: TtsState | null = null;
+let lastRefreshAt = 0;
 
-function refreshTtsState(): Promise<TtsState> {
+export function refreshTtsState(options?: { force?: boolean }): Promise<TtsState> {
+  if (!options?.force && cachedState && Date.now() - lastRefreshAt < TTS_REFRESH_STALE_MS) {
+    return Promise.resolve(cachedState);
+  }
+
   if (!refreshInFlight) {
     refreshInFlight = ttsGetState()
       .then((next) => {
         cachedState = next;
+        lastRefreshAt = Date.now();
         return next;
       })
       .finally(() => {
@@ -48,6 +56,17 @@ function refreshTtsState(): Promise<TtsState> {
       });
   }
   return refreshInFlight;
+}
+
+function updateCachedState(updater: (state: TtsState) => TtsState) {
+  if (!cachedState) return;
+  cachedState = updater(cachedState);
+}
+
+export function __resetTtsCacheForTests() {
+  refreshInFlight = null;
+  cachedState = null;
+  lastRefreshAt = 0;
 }
 
 export function useTts() {
@@ -59,15 +78,25 @@ export function useTts() {
   const [lastTranscription, setLastTranscription] = useState<TtsTranscribeResult | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(!cachedState);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { force?: boolean }) => {
+    const hasCachedState = Boolean(cachedState);
+    setIsLoading(!hasCachedState);
+    setIsRefreshing(hasCachedState);
     try {
-      const s = await refreshTtsState();
+      const s = await refreshTtsState(options);
       setState(s);
       setProviders(s.providers);
+      setIsLoading(false);
+      setIsRefreshing(false);
       setError(null);
       return s;
     } catch (e) {
+      setIsLoading(false);
+      setIsRefreshing(false);
+      setError(errorMessage(e));
       return null;
     }
   }, []);
@@ -75,10 +104,11 @@ export function useTts() {
   const setChatTts = useCallback(async (enabled: boolean) => {
     try {
       const settings = await ttsSetToggles({ chatTtsEnabled: enabled });
+      updateCachedState((prev) => ({ ...prev, settings }));
       setState((prev) => prev ? { ...prev, settings } : prev);
       setStatusMessage(`Chat TTS ${enabled ? "enabled" : "disabled"}`);
       setError(null);
-      void refresh();
+      void refresh({ force: true });
     } catch (e) {
       setError(errorMessage(e));
       throw e;
@@ -88,10 +118,11 @@ export function useTts() {
   const setSystemVoice = useCallback(async (enabled: boolean) => {
     try {
       const settings = await ttsSetToggles({ systemVoiceEnabled: enabled });
+      updateCachedState((prev) => ({ ...prev, settings }));
       setState((prev) => prev ? { ...prev, settings } : prev);
       setStatusMessage(`System voice ${enabled ? "enabled" : "disabled"}`);
       setError(null);
-      void refresh();
+      void refresh({ force: true });
     } catch (e) {
       setError(errorMessage(e));
       throw e;
@@ -101,10 +132,11 @@ export function useTts() {
   const selectEngine = useCallback(async (engine: TtsEngineId) => {
     try {
       const settings = await ttsSelectEngine(engine);
+      updateCachedState((prev) => ({ ...prev, settings }));
       setState((prev) => prev ? { ...prev, settings } : prev);
       setStatusMessage(`${engine} selected`);
       setError(null);
-      void refresh();
+      void refresh({ force: true });
     } catch (e) {
       setError(errorMessage(e));
       throw e;
@@ -114,10 +146,11 @@ export function useTts() {
   const connectCloud = useCallback(async (provider: TtsEngineId, apiKey: string) => {
     try {
       const next = await ttsConnectCloudProvider({ provider, apiKey });
+      updateCachedState((prev) => ({ ...prev, providers: replaceProvider(prev.providers, next) }));
       setProviders((prev) => replaceProvider(prev, next));
       setStatusMessage(`${next.label} connected`);
       setError(null);
-      void refresh();
+      void refresh({ force: true });
     } catch (e) {
       setError(errorMessage(e));
       throw e;
@@ -127,10 +160,11 @@ export function useTts() {
   const disconnectCloud = useCallback(async (provider: TtsEngineId) => {
     try {
       const next = await ttsDisconnectCloudProvider(provider);
+      updateCachedState((prev) => ({ ...prev, providers: replaceProvider(prev.providers, next) }));
       setProviders((prev) => replaceProvider(prev, next));
       setStatusMessage(`${next.label} disconnected`);
       setError(null);
-      void refresh();
+      void refresh({ force: true });
     } catch (e) {
       setError(errorMessage(e));
       throw e;
@@ -142,7 +176,7 @@ export function useTts() {
     setLastVoiceCheck(result);
     setStatusMessage(result.message);
     setError(null);
-    void refresh();
+    void refresh({ force: true });
     return result;
   }, [refresh]);
 
@@ -151,16 +185,17 @@ export function useTts() {
     setLastPreview(result);
     setStatusMessage("Preview generated");
     setError(null);
-    void refresh();
+    void refresh({ force: true });
     return result;
   }, [refresh]);
 
   const saveVoice = useCallback(async (refAudioPath: string, refText: string) => {
     const settings = await ttsSaveVoiceProfile(refAudioPath, refText);
+    updateCachedState((prev) => ({ ...prev, settings }));
     setState((prev) => prev ? { ...prev, settings } : prev);
     setStatusMessage("Voice profile saved");
     setError(null);
-    void refresh();
+    void refresh({ force: true });
   }, [refresh]);
 
   const speak = useCallback(async (text: string, channel: "chat" | "system", forceCpu?: boolean) => {
@@ -168,7 +203,7 @@ export function useTts() {
     setLastSpeak(result);
     setStatusMessage(result.spoken ? "Speech routed" : "Speech skipped");
     setError(null);
-    void refresh();
+    void refresh({ force: true });
     return result;
   }, [refresh]);
 
@@ -177,7 +212,7 @@ export function useTts() {
     setLastTranscription(result);
     setStatusMessage("Speech transcribed");
     setError(null);
-    void refresh();
+    void refresh({ force: true });
     return result;
   }, [refresh]);
 
@@ -190,6 +225,8 @@ export function useTts() {
     lastTranscription,
     statusMessage,
     error,
+    isLoading,
+    isRefreshing,
     refresh,
     setChatTts,
     setSystemVoice,

@@ -17,6 +17,8 @@ const SETTINGS_FILE: &str = "tts-settings.json";
 const ELEVENLABS_TARGET: &str = "CodeDweller_TTS_ELEVENLABS";
 const OPENAI_TARGET: &str = "CodeDweller_TTS_OPENAI";
 const DEFAULT_TRANSCRIPT: &str = "Lisa reference voice sample transcript.";
+static TTS_GET_STATE_AUDIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static ENSURE_MANAGED_VENV_AUDIT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub struct TtsRuntimeState {
@@ -271,6 +273,8 @@ pub async fn tts_get_state(
     paths: State<'_, CodeDwellerPaths>,
     runtime: State<'_, TtsRuntimeState>,
 ) -> CommandResult<TtsState> {
+    let audit_count = TTS_GET_STATE_AUDIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!("[mcc-tts-audit] tts_get_state call #{audit_count}");
     // `tts_get_state` runs on every Integrations-tab visit. Hardware detection
     // (nvidia-smi) and venv bootstrapping are disk/subprocess work that would
     // freeze the UI if executed on the main thread of a synchronous command, so
@@ -685,6 +689,11 @@ fn detect_existing_install(override_path: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn ensure_managed_venv(paths: &CodeDwellerPaths, engine: TtsEngineId) -> CommandResult<()> {
+    let audit_count = ENSURE_MANAGED_VENV_AUDIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "[mcc-tts-audit] ensure_managed_venv call #{audit_count} engine={}",
+        engine.as_str()
+    );
     if engine.is_cloud() {
         return Ok(());
     }
