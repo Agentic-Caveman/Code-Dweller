@@ -1,38 +1,100 @@
 import { useEffect, useMemo, useState } from "react";
 import { Shield } from "lucide-react";
-import { ensurePermissionSubscription, usePermissionStore } from "../stores/permissionStore";
+import { ensurePermissionSubscription, usePermissionStore, type PermissionRequestEvent } from "../stores/permissionStore";
 import type { PermissionDecision } from "../ipc/permissions";
+import {
+  buildPermissionPromptView,
+  logPermissionMissingFields,
+  permissionAllowDecision,
+  permissionDenyContext,
+  type PermissionPromptDetail,
+} from "./permissionPromptModel";
 
-function actionLabel(actionType: string): string {
-  return actionType.replace(/^process:/, "Run ").replace(/[-:]/g, " ");
+function PermissionDetailList({
+  title,
+  entries,
+}: {
+  title: string;
+  entries: PermissionPromptDetail[];
+}) {
+  return (
+    <section className="mb-4" data-permission-detail-section={title}>
+      <div className="mono mb-2 text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+        {title}
+      </div>
+      <dl className="grid gap-1.5">
+        {entries.map((entry) => (
+          <div
+            key={`${title}-${entry.label}`}
+            data-permission-detail={entry.label}
+            className="grid min-w-0 grid-cols-[112px_minmax(0,1fr)] gap-2 text-[11px] leading-[1.45]"
+          >
+            <dt className="mono truncate text-[var(--text-muted)]">{entry.label}</dt>
+            <dd className="m-0 min-w-0">
+              {entry.pre ? (
+                <pre className="mono m-0 max-h-[96px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)] px-2 py-1.5 text-[10.5px] leading-[1.5] text-[var(--text-secondary)]">
+                  {entry.value}
+                </pre>
+              ) : (
+                <span className="break-words text-[var(--text-secondary)]">{entry.value}</span>
+              )}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
 }
 
 export function PermissionPrompt() {
   const requests = usePermissionStore((state) => state.requests);
   const respondToPermission = usePermissionStore((state) => state.respond);
-  const [scope, setScope] = useState<Exclude<PermissionDecision, "deny">>("allow");
-  const [context, setContext] = useState("");
   const activeRequest = requests[0] ?? null;
 
   useEffect(() => {
     ensurePermissionSubscription();
   }, []);
 
+  if (!activeRequest) return null;
+
+  return <PermissionPromptCard activeRequest={activeRequest} respondToPermission={respondToPermission} />;
+}
+
+export function PermissionPromptCard({
+  activeRequest,
+  respondToPermission,
+}: {
+  activeRequest: PermissionRequestEvent;
+  respondToPermission: (requestId: string, decision: PermissionDecision, context?: string) => Promise<void>;
+}) {
+  const [scope, setScope] = useState<Exclude<PermissionDecision, "deny">>("allow");
+  const [context, setContext] = useState("");
+
   useEffect(() => {
     setScope("allow");
     setContext("");
   }, [activeRequest?.requestId]);
 
-  const label = useMemo(() => (activeRequest ? actionLabel(activeRequest.actionType) : ""), [activeRequest]);
+  const view = useMemo(
+    () => (activeRequest ? buildPermissionPromptView(activeRequest) : null),
+    [activeRequest],
+  );
+  const missingFieldSignature = view?.missingFields.join("|") ?? "";
 
-  if (!activeRequest) return null;
+  useEffect(() => {
+    if (view && view.missingFields.length > 0) {
+      logPermissionMissingFields(view.missingFields);
+    }
+  }, [activeRequest?.requestId, missingFieldSignature, view]);
+
+  if (!view) return null;
 
   const approve = async () => {
-    await respondToPermission(activeRequest.requestId, scope);
+    await respondToPermission(activeRequest.requestId, permissionAllowDecision(scope));
   };
 
   const deny = async () => {
-    await respondToPermission(activeRequest.requestId, "deny", context.trim());
+    await respondToPermission(activeRequest.requestId, "deny", permissionDenyContext(context));
   };
 
   return (
@@ -50,13 +112,24 @@ export function PermissionPrompt() {
           </span>
           <div className="min-w-0 flex-1">
             <div className="mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--accent-gold)]">Permission Required</div>
-            <h2 id="permission-prompt-title" className="m-0 truncate text-[16px] font-semibold text-[var(--text-primary)]">
-              {label}
+            <h2 id="permission-prompt-title" className="m-0 break-words text-[16px] font-semibold leading-[1.35] text-[var(--text-primary)]">
+              {view.title}
             </h2>
           </div>
         </div>
 
-        <p className="mb-4 whitespace-pre-wrap text-[12.5px] leading-[1.55] text-[var(--text-secondary)]">{activeRequest.description}</p>
+        <div className="mb-4 grid gap-2 text-[12.5px] leading-[1.55]">
+          <p data-permission-risk="true" className="m-0 whitespace-pre-wrap text-[var(--accent-gold)]">{view.risk}</p>
+          <p data-permission-reason="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">{view.reason}</p>
+          {view.missingFields.length > 0 && (
+            <p data-permission-missing-fields="true" className="m-0 text-[11px] font-semibold text-[var(--status-amber)]">
+              Missing backend fields: {view.missingFields.join(", ")}
+            </p>
+          )}
+        </div>
+
+        <PermissionDetailList title="target" entries={view.targetDetails} />
+        <PermissionDetailList title="audit" entries={view.auditDetails} />
 
         <div className="mb-4 grid grid-cols-3 gap-2" data-permission-scope="true">
           {(["allow", "session", "standing"] as const).map((option) => (
