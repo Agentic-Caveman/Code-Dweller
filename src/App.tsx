@@ -23,7 +23,6 @@ import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 import {
   ArrowUp,
   ArchiveRestore,
-  BookOpen,
   Box,
   Brain,
   Check,
@@ -34,6 +33,7 @@ import {
   Code2,
   Copy,
   Cpu,
+  Diff,
   Download,
   Eye,
   ExternalLink,
@@ -142,7 +142,7 @@ type ViewId =
   | "models"
   | "sessions"
   | "workshop"
-  | "drawings"
+  | "paintings"
   | "settings";
 
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
@@ -174,25 +174,18 @@ const toneRgb: Record<Tone, string> = {
 
 const toneAlpha = (tone: Tone, alpha: number) => `rgba(${toneRgb[tone]}, ${alpha})`;
 
+// Single persistent rail used everywhere. Tools is a drawer toggle in chat,
+// a no-op elsewhere (kept in list so the icon never disappears between views).
 const navItems = [
   { id: "dashboard", icon: Grid2X2, label: "Dashboard" },
   { id: "chat", icon: MessageCircle, label: "Chat" },
-  { id: "models", icon: Cpu, label: "Model Control Center" },
-  { id: "sessions", icon: History, label: "Sessions" },
-  { id: "workshop", icon: Layers, label: "Cave Workshop" },
-  { id: "drawings", icon: PenLine, label: "Cave Drawings" },
-] satisfies Array<{ id: ViewId; icon: LucideIcon; label: string }>;
-
-const chatRailItems = [
-  { id: "dashboard", icon: Grid2X2, label: "Dashboard" },
-  { id: "chat", icon: MessageCircle, label: "Chat" },
-  { id: "models", icon: Cpu, label: "Model Control Center" },
   { id: "tools", icon: Box, label: "Tools" },
+  { id: "sessions", icon: History, label: "Sessions" },
+  { id: "models", icon: Cpu, label: "Model Control Center" },
   { id: "workshop", icon: Layers, label: "Cave Workshop" },
-  { id: "drawings", icon: PenLine, label: "Cave Drawings" },
-  { id: "pulse", icon: Sparkles, label: "Pulse" },
-  { id: "memory", icon: BookOpen, label: "Memory" },
+  { id: "paintings", icon: PenLine, label: "Cave Paintings" },
 ];
+
 
 function App() {
   const [activeView, setActiveView] = useStoredView();
@@ -223,7 +216,39 @@ function App() {
           <ViewContent view={activeView} setActiveView={setActiveView} />
         </Frame>
       )}
+      {/* Tool panels (viewports, task board, project root, terminal) overlay
+          every view, so they open no matter which section is being viewed. */}
+      <PanelOverlay />
     </main>
+  );
+}
+
+function PanelOverlay() {
+  const projectRootOpen = useSessionUiStore((state) => state.panels.projectRoot.mode === "docked");
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void listenForPanelDockRequests((panelId) => {
+      void openPanelDocked(panelId);
+    }).then((nextUnlisten) => {
+      if (!active) {
+        nextUnlisten();
+        return;
+      }
+      unlisten = nextUnlisten;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  return (
+    <>
+      {projectRootOpen && <CodeFilesDrawer />}
+      <PanelDockLayer />
+    </>
   );
 }
 
@@ -298,105 +323,122 @@ function LeftRail({
   activeView,
   setActiveView,
   chatChrome = false,
-  activeDrawer = null,
-  onDrawerToggle,
 }: {
   activeView: ViewId;
   setActiveView: (view: ViewId) => void;
   chatChrome?: boolean;
-  activeDrawer?: "chat" | "tools" | null;
-  onDrawerToggle?: (drawer: "chat" | "tools") => void;
 }) {
-  const items = chatChrome ? chatRailItems : navItems;
+  const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
   const helpMode = useSessionUiStore((state) => state.helpMode);
   const toggleHelpMode = useSessionUiStore((state) => state.toggleHelpMode);
 
-  return (
-    <aside
-      className={cn(
-        "absolute bottom-0 left-0 top-0 z-20 flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
-        chatChrome && "z-30",
-      )}
-    >
-      <div className="flex h-12 w-full items-end justify-center">
-        <img
-          src="/code-dweller-logo.png"
-          alt=""
-          className="h-14 w-14 object-contain object-bottom brightness-110 drop-shadow-[0_0_14px_rgba(77,184,200,0.55)]"
-        />
-      </div>
-      <div className="h-3.5" />
-      <nav className={cn("flex flex-col gap-1", chatChrome && "rail-scroll max-h-[calc(100vh-128px)] overflow-y-auto")}>
-        {items.map((item) => {
-          const Icon = item.icon;
-          const isDrawerItem = chatChrome && (item.id === "chat" || item.id === "tools");
-          const isActive =
-            item.id === activeView ||
-            (chatChrome && item.id === "chat" && !activeDrawer) ||
-            (isDrawerItem && activeDrawer === item.id);
-          const isRealView = ["dashboard", "chat", "models", "sessions", "workshop", "drawings"].includes(item.id);
+  const toggleDrawer = (drawer: "chat" | "tools") =>
+    setActiveDrawer((current) => (current === drawer ? null : drawer));
 
-          return (
-            <button
-              key={item.id}
-              title={item.label}
-              onClick={() => {
-                if (isDrawerItem) {
-                  onDrawerToggle?.(item.id as "chat" | "tools");
-                  return;
-                }
-                if (isRealView) setActiveView(item.id as ViewId);
-              }}
-              className={cn(
-                "relative flex h-10 w-10 items-center justify-center rounded-[11px] border border-transparent bg-transparent text-[var(--text-muted)] transition",
-                "hover:bg-[rgba(77,184,200,0.08)] hover:text-[var(--accent-cyan)]",
-                isActive &&
-                  "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.27)]",
-              )}
-            >
-              <Icon size={16} strokeWidth={1.7} />
-              {isActive && (
-                <motion.span
-                  layoutId={chatChrome ? "chat-rail-active" : "rail-active"}
-                  className="absolute bottom-2 left-[-1px] top-2 w-0.5 rounded-sm bg-[var(--accent-cyan)] shadow-[0_0_8px_var(--accent-cyan)]"
-                />
-              )}
-            </button>
-          );
-        })}
-      </nav>
-      <div className="flex-1" />
-      <button
-        title="Help Mode"
-        type="button"
-        data-help-mode-toggle
-        data-active={helpMode}
-        aria-pressed={helpMode}
-        onClick={toggleHelpMode}
+  return (
+    <>
+      <aside
         className={cn(
-          "relative mb-1 flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
-          helpMode && "bg-[rgba(201,168,76,0.13)] text-[var(--accent-gold)] shadow-[inset_0_0_0_1px_rgba(201,168,76,0.26)]",
+          "absolute bottom-0 left-0 top-0 z-20 flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
+          chatChrome && "z-30",
         )}
       >
-        <CircleHelp size={16} strokeWidth={1.7} />
-        {helpMode && (
-          <span
-            data-help-mode-indicator
-            className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent-gold)] shadow-[0_0_8px_rgba(201,168,76,0.75)]"
+        <div className="flex h-12 w-full items-end justify-center">
+          <img
+            src="/code-dweller-logo.png"
+            alt=""
+            className="h-14 w-14 object-contain object-bottom brightness-110 drop-shadow-[0_0_14px_rgba(77,184,200,0.55)]"
           />
-        )}
-      </button>
-      <button
-        title="Settings"
-        onClick={() => setActiveView("settings")}
-        className={cn(
-          "flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
-          activeView === "settings" && "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)]",
-        )}
-      >
-        <Settings size={16} strokeWidth={1.7} />
-      </button>
-    </aside>
+        </div>
+        <div className="h-3.5" />
+        <nav className="rail-scroll flex max-h-[calc(100vh-128px)] flex-col gap-1 overflow-y-auto">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const inChatView = activeView === "chat";
+            // Tools always toggles its drawer from any view. Chat toggles the
+            // sessions drawer only when you're already in chat; from anywhere
+            // else the chat button navigates you into chat.
+            const isToolsItem = item.id === "tools";
+            const chatActsAsDrawer = item.id === "chat" && inChatView;
+            const isActive =
+              isToolsItem
+                ? activeDrawer === "tools"
+                : item.id === "chat"
+                  ? inChatView || activeDrawer === "chat"
+                  : item.id === activeView;
+            const isRealView = ["dashboard", "chat", "models", "sessions", "workshop", "paintings"].includes(item.id);
+
+            return (
+              <button
+                key={item.id}
+                title={item.label}
+                onClick={() => {
+                  if (isToolsItem) {
+                    toggleDrawer("tools");
+                    return;
+                  }
+                  if (chatActsAsDrawer) {
+                    toggleDrawer("chat");
+                    return;
+                  }
+                  if (isRealView) {
+                    setActiveDrawer(null);
+                    setActiveView(item.id as ViewId);
+                  }
+                }}
+                className={cn(
+                  "relative flex h-10 w-10 items-center justify-center rounded-[11px] border border-transparent bg-transparent text-[var(--text-muted)] transition",
+                  "hover:bg-[rgba(77,184,200,0.08)] hover:text-[var(--accent-cyan)]",
+                  isActive &&
+                    "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.27)]",
+                )}
+              >
+                <Icon size={16} strokeWidth={1.7} />
+                {isActive && (
+                  <motion.span
+                    layoutId="rail-active"
+                    className="absolute bottom-2 left-[-1px] top-2 w-0.5 rounded-sm bg-[var(--accent-cyan)] shadow-[0_0_8px_var(--accent-cyan)]"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+        <div className="flex-1" />
+        <button
+          title="Help Mode"
+          type="button"
+          data-help-mode-toggle
+          data-active={helpMode}
+          aria-pressed={helpMode}
+          onClick={toggleHelpMode}
+          className={cn(
+            "relative mb-1 flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
+            helpMode && "bg-[rgba(201,168,76,0.13)] text-[var(--accent-gold)] shadow-[inset_0_0_0_1px_rgba(201,168,76,0.26)]",
+          )}
+        >
+          <CircleHelp size={16} strokeWidth={1.7} />
+          {helpMode && (
+            <span
+              data-help-mode-indicator
+              className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent-gold)] shadow-[0_0_8px_rgba(201,168,76,0.75)]"
+            />
+          )}
+        </button>
+        <button
+          title="Settings"
+          onClick={() => setActiveView("settings")}
+          className={cn(
+            "flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
+            activeView === "settings" && "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)]",
+          )}
+        >
+          <Settings size={16} strokeWidth={1.7} />
+        </button>
+      </aside>
+      {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
+      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} setActiveView={setActiveView} />}
+    </>
   );
 }
 
@@ -443,7 +485,7 @@ function ViewContent({
       {view === "dashboard" && <Dashboard />}
       {view === "sessions" && <SessionsView setActiveView={setActiveView} />}
       {view === "workshop" && <WorkshopView />}
-      {view === "drawings" && <DrawingsView />}
+      {view === "paintings" && <DrawingsView />}
       {view === "settings" && <SettingsView />}
     </>
   );
@@ -511,60 +553,34 @@ function IconButton({
   );
 }
 
-function GlassPanel({ children, className }: { children: ReactNode; className?: string }) {
-  return (
-    <section
-      className={cn(
-        "overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.4),0_0_0_1px_rgba(77,184,200,0.03)] backdrop-blur-[32px]",
-        className,
-      )}
-    >
-      {children}
-    </section>
-  );
-}
 
 function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   useTransitionLifecycle("ChatSurface");
   const [showContextDetails, setShowContextDetails] = useState(false);
-  const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
   const sessionTitle = useChatHistoryStore((state) => state.sessionTitle);
   const incognito = useChatHistoryStore((state) => state.incognito);
   const interactionMode = useChatHistoryStore((state) => state.interactionMode);
   const setInteractionMode = useChatHistoryStore((state) => state.setInteractionMode);
   const messages = useChatHistoryStore((state) => state.messages);
-  const projectRootOpen = useSessionUiStore((state) => state.panels.projectRoot.mode === "docked");
   const handleModeChange = (mode: ChatMode) => {
     void setInteractionMode(mode).catch(() => undefined);
   };
 
   // Mode changes only ever OPEN the panels that mode needs; panels that are
   // already open stay open regardless of which mode the user switches to.
+  // Viewport identity is explicit: Agentic Caveman opens the Agentic Viewport,
+  // Code Dweller opens the Code Viewport, and neither one transforms or closes
+  // the other. Caveman opens nothing and closes nothing.
   useEffect(() => {
+    if (interactionMode === "agentic") {
+      void openPanelDocked("agentViewport");
+      void openPanelDocked("taskBoard");
+    }
     if (interactionMode === "code") {
-      void openPanelDocked("viewport");
+      void openPanelDocked("codeViewport");
       void openPanelDocked("projectRoot");
     }
-    if (interactionMode === "agentic") void openPanelDocked("taskBoard");
   }, [interactionMode]);
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let active = true;
-    void listenForPanelDockRequests((panelId) => {
-      void openPanelDocked(panelId);
-    }).then((nextUnlisten) => {
-      if (!active) {
-        nextUnlisten();
-        return;
-      }
-      unlisten = nextUnlisten;
-    });
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, []);
 
   return (
     <div
@@ -573,16 +589,7 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]"
     >
       <Ambient />
-      <LeftRail
-        activeView="chat"
-        setActiveView={setActiveView}
-        chatChrome
-        activeDrawer={activeDrawer}
-        onDrawerToggle={(drawer) => setActiveDrawer((current) => (current === drawer ? null : drawer))}
-      />
-      {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
-      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} setActiveView={setActiveView} />}
-      {projectRootOpen && <CodeFilesDrawer />}
+      <LeftRail activeView="chat" setActiveView={setActiveView} chatChrome />
       {messages.length === 0 ? (
         <NewSessionEmptyState />
       ) : (
@@ -604,7 +611,6 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
         onModeChange={handleModeChange}
         onOpenModelCenter={() => setActiveView("models")}
       />
-      <PanelDockLayer />
     </div>
   );
 }
@@ -613,7 +619,7 @@ function PanelDockLayer() {
   useTransitionLifecycle("PanelDockLayer");
   const panels = useSessionUiStore((state) => state.panels);
   const dockOrder = useSessionUiStore((state) => state.dockOrder);
-  // Project Root docks on the left edge (rendered by ChatSurface); every other
+  // Project Root docks on the left edge (rendered by PanelOverlay); every other
   // docked panel stacks against the right edge. The most recently opened panel
   // takes the rightmost slot and earlier ones shift left, so e.g. Task Board
   // and Viewport sit side by side.
@@ -638,7 +644,8 @@ function PanelDockLayer() {
 }
 
 function DockedPanel({ panelId, rightOffset }: { panelId: PanelId; rightOffset: number }) {
-  if (panelId === "viewport") return <AgentViewportPanel mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
+  if (panelId === "agentViewport") return <AgentViewportPanel panelId="agentViewport" mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
+  if (panelId === "codeViewport") return <AgentViewportPanel panelId="codeViewport" mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
   if (panelId === "taskBoard") return <TaskBoardDrawer mode="docked" rightOffset={rightOffset} />;
   if (panelId === "console") return <BuiltInConsolePanel mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
   return <TaskDetailsPanel mode="docked" rightOffset={rightOffset} />;
@@ -652,7 +659,8 @@ function DetachedPanelShell({ panelId }: { panelId: PanelId }) {
     >
       <AccessibilityRuntime />
       <Ambient />
-      {panelId === "viewport" && <AgentViewportPanel mode="detached" PanelChrome={PanelChrome} />}
+      {panelId === "agentViewport" && <AgentViewportPanel panelId="agentViewport" mode="detached" PanelChrome={PanelChrome} />}
+      {panelId === "codeViewport" && <AgentViewportPanel panelId="codeViewport" mode="detached" PanelChrome={PanelChrome} />}
       {panelId === "taskBoard" && <TaskBoardDrawer mode="detached" />}
       {panelId === "taskDetails" && <TaskDetailsPanel mode="detached" />}
       {panelId === "console" && <BuiltInConsolePanel mode="detached" PanelChrome={PanelChrome} />}
@@ -673,12 +681,11 @@ function PanelChrome({
 }) {
   const config = PANEL_CONFIG[panelId];
   const Icon = config.icon;
-  const interactionMode = useChatHistoryStore((state) => state.interactionMode);
   const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
-  const showViewportCodePath = panelId === "viewport" && interactionMode === "code" && Boolean(codeActiveFilePath);
+  const showViewportCodePath = panelId === "codeViewport" && Boolean(codeActiveFilePath);
   const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: config.width } : undefined;
   const dockedInset =
-    panelId === "taskBoard" || panelId === "viewport"
+    panelId === "taskBoard" || panelId === "agentViewport" || panelId === "codeViewport" || panelId === "console"
       ? "absolute bottom-4 top-4 rounded-[18px]"
       : "absolute bottom-6 top-[60px] rounded-[18px]";
 
@@ -1046,7 +1053,7 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
-      className="absolute bottom-4 left-[76px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.78)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.78)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
         <MessageCircle size={15} className="text-[var(--accent-cyan)]" />
@@ -1140,15 +1147,17 @@ function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiv
   const tools = buildToolsDrawerItems(false).map((tool) => ({
     ...tool,
     icon:
-      tool.action === "viewport"
+      tool.action === "agentViewport"
         ? Eye
-        : tool.action === "taskBoard"
-          ? Grid2X2
-          : tool.action === "console"
-            ? Terminal
-            : tool.action === "projectRoot"
-              ? Folder
-              : History,
+        : tool.action === "codeViewport"
+          ? Diff
+          : tool.action === "taskBoard"
+            ? Grid2X2
+            : tool.action === "console"
+              ? Terminal
+              : tool.action === "projectRoot"
+                ? Folder
+                : History,
   }));
   // Each tool toggles only its own panel: opening one never closes the others,
   // and clicking an already-open panel closes just that panel.
@@ -1166,7 +1175,7 @@ function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiv
       initial={false}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
-      className="absolute left-[76px] top-6 z-40 flex w-[390px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+      className="absolute left-[60px] top-4 z-40 flex w-[390px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-4 py-4">
         <Box size={15} className="text-[var(--accent-cyan)]" />
@@ -4549,20 +4558,7 @@ ${skill.desc}
 function DrawingsView() {
   return (
     <>
-      <TopStrip title="Cave Drawings" subtitle="· sketches · artifacts · visual memory" right={<IconButton icon={Plus} title="New drawing" />} />
-      <PageGrid>
-        {["Permission boundary", "Agentic toggle flow", "Viewport diff anatomy"].map((title, index) => (
-          <GlassPanel key={title} className="col-span-4 p-5">
-            <div className="mb-4 flex items-center gap-2">
-              <PenLine size={14} style={{ color: toneVar[index === 0 ? "cyan" : index === 1 ? "blue" : "gold"] }} />
-              <SectionLabel>{title}</SectionLabel>
-            </div>
-            <div className="h-48 rounded-[12px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-4">
-              <div className="h-full rounded-[10px] border border-dashed border-[var(--border)] bg-[radial-gradient(circle_at_50%_120%,rgba(77,184,200,0.1),transparent_55%)]" />
-            </div>
-          </GlassPanel>
-        ))}
-      </PageGrid>
+      <TopStrip title="Cave Paintings" subtitle="· sketches · artifacts · visual memory" right={<IconButton icon={Plus} title="New painting" />} />
     </>
   );
 }
@@ -5562,10 +5558,6 @@ function DangerButton({
       {children}
     </button>
   );
-}
-
-function PageGrid({ children }: { children: ReactNode }) {
-  return <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-12 gap-6 overflow-auto p-6">{children}</div>;
 }
 
 export default App;

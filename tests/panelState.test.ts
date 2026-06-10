@@ -15,56 +15,56 @@ function withCleanStore(run: () => void) {
 }
 
 describe("independent panel states", () => {
-  test("task board and viewport can be docked at the same time", () => {
+  test("task board and a viewport can be docked at the same time", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
       useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
 
       const state = useSessionUiStore.getState();
-      expect(state.panels.viewport.mode).toBe("docked");
+      expect(state.panels.agentViewport.mode).toBe("docked");
       expect(state.panels.taskBoard.mode).toBe("docked");
     });
   });
 
   test("closing one panel leaves the other panel open", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
       useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
       useSessionUiStore.getState().setPanelMode("taskBoard", "closed");
 
       const state = useSessionUiStore.getState();
       expect(state.panels.taskBoard.mode).toBe("closed");
-      expect(state.panels.viewport.mode).toBe("docked");
+      expect(state.panels.agentViewport.mode).toBe("docked");
     });
   });
 
   test("most recently opened panel takes the rightmost dock slot", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
       useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
 
       // dockOrder is chronological; PanelDockLayer renders it reversed so the
       // most recent open (taskBoard) gets rightOffset 0 (the right edge) and
-      // viewport shifts left by taskBoard's width.
-      expect(useSessionUiStore.getState().dockOrder).toEqual(["viewport", "taskBoard"]);
+      // the viewport shifts left by taskBoard's width.
+      expect(useSessionUiStore.getState().dockOrder).toEqual(["agentViewport", "taskBoard"]);
     });
   });
 
   test("re-opening an already docked panel keeps its dock slot stable", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
       useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
 
-      expect(useSessionUiStore.getState().dockOrder).toEqual(["viewport", "taskBoard"]);
+      expect(useSessionUiStore.getState().dockOrder).toEqual(["agentViewport", "taskBoard"]);
     });
   });
 
   test("closing or detaching removes a panel from the dock order", () => {
     withCleanStore(() => {
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
       useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "closed");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "closed");
 
       expect(useSessionUiStore.getState().dockOrder).toEqual(["taskBoard"]);
 
@@ -79,11 +79,78 @@ describe("independent panel states", () => {
 
     withCleanStore(() => {
       useSessionUiStore.getState().setPanelMode("projectRoot", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "docked");
-      useSessionUiStore.getState().setPanelMode("viewport", "closed");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
+      useSessionUiStore.getState().setPanelMode("agentViewport", "closed");
 
       expect(useSessionUiStore.getState().panels.projectRoot.mode).toBe("docked");
     });
+  });
+
+  test("both viewport identities and the docked stack participate in dock order", () => {
+    withCleanStore(() => {
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
+      useSessionUiStore.getState().setPanelMode("codeViewport", "docked");
+      useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
+
+      expect(useSessionUiStore.getState().dockOrder).toEqual([
+        "agentViewport",
+        "codeViewport",
+        "taskBoard",
+      ]);
+    });
+  });
+});
+
+describe("viewport identity", () => {
+  test("two explicit viewport identities exist; the ambiguous single viewport is gone", () => {
+    expect(PANEL_IDS).toContain("agentViewport");
+    expect(PANEL_IDS).toContain("codeViewport");
+    expect(PANEL_IDS).not.toContain("viewport");
+    expect(PANEL_CONFIG.agentViewport.chromeTitle).toBe("Agentic Viewport");
+    expect(PANEL_CONFIG.codeViewport.chromeTitle).toBe("Code Viewport");
+  });
+
+  test("panel state can persist both viewport identities at once", () => {
+    withCleanStore(() => {
+      const initial = useSessionUiStore.getState().panels;
+      expect(initial.agentViewport).toBeDefined();
+      expect(initial.codeViewport).toBeDefined();
+
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
+      useSessionUiStore.getState().setPanelMode("codeViewport", "docked");
+
+      const state = useSessionUiStore.getState();
+      expect(state.panels.agentViewport.mode).toBe("docked");
+      expect(state.panels.codeViewport.mode).toBe("docked");
+    });
+  });
+
+  test("opening one viewport never mutates the other viewport", () => {
+    withCleanStore(() => {
+      useSessionUiStore.getState().setPanelMode("codeViewport", "docked");
+      const codeBefore = useSessionUiStore.getState().panels.codeViewport;
+
+      // Opening the Agentic Viewport must leave the already-open Code Viewport
+      // exactly as it was — no transform into the other identity, no close.
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
+      expect(useSessionUiStore.getState().panels.codeViewport).toEqual(codeBefore);
+
+      const agentBefore = useSessionUiStore.getState().panels.agentViewport;
+      useSessionUiStore.getState().setPanelMode("agentViewport", "closed");
+      expect(useSessionUiStore.getState().panels.codeViewport).toEqual(codeBefore);
+      expect(useSessionUiStore.getState().panels.agentViewport).not.toEqual(agentBefore);
+    });
+  });
+
+  test("AgentViewportPanel renders content from its panel identity, not interaction mode", () => {
+    const panelSource = readFileSync(
+      new URL("../src/components/AgentViewportPanel.tsx", import.meta.url),
+      "utf8",
+    ).replace(/\r\n/g, "\n");
+    // Identity drives the experience; the panel no longer reads interactionMode.
+    expect(panelSource).toContain('const isCodeViewport = panelId === "codeViewport";');
+    expect(panelSource).not.toContain("useChatHistoryStore");
+    expect(panelSource).not.toContain('interactionMode) === "code"');
   });
 });
 
@@ -94,12 +161,62 @@ describe("panel control wiring", () => {
     expect(appSource).toContain("void togglePanelDocked(action)");
   });
 
-  test("mode switches only open panels and never close already-open ones", () => {
-    expect(appSource).toContain('void openPanelDocked("viewport");');
+  test("Tools opens each viewport explicitly and mode-independently", () => {
+    // The Tools handler routes to the panel named by the action; it never reads
+    // interactionMode to decide which viewport to open.
+    const handler = appSource.match(/const handleToolAction = \(action: ToolsDrawerAction\) => \{[\s\S]*?\n  \};/)?.[0] ?? "";
+    expect(handler).toContain("void togglePanelDocked(action)");
+    expect(handler).not.toContain("interactionMode");
+  });
+
+  test("mode switches open the correct viewport, never close or transform the other", () => {
+    expect(appSource).toContain('void openPanelDocked("agentViewport");');
+    expect(appSource).toContain('void openPanelDocked("codeViewport");');
     expect(appSource).toContain('void openPanelDocked("projectRoot");');
-    expect(appSource).toContain('if (interactionMode === "agentic") void openPanelDocked("taskBoard");');
     const modeEffect = appSource.match(/Mode changes only ever OPEN[\s\S]*?\[interactionMode\]\);/)?.[0] ?? "";
+    // Agentic Caveman opens Agentic Viewport + Task Board.
+    expect(modeEffect).toContain('if (interactionMode === "agentic")');
+    expect(modeEffect).toContain('void openPanelDocked("agentViewport");');
+    expect(modeEffect).toContain('void openPanelDocked("taskBoard");');
+    // Code Dweller opens Code Viewport + Project Root.
+    expect(modeEffect).toContain('if (interactionMode === "code")');
+    expect(modeEffect).toContain('void openPanelDocked("codeViewport");');
+    expect(modeEffect).toContain('void openPanelDocked("projectRoot");');
+    // Caveman opens nothing; nothing ever closes or transforms a viewport here.
+    expect(modeEffect).not.toContain("caveman");
     expect(modeEffect).not.toContain("closePanel");
+  });
+
+  test("switching to Agentic Caveman leaves an open Code Viewport untouched", () => {
+    withCleanStore(() => {
+      useSessionUiStore.getState().setPanelMode("codeViewport", "docked");
+      const codeBefore = useSessionUiStore.getState().panels.codeViewport;
+
+      // Replays the agentic mode side effect (open-only).
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
+      useSessionUiStore.getState().setPanelMode("taskBoard", "docked");
+
+      const state = useSessionUiStore.getState();
+      expect(state.panels.codeViewport).toEqual(codeBefore);
+      expect(state.panels.agentViewport.mode).toBe("docked");
+      expect(state.panels.taskBoard.mode).toBe("docked");
+    });
+  });
+
+  test("switching to Code Dweller leaves an open Agentic Viewport untouched", () => {
+    withCleanStore(() => {
+      useSessionUiStore.getState().setPanelMode("agentViewport", "docked");
+      const agentBefore = useSessionUiStore.getState().panels.agentViewport;
+
+      // Replays the code mode side effect (open-only).
+      useSessionUiStore.getState().setPanelMode("codeViewport", "docked");
+      useSessionUiStore.getState().setPanelMode("projectRoot", "docked");
+
+      const state = useSessionUiStore.getState();
+      expect(state.panels.agentViewport).toEqual(agentBefore);
+      expect(state.panels.codeViewport.mode).toBe("docked");
+      expect(state.panels.projectRoot.mode).toBe("docked");
+    });
   });
 
   test("project root panel renders from panel state with a close affordance", () => {
@@ -118,6 +235,31 @@ describe("panel control wiring", () => {
     // and empty state must not surface raw technical copy.
     expect(drawer).not.toContain("No workspace files loaded");
     expect(drawer).not.toContain("TOOL_FAILED");
+  });
+
+  test("Tools and Chat Sessions share Project Root's top/left alignment grid", () => {
+    // Project Root anchors the left rail at left-[60px] top-4; the temporary
+    // Tools and Chat Sessions drawers must match that top/left contract and
+    // render on top (z-40) rather than shoving Project Root to the right.
+    const projectRoot = appSource.match(/data-panel-id="projectRoot"[\s\S]*?className="([^"]*)"/)?.[1] ?? "";
+    expect(projectRoot).toContain("left-[60px]");
+    expect(projectRoot).toContain("top-4");
+
+    const sessions = appSource.match(/data-session-sidebar="chat"[\s\S]*?className="([^"]*)"/)?.[1] ?? "";
+    expect(sessions).toContain("left-[60px]");
+    expect(sessions).toContain("top-4");
+    expect(sessions).toContain("z-40");
+
+    const toolsDrawer = appSource.match(/function ToolsDrawer\(\{[\s\S]*?className="(absolute left-\[[^"]*)"/)?.[1] ?? "";
+    expect(toolsDrawer).toContain("left-[60px]");
+    expect(toolsDrawer).toContain("top-4");
+    expect(toolsDrawer).toContain("z-40");
+
+    // The temporary panels no longer carry the old 16px offset (left-[76px]),
+    // and Project Root keeps its left-rail anchor rather than sliding right.
+    expect(toolsDrawer).not.toContain("left-[76px]");
+    expect(sessions).not.toContain("left-[76px]");
+    expect(projectRoot).not.toContain("left-[76px]");
   });
 
   test("the docked panel layer renders from dock order, right edge first", () => {

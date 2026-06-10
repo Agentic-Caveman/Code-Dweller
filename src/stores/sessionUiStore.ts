@@ -177,9 +177,14 @@ function hintForExecutionEvent(event: ExecutionEvent): HintId | null {
 
 
 const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
-  viewport: {
+  agentViewport: {
     mode: "closed",
-    bounds: PANEL_CONFIG.viewport.defaultBounds,
+    bounds: PANEL_CONFIG.agentViewport.defaultBounds,
+    alwaysOnTop: false,
+    persisted: false },
+  codeViewport: {
+    mode: "closed",
+    bounds: PANEL_CONFIG.codeViewport.defaultBounds,
     alwaysOnTop: false,
     persisted: false },
   taskBoard: {

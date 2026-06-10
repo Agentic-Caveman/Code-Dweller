@@ -70,7 +70,7 @@ export function ModelControlCenter() {
   }, []);
 
   return (
-    <div className="absolute inset-y-0 left-[60px] right-0 z-40 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
+    <div className="absolute inset-y-0 left-[60px] right-0 z-10 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex h-[72px] shrink-0 items-center gap-7 bg-[rgba(8,14,24,0.35)] px-6">
           <div data-session-title="Model Control Center" className="min-w-[260px] text-[14.5px] font-semibold text-[var(--text-primary)]">
