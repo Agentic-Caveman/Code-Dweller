@@ -1,0 +1,514 @@
+// ---------------------------------------------------------------------------
+// toolTimeline — frontend types + pure assembler for the mode-neutral tool
+// timeline. Mirrors the Rust schema (src-tauri/src/tool_timeline.rs) field-for-
+// field in camelCase. This module is intentionally free of any Tauri/runtime
+// imports so the assembler is unit-testable in isolation.
+//
+// The assembler is a set of pure reducers over a single `ToolTimeline`:
+//   - keyed upsert by `toolCallId` — lifecycle events mutate one existing row,
+//     never append a duplicate row.
+//   - prose-flush ordering — model-generated prose accumulated before a tool
+//     call becomes a `progress` item *before* the tool row is created.
+//   - tool input/output/permission/runtime/exitCode live only inside the keyed
+//     tool row; they never become progress narration.
+//
+// Correlation to a host chat bubble is by backend-owned `hostMessageId`; the
+// live store (toolTimelineStore) uses `requestId`/`taskId`/`toolCallId` only as
+// lookup keys, never to infer the host.
+// ---------------------------------------------------------------------------
+
+import type { ExecutionEvent } from "../ipc/executionStream";
+
+export const TOOL_TIMELINE_SCHEMA_VERSION = 1;
+
+export type ToolCallStatus =
+  | "pending"
+  | "permission_required"
+  | "running"
+  | "success"
+  | "failed"
+  | "denied"
+  | "cancelled";
+
+export type ToolTimelineSource = "chat" | "agentic" | "code";
+
+export interface ToolCorrelation {
+  toolCallId: string;
+  requestId?: string;
+  taskId?: string;
+  hostMessageId?: string;
+}
+
+export interface ToolTimelineHost {
+  messageId: string;
+  source: ToolTimelineSource;
+  requestId?: string;
+  taskId?: string;
+}
+
+export interface ToolTargetView {
+  path?: string;
+  cwd?: string;
+  commandPreview?: string;
+  url?: string;
+  query?: string;
+  summary: string;
+}
+
+export interface PermissionDetail {
+  actionClass: string;
+  decision?: string;
+  scope?: string;
+  userFacingTitle?: string;
+  userFacingRisk?: string;
+  reason?: string;
+}
+
+export interface ToolOutputView {
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number;
+  matchCount?: number;
+  entryCount?: number;
+  text?: string;
+}
+
+export interface ToolCall {
+  toolCallId: string;
+  toolName: string;
+  status: ToolCallStatus;
+  target: ToolTargetView;
+  correlation: ToolCorrelation;
+  runtime?: string;
+  output?: ToolOutputView;
+  error?: string;
+  permission?: PermissionDetail;
+  startedAt?: string;
+  updatedAt?: string;
+}
+
+export type ToolTimelineItem =
+  | { kind: "progress"; id: string; content: string }
+  | { kind: "toolGroup"; id: string; title: string; tools: ToolCall[] };
+
+export interface ToolTimeline {
+  schemaVersion: number;
+  host: ToolTimelineHost;
+  items: ToolTimelineItem[];
+}
+
+const TERMINAL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
+  "success",
+  "failed",
+  "denied",
+  "cancelled",
+]);
+
+export function isTerminalStatus(status: ToolCallStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+// ---------------------------------------------------------------------------
+// Group titling (ported from the Electron reference, framework-free)
+// ---------------------------------------------------------------------------
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function toolVerb(toolName: string): string {
+  if (toolName === "run_command") return "Ran";
+  if (toolName === "read_file") return "Read";
+  if (toolName === "search_files") return "Searched";
+  if (toolName === "write_file") return "Wrote";
+  if (toolName === "list_directory") return "Listed";
+  return "Used";
+}
+
+export function groupTitle(tools: ToolCall[]): string {
+  if (tools.length === 0) return "Tool work";
+  const counts = tools.reduce<Record<string, number>>((acc, tool) => {
+    acc[tool.toolName] = (acc[tool.toolName] ?? 0) + 1;
+    return acc;
+  }, {});
+  const known = ["run_command", "read_file", "search_files", "write_file", "list_directory"];
+  const parts: string[] = [];
+  if (counts.run_command) parts.push(`Ran ${pluralize(counts.run_command, "command")}`);
+  if (counts.read_file) parts.push(`Read ${pluralize(counts.read_file, "file")}`);
+  if (counts.search_files) parts.push(`Searched ${pluralize(counts.search_files, "location")}`);
+  if (counts.write_file) parts.push(`Wrote ${pluralize(counts.write_file, "file")}`);
+  if (counts.list_directory) parts.push(`Listed ${pluralize(counts.list_directory, "folder")}`);
+  const remaining = Object.entries(counts)
+    .filter(([name]) => !known.includes(name))
+    .map(([name, count]) => `${toolVerb(name)} ${pluralize(count, "tool")}`);
+  return [...parts, ...remaining].join(" / ");
+}
+
+// ---------------------------------------------------------------------------
+// Id generation (opaque; tests assert structure, not ids)
+// ---------------------------------------------------------------------------
+
+function makeId(prefix: string): string {
+  const random =
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return `${prefix}-${random}`;
+}
+
+// ---------------------------------------------------------------------------
+// Normalized events — the assembler consumes these, decoded from the raw
+// backend execution-stream payloads (Step 2).
+// ---------------------------------------------------------------------------
+
+export type NormalizedToolEvent =
+  | {
+      kind: "started";
+      toolCallId: string;
+      toolName: string;
+      status: "pending" | "running";
+      target?: ToolTargetView;
+      correlation: ToolCorrelation;
+      timestamp?: string;
+    }
+  | {
+      kind: "permissionRequested";
+      toolCallId: string;
+      toolName?: string;
+      permission: PermissionDetail;
+      target?: ToolTargetView;
+      correlation: ToolCorrelation;
+      timestamp?: string;
+    }
+  | { kind: "resumed"; toolCallId: string; correlation: ToolCorrelation; timestamp?: string }
+  | {
+      kind: "permissionResolved";
+      toolCallId: string;
+      allowed: boolean;
+      decision?: string;
+      correlation: ToolCorrelation;
+      timestamp?: string;
+    }
+  | { kind: "denied"; toolCallId: string; correlation: ToolCorrelation; timestamp?: string }
+  | { kind: "timedOut"; toolCallId: string; correlation: ToolCorrelation; timestamp?: string }
+  | {
+      kind: "executed";
+      toolCallId: string;
+      toolName: string;
+      status: ToolCallStatus;
+      target?: ToolTargetView;
+      runtime?: string;
+      output?: ToolOutputView;
+      error?: string;
+      correlation: ToolCorrelation;
+      timestamp?: string;
+    };
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function asTargetView(value: unknown): ToolTargetView | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const summary = str(record.summary);
+  if (!summary) return undefined;
+  return {
+    summary,
+    path: str(record.path),
+    cwd: str(record.cwd),
+    commandPreview: str(record.commandPreview),
+    url: str(record.url),
+    query: str(record.query),
+  };
+}
+
+function asOutputView(value: unknown): ToolOutputView | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const view: ToolOutputView = {
+    stdout: str(record.stdout),
+    stderr: str(record.stderr),
+    text: str(record.text),
+    exitCode: typeof record.exitCode === "number" ? record.exitCode : undefined,
+    matchCount: typeof record.matchCount === "number" ? record.matchCount : undefined,
+    entryCount: typeof record.entryCount === "number" ? record.entryCount : undefined,
+  };
+  const hasAny = Object.values(view).some((entry) => entry !== undefined);
+  return hasAny ? view : undefined;
+}
+
+function correlationFrom(event: ExecutionEvent, toolCallId: string): ToolCorrelation {
+  return {
+    toolCallId,
+    requestId: str(event.requestId) ?? str(event.hostRequestId),
+    taskId: str(event.taskId),
+    hostMessageId: str(event.hostMessageId),
+  };
+}
+
+/** Decode a raw execution-stream event into a normalized tool event, or null
+ *  if the event is not part of the tool lifecycle. */
+export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEvent | null {
+  const type = str(event.type);
+  const toolCallId = str(event.toolCallId);
+  if (!type || !toolCallId) return null;
+  const correlation = correlationFrom(event, toolCallId);
+  const timestamp = str(event.timestamp);
+
+  switch (type) {
+    case "toolCallStarted": {
+      const status = event.status === "running" ? "running" : "pending";
+      return {
+        kind: "started",
+        toolCallId,
+        toolName: str(event.toolName) ?? "tool",
+        status,
+        target: asTargetView(event.targetView),
+        correlation,
+        timestamp,
+      };
+    }
+    case "permissionRequested": {
+      const permission: PermissionDetail = {
+        actionClass: str(event.actionClass) ?? str(event.actionType) ?? "",
+        userFacingTitle: str(event.userFacingTitle),
+        userFacingRisk: str(event.userFacingRisk),
+        reason: str(event.reason),
+      };
+      return {
+        kind: "permissionRequested",
+        toolCallId,
+        toolName: str(event.toolName),
+        permission,
+        target: asTargetView(event.targetView),
+        correlation,
+        timestamp,
+      };
+    }
+    case "toolExecutionResumed":
+      return { kind: "resumed", toolCallId, correlation, timestamp };
+    case "permissionResolved":
+      return {
+        kind: "permissionResolved",
+        toolCallId,
+        allowed: event.allowed === true,
+        decision: str(event.decision),
+        correlation,
+        timestamp,
+      };
+    case "toolExecutionDenied":
+      return { kind: "denied", toolCallId, correlation, timestamp };
+    case "permissionTimedOut":
+      return { kind: "timedOut", toolCallId, correlation, timestamp };
+    case "toolExecuted": {
+      const status = (str(event.status) as ToolCallStatus | undefined) ?? (event.ok === true ? "success" : "failed");
+      return {
+        kind: "executed",
+        toolCallId,
+        toolName: str(event.toolName) ?? "tool",
+        status,
+        target: asTargetView(event.targetView),
+        runtime: str(event.runtime),
+        output: asOutputView(event.outputView),
+        error: str(event.error),
+        correlation,
+        timestamp,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reducer
+// ---------------------------------------------------------------------------
+
+export function createTimeline(host: ToolTimelineHost): ToolTimeline {
+  return { schemaVersion: TOOL_TIMELINE_SCHEMA_VERSION, host, items: [] };
+}
+
+export function ensureTimeline(
+  existing: ToolTimeline | undefined,
+  host: ToolTimelineHost,
+): ToolTimeline {
+  return existing ?? createTimeline(host);
+}
+
+function findToolIndex(
+  timeline: ToolTimeline,
+  toolCallId: string,
+): { groupIndex: number; toolIndex: number } | null {
+  for (let groupIndex = 0; groupIndex < timeline.items.length; groupIndex += 1) {
+    const item = timeline.items[groupIndex];
+    if (item.kind !== "toolGroup") continue;
+    const toolIndex = item.tools.findIndex((tool) => tool.toolCallId === toolCallId);
+    if (toolIndex >= 0) return { groupIndex, toolIndex };
+  }
+  return null;
+}
+
+/** Append a non-empty prose segment as a `progress` item. Tool I/O is never
+ *  routed here — only model-generated prose. */
+export function flushProgress(timeline: ToolTimeline, prose: string): ToolTimeline {
+  const content = prose.trim();
+  if (!content) return timeline;
+  return {
+    ...timeline,
+    items: [...timeline.items, { kind: "progress", id: makeId("progress"), content }],
+  };
+}
+
+function statusForEvent(event: NormalizedToolEvent): ToolCallStatus {
+  switch (event.kind) {
+    case "started":
+      return event.status;
+    case "permissionRequested":
+      return "permission_required";
+    case "resumed":
+      return "running";
+    case "permissionResolved":
+      if (event.allowed) return "running";
+      return event.decision === "timeout" || event.decision === "cancelled" ? "cancelled" : "denied";
+    case "denied":
+      return "denied";
+    case "timedOut":
+      return "cancelled";
+    case "executed":
+      return event.status;
+  }
+}
+
+/** Resolve the next status with the terminal-precedence guard: a terminal row
+ *  is only changed by the authoritative `toolExecuted` event, and a row is
+ *  never downgraded from a later phase back to `pending`. */
+function nextStatus(
+  current: ToolCallStatus,
+  candidate: ToolCallStatus,
+  authoritative: boolean,
+): ToolCallStatus {
+  if (isTerminalStatus(current)) return authoritative ? candidate : current;
+  if (candidate === "pending" && current !== "pending") return current;
+  return candidate;
+}
+
+function createRowFromEvent(event: NormalizedToolEvent): ToolCall {
+  const toolName =
+    "toolName" in event && event.toolName ? event.toolName : "tool";
+  const target =
+    "target" in event && event.target ? event.target : { summary: toolName };
+  return {
+    toolCallId: event.toolCallId,
+    toolName,
+    status: statusForEvent(event),
+    target,
+    correlation: event.correlation,
+    runtime: "runtime" in event ? event.runtime : undefined,
+    output: "output" in event ? event.output : undefined,
+    error: "error" in event ? event.error : undefined,
+    permission: "permission" in event ? event.permission : undefined,
+    startedAt: event.timestamp,
+    updatedAt: event.timestamp,
+  };
+}
+
+function mergeRow(row: ToolCall, event: NormalizedToolEvent): ToolCall {
+  const candidate = statusForEvent(event);
+  const status = nextStatus(row.status, candidate, event.kind === "executed");
+  return {
+    ...row,
+    status,
+    toolName: ("toolName" in event && event.toolName) || row.toolName,
+    target: ("target" in event && event.target) || row.target,
+    // PermissionDetail only ever comes from permissionRequested; the executed
+    // event's bare permission string must not clobber the rich detail.
+    permission: ("permission" in event && event.permission) || row.permission,
+    runtime: ("runtime" in event && event.runtime) || row.runtime,
+    output: ("output" in event && event.output) || row.output,
+    error: ("error" in event && event.error) || row.error,
+    updatedAt: event.timestamp ?? row.updatedAt,
+  };
+}
+
+function appendToolRow(timeline: ToolTimeline, row: ToolCall): ToolTimeline {
+  const items = [...timeline.items];
+  const last = items[items.length - 1];
+  if (last && last.kind === "toolGroup") {
+    const tools = [...last.tools, row];
+    items[items.length - 1] = { ...last, tools, title: groupTitle(tools) };
+  } else {
+    items.push({ kind: "toolGroup", id: makeId("group"), title: groupTitle([row]), tools: [row] });
+  }
+  return { ...timeline, items };
+}
+
+function mutateTool(
+  timeline: ToolTimeline,
+  toolCallId: string,
+  updater: (row: ToolCall) => ToolCall,
+): ToolTimeline {
+  const items = timeline.items.map((item) => {
+    if (item.kind !== "toolGroup") return item;
+    if (!item.tools.some((tool) => tool.toolCallId === toolCallId)) return item;
+    const tools = item.tools.map((tool) => (tool.toolCallId === toolCallId ? updater(tool) : tool));
+    return { ...item, tools, title: groupTitle(tools) };
+  });
+  return { ...timeline, items };
+}
+
+/** Apply one normalized event to the timeline.
+ *
+ *  - New `toolCallId`: flush `pendingProse` into a progress item first
+ *    (prose-flush ordering), then create exactly one keyed row.
+ *  - Existing `toolCallId`: mutate that one row in place — never append, never
+ *    flush prose (tool lifecycle, not narration).
+ */
+export function applyToolEvent(
+  timeline: ToolTimeline,
+  event: NormalizedToolEvent,
+  pendingProse = "",
+): ToolTimeline {
+  const located = findToolIndex(timeline, event.toolCallId);
+  if (!located) {
+    const flushed = flushProgress(timeline, pendingProse);
+    return appendToolRow(flushed, createRowFromEvent(event));
+  }
+  return mutateTool(timeline, event.toolCallId, (row) => mergeRow(row, event));
+}
+
+/** Convenience for callers/tests holding a raw execution-stream event. */
+export function applyRawEvent(
+  timeline: ToolTimeline,
+  event: ExecutionEvent,
+  pendingProse = "",
+): ToolTimeline {
+  const normalized = normalizeExecutionEvent(event);
+  if (!normalized) return timeline;
+  return applyToolEvent(timeline, normalized, pendingProse);
+}
+
+/** Look up a single tool row by id (helper for callers/tests). */
+export function findToolCall(timeline: ToolTimeline, toolCallId: string): ToolCall | undefined {
+  for (const item of timeline.items) {
+    if (item.kind !== "toolGroup") continue;
+    const found = item.tools.find((tool) => tool.toolCallId === toolCallId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** Count rows for a tool id across the whole timeline — must be exactly 1. */
+export function countToolRows(timeline: ToolTimeline, toolCallId: string): number {
+  let count = 0;
+  for (const item of timeline.items) {
+    if (item.kind !== "toolGroup") continue;
+    count += item.tools.filter((tool) => tool.toolCallId === toolCallId).length;
+  }
+  return count;
+}
+
+export function progressItems(timeline: ToolTimeline): Array<{ id: string; content: string }> {
+  return timeline.items.filter(
+    (item): item is { kind: "progress"; id: string; content: string } => item.kind === "progress",
+  );
+}

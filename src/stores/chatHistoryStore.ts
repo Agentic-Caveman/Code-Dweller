@@ -30,8 +30,9 @@ import { formatError, useInferenceStreamStore, type InferenceStreamRun } from ".
 import { useSessionUiStore } from "./sessionUiStore";
 import { useTaskBoardStore } from "./taskBoardStore";
 import { ttsSpeak } from "../ipc/tts";
-import { useStreamingMessageStore } from "./streamingMessageStore";
+import { useStreamingMessageStore, finalAssistantContent } from "./streamingMessageStore";
 import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
+import type { ToolTimeline } from "../lib/toolTimeline";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
@@ -88,6 +89,9 @@ export interface ChatTimelineMessage {
   noModel?: boolean;
   error?: string;
   attachments?: SmartPasteAttachment[];
+  // Typed, versioned tool-call timeline assembled from backend execution events
+  // (display/session artifact only — never enters model-facing history).
+  toolTimeline?: ToolTimeline;
   createdAt: number;
 }
 
@@ -292,7 +296,7 @@ function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
     .join("\n\n");
 }
 
-function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
+export function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
   return messages
     .filter((message) => {
       if (message.noModel || message.status === "error" || message.status === "notice") return false;
@@ -348,7 +352,7 @@ export function attachmentModelContext(attachment: SmartPasteAttachment, index: 
     .join("\n");
 }
 
-function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessage[]): ChatMessage[] {
+export function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessage[]): ChatMessage[] {
   const payload = toModelHistory(messages);
   const trimmedPrompt = systemPrompt.trim();
   return trimmedPrompt ? [{ role: "system", content: trimmedPrompt }, ...payload] : payload;
@@ -370,7 +374,7 @@ function updateAssistantMessage(
   return messages.map((message) => (message.id === assistantMessageId ? updater(message) : message));
 }
 
-function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimelineMessage[] {
+export function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimelineMessage[] {
   return messages
     .filter((message) => !message.noModel && message.status !== "notice")
     .map((message) => ({
@@ -382,6 +386,8 @@ function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimeline
       status: message.status === "streaming" ? "ready" : message.status,
       error: message.status === "error" ? message.error : undefined,
       attachments: message.attachments,
+      // Persisted so the tool timeline survives reload (Step 3 typed schema).
+      toolTimeline: message.toolTimeline,
       createdAt: message.createdAt }));
 }
 
@@ -410,7 +416,7 @@ function trimDuplicateContinuationPrefix(partialContent: string, continuation: s
   return continuation;
 }
 
-function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessage {
+export function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessage {
   return {
     id: message.id || createChatMessageId(message.role === "assistant" ? "assistant" : "user"),
     role: message.role === "assistant" ? "assistant" : "user",
@@ -420,6 +426,8 @@ function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelineMessag
     status: message.status === "streaming" ? "ready" : message.status || "ready",
     error: message.error,
     attachments: Array.isArray(message.attachments) ? message.attachments : undefined,
+    // Restored as-is; the typed shape is validated on the Rust load boundary.
+    toolTimeline: message.toolTimeline,
     createdAt: typeof message.createdAt === "number" ? message.createdAt : Date.now() };
 }
 
@@ -960,15 +968,23 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           // carry a non-null hostMessageId.
           hostMessageId: assistantMessage.id });
       const stopped = run.done?.finishReason === "abort";
-      const finalStreamContent = useStreamingMessageStore.getState().content;
-      const finalStreamReasoning = useStreamingMessageStore.getState().reasoningContent;
+      const streaming = useStreamingMessageStore.getState();
+      // Model-facing content is the post-flush slice only: any pre-tool prose was
+      // moved into tool-timeline progress items and must not re-enter history.
+      const hadProseFlush = streaming.flushedContentLength > 0;
+      const finalStreamContent = finalAssistantContent(
+        streaming.modelFacingContent(),
+        hadProseFlush,
+        run.content,
+      );
+      const finalStreamReasoning = streaming.reasoningContent || run.reasoningContent;
       useStreamingMessageStore.getState().stopStream();
       set((state) => ({
         messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
           ...message,
           status: stopped ? "stopped" : "ready",
-          content: finalStreamContent || run.content,
-          reasoningContent: finalStreamReasoning || run.reasoningContent })),
+          content: finalStreamContent,
+          reasoningContent: finalStreamReasoning })),
         activeRequestId: null,
         activeAssistantMessageId: null,
         isStreaming: false }));
