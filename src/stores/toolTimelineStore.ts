@@ -1,0 +1,107 @@
+// ---------------------------------------------------------------------------
+// toolTimelineStore — live glue between the backend execution-event stream and
+// the per-message `toolTimeline` on the chat store. All assembly logic lives in
+// the pure `lib/toolTimeline` module; this file only:
+//   - subscribes to the execution-event stream,
+//   - correlates each event to its backend-owned host message,
+//   - sources the prose to flush from the streaming buffer,
+//   - writes the updated timeline back onto the host chat message.
+//
+// Correlation rule: the host message is taken from the backend-provided
+// `hostMessageId`. `requestId`/`taskId`/`toolCallId` are used only as lookup
+// keys (e.g. to recover the host for a resolution event that carries only the
+// toolCallId). The host is never inferred from last task/request UI state.
+// ---------------------------------------------------------------------------
+
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
+import { useChatHistoryStore } from "./chatHistoryStore";
+import { useStreamingMessageStore } from "./streamingMessageStore";
+import {
+  applyToolEvent,
+  ensureTimeline,
+  findToolCall,
+  normalizeExecutionEvent,
+  type NormalizedToolEvent,
+  type ToolTimelineHost,
+  type ToolTimelineSource,
+} from "../lib/toolTimeline";
+
+let unlisten: UnlistenFn | null = null;
+
+// toolCallId -> hostMessageId, populated from events that carry the backend
+// hostMessageId (started/permissionRequested/executed) so later resolution
+// events that carry only the toolCallId can recover their host.
+const hostByToolCall = new Map<string, string>();
+
+function resolveHostMessageId(event: NormalizedToolEvent): string | null {
+  const fromEvent = event.correlation.hostMessageId;
+  if (fromEvent) {
+    hostByToolCall.set(event.toolCallId, fromEvent);
+    return fromEvent;
+  }
+  return hostByToolCall.get(event.toolCallId) ?? null;
+}
+
+function hostFor(messageId: string, event: NormalizedToolEvent): ToolTimelineHost {
+  const { requestId, taskId } = event.correlation;
+  const source: ToolTimelineSource = requestId
+    ? "chat"
+    : useChatHistoryStore.getState().interactionMode === "code"
+      ? "code"
+      : "agentic";
+  return { messageId, source, requestId, taskId };
+}
+
+// Prose accumulated before a tool call (chat only). Sourced from the streaming
+// store, which moves it OUT of the model-facing content (advancing its flush
+// watermark) so the same prose can never be both timeline narration and
+// next-turn model context. Tool I/O never flows through here.
+function pendingProseFor(hostMessageId: string, isNewRow: boolean): string {
+  if (!isNewRow) return "";
+  const streaming = useStreamingMessageStore.getState();
+  if (streaming.activeMessageId !== hostMessageId) return "";
+  return streaming.commitProgressFlush();
+}
+
+function applyEvent(event: NormalizedToolEvent): void {
+  const hostMessageId = resolveHostMessageId(event);
+  if (!hostMessageId) return; // no backend-owned host -> cannot correlate; drop.
+  useChatHistoryStore.setState((state) => {
+    const index = state.messages.findIndex((message) => message.id === hostMessageId);
+    if (index < 0) return {};
+    const message = state.messages[index];
+    const existing = message.toolTimeline;
+    const isNewRow = !existing || !findToolCall(existing, event.toolCallId);
+    const prose = pendingProseFor(hostMessageId, isNewRow);
+    const base = ensureTimeline(existing, hostFor(hostMessageId, event));
+    const nextTimeline = applyToolEvent(base, event, prose);
+    const messages = state.messages.slice();
+    messages[index] = { ...message, toolTimeline: nextTimeline };
+    return { messages };
+  });
+}
+
+/** Single ingestion path: decode a raw execution event and apply it. Used by
+ *  the live subscription and exercised directly by tests. */
+export function ingestExecutionEvent(event: ExecutionEvent): void {
+  const normalized = normalizeExecutionEvent(event);
+  if (normalized) applyEvent(normalized);
+}
+
+export async function ensureToolTimelineSubscription(): Promise<void> {
+  if (unlisten) return;
+  unlisten = await listenExecutionEvents(ingestExecutionEvent);
+}
+
+// Test/maintenance hook: clear the cross-event correlation cache.
+export function resetToolTimelineAssemblerState(): void {
+  hostByToolCall.clear();
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    unlisten?.();
+    unlisten = null;
+  });
+}

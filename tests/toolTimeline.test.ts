@@ -1,0 +1,461 @@
+import { describe, expect, test } from "bun:test";
+import {
+  applyRawEvent,
+  countToolRows,
+  createTimeline,
+  findToolCall,
+  normalizeExecutionEvent,
+  progressItems,
+  type ToolTimeline,
+  type ToolTimelineHost,
+} from "../src/lib/toolTimeline";
+import type { ExecutionEvent } from "../src/ipc/executionStream";
+import {
+  serializeSessionMessages,
+  restoreSessionMessage,
+  toModelHistory,
+  buildPayloadMessages,
+  useChatHistoryStore,
+  type ChatTimelineMessage,
+} from "../src/stores/chatHistoryStore";
+import { useStreamingMessageStore, finalAssistantContent } from "../src/stores/streamingMessageStore";
+import {
+  ingestExecutionEvent,
+  resetToolTimelineAssemblerState,
+} from "../src/stores/toolTimelineStore";
+
+const CHAT_HOST: ToolTimelineHost = {
+  messageId: "assistant-1",
+  source: "chat",
+  requestId: "chat-req-1",
+};
+
+function startedPending(toolCallId: string, toolName: string, target: Record<string, unknown>): ExecutionEvent {
+  return {
+    type: "toolCallStarted",
+    toolCallId,
+    toolName,
+    status: "pending",
+    requestId: "chat-req-1",
+    hostMessageId: "assistant-1",
+    targetView: target,
+    timestamp: "2026-06-09T10:00:00Z",
+  };
+}
+
+function startedRunning(toolCallId: string, toolName: string, target: Record<string, unknown>): ExecutionEvent {
+  return { ...startedPending(toolCallId, toolName, target), status: "running" };
+}
+
+function permissionRequested(toolCallId: string, toolName: string, target: Record<string, unknown>): ExecutionEvent {
+  return {
+    type: "permissionRequested",
+    toolCallId,
+    toolName,
+    actionClass: "action:read-file",
+    userFacingTitle: "Local read/inspect",
+    userFacingRisk: "Normal read-only access.",
+    reason: "read-only tool",
+    hostMessageId: "assistant-1",
+    targetView: target,
+    timestamp: "2026-06-09T10:00:01Z",
+  };
+}
+
+function resumed(toolCallId: string): ExecutionEvent {
+  return { type: "toolExecutionResumed", toolCallId, timestamp: "2026-06-09T10:00:02Z" };
+}
+
+function permissionResolved(toolCallId: string, allowed: boolean, decision?: string): ExecutionEvent {
+  return { type: "permissionResolved", toolCallId, allowed, decision, timestamp: "2026-06-09T10:00:02Z" };
+}
+
+function executed(
+  toolCallId: string,
+  toolName: string,
+  status: string,
+  extra: Record<string, unknown> = {},
+): ExecutionEvent {
+  return {
+    type: "toolExecuted",
+    toolCallId,
+    toolName,
+    ok: status === "success",
+    status,
+    requestId: "chat-req-1",
+    hostMessageId: "assistant-1",
+    targetView: { summary: `${toolName}` },
+    timestamp: "2026-06-09T10:00:03Z",
+    ...extra,
+  };
+}
+
+// --- 4. Direct chat: one tool row by toolCallId ----------------------------
+
+describe("direct-chat single tool row", () => {
+  test("started + executed produces exactly one row keyed by toolCallId", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedPending("call-1", "run_command", { commandPreview: "where lms", summary: "Ran where lms" }));
+    timeline = applyRawEvent(timeline, startedRunning("call-1", "run_command", { commandPreview: "where lms", summary: "Ran where lms" }));
+    timeline = applyRawEvent(timeline, executed("call-1", "run_command", "success", {
+      runtime: "powershell",
+      outputView: { stdout: "C:\\lms.exe", exitCode: 0 },
+    }));
+
+    expect(countToolRows(timeline, "call-1")).toBe(1);
+    const row = findToolCall(timeline, "call-1")!;
+    expect(row.status).toBe("success");
+    expect(row.runtime).toBe("powershell");
+    expect(row.output?.stdout).toBe("C:\\lms.exe");
+    expect(row.correlation.hostMessageId).toBe("assistant-1");
+    // one group, one tool
+    expect(timeline.items).toHaveLength(1);
+  });
+});
+
+// --- 5. Permission-gated success trace -------------------------------------
+
+describe("permission-gated success trace", () => {
+  test("pending -> permission_required -> running -> success on one row", () => {
+    const target = { path: "E:\\src\\main.ts", summary: "Read main.ts" };
+    let timeline = createTimeline(CHAT_HOST);
+    const statuses: string[] = [];
+    const record = () => statuses.push(findToolCall(timeline, "call-2")!.status);
+
+    timeline = applyRawEvent(timeline, startedPending("call-2", "read_file", target));
+    record(); // pending
+    timeline = applyRawEvent(timeline, permissionRequested("call-2", "read_file", target));
+    record(); // permission_required
+    timeline = applyRawEvent(timeline, resumed("call-2"));
+    record(); // running
+    timeline = applyRawEvent(timeline, executed("call-2", "read_file", "success"));
+    record(); // success
+
+    expect(statuses).toEqual(["pending", "permission_required", "running", "success"]);
+    expect(countToolRows(timeline, "call-2")).toBe(1);
+    // permission detail attached (from permissionRequested, not clobbered by executed)
+    expect(findToolCall(timeline, "call-2")!.permission?.userFacingTitle).toBe("Local read/inspect");
+  });
+
+  test("permissionResolved(allowed) also drives running", () => {
+    const target = { path: "E:\\x", summary: "Read x" };
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedPending("call-2b", "read_file", target));
+    timeline = applyRawEvent(timeline, permissionRequested("call-2b", "read_file", target));
+    timeline = applyRawEvent(timeline, permissionResolved("call-2b", true, "allow"));
+    expect(findToolCall(timeline, "call-2b")!.status).toBe("running");
+  });
+});
+
+// --- 6. Denied trace -------------------------------------------------------
+
+describe("permission-denied trace", () => {
+  test("pending -> permission_required -> denied on one row, executed keeps denied", () => {
+    const target = { path: "E:\\secret", summary: "Read secret" };
+    let timeline = createTimeline(CHAT_HOST);
+    const statuses: string[] = [];
+    const record = () => statuses.push(findToolCall(timeline, "call-3")!.status);
+
+    timeline = applyRawEvent(timeline, startedPending("call-3", "read_file", target));
+    record();
+    timeline = applyRawEvent(timeline, permissionRequested("call-3", "read_file", target));
+    record();
+    timeline = applyRawEvent(timeline, permissionResolved("call-3", false, "deny"));
+    record();
+    // backend still emits toolExecuted with authoritative status "denied"
+    timeline = applyRawEvent(timeline, executed("call-3", "read_file", "denied"));
+
+    expect(statuses).toEqual(["pending", "permission_required", "denied"]);
+    expect(findToolCall(timeline, "call-3")!.status).toBe("denied"); // not clobbered to failed
+    expect(countToolRows(timeline, "call-3")).toBe(1);
+  });
+
+  test("timeout resolves the same row to cancelled", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedPending("call-3b", "read_file", { summary: "Read" }));
+    timeline = applyRawEvent(timeline, permissionRequested("call-3b", "read_file", { summary: "Read" }));
+    timeline = applyRawEvent(timeline, { type: "permissionTimedOut", toolCallId: "call-3b" });
+    expect(findToolCall(timeline, "call-3b")!.status).toBe("cancelled");
+    expect(countToolRows(timeline, "call-3b")).toBe(1);
+  });
+});
+
+// --- 7 & 8. Prose-flush ordering and no tool I/O in narration --------------
+
+describe("prose-flush ordering", () => {
+  test("prose before a tool call becomes a progress item placed before the tool row", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(
+      timeline,
+      startedPending("call-4", "run_command", { commandPreview: "ls", summary: "Ran ls" }),
+      "Let me check the directory first.",
+    );
+
+    // Order: progress item first, then the tool group.
+    expect(timeline.items[0].kind).toBe("progress");
+    expect(timeline.items[1].kind).toBe("toolGroup");
+    expect(progressItems(timeline)[0].content).toBe("Let me check the directory first.");
+  });
+
+  test("consecutive tools with no prose between join one group, no extra progress", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedPending("c1", "read_file", { summary: "Read a" }), "Reading both files.");
+    timeline = applyRawEvent(timeline, startedPending("c2", "read_file", { summary: "Read b" }), ""); // no prose
+    const groups = timeline.items.filter((item) => item.kind === "toolGroup");
+    expect(groups).toHaveLength(1);
+    expect(progressItems(timeline)).toHaveLength(1);
+    expect(countToolRows(timeline, "c1")).toBe(1);
+    expect(countToolRows(timeline, "c2")).toBe(1);
+  });
+
+  test("tool input/output/permission/runtime/exitCode never enter progress narration", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(
+      timeline,
+      startedPending("call-5", "run_command", { commandPreview: "echo SECRETARG", summary: "Ran echo" }),
+      "About to run a command.",
+    );
+    timeline = applyRawEvent(
+      timeline,
+      executed("call-5", "run_command", "success", {
+        runtime: "powershell",
+        // Backend sends the same full targetView on started and executed.
+        targetView: { commandPreview: "echo SECRETARG", summary: "Ran echo" },
+        outputView: { stdout: "TOOL_STDOUT_OUTPUT", exitCode: 0 },
+      }),
+    );
+
+    const narration = progressItems(timeline)
+      .map((item) => item.content)
+      .join("\n");
+    expect(narration).toBe("About to run a command.");
+    // None of the tool payload fields leaked into progress narration.
+    expect(narration).not.toContain("TOOL_STDOUT_OUTPUT");
+    expect(narration).not.toContain("echo SECRETARG");
+    expect(narration).not.toContain("powershell");
+    expect(narration).not.toContain("exitCode");
+    // They live on the row instead.
+    const row = findToolCall(timeline, "call-5")!;
+    expect(row.output?.stdout).toBe("TOOL_STDOUT_OUTPUT");
+    expect(row.target.commandPreview).toBe("echo SECRETARG");
+    expect(row.runtime).toBe("powershell");
+  });
+});
+
+// --- correlation: hostMessageId only ---------------------------------------
+
+describe("correlation", () => {
+  test("resolution event carrying only toolCallId still mutates the right row", () => {
+    // The reducer keys purely by toolCallId; the store recovers hostMessageId
+    // from earlier events. Here we prove the row mutates by toolCallId alone.
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedPending("call-6", "read_file", { summary: "Read" }));
+    timeline = applyRawEvent(timeline, { type: "toolExecutionResumed", toolCallId: "call-6" });
+    expect(findToolCall(timeline, "call-6")!.status).toBe("running");
+  });
+
+  test("normalizeExecutionEvent ignores non-tool events", () => {
+    expect(normalizeExecutionEvent({ type: "modelLoaded", modelId: "x" })).toBeNull();
+    expect(normalizeExecutionEvent({ type: "toolExecuted" })).toBeNull(); // no toolCallId
+  });
+});
+
+// --- 3. session reload / re-save survival ----------------------------------
+
+describe("session persistence round-trip", () => {
+  function builtTimeline(): ToolTimeline {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedPending("call-7", "read_file", { path: "E:\\m.ts", summary: "Read m.ts" }));
+    timeline = applyRawEvent(timeline, executed("call-7", "read_file", "success"));
+    return timeline;
+  }
+
+  test("serialize keeps toolTimeline; restore brings it back identically", () => {
+    const message: ChatTimelineMessage = {
+      id: "assistant-1",
+      role: "assistant",
+      content: "done",
+      status: "ready",
+      createdAt: 1,
+      toolTimeline: builtTimeline(),
+    };
+    const [serialized] = serializeSessionMessages([message]);
+    expect(serialized.toolTimeline).toBeDefined();
+    // Simulate disk round-trip (JSON, as the Rust layer persists it).
+    const overWire = JSON.parse(JSON.stringify(serialized)) as ChatTimelineMessage;
+    const restored = restoreSessionMessage(overWire);
+    expect(restored.toolTimeline).toEqual(message.toolTimeline);
+    expect(countToolRows(restored.toolTimeline!, "call-7")).toBe(1);
+  });
+});
+
+// --- live path: pre-tool prose leaves model-facing content -----------------
+
+describe("live assembler moves pre-tool prose OUT of model-facing content", () => {
+  function setupHost(hostId: string): void {
+    resetToolTimelineAssemblerState();
+    useStreamingMessageStore.getState().clearStream();
+    useChatHistoryStore.setState({
+      messages: [{ id: hostId, role: "assistant", content: "", status: "streaming", createdAt: 1 }],
+      interactionMode: "caveman",
+    });
+  }
+
+  // Mirrors the finalization in chatHistoryStore.sendMessage so the test exercises
+  // the exact boundary logic the real send path uses.
+  function finalizeHost(hostId: string, runContent: string): void {
+    const streaming = useStreamingMessageStore.getState();
+    const hadFlush = streaming.flushedContentLength > 0;
+    const content = finalAssistantContent(streaming.modelFacingContent(), hadFlush, runContent);
+    useChatHistoryStore.setState((state) => ({
+      messages: state.messages.map((message) =>
+        message.id === hostId ? { ...message, content, status: "ready" } : message,
+      ),
+    }));
+  }
+
+  function hostMessage(hostId: string): ChatTimelineMessage {
+    return useChatHistoryStore.getState().messages.find((message) => message.id === hostId)!;
+  }
+
+  test("prose -> toolCallStarted: prose is in progress, NOT in message.content / payload", () => {
+    const hostId = "assistant-live-1";
+    setupHost(hostId);
+    const prose = "Let me check the directory first.";
+    // streamed pre-tool prose arrives first
+    useStreamingMessageStore.getState().startStream(hostId);
+    useStreamingMessageStore.getState().appendContent(prose);
+
+    ingestExecutionEvent({
+      type: "toolCallStarted",
+      toolCallId: "live-call-1",
+      toolName: "list_directory",
+      status: "pending",
+      requestId: "live-req-1",
+      hostMessageId: hostId,
+      targetView: { path: "E:\\src", summary: "List E:\\src" },
+    });
+
+    // prose captured into the timeline progress item
+    const timeline = hostMessage(hostId).toolTimeline!;
+    expect(timeline.items[0].kind).toBe("progress");
+    expect(progressItems(timeline)[0].content).toBe(prose);
+
+    // finalize and prove the model-facing content excludes the prose
+    finalizeHost(hostId, /* runContent (full, contaminated) */ prose);
+    const finalized = hostMessage(hostId);
+    expect(finalized.content).not.toContain(prose);
+    expect(finalized.content).toBe(""); // ended on a tool, no post-tool answer
+
+    const history = JSON.stringify(toModelHistory([finalized]));
+    expect(history).not.toContain(prose);
+    const payload = JSON.stringify(buildPayloadMessages("sys", [finalized]));
+    expect(payload).not.toContain(prose);
+  });
+
+  test("prose -> tool -> final answer: progress has only prose, content has only the answer", () => {
+    const hostId = "assistant-live-2";
+    setupHost(hostId);
+    const prose = "Let me check the directory first.";
+    const answer = "The directory has three files.";
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    streaming.appendContent(prose);
+
+    ingestExecutionEvent({
+      type: "toolCallStarted",
+      toolCallId: "live-call-2",
+      toolName: "run_command",
+      status: "pending",
+      requestId: "live-req-2",
+      hostMessageId: hostId,
+      targetView: { commandPreview: "ls", summary: "Ran ls" },
+    });
+    ingestExecutionEvent({
+      type: "toolExecuted",
+      toolCallId: "live-call-2",
+      toolName: "run_command",
+      ok: true,
+      status: "success",
+      requestId: "live-req-2",
+      hostMessageId: hostId,
+      runtime: "powershell",
+      targetView: { commandPreview: "ls", summary: "Ran ls" },
+      outputView: { stdout: "a.ts b.ts c.ts", exitCode: 0 },
+    });
+
+    // post-tool final answer streams in
+    useStreamingMessageStore.getState().appendContent(answer);
+    finalizeHost(hostId, prose + answer);
+
+    const finalized = hostMessage(hostId);
+    const timeline = finalized.toolTimeline!;
+    // progress holds only the pre-tool prose
+    expect(progressItems(timeline).map((item) => item.content)).toEqual([prose]);
+    // model-facing content holds only the final answer
+    expect(finalized.content).toBe(answer);
+    expect(finalized.content).not.toContain(prose);
+
+    const history = JSON.stringify(toModelHistory([finalized]));
+    expect(history).toContain(answer);
+    expect(history).not.toContain(prose);
+    // tool target / output / runtime / exit code never reach model history
+    expect(history).not.toContain("powershell");
+    expect(history).not.toContain("a.ts b.ts c.ts");
+    expect(history).not.toContain("ls");
+    expect(history).not.toContain("exitCode");
+    // ...but they are present on the tool row
+    expect(findToolCall(timeline, "live-call-2")!.output?.stdout).toBe("a.ts b.ts c.ts");
+    expect(findToolCall(timeline, "live-call-2")!.runtime).toBe("powershell");
+  });
+});
+
+// --- 9. model-payload exclusion --------------------------------------------
+
+describe("model-facing payload excludes timeline artifacts", () => {
+  const assistant: ChatTimelineMessage = {
+    id: "assistant-1",
+    role: "assistant",
+    content: "The visible answer.",
+    reasoningContent: "SECRET_REASONING",
+    status: "ready",
+    createdAt: 1,
+    toolTimeline: (() => {
+      let timeline = createTimeline(CHAT_HOST);
+      timeline = applyRawEvent(timeline, startedPending("call-8", "run_command", { commandPreview: "PROGRESS_NARRATION_LEAK", summary: "Ran" }));
+      timeline = applyRawEvent(
+        timeline,
+        executed("call-8", "run_command", "success", { outputView: { stdout: "RAW_TOOL_IO" } }),
+        "PROSE_NARRATION",
+      );
+      return timeline;
+    })(),
+  };
+  const user: ChatTimelineMessage = { id: "u1", role: "user", content: "do the thing", status: "ready", createdAt: 0 };
+
+  test("toModelHistory emits only role+content; no timeline/reasoning/tool I/O", () => {
+    const history = toModelHistory([user, assistant]);
+    const serialized = JSON.stringify(history);
+    expect(serialized).not.toContain("toolTimeline");
+    expect(serialized).not.toContain("SECRET_REASONING");
+    expect(serialized).not.toContain("PROSE_NARRATION");
+    expect(serialized).not.toContain("RAW_TOOL_IO");
+    expect(serialized).not.toContain("PROGRESS_NARRATION_LEAK");
+    // each message is exactly { role, content }
+    for (const entry of history) {
+      expect(Object.keys(entry).sort()).toEqual(["content", "role"]);
+    }
+    expect(history[history.length - 1].content).toBe("The visible answer.");
+  });
+
+  test("buildPayloadMessages (system + history) likewise excludes artifacts", () => {
+    const payload = buildPayloadMessages("system prompt", [user, assistant]);
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain("toolTimeline");
+    expect(serialized).not.toContain("SECRET_REASONING");
+    expect(serialized).not.toContain("RAW_TOOL_IO");
+    for (const entry of payload) {
+      expect(Object.keys(entry).sort()).toEqual(["content", "role"]);
+    }
+  });
+});
