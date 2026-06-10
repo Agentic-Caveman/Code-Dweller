@@ -10,12 +10,19 @@ import {
 } from "../ipc/frontier";
 import { useSessionUiStore } from "./sessionUiStore";
 
+const FRONTIER_REFRESH_STALE_MS = 30_000;
+let refreshInFlight: Promise<FrontierProviderList> | null = null;
+
 interface FrontierStore {
   state: FrontierProviderList | null;
   providers: FrontierProviderCard[];
+  hydrated: boolean;
+  lastRefreshAt: number;
+  isLoading: boolean;
+  isRefreshing: boolean;
   statusMessage: string | null;
   error: string | null;
-  refresh: () => Promise<FrontierProviderList>;
+  refresh: (options?: { force?: boolean }) => Promise<FrontierProviderList>;
   connect: (provider: FrontierProviderId, apiKey: string) => Promise<FrontierProviderCard>;
   disconnect: (provider: FrontierProviderId) => Promise<FrontierProviderCard>;
   setEnabled: (provider: FrontierProviderId, enabled: boolean) => Promise<FrontierProviderCard>;
@@ -34,13 +41,46 @@ function errorMessage(error: unknown) {
 export const useFrontierStore = create<FrontierStore>((set, get) => ({
   state: null,
   providers: [],
+  hydrated: false,
+  lastRefreshAt: 0,
+  isLoading: false,
+  isRefreshing: false,
   statusMessage: null,
   error: null,
 
-  refresh: async () => {
-    const state = await listFrontierProviders();
-    set({ state, providers: state.providers, error: null });
-    return state;
+  refresh: async (options) => {
+    const current = get();
+    const now = Date.now();
+    if (!options?.force && current.state && current.hydrated && now - current.lastRefreshAt < FRONTIER_REFRESH_STALE_MS) {
+      return current.state;
+    }
+
+    if (refreshInFlight) return refreshInFlight;
+
+    refreshInFlight = (async () => {
+      const hasCachedState = Boolean(get().state);
+      set({ isLoading: !hasCachedState, isRefreshing: hasCachedState, error: null });
+      try {
+        const state = await listFrontierProviders();
+        set({
+          state,
+          providers: state.providers,
+          hydrated: true,
+          lastRefreshAt: Date.now(),
+          isLoading: false,
+          isRefreshing: false,
+          error: null,
+        });
+        return state;
+      } catch (error) {
+        set({ isLoading: false, isRefreshing: false, error: errorMessage(error) });
+        throw error;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+
+    return refreshInFlight;
   },
 
   connect: async (provider, apiKey) => {
@@ -51,7 +91,7 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
         statusMessage: `${next.label} connected`,
         error: null }));
       void useSessionUiStore.getState().triggerHint("frontier_connected", "surface:frontier-connect");
-      void get().refresh().catch(() => undefined);
+      void get().refresh({ force: true }).catch(() => undefined);
       return next;
     } catch (error) {
       set({ error: errorMessage(error) });
@@ -66,7 +106,7 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
         providers: replaceProvider(state.providers, next),
         statusMessage: `${next.label} disconnected`,
         error: null }));
-      void get().refresh().catch(() => undefined);
+      void get().refresh({ force: true }).catch(() => undefined);
       return next;
     } catch (error) {
       set({ error: errorMessage(error) });

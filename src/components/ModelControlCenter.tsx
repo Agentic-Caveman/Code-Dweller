@@ -952,6 +952,8 @@ function IconButton({ title, onClick, children }: { title: string; onClick: () =
 function FrontierPanel() {
   const providers = useFrontierStore((state) => state.providers);
   const refresh = useFrontierStore((state) => state.refresh);
+  const isLoading = useFrontierStore((state) => state.isLoading);
+  const isRefreshing = useFrontierStore((state) => state.isRefreshing);
   const error = useFrontierStore((state) => state.error);
   const statusMessage = useFrontierStore((state) => state.statusMessage);
   const { refresh: refreshSubscription, refreshModels: refreshSubscriptionModels, error: subscriptionError, statusMessage: subscriptionStatusMessage } = useSubscription();
@@ -970,6 +972,8 @@ function FrontierPanel() {
       data-model-control-frontier
       data-frontier-panel
       data-frontier-card-count={providers.length}
+      data-frontier-loading={isLoading}
+      data-frontier-refreshing={isRefreshing}
     >
       <div className="mb-5">
         <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">Frontier Models</h1>
@@ -982,9 +986,15 @@ function FrontierPanel() {
       </div>
       <div className="grid max-w-[1180px] grid-cols-[minmax(0,1fr)_320px] gap-5">
         <div className="flex min-w-0 flex-col gap-3">
-          {providers.map((provider) => (
-            <ProviderCard key={provider.id} provider={provider} />
-          ))}
+          {providers.length === 0 ? (
+            <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-frontier-empty-state>
+              {isLoading ? "Loading frontier providers..." : "No frontier providers available."}
+            </div>
+          ) : (
+            providers.map((provider) => (
+              <ProviderCard key={provider.id} provider={provider} />
+            ))
+          )}
         </div>
         <PanelCard title="Routing Policy">
           <SelectRow label="Default" value="local-first" options={["local-first", "frontier-first"]} labels={["Local first", "Frontier first"]} onChange={() => undefined} />
@@ -1003,9 +1013,11 @@ function FrontierPanel() {
 }
 
 function IntegrationsPanel() {
-  const { state: ttsState, providers, refresh: refreshTts, selectEngine, connectCloud, disconnectCloud, statusMessage: ttsStatusMessage } = useTts();
+  const { state: ttsState, providers, refresh: refreshTts, selectEngine, connectCloud, disconnectCloud, statusMessage: ttsStatusMessage, isLoading: ttsLoading, isRefreshing: ttsRefreshing } = useTts();
   const messagingState = useMessagingStore((store) => store.state);
   const messagingBridges = useMessagingStore((store) => store.bridges);
+  const messagingLoading = useMessagingStore((store) => store.isLoading);
+  const messagingRefreshing = useMessagingStore((store) => store.isRefreshing);
   const refreshMessaging = useMessagingStore((store) => store.refresh);
   const connectMessaging = useMessagingStore((store) => store.connect);
   const disconnectMessaging = useMessagingStore((store) => store.disconnect);
@@ -1022,11 +1034,15 @@ function IntegrationsPanel() {
       data-model-control-integrations
       data-tts-panel="true"
       data-tts-provider-count={providers.length}
+      data-tts-loading={ttsLoading}
+      data-tts-refreshing={ttsRefreshing}
       data-tts-ffmpeg={ttsState?.ffmpegAvailable ?? false}
       data-tts-recommended-engine={ttsState?.recommendedEngine ?? ""}
       data-tts-managed-spawn-count={ttsState?.managedSpawnCount ?? 0}
       data-messaging-panel="true"
       data-messaging-bridge-count={messagingBridges.length}
+      data-messaging-loading={messagingLoading}
+      data-messaging-refreshing={messagingRefreshing}
       data-messaging-sidecar-localhost={messagingState?.sidecar.boundToLocalhost ?? false}
       data-messaging-rust-orchestrator={messagingState?.sidecar.rustOrchestrator ?? false}
       data-messaging-lifecycle={messagingState?.sidecar.lifecycleTiedToApp ?? false}
@@ -1045,30 +1061,42 @@ function IntegrationsPanel() {
         <div className="flex min-w-0 flex-col gap-5">
           <div className="flex min-w-0 flex-col gap-3">
             <SectionLabel>Messaging Bridges</SectionLabel>
-            {messagingBridges.map((bridge) => (
-              <MessagingBridgeCard
-                key={bridge.id}
-                bridge={bridge}
-                onConnect={() => void connectMessaging(bridge.id, bridge.requiresToken ? `${bridge.id}-ui-token` : undefined)}
-                onDisconnect={() => void disconnectMessaging(bridge.id)}
-              />
-            ))}
+            {messagingBridges.length === 0 ? (
+              <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-messaging-empty-state>
+                {messagingLoading ? "Loading messaging bridges..." : "No messaging bridges available."}
+              </div>
+            ) : (
+              messagingBridges.map((bridge) => (
+                <MessagingBridgeCard
+                  key={bridge.id}
+                  bridge={bridge}
+                  onConnect={() => void connectMessaging(bridge.id, bridge.requiresToken ? `${bridge.id}-ui-token` : undefined)}
+                  onDisconnect={() => void disconnectMessaging(bridge.id)}
+                />
+              ))
+            )}
           </div>
           <div className="flex min-w-0 flex-col gap-3">
             <SectionLabel>Voice Engines</SectionLabel>
-            {providers.map((provider) => (
-              <TtsProviderCard
-                key={provider.id}
-                provider={provider}
-                onSelect={() => void selectEngine(provider.id)}
-                onConnect={() =>
-                  void (provider.requiresApiKey
-                    ? connectCloud(provider.id, "tts-ui-placeholder-key")
-                    : selectEngine(provider.id))
-                }
-                onDisconnect={() => void disconnectCloud(provider.id)}
-              />
-            ))}
+            {providers.length === 0 ? (
+              <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-tts-empty-state>
+                {ttsLoading ? "Loading voice engines..." : "No voice engines available."}
+              </div>
+            ) : (
+              providers.map((provider) => (
+                <TtsProviderCard
+                  key={provider.id}
+                  provider={provider}
+                  onSelect={() => void selectEngine(provider.id)}
+                  onConnect={() =>
+                    void (provider.requiresApiKey
+                      ? connectCloud(provider.id, "tts-ui-placeholder-key")
+                      : selectEngine(provider.id))
+                  }
+                  onDisconnect={() => void disconnectCloud(provider.id)}
+                />
+              ))
+            )}
           </div>
         </div>
         <PanelCard title="Runtime">
@@ -1259,7 +1287,6 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
   }, [loadLogo, logoKey, logoOrg]);
   const connect = useFrontierStore((state) => state.connect);
   const disconnect = useFrontierStore((state) => state.disconnect);
-  const setEnabled = useFrontierStore((state) => state.setEnabled);
   const reasoningEffort = usePreferencesStore((state) => state.preferences?.chatgptSubscriptionReasoningEffort ?? "medium");
   const updatePreferences = usePreferencesStore((state) => state.updatePreferences);
   const { status: subscriptionStatus, startDeviceFlow: startSubscriptionDeviceFlow, cancelDeviceFlow: cancelSubscriptionDeviceFlow, disconnect: disconnectSubscription } = useSubscription();
@@ -1319,7 +1346,6 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
     <article
       data-frontier-card={provider.id}
       data-provider-kind={provider.kind}
-      data-provider-enabled={provider.enabled}
       data-provider-connected={connected}
       data-model-count={subscriptionModelCount}
       data-subscription-oauth-card={isSubscription ? "chatgpt" : undefined}
@@ -1348,7 +1374,6 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">{provider.label}</h2>
             <Badge tone={provider.kind === "subscription" ? "cyan" : tone}>{provider.kind === "subscription" ? "subscription" : "api key"}</Badge>
-            <Badge tone={provider.enabled ? "green" : "muted"}>{provider.enabled ? "enabled" : "disabled"}</Badge>
             {isSubscription && <Badge tone="muted">Expert Setup</Badge>}
           </div>
           <p className="m-0 mt-1 text-[11.5px] leading-5 text-[var(--text-muted)]">{provider.description}</p>
@@ -1396,18 +1421,6 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
           )}
           {provider.error && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{provider.error}</div>}
           {isSubscription && subscriptionStatus?.lastError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{subscriptionStatus.lastError}</div>}
-          <label className="mt-3 flex items-center gap-2 text-[11.5px] font-semibold text-[var(--text-primary)]">
-            <input
-              data-frontier-feature-toggle={provider.id}
-              type="checkbox"
-              aria-label={`${provider.label} feature flag`}
-              data-help={`Toggle the ${provider.label} feature flag.`}
-              checked={provider.enabled}
-              onChange={(event) => void setEnabled(provider.id, event.currentTarget.checked).catch(() => undefined)}
-              className="h-4 w-4 accent-[var(--accent-gold)]"
-            />
-            Feature flag
-          </label>
           {provider.kind === "api-key" && (
             <div className="mt-3 flex max-w-[560px] flex-wrap items-center gap-2">
               <div className="relative min-w-[220px] flex-1">
