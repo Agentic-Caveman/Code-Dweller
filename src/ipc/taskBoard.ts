@@ -36,6 +36,7 @@ export interface TaskBoardTask {
   status: TaskStatus;
   created: string;
   source: string;
+  hostMessageId?: string | null;
   lockedAt?: string | null;
   assignedAgent?: string | null;
   priority?: string | null;
@@ -73,6 +74,8 @@ export interface CreateTaskRequest {
   status?: TaskStatus;
   source?: string;
   priority?: string;
+  /** Backend-owned host bubble id for the chat message that launched this task. */
+  hostMessageId?: string;
 }
 
 export interface TaskArchiveResult {

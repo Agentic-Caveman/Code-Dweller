@@ -862,6 +862,7 @@ fn create_bridge_task(
         status: TaskStatus::Queued,
         created: now(),
         source: format!("bridge:{}", bridge.as_str()),
+        host_message_id: None,
         locked_at: None,
         assigned_agent: None,
         priority: Some("normal".to_string()),

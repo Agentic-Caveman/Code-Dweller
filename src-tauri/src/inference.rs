@@ -304,6 +304,10 @@ pub async fn inference_generate(
     messages: Vec<Value>,
     params: GenerateParams,
     request_id: String,
+    // Backend-owned host correlation: the assistant chat message this run's tool
+    // timeline renders inside. Optional for backward compatibility; when absent,
+    // tool/permission events still correlate via request_id.
+    host_message_id: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
     let _guard = sidecar::acquire_lifecycle_lock(sidecar.inner()).await;
     generate_inner(
@@ -316,6 +320,7 @@ pub async fn inference_generate(
         messages,
         params,
         request_id,
+        host_message_id,
     )
     .await
 }
@@ -511,7 +516,14 @@ async fn generate_inner(
     messages: Vec<Value>,
     params: GenerateParams,
     request_id: String,
+    host_message_id: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
+    let mut tool_config = normal_chat_tool_config();
+    if host_message_id.is_some() {
+        let mut metadata = tool_config.metadata.take().unwrap_or_default();
+        metadata.host_message_id = host_message_id;
+        tool_config.metadata = Some(metadata);
+    }
     Ok(generate_inner_with_options(
         app,
         paths,
@@ -521,7 +533,7 @@ async fn generate_inner(
         subscription_state,
         None,
         None,
-        normal_chat_tool_config(),
+        tool_config,
         messages,
         params,
         request_id,

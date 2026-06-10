@@ -128,6 +128,10 @@ pub(crate) async fn run_delegated_worker_from_app(
             task_id: Some(task_id.to_string()),
             request_id: None,
             tool_call_id: None,
+            // Task-bound host correlation: carried from the task record assigned
+            // at chat launch, so worker tool/permission events attach to the
+            // originating chat bubble.
+            host_message_id: task.host_message_id.clone(),
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
             agent_id: Some(agent_id.clone()),
@@ -262,6 +266,9 @@ pub(crate) async fn run_final_synthesis_from_app(
             task_id: Some(parent_task_id.to_string()),
             request_id: None,
             tool_call_id: None,
+            // Host correlation carried from the parent task record (assigned at
+            // chat launch).
+            host_message_id: parent.host_message_id.clone(),
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
             agent_id: Some("CAVEMAN".to_string()),
@@ -500,6 +507,7 @@ mod tests {
             status: TaskStatus::Delegated,
             created: "2026-06-05T00:00:00Z".to_string(),
             source: "test".to_string(),
+            host_message_id: None,
             locked_at: Some("2026-06-05T00:00:00Z".to_string()),
             assigned_agent: Some("CODING".to_string()),
             priority: None,

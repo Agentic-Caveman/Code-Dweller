@@ -951,6 +951,7 @@ fn prerequisite_task(
         status: TaskStatus::Queued,
         created: now(),
         source: "failure-lane-prerequisite".to_string(),
+        host_message_id: None,
         locked_at: None,
         assigned_agent: Some("RESEARCH".to_string()),
         priority: None,
@@ -1412,6 +1413,9 @@ pub(crate) async fn run_reviewer_for_task_from_app(
             task_id: Some(task_id.to_string()),
             request_id: None,
             tool_call_id: None,
+            // Host correlation carried from the task record (assigned at chat
+            // launch), so reviewer tool/permission events attach to the chat bubble.
+            host_message_id: task.host_message_id.clone(),
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
             agent_id: Some(REVIEWER_SOUL.to_string()),
@@ -1593,6 +1597,7 @@ mod tests {
             status,
             created: "2026-06-05T00:00:00Z".to_string(),
             source: "test".to_string(),
+            host_message_id: None,
             locked_at: None,
             assigned_agent: Some("CODING".to_string()),
             priority: None,

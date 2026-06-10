@@ -13,6 +13,7 @@ use crate::{
         await_decision, PendingToolPermissionMeta, PendingToolPermissions, ToolPermissionDecision,
         DEFAULT_TOOL_PERMISSION_TIMEOUT_SECS,
     },
+    tool_timeline::{build_target_view, ToolOutputView, ToolTargetView},
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -206,6 +207,11 @@ pub struct ToolExecutionMetadata {
     pub task_id: Option<String>,
     pub request_id: Option<String>,
     pub tool_call_id: Option<String>,
+    /// Backend-owned id of the assistant chat message this tool call's timeline
+    /// renders inside. Carried on every tool/permission event for correlation;
+    /// the renderer never infers it client-side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_message_id: Option<String>,
     pub autonomous_mode: Option<AutonomousMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_permission_granted: Option<bool>,
@@ -225,6 +231,7 @@ impl Default for ToolExecutionMetadata {
             task_id: None,
             request_id: None,
             tool_call_id: None,
+            host_message_id: None,
             autonomous_mode: None,
             explicit_permission_granted: None,
             agent_id: None,
@@ -363,6 +370,20 @@ pub(crate) async fn execute_call(
     let tool_name = call.name.clone();
     let tool_call_id = call.id.clone();
     let metadata = request.metadata.unwrap_or_default();
+    // Sanitized, redacted, truncated view of the inputs. This is the ONLY input
+    // representation any event forwards to the frontend; raw `call.arguments`
+    // never leaves the backend.
+    let target_view = build_target_view(&tool_name, &call.arguments);
+    // Lifecycle row creation: one row keyed by toolCallId starts as `pending`.
+    emit_tool_call_started(
+        app,
+        paths,
+        &tool_name,
+        &tool_call_id,
+        &metadata,
+        &target_view,
+        "pending",
+    )?;
     let parts = match validate_call(&call) {
         Ok(()) => {
             if let Err(error) = ensure_scoped_tool_allowed(&call, &metadata) {
@@ -426,6 +447,11 @@ pub(crate) async fn execute_call(
                 );
                 match routing.policy_decision {
                     PolicyDecision::Allow => {
+                        // Ungated/pre-approved: same row transitions pending → running.
+                        emit_tool_call_started(
+                            app, paths, &tool_name, &tool_call_id, &metadata, &target_view,
+                            "running",
+                        )?;
                         let run =
                             run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata)
                                 .await;
@@ -439,6 +465,11 @@ pub(crate) async fn execute_call(
                         policy_denied_tool_result_parts(&routing)
                     }
                     PolicyDecision::Prompt if explicit_debug_eval_grant => {
+                        // Pre-approved debug-eval grant: same row pending → running.
+                        emit_tool_call_started(
+                            app, paths, &tool_name, &tool_call_id, &metadata, &target_view,
+                            "running",
+                        )?;
                         let run =
                             run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata)
                                 .await;
@@ -456,6 +487,9 @@ pub(crate) async fn execute_call(
                             &tool_name,
                             &tool_call_id,
                             metadata.request_id.as_deref(),
+                            metadata.task_id.as_deref(),
+                            metadata.host_message_id.as_deref(),
+                            &target_view,
                             &routing,
                         )
                         .await
@@ -514,9 +548,24 @@ pub(crate) async fn execute_call(
                 "toolName": tool_name,
                 "toolCallId": tool_call_id,
                 "ok": parts.ok,
+                // Authoritative terminal lifecycle status for the keyed row. A
+                // denial/timeout is surfaced as denied/cancelled even though
+                // `ok` is false, so the frontend never has to derive precedence.
+                "status": terminal_tool_status(&parts),
                 "timestamp": timestamp,
                 "contentRole": "tool",
+                // Correlation: row key + chat/task/host indexes.
+                "requestId": metadata.request_id,
                 "taskId": metadata.task_id,
+                "hostMessageId": metadata.host_message_id,
+                // Sanitized input view (never raw call.arguments) + permission.
+                "targetView": target_view_json(&target_view),
+                "permission": parts.permission,
+                "runtime": run_command_runtime(&tool_name, &call.arguments),
+                // Typed, sanitized display projection of the output.
+                "outputView": tool_output_view_json(&parts),
+                // Existing fields retained for current consumers (task
+                // observations, AgentViewportPanel). Already sanitized.
                 "output": parts.output,
                 "error": parts.error,
                 "errorKind": parts.error_kind,
@@ -562,6 +611,160 @@ pub(crate) async fn execute_call(
     })
 }
 
+/// Serialize the sanitized target view for an event payload. Falls back to
+/// `null` on the (practically impossible) serialization failure rather than
+/// leaking anything unsanitized.
+fn target_view_json(target_view: &ToolTargetView) -> Value {
+    serde_json::to_value(target_view).unwrap_or(Value::Null)
+}
+
+/// Emit a `ToolCallStarted` lifecycle event that creates/upserts the single row
+/// keyed by `toolCallId`. `status` is "pending" at creation or "running" once an
+/// ungated/pre-approved call begins execution. Carries correlation + the
+/// sanitized target view only — never raw arguments.
+fn emit_tool_call_started(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    tool_name: &str,
+    tool_call_id: &str,
+    metadata: &ToolExecutionMetadata,
+    target_view: &ToolTargetView,
+    status: &str,
+) -> CommandResult<()> {
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolCallStarted,
+            payload: tool_call_started_payload(
+                tool_name,
+                tool_call_id,
+                metadata,
+                target_view,
+                status,
+            ),
+        },
+    )
+}
+
+/// Pure payload builder for `ToolCallStarted` so the correlation contract
+/// (including the backend-owned `hostMessageId`) is unit-testable without an
+/// AppHandle.
+fn tool_call_started_payload(
+    tool_name: &str,
+    tool_call_id: &str,
+    metadata: &ToolExecutionMetadata,
+    target_view: &ToolTargetView,
+    status: &str,
+) -> Value {
+    json!({
+        "toolCallId": tool_call_id,
+        "toolName": tool_name,
+        "status": status,
+        "requestId": metadata.request_id,
+        "taskId": metadata.task_id,
+        "hostMessageId": metadata.host_message_id,
+        "targetView": target_view_json(target_view),
+        "timestamp": Local::now().to_rfc3339(),
+    })
+}
+
+/// Authoritative terminal lifecycle status for the keyed row, derived from the
+/// permission outcome first (so a denial/timeout is never mislabeled as a plain
+/// failure) and then the ok flag.
+fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
+    match parts.permission.as_str() {
+        "denied" | "policy-denied" | "hard-denied" => "denied",
+        "permission_timeout" | "permission_cancelled" => "cancelled",
+        _ => {
+            if parts.ok {
+                "success"
+            } else {
+                "failed"
+            }
+        }
+    }
+}
+
+/// Shell runtime for a run_command call (display only); `None` for other tools.
+fn run_command_runtime(tool_name: &str, args: &BTreeMap<String, Value>) -> Option<String> {
+    if tool_name != "run_command" {
+        return None;
+    }
+    Some(
+        args.get("runtime")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("powershell")
+            .to_string(),
+    )
+}
+
+/// Project the (already sanitized) tool output into the typed `ToolOutputView`
+/// display schema. Structured fields are preferred; otherwise a truncated text
+/// fallback is produced, so the event never carries a raw `Value` for the row.
+fn tool_output_view_json(parts: &ToolResultParts) -> Value {
+    const MAX_OUTPUT_TEXT_CHARS: usize = 4000;
+    let object = parts.output.as_ref().and_then(Value::as_object);
+    let object_str = |key: &str| -> Option<String> {
+        object
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let array_len = |key: &str| -> Option<u32> {
+        object
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_array)
+            .map(|items| items.len() as u32)
+    };
+
+    let stdout = object_str("stdout");
+    let stderr = parts.stderr.clone().or_else(|| object_str("stderr"));
+    let exit_code = parts.exit_code.or_else(|| {
+        object
+            .and_then(|map| map.get("exitCode"))
+            .and_then(Value::as_i64)
+            .map(|value| value as i32)
+    });
+    let match_count = array_len("matches");
+    let entry_count = array_len("entries");
+
+    let has_structured = stdout.is_some()
+        || stderr.is_some()
+        || exit_code.is_some()
+        || match_count.is_some()
+        || entry_count.is_some();
+    let text = if has_structured {
+        None
+    } else {
+        parts.output.as_ref().map(|output| {
+            let raw = output
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| output.to_string());
+            let mut chars = raw.chars();
+            let head: String = chars.by_ref().take(MAX_OUTPUT_TEXT_CHARS).collect();
+            if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        })
+    };
+
+    let view = ToolOutputView {
+        stdout,
+        stderr,
+        exit_code,
+        match_count,
+        entry_count,
+        text,
+    };
+    serde_json::to_value(view).unwrap_or(Value::Null)
+}
+
 /// Outcome of awaiting the user's permission decision for a paused tool call.
 enum ToolPermissionGate {
     /// The user approved the call; execute the same pending tool call.
@@ -581,6 +784,9 @@ async fn await_tool_permission_decision(
     tool_name: &str,
     tool_call_id: &str,
     request_id: Option<&str>,
+    task_id: Option<&str>,
+    host_message_id: Option<&str>,
+    target_view: &ToolTargetView,
     routing: &PolicyRouting,
 ) -> ToolPermissionGate {
     let action_class = classified.action_class.as_str();
@@ -618,6 +824,10 @@ async fn await_tool_permission_decision(
         &ExecutionEvent {
             event_type: ExecutionEventType::PermissionRequested,
             payload: json!({
+                // `requestId` is the permission-request id and remains the key
+                // the permission store/modal uses to clear the prompt on
+                // resolution. The inference/chat correlation is carried
+                // separately as `hostRequestId` (+ toolCallId/taskId/hostMessageId).
                 "requestId": permission_id,
                 "permissionId": permission_id,
                 "actionType": action_class,
@@ -639,6 +849,16 @@ async fn await_tool_permission_decision(
                 "policyDecision": routing.policy_decision,
                 "mode": routing.mode,
                 "awaitsDecision": true,
+                // Timeline correlation so this prompt attaches to the same keyed
+                // tool row in chat/agentic/code without client-side inference.
+                "hostRequestId": request_id,
+                "taskId": task_id,
+                "hostMessageId": host_message_id,
+                // Sanitized input view (path/cwd/command/url/query) — never raw
+                // call.arguments — so the modal can show the actual target.
+                "targetView": target_view_json(target_view),
+                // Available decision scopes for the modal (UI options only).
+                "scopeOptions": ["once", "session", "standing"],
                 "suggestionPayload": {
                     "suggest": true,
                     "actionType": action_class,
@@ -3661,6 +3881,148 @@ mod tests {
         assert!(!serialized.contains("secret-123"));
         assert!(!serialized.contains("secret-password"));
         assert!(!serialized.contains("token-123"));
+    }
+
+    // --- Step 2: enriched-event helpers ----------------------------------
+
+    fn parts_with(permission: &str, ok: bool) -> ToolResultParts {
+        ToolResultParts {
+            ok,
+            output: None,
+            error: None,
+            permission: permission.to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+        }
+    }
+
+    #[test]
+    fn terminal_status_prefers_permission_outcome() {
+        assert_eq!(terminal_tool_status(&parts_with("allowed", true)), "success");
+        assert_eq!(terminal_tool_status(&parts_with("allowed", false)), "failed");
+        assert_eq!(terminal_tool_status(&parts_with("denied", false)), "denied");
+        assert_eq!(
+            terminal_tool_status(&parts_with("policy-denied", false)),
+            "denied"
+        );
+        assert_eq!(
+            terminal_tool_status(&parts_with("hard-denied", false)),
+            "denied"
+        );
+        assert_eq!(
+            terminal_tool_status(&parts_with("permission_timeout", false)),
+            "cancelled"
+        );
+        assert_eq!(
+            terminal_tool_status(&parts_with("permission_cancelled", false)),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn run_command_runtime_defaults_and_scopes() {
+        let mut args = BTreeMap::new();
+        assert_eq!(
+            run_command_runtime("run_command", &args).as_deref(),
+            Some("powershell")
+        );
+        args.insert("runtime".to_string(), json!("bash"));
+        assert_eq!(
+            run_command_runtime("run_command", &args).as_deref(),
+            Some("bash")
+        );
+        assert_eq!(run_command_runtime("read_file", &args), None);
+    }
+
+    #[test]
+    fn tool_output_view_projects_structured_fields() {
+        let parts = ToolResultParts {
+            ok: true,
+            output: Some(json!({ "stdout": "hello", "exitCode": 0 })),
+            error: None,
+            permission: "allowed".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: Some(0),
+            stderr: Some("warn".to_string()),
+            recoverable: None,
+        };
+        let view = tool_output_view_json(&parts);
+        assert_eq!(view.get("stdout").unwrap(), "hello");
+        assert_eq!(view.get("stderr").unwrap(), "warn");
+        assert_eq!(view.get("exitCode").unwrap(), 0);
+        // No structured-vs-text confusion: text fallback omitted when structured.
+        assert!(view.get("text").is_none());
+    }
+
+    #[test]
+    fn direct_chat_tool_call_started_carries_non_null_host_message_id() {
+        // Direct chat: inference_generate threads host_message_id onto per-call
+        // metadata. The emitted ToolCallStarted payload must carry it.
+        let metadata = ToolExecutionMetadata {
+            request_id: Some("chat-req-1".to_string()),
+            host_message_id: Some("assistant-bubble-7".to_string()),
+            ..ToolExecutionMetadata::default()
+        };
+        let target = build_target_view(
+            "run_command",
+            &{
+                let mut a = BTreeMap::new();
+                a.insert("command".to_string(), json!("where lms"));
+                a
+            },
+        );
+        let payload =
+            tool_call_started_payload("run_command", "call-1", &metadata, &target, "pending");
+        assert_eq!(payload.get("hostMessageId").unwrap(), "assistant-bubble-7");
+        assert_eq!(payload.get("requestId").unwrap(), "chat-req-1");
+        assert_eq!(payload.get("status").unwrap(), "pending");
+        assert!(payload.get("taskId").unwrap().is_null());
+    }
+
+    #[test]
+    fn task_bound_tool_call_started_carries_non_null_host_message_id() {
+        // Agentic/Code: the worker reads task.host_message_id (persisted at chat
+        // launch) into metadata. The emitted payload must carry it.
+        let metadata = ToolExecutionMetadata {
+            task_id: Some("task-20260609".to_string()),
+            host_message_id: Some("assistant-notice-3".to_string()),
+            ..ToolExecutionMetadata::default()
+        };
+        let target = build_target_view(
+            "read_file",
+            &{
+                let mut a = BTreeMap::new();
+                a.insert("path".to_string(), json!("E:\\src\\main.ts"));
+                a
+            },
+        );
+        let payload =
+            tool_call_started_payload("read_file", "call-2", &metadata, &target, "running");
+        assert_eq!(payload.get("hostMessageId").unwrap(), "assistant-notice-3");
+        assert_eq!(payload.get("taskId").unwrap(), "task-20260609");
+        assert_eq!(payload.get("status").unwrap(), "running");
+    }
+
+    #[test]
+    fn emitted_target_view_is_sanitized_not_raw_arguments() {
+        // The exact transform the ToolCallStarted/ToolExecuted/PermissionRequested
+        // payloads use: build_target_view -> target_view_json. A secret in the
+        // command must be redacted before it can reach any event payload.
+        let mut args = BTreeMap::new();
+        args.insert(
+            "command".to_string(),
+            json!("export API_KEY=supersecretvalue && ./run"),
+        );
+        let view_json = target_view_json(&build_target_view("run_command", &args));
+        let serialized = view_json.to_string();
+        assert!(serialized.contains("[REDACTED_SECRET]"));
+        assert!(!serialized.contains("supersecretvalue"));
+        // Proves it is the sanitized view, not a passthrough of raw arguments.
+        assert!(view_json.get("commandPreview").is_some());
     }
 
     #[test]
