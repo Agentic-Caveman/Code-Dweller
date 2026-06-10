@@ -283,6 +283,21 @@ pub struct AgenticTaskMetadata {
     pub lane_state: Option<AgentLaneRecord>,
     #[serde(default)]
     pub scoped_tools: Vec<String>,
+    /// TASK_BOARD_AGENT intake proposal — NOT canonical. CAVEMAN ratifies or
+    /// rewrites it into `task.completion_criteria` before any run/delegation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_completion_criteria: Option<String>,
+    /// Worker soul TASK_BOARD_AGENT proposed during intake (advisory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intended_soul_id: Option<String>,
+    /// Free-text intake triage notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake_notes: Option<String>,
+    /// Who authored the canonical `task.completion_criteria`. Delegation and
+    /// CAVEMAN slot-0 runs require `"CAVEMAN"` (the ratification gate) — never
+    /// inferred from the criteria string merely existing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria_source: Option<String>,
 }
 
 impl Default for AgenticTaskMetadata {
@@ -303,6 +318,10 @@ impl Default for AgenticTaskMetadata {
             blocked_reason: None,
             lane_state: None,
             scoped_tools: Vec::new(),
+            proposed_completion_criteria: None,
+            intended_soul_id: None,
+            intake_notes: None,
+            completion_criteria_source: None,
         }
     }
 }
@@ -335,7 +354,6 @@ pub struct CompletionCriteria {
     #[serde(default)]
     pub acceptance_rubric: Vec<AcceptanceRubricItem>,
 }
-
 
 /// A file/path a retrieval tool could not fully cover, with an actionable
 /// follow-up. Consumed by the coverage/evidence work in a later slice.

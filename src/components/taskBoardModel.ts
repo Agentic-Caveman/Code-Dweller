@@ -1,0 +1,224 @@
+// ---------------------------------------------------------------------------
+// taskBoardModel — pure presentation/control model for Task Board cards
+// (TASKBOARD-POLISH-001). Maps every task state to a state-shaped icon, a
+// label, a tone, and a full-card class so no state relies on color alone, and
+// decides which typed controls a card exposes. No fake controls: every control
+// listed here maps to an existing typed task-board API
+// (taskBoardSetStatus / taskBoardVerifyTask / taskBoardRejectTask /
+// taskBoardFailureDecision / taskBoardRemoveTask). Pause is intentionally
+// absent — the backend has no pause command.
+// ---------------------------------------------------------------------------
+
+import {
+  AlertTriangle,
+  Ban,
+  Bot,
+  CircleCheck,
+  CircleX,
+  Clock,
+  FileQuestion,
+  Play,
+  SearchCheck,
+  UserCheck,
+  type LucideIcon,
+} from "lucide-react";
+import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
+
+export type TaskTone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
+
+export interface TaskStatusMeta {
+  label: string;
+  tone: TaskTone;
+  icon: LucideIcon;
+  /** Full-card border/background classes — the whole card communicates state. */
+  cardClass: string;
+  /** Accent class for the state icon/label. */
+  accentClass: string;
+}
+
+// Severe red is reserved for failed/blocking states; completed stays calm.
+export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
+  queued: {
+    label: "QUEUED",
+    tone: "blue",
+    icon: Clock,
+    cardClass: "border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)]",
+    accentClass: "text-[var(--text-secondary)]",
+  },
+  active: {
+    label: "ACTIVE",
+    tone: "green",
+    icon: Play,
+    cardClass: "border-[rgba(58,123,213,0.38)] bg-[rgba(58,123,213,0.12)]",
+    accentClass: "text-[var(--accent-blue)]",
+  },
+  delegated: {
+    label: "DELEGATED",
+    tone: "cyan",
+    icon: Bot,
+    cardClass: "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.1)]",
+    accentClass: "text-[var(--accent-cyan)]",
+  },
+  needs_planning_review: {
+    label: "PLANNING REVIEW",
+    tone: "gold",
+    icon: FileQuestion,
+    cardClass: "border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)]",
+    accentClass: "text-[var(--accent-gold)]",
+  },
+  pending_agent_review: {
+    label: "AGENT REVIEW",
+    tone: "gold",
+    icon: SearchCheck,
+    cardClass: "border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.07)]",
+    accentClass: "text-[var(--accent-gold)]",
+  },
+  failed_pending_review: {
+    label: "FAILURE REVIEW",
+    tone: "red",
+    icon: AlertTriangle,
+    cardClass: "border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)]",
+    accentClass: "text-[var(--status-red)]",
+  },
+  pending_user_review: {
+    label: "USER REVIEW",
+    tone: "amber",
+    icon: UserCheck,
+    cardClass: "border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)]",
+    accentClass: "text-[var(--status-amber)]",
+  },
+  completed: {
+    label: "COMPLETED",
+    tone: "green",
+    icon: CircleCheck,
+    cardClass: "border-[rgba(61,186,110,0.26)] bg-[rgba(61,186,110,0.05)]",
+    accentClass: "text-[var(--status-green)]",
+  },
+  failed: {
+    label: "FAILED",
+    tone: "red",
+    icon: CircleX,
+    cardClass: "border-[rgba(217,85,85,0.38)] bg-[rgba(217,85,85,0.1)]",
+    accentClass: "text-[var(--status-red)]",
+  },
+  cancelled: {
+    label: "CANCELLED",
+    tone: "muted",
+    icon: Ban,
+    cardClass: "border-[var(--glass-border)] bg-[rgba(8,14,24,0.3)] opacity-75",
+    accentClass: "text-[var(--text-muted)]",
+  },
+};
+
+export function isTerminalTaskStatus(status: TaskStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+export function taskStatusOrder(status: TaskStatus): number {
+  return [
+    "active",
+    "delegated",
+    "queued",
+    "needs_planning_review",
+    "pending_agent_review",
+    "failed_pending_review",
+    "pending_user_review",
+    "completed",
+    "failed",
+    "cancelled",
+  ].indexOf(status);
+}
+
+/** Which controls a card exposes, all backed by typed task-board commands. */
+export interface TaskCardControls {
+  /** taskBoardSetStatus(taskId, "cancelled") — live/queued work only. */
+  cancel: boolean;
+  /** taskBoardVerifyTask — pending user review only. */
+  verify: boolean;
+  /** taskBoardRejectTask(reason) — pending user review only. */
+  rejectWithNotes: boolean;
+  /** taskBoardFailureDecision(...retry) — failed pending review only. */
+  retryFailure: boolean;
+  /** taskBoardFailureDecision(...accept_partial) — failed pending review only. */
+  acceptPartialFailure: boolean;
+  /** taskBoardFailureDecision(...abandon) — failed pending review only. */
+  abandonFailure: boolean;
+  /** taskBoardFailureDecision(...insert_prerequisite) — failed pending review only. */
+  insertPrerequisite: boolean;
+  /** taskBoardRemoveTask — safe archive for terminal states only. */
+  archive: boolean;
+  /** Activity/details modal — always available. */
+  details: true;
+}
+
+export function taskCardControls(task: Pick<TaskBoardTask, "status">): TaskCardControls {
+  const status = task.status;
+  return {
+    cancel: status === "queued" || status === "active" || status === "delegated",
+    verify: status === "pending_user_review",
+    rejectWithNotes: status === "pending_user_review",
+    retryFailure: status === "failed_pending_review",
+    acceptPartialFailure: status === "failed_pending_review",
+    abandonFailure: status === "failed_pending_review",
+    insertPrerequisite: status === "failed_pending_review",
+    archive: isTerminalTaskStatus(status),
+    details: true,
+  };
+}
+
+/** Review-detail fields available for the modal, with honest empty states. */
+export interface TaskReviewDetails {
+  completionCriteria: string | null;
+  agentSummary: string | null;
+  reviewerNotes: string | null;
+  error: string | null;
+  blockedReason: string | null;
+  reviewVerdict: string | null;
+  reviewFindings: string[];
+  rejectionHistory: Array<{ rejectedAt: string; rejectedBy: string; reason: string }>;
+  expectedDeliverables: Array<{ id: string; kind: string; path: string }>;
+  evidenceChecks: Array<{ id: string; description: string; severity: string; satisfied: boolean }>;
+  lastEvidenceFingerprint: string | null;
+  soulId: string | null;
+  phaseId: string | null;
+  parentTaskId: string | null;
+}
+
+function presentText(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function taskReviewDetails(task: TaskBoardTask): TaskReviewDetails {
+  const agentic = task.agentic ?? null;
+  const verdict = agentic?.reviewerVerdict ?? null;
+  return {
+    completionCriteria: presentText(task.completionCriteria),
+    agentSummary: presentText(task.agentSummary),
+    reviewerNotes: presentText(task.reviewerNotes),
+    error: presentText(task.error),
+    blockedReason: presentText(agentic?.blockedReason),
+    reviewVerdict: verdict ? `${verdict.decision}${verdict.summary ? ` — ${verdict.summary}` : ""}` : null,
+    reviewFindings: verdict?.findings ?? [],
+    rejectionHistory: (task.rejectionHistory ?? []).map((entry) => ({
+      rejectedAt: entry.rejectedAt,
+      rejectedBy: entry.rejectedBy,
+      reason: entry.reason,
+    })),
+    expectedDeliverables: (agentic?.expectedDeliverables ?? []).map((entry) => ({
+      id: entry.id,
+      kind: entry.kind,
+      path: entry.path,
+    })),
+    evidenceChecks: (agentic?.evidenceChecks ?? []).map((entry) => ({
+      id: entry.id,
+      description: entry.description,
+      severity: entry.severity,
+      satisfied: entry.satisfied,
+    })),
+    lastEvidenceFingerprint: presentText(task.lastEvidenceFingerprint),
+    soulId: presentText(agentic?.soulId),
+    phaseId: presentText(agentic?.phaseId),
+    parentTaskId: presentText(agentic?.parentTaskId),
+  };
+}

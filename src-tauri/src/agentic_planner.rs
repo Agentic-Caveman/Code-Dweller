@@ -1,0 +1,1120 @@
+//! Agentic planner transaction (Electron parity: `inferenceIpc.ts` agentic
+//! branch + `agenticPlanParser.materializePlan`).
+//!
+//! For a task-worthy Agentic Caveman message the frontend calls
+//! `agentic_plan_request`. This module:
+//!   1. runs a CAVEMAN planning inference (tools OFF, never token-streamed to
+//!      chat) with the Agentic Planning Skill read from disk,
+//!   2. extracts the first JSON object containing a `phases` key from the
+//!      (possibly noisy) model output,
+//!   3. normalizes Electron-skill field shapes into the Tauri `PlanEnvelope`
+//!      wire shape (string criteria → `{ summary }`, `deliverables` string
+//!      arrays → `expectedDeliverables`, dependsOn arrays → first entry),
+//!   4. hands the envelope to the existing validated intake
+//!      (`task_board::intake_agentic_plan`),
+//!   5. stamps the chat host message id onto the created records so worker
+//!      tool events correlate to the originating bubble, and
+//!   6. wakes the task executor so eligible first-phase subtasks spawn.
+//!
+//! Failure never synthesizes fake work: parse failures create a single
+//! non-executable `needs_planning_review` item; validation failures go through
+//! intake's own needs-review path; resolution failures create nothing.
+
+use crate::{
+    agentic_plan::PlanEnvelope,
+    autonomous::AutonomousState,
+    boot,
+    browser_controller::BrowserControllerState,
+    commands::{CommandError, CommandResult},
+    execution_stream::ExecutionEventType,
+    inference::{self, GenerateParams, InferenceToolConfig},
+    paths::CodeDwellerPaths,
+    sidecar::LlamaSidecarState,
+    subscription::SubscriptionState,
+    task_board::{
+        create_planning_parse_failure_parent, emit_task_event, intake_agentic_plan,
+        stamp_host_message_id, IntakeOutcome, TaskBoardState,
+    },
+    task_executor::{wake_from_app, QueueWakeTrigger, TaskExecutorState},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::fs;
+use tauri::{AppHandle, Manager, State};
+use uuid::Uuid;
+
+const PLANNER_MAX_TOKENS: u32 = 4096;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgenticPlanRequest {
+    pub user_request: String,
+    #[serde(default)]
+    pub host_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgenticPlanOutcomeKind {
+    Created,
+    NeedsPlanningReview,
+    Blocked,
+    ParseFailed,
+    InferenceFailed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgenticPlanResponse {
+    pub outcome: AgenticPlanOutcomeKind,
+    pub task_count: usize,
+    pub phase_count: usize,
+    /// Human-readable failure reason. Never contains raw task ids.
+    pub reason: Option<String>,
+    pub validation_codes: Vec<String>,
+    pub repair_attempted: bool,
+    pub repair_count: u32,
+    pub repair_succeeded: bool,
+    pub original_plan_checksum: Option<String>,
+    pub repaired_plan_checksum: Option<String>,
+}
+
+impl AgenticPlanResponse {
+    fn failure(outcome: AgenticPlanOutcomeKind, reason: String) -> Self {
+        Self {
+            outcome,
+            task_count: 0,
+            phase_count: 0,
+            reason: Some(reason),
+            validation_codes: Vec::new(),
+            repair_attempted: false,
+            repair_count: 0,
+            repair_succeeded: false,
+            original_plan_checksum: None,
+            repaired_plan_checksum: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Planning prompt assembly
+// ---------------------------------------------------------------------------
+
+/// The Agentic Planning Skill is always read from disk at inference time —
+/// never hardcoded here (Electron parity; the learning loop owns the file).
+pub(crate) fn read_planning_skill(paths: &CodeDwellerPaths) -> String {
+    fs::read_to_string(paths.skills.join("agentic-planning-skill.md")).unwrap_or_default()
+}
+
+fn json_only_directive() -> String {
+    [
+        "AGENTIC PLANNING RESPONSE CONTRACT:",
+        "Return exactly one JSON object and nothing else.",
+        "The JSON object must have a top-level \"phases\" array.",
+        "Do not use markdown fences. Do not explain. Do not call tools. Do not describe what you would do.",
+        "Every task must use a worker soul such as RESEARCH, CODING, WRITER, or GENERALIST. Never assign CAVEMAN or REVIEWER as a worker.",
+        "Do not create worker tasks whose only purpose is final completeness judgment, final verification, or deciding readiness for user review; CAVEMAN performs that review.",
+    ]
+    .join("\n")
+}
+
+pub(crate) fn build_planner_messages(
+    paths: &CodeDwellerPaths,
+    user_request: &str,
+) -> CommandResult<Vec<Value>> {
+    let system = boot::caveman_prompt_for_paths(paths)?;
+    let skill = read_planning_skill(paths);
+    let user = [user_request.trim(), skill.trim(), &json_only_directive()]
+        .iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Ok(vec![
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": user }),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// JSON extraction — first balanced object containing `key` in noisy output.
+// Port of Electron's string-aware balanced-brace scan.
+// ---------------------------------------------------------------------------
+
+fn match_balanced_brace(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Find the first parseable JSON object in `raw` whose top level contains
+/// `key`. Noise (prose, fences, reasoning) around the object is expected.
+pub(crate) fn extract_json_object_with_key(raw: &str, key: &str) -> Option<Value> {
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if let Some(end) = match_balanced_brace(bytes, index) {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes[index..=end]) {
+                if parsed
+                    .as_object()
+                    .is_some_and(|object| object.contains_key(key))
+                {
+                    return Some(parsed);
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Find the first parseable JSON object in noisy output regardless of keys
+/// (used by intake triage proposals).
+pub(crate) fn extract_first_json_object(raw: &str) -> Option<Value> {
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if let Some(end) = match_balanced_brace(bytes, index) {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes[index..=end]) {
+                if parsed.is_object() {
+                    return Some(parsed);
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Normalization — accept the Electron-skill plan shape and produce a value the
+// strict `PlanEnvelope` serde types deserialize.
+// ---------------------------------------------------------------------------
+
+fn criteria_to_object(value: Value) -> Value {
+    match value {
+        Value::String(summary) => json!({ "summary": summary }),
+        Value::Object(map) => Value::Object(map),
+        _ => json!({ "summary": "" }),
+    }
+}
+
+fn depends_on_to_single(value: Value) -> Value {
+    match value {
+        Value::Array(entries) => entries
+            .into_iter()
+            .find_map(|entry| match entry {
+                Value::String(s) if !s.trim().is_empty() => Some(Value::String(s)),
+                _ => None,
+            })
+            .unwrap_or(Value::Null),
+        Value::String(s) if s.trim().is_empty() => Value::Null,
+        other => other,
+    }
+}
+
+fn normalize_task(task: &mut Map<String, Value>) {
+    if let Some(criteria) = task.remove("completionCriteria") {
+        task.insert(
+            "completionCriteria".to_string(),
+            criteria_to_object(criteria),
+        );
+    }
+    // Electron skill emits `deliverables: ["name"]`; the envelope wants
+    // `expectedDeliverables: [{ id, kind }]`. Only fill it when the planner did
+    // not already provide expectedDeliverables.
+    let has_expected = task
+        .get("expectedDeliverables")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| !entries.is_empty());
+    if !has_expected {
+        if let Some(Value::Array(names)) = task.remove("deliverables") {
+            let expected: Vec<Value> = names
+                .into_iter()
+                .filter_map(|name| match name {
+                    Value::String(id) if !id.trim().is_empty() => {
+                        Some(json!({ "id": id.trim(), "kind": "inline_summary" }))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !expected.is_empty() {
+                task.insert("expectedDeliverables".to_string(), Value::Array(expected));
+            }
+        }
+    } else {
+        task.remove("deliverables");
+    }
+}
+
+/// Normalize a raw plan object (Electron-skill shape tolerated) into a
+/// `PlanEnvelope`-deserializable value, then deserialize it.
+pub(crate) fn normalize_plan_value(
+    mut plan: Value,
+    user_request: &str,
+) -> CommandResult<PlanEnvelope> {
+    let object = plan
+        .as_object_mut()
+        .ok_or_else(|| CommandError::TaskBoardFailed("plan is not a JSON object".to_string()))?;
+    if !object
+        .get("userRequest")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        object.insert(
+            "userRequest".to_string(),
+            Value::String(user_request.to_string()),
+        );
+    }
+    if let Some(parent_criteria) = object.remove("parentCompletionCriteria") {
+        object.insert(
+            "parentCompletionCriteria".to_string(),
+            criteria_to_object(parent_criteria),
+        );
+    }
+    if let Some(Value::Array(phases)) = object.get_mut("phases").map(Value::take) {
+        let normalized: Vec<Value> = phases
+            .into_iter()
+            .map(|mut phase| {
+                if let Some(phase_object) = phase.as_object_mut() {
+                    if let Some(depends_on) = phase_object.remove("dependsOn") {
+                        phase_object
+                            .insert("dependsOn".to_string(), depends_on_to_single(depends_on));
+                    }
+                    if let Some(criteria) = phase_object.remove("completionCriteria") {
+                        phase_object.insert(
+                            "completionCriteria".to_string(),
+                            criteria_to_object(criteria),
+                        );
+                    }
+                    if let Some(Value::Array(tasks)) =
+                        phase_object.get_mut("tasks").map(Value::take)
+                    {
+                        let tasks: Vec<Value> = tasks
+                            .into_iter()
+                            .map(|mut task| {
+                                if let Some(task_object) = task.as_object_mut() {
+                                    normalize_task(task_object);
+                                }
+                                task
+                            })
+                            .collect();
+                        phase_object.insert("tasks".to_string(), Value::Array(tasks));
+                    }
+                }
+                phase
+            })
+            .collect();
+        object.insert("phases".to_string(), Value::Array(normalized));
+    }
+    serde_json::from_value::<PlanEnvelope>(plan)
+        .map_err(|error| CommandError::TaskBoardFailed(format!("plan deserialize failed: {error}")))
+}
+
+/// Normalize a `{ "tasks": [...] }` object (Electron-skill task shape
+/// tolerated) into typed `TaskPlan`s. Used by dynamic phase population.
+pub(crate) fn normalize_phase_tasks(
+    tasks_object: Value,
+) -> CommandResult<Vec<crate::agentic_plan::TaskPlan>> {
+    let tasks = tasks_object
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| {
+            CommandError::TaskBoardFailed("\"tasks\" was present but is not an array".to_string())
+        })?;
+    let normalized: Vec<Value> = tasks
+        .into_iter()
+        .map(|mut task| {
+            if let Some(task_object) = task.as_object_mut() {
+                normalize_task(task_object);
+            }
+            task
+        })
+        .collect();
+    serde_json::from_value::<Vec<crate::agentic_plan::TaskPlan>>(Value::Array(normalized)).map_err(
+        |error| CommandError::TaskBoardFailed(format!("phase tasks deserialize failed: {error}")),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Plan repair loop (Electron `materializePlanWithRepair` parity)
+// ---------------------------------------------------------------------------
+
+pub(crate) const MAX_PLAN_REPAIR_ATTEMPTS: u32 = 3;
+
+/// The targeted repair prompt: original plan JSON + numbered localized errors
+/// (each with its fix), repair-only-the-failing-parts instruction, and a
+/// JSON-only return contract.
+pub(crate) fn build_repair_prompt(
+    original_plan_json: &str,
+    errors: &[crate::agentic_plan::ValidationError],
+) -> String {
+    let error_lines = errors
+        .iter()
+        .enumerate()
+        .map(|(index, error)| {
+            format!(
+                "[{}] {}",
+                index + 1,
+                crate::agentic_plan::validation_error_message(error)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    [
+        "Your execution plan has the following validation errors. Repair them and return the corrected plan.",
+        "Do not change phases or tasks that are not involved in these errors.",
+        "",
+        "Original plan JSON:",
+        original_plan_json,
+        "",
+        "Errors:",
+        &error_lines,
+        "",
+        "Return only the corrected JSON. No explanation needed.",
+    ]
+    .join("\n")
+}
+
+/// Repair messages: CAVEMAN system prompt + one user turn (repair prompt +
+/// planning skill + JSON contract). Deliberately NO session history — the
+/// repair is a fresh, isolated transaction.
+pub(crate) fn build_repair_messages(
+    paths: &CodeDwellerPaths,
+    original_plan_json: &str,
+    errors: &[crate::agentic_plan::ValidationError],
+) -> CommandResult<Vec<Value>> {
+    let system = boot::caveman_prompt_for_paths(paths)?;
+    let skill = read_planning_skill(paths);
+    let user = [
+        build_repair_prompt(original_plan_json, errors),
+        skill.trim().to_string(),
+        json_only_directive(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
+    Ok(vec![
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": user }),
+    ])
+}
+
+#[derive(Debug)]
+pub(crate) struct RepairOutcome {
+    /// The valid envelope when `valid`, otherwise the original envelope (so the
+    /// intake path can route it to needs-planning-review).
+    pub envelope: PlanEnvelope,
+    pub valid: bool,
+    pub repair_attempted: bool,
+    pub repair_count: u32,
+    pub repair_succeeded: bool,
+    pub final_errors: Vec<crate::agentic_plan::ValidationError>,
+}
+
+/// Validate, and on failure run up to `MAX_PLAN_REPAIR_ATTEMPTS` targeted
+/// CAVEMAN repair inferences. `repair_infer` receives fully built repair
+/// messages (system + single user turn) and returns the raw model output —
+/// injected so the loop is unit-testable without a live model.
+pub(crate) async fn repair_plan_loop<F, Fut>(
+    paths: &CodeDwellerPaths,
+    original: PlanEnvelope,
+    original_plan_json: String,
+    user_request: &str,
+    souls: &[String],
+    mut repair_infer: F,
+) -> RepairOutcome
+where
+    F: FnMut(Vec<Value>) -> Fut,
+    Fut: std::future::Future<Output = CommandResult<String>>,
+{
+    let validation = crate::agentic_plan::validate_plan(&original, souls);
+    if validation.is_valid() {
+        return RepairOutcome {
+            envelope: original,
+            valid: true,
+            repair_attempted: false,
+            repair_count: 0,
+            repair_succeeded: false,
+            final_errors: Vec::new(),
+        };
+    }
+
+    let mut last_errors = validation.errors;
+    let mut repair_count = 0u32;
+
+    while repair_count < MAX_PLAN_REPAIR_ATTEMPTS {
+        repair_count += 1;
+        // The repair prompt always carries the ORIGINAL authored plan plus the
+        // CURRENT error set (Electron parity).
+        let messages = match build_repair_messages(paths, &original_plan_json, &last_errors) {
+            Ok(messages) => messages,
+            Err(_) => continue,
+        };
+        let raw = match repair_infer(messages).await {
+            Ok(raw) => raw,
+            Err(_) => continue,
+        };
+        let Some(plan_value) = extract_json_object_with_key(&raw, "phases") else {
+            continue;
+        };
+        let candidate = match normalize_plan_value(plan_value, user_request) {
+            Ok(candidate) => candidate,
+            Err(_) => continue,
+        };
+        let revalidation = crate::agentic_plan::validate_plan(&candidate, souls);
+        if revalidation.is_valid() {
+            return RepairOutcome {
+                envelope: candidate,
+                valid: true,
+                repair_attempted: true,
+                repair_count,
+                repair_succeeded: true,
+                final_errors: Vec::new(),
+            };
+        }
+        last_errors = revalidation.errors;
+    }
+
+    RepairOutcome {
+        envelope: original,
+        valid: false,
+        repair_attempted: true,
+        repair_count,
+        repair_succeeded: false,
+        final_errors: last_errors,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The planner transaction
+// ---------------------------------------------------------------------------
+
+fn surface_parse_failure(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    user_request: &str,
+    reason: &str,
+    raw: &str,
+) -> AgenticPlanResponse {
+    let parent = create_planning_parse_failure_parent(app, paths, user_request, reason);
+    let _ = emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::PlanParseError,
+        json!({ "reason": reason }),
+    );
+    let _ = emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::PlanSurface,
+        json!({
+            "kind": "plan_parse_error",
+            "message": format!("I wasn't able to structure that into a plan: {reason}"),
+            "rawResponseLength": raw.len(),
+        }),
+    );
+    let mut response =
+        AgenticPlanResponse::failure(AgenticPlanOutcomeKind::ParseFailed, reason.to_string());
+    if parent.is_err() {
+        response.reason = Some(format!(
+            "{reason} (planning review item could not be written)"
+        ));
+    }
+    response
+}
+
+#[tauri::command]
+pub async fn agentic_plan_request(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    inference_state: State<'_, inference::InferenceState>,
+    autonomous_state: State<'_, AutonomousState>,
+    subscription_state: State<'_, SubscriptionState>,
+    board_state: State<'_, TaskBoardState>,
+    executor_state: State<'_, TaskExecutorState>,
+    request: AgenticPlanRequest,
+) -> CommandResult<AgenticPlanResponse> {
+    let user_request = request.user_request.trim().to_string();
+    if user_request.is_empty() {
+        return Ok(AgenticPlanResponse::failure(
+            AgenticPlanOutcomeKind::ParseFailed,
+            "empty planning request".to_string(),
+        ));
+    }
+
+    // 1. Planning inference — tools off, output captured transactionally,
+    // never streamed to chat as assistant prose.
+    let messages = build_planner_messages(&paths, &user_request)?;
+    let browser_state = app.try_state::<BrowserControllerState>();
+    let request_id = format!("agentic-plan-{}", Uuid::new_v4());
+    let tool_config = InferenceToolConfig {
+        enabled: false,
+        model_tool_transport_policy: None,
+        metadata: None,
+        allowed_tools: Vec::new(),
+    };
+    let params = GenerateParams {
+        max_tokens: Some(PLANNER_MAX_TOKENS),
+        temperature: Some(0.2),
+        ..GenerateParams::default()
+    };
+    let outcome = inference::generate_internal(
+        &app,
+        &paths,
+        &sidecar,
+        &inference_state,
+        &autonomous_state,
+        &subscription_state,
+        browser_state.as_ref().map(|state| state.inner()),
+        Some(board_state.inner()),
+        tool_config,
+        messages,
+        params,
+        request_id,
+    )
+    .await;
+
+    let raw = match outcome {
+        Ok(result) => result.generated_content,
+        Err(error) => {
+            return Ok(AgenticPlanResponse::failure(
+                AgenticPlanOutcomeKind::InferenceFailed,
+                format!(
+                    "the planning inference failed ({})",
+                    command_error_text(&error)
+                ),
+            ));
+        }
+    };
+
+    // 2-3. Extract + normalize.
+    let Some(plan_value) = extract_json_object_with_key(&raw, "phases") else {
+        return Ok(surface_parse_failure(
+            &app,
+            &paths,
+            &user_request,
+            "no { \"phases\": [...] } structure was found in the planner response",
+            &raw,
+        ));
+    };
+    let envelope = match normalize_plan_value(plan_value, &user_request) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            return Ok(surface_parse_failure(
+                &app,
+                &paths,
+                &user_request,
+                &command_error_text(&error),
+                &raw,
+            ));
+        }
+    };
+    if envelope.phases.is_empty() {
+        return Ok(surface_parse_failure(
+            &app,
+            &paths,
+            &user_request,
+            "the plan has an empty phases array",
+            &raw,
+        ));
+    }
+
+    // 3b. Validate, repairing through CAVEMAN up to MAX_PLAN_REPAIR_ATTEMPTS
+    // times before giving up. Repairs run isolated (no session history, tools
+    // off, planner-deterministic settings).
+    let souls = crate::soul_defaults::worker_soul_allowlist();
+    let original_plan_json = serde_json::to_string_pretty(&envelope).unwrap_or_default();
+    let original_plan_checksum = crate::task_board::plan_checksum(&envelope);
+    let app_for_repair = app.clone();
+    let repair = repair_plan_loop(
+        &paths,
+        envelope,
+        original_plan_json,
+        &user_request,
+        &souls,
+        move |messages| {
+            let app = app_for_repair.clone();
+            async move {
+                crate::agentic_runtime::run_auxiliary_inference(
+                    &app,
+                    messages,
+                    PLANNER_MAX_TOKENS,
+                    0.2,
+                    "plan-repair",
+                )
+                .await
+            }
+        },
+    )
+    .await;
+    let envelope = repair.envelope;
+    let repaired_plan_checksum = if repair.repair_succeeded {
+        Some(crate::task_board::plan_checksum(&envelope))
+    } else {
+        None
+    };
+    if !repair.valid {
+        // Surface the exhausted repair with full metadata. Intake (below) will
+        // route the still-invalid plan to a non-executable needs-review parent.
+        let validation_codes: Vec<String> = repair
+            .final_errors
+            .iter()
+            .map(|error| error.code().to_string())
+            .collect();
+        let _ = emit_task_event(
+            &app,
+            &paths,
+            ExecutionEventType::PlanSurface,
+            json!({
+                "kind": "validation_error",
+                "message": format!(
+                    "I couldn't turn that into a runnable plan: {}",
+                    crate::agentic_plan::validation_summary(&repair.final_errors)
+                ),
+                "repairAttempted": repair.repair_attempted,
+                "repairCount": repair.repair_count,
+                "repairSucceeded": repair.repair_succeeded,
+                "validationCodes": validation_codes,
+                "originalPlanChecksum": original_plan_checksum,
+            }),
+        );
+    }
+
+    // 4. Validated intake (existing path — emits IntakeStarted/Completed/
+    // Failed and planSurface validation_error itself).
+    let intake = intake_agentic_plan(&app, &paths, &envelope)?;
+    let response = match &intake {
+        IntakeOutcome::Created {
+            parent_task_id,
+            phase_ids,
+            subtask_ids,
+        } => {
+            // 5. Correlate chat bubble → task records for tool timelines.
+            if let Some(host) = request.host_message_id.as_deref() {
+                let mut all_ids = subtask_ids.clone();
+                all_ids.push(parent_task_id.clone());
+                let _ = stamp_host_message_id(&paths, &all_ids, host);
+            }
+            let _ = emit_task_event(
+                &app,
+                &paths,
+                ExecutionEventType::PlanMaterialized,
+                json!({
+                    "parentTaskId": parent_task_id,
+                    "phaseCount": phase_ids.len(),
+                    "taskCount": subtask_ids.len(),
+                }),
+            );
+            // 6. Ignition — the executor pump spawns eligible first-phase work.
+            wake_from_app(&app, QueueWakeTrigger::TaskQueued, "agentic plan intake");
+            AgenticPlanResponse {
+                outcome: AgenticPlanOutcomeKind::Created,
+                task_count: subtask_ids.len(),
+                phase_count: phase_ids.len(),
+                reason: None,
+                validation_codes: Vec::new(),
+                repair_attempted: repair.repair_attempted,
+                repair_count: repair.repair_count,
+                repair_succeeded: repair.repair_succeeded,
+                original_plan_checksum: Some(original_plan_checksum.clone()),
+                repaired_plan_checksum: repaired_plan_checksum.clone(),
+            }
+        }
+        IntakeOutcome::NeedsPlanningReview {
+            validation_codes, ..
+        } => AgenticPlanResponse {
+            outcome: AgenticPlanOutcomeKind::NeedsPlanningReview,
+            task_count: 0,
+            phase_count: 0,
+            reason: Some(format!(
+                "plan validation failed after {} repair attempt{} ({})",
+                repair.repair_count,
+                if repair.repair_count == 1 { "" } else { "s" },
+                validation_codes.join(", ")
+            )),
+            validation_codes: validation_codes.clone(),
+            repair_attempted: repair.repair_attempted,
+            repair_count: repair.repair_count,
+            repair_succeeded: repair.repair_succeeded,
+            original_plan_checksum: Some(original_plan_checksum.clone()),
+            repaired_plan_checksum: repaired_plan_checksum.clone(),
+        },
+        IntakeOutcome::Blocked { code, reason } => AgenticPlanResponse {
+            outcome: AgenticPlanOutcomeKind::Blocked,
+            task_count: 0,
+            phase_count: 0,
+            reason: Some(format!("{code}: {reason}")),
+            validation_codes: vec![code.clone()],
+            repair_attempted: repair.repair_attempted,
+            repair_count: repair.repair_count,
+            repair_succeeded: repair.repair_succeeded,
+            original_plan_checksum: Some(original_plan_checksum.clone()),
+            repaired_plan_checksum: repaired_plan_checksum.clone(),
+        },
+    };
+    // Keep the unused binding lint honest: executor_state participates through
+    // wake_from_app's app-state lookup; reference it so the dependency is explicit.
+    let _ = executor_state;
+    Ok(response)
+}
+
+fn command_error_text(error: &CommandError) -> String {
+    serde_json::to_value(error)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("{error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agentic_plan::{PhasePlan, TaskPlan, ValidationError};
+    use crate::agentic_types::CompletionCriteria;
+    use std::{
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc, Mutex,
+        },
+    };
+
+    fn temp_paths() -> (PathBuf, CodeDwellerPaths) {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = format!(
+            "cd-agentic-planner-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let paths =
+            CodeDwellerPaths::from_roots(base.join("data"), "test".to_string(), base.join("src"));
+        std::fs::create_dir_all(&paths.skills).unwrap();
+        std::fs::write(
+            paths.skills.join("agentic-planning-skill.md"),
+            "Plan in JSON.",
+        )
+        .unwrap();
+        (base, paths)
+    }
+
+    fn criteria(summary: &str) -> CompletionCriteria {
+        CompletionCriteria {
+            summary: summary.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn plan_task(description: &str, soul: &str, criteria_summary: &str) -> TaskPlan {
+        TaskPlan {
+            description: description.to_string(),
+            soul: soul.to_string(),
+            completion_criteria: criteria(criteria_summary),
+            ..Default::default()
+        }
+    }
+
+    fn envelope_with(phases: Vec<PhasePlan>) -> PlanEnvelope {
+        PlanEnvelope {
+            user_request: "Build a report".to_string(),
+            phases,
+            ..Default::default()
+        }
+    }
+
+    fn phase(id: &str, depends_on: Option<&str>, tasks: Vec<TaskPlan>) -> PhasePlan {
+        PhasePlan {
+            id: id.to_string(),
+            description: format!("phase {id}"),
+            depends_on: depends_on.map(str::to_string),
+            tasks,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn extracts_plan_json_from_noisy_output() {
+        let raw = "Sure, here's the plan:\n```json\n{ \"phases\": [ { \"id\": \"phase_build\", \"tasks\": [] } ] }\n```\nDone.";
+        let value = extract_json_object_with_key(raw, "phases").expect("plan json");
+        assert!(value.get("phases").is_some());
+    }
+
+    #[test]
+    fn extraction_skips_non_plan_objects() {
+        let raw = "{ \"note\": \"not a plan\" } and then { \"phases\": [] }";
+        let value = extract_json_object_with_key(raw, "phases").expect("plan json");
+        assert_eq!(value, serde_json::json!({ "phases": [] }));
+    }
+
+    #[test]
+    fn extraction_handles_braces_inside_strings() {
+        let raw = "{ \"phases\": [ { \"id\": \"p1\", \"description\": \"uses { weird } braces\", \"tasks\": [] } ] }";
+        let value = extract_json_object_with_key(raw, "phases").expect("plan json");
+        assert_eq!(value["phases"][0]["id"], "p1");
+    }
+
+    #[test]
+    fn extraction_returns_none_without_plan() {
+        assert!(extract_json_object_with_key("no json here", "phases").is_none());
+        assert!(extract_json_object_with_key("{ \"tasks\": [] }", "phases").is_none());
+    }
+
+    #[test]
+    fn normalizes_electron_skill_shape_into_envelope() {
+        let plan = serde_json::json!({
+            "phases": [
+                {
+                    "id": "phase_build",
+                    "description": "Build it",
+                    "dependsOn": null,
+                    "tasks": [
+                        {
+                            "description": "Build the report",
+                            "soul": "CODING",
+                            "completionCriteria": "Report exists and renders",
+                            "deliverables": ["report_html"]
+                        }
+                    ]
+                },
+                {
+                    "id": "phase_write",
+                    "description": "Write summary",
+                    "dependsOn": ["phase_build"],
+                    "tasks": []
+                }
+            ]
+        });
+        let envelope = normalize_plan_value(plan, "build a report").expect("envelope");
+        assert_eq!(envelope.user_request, "build a report");
+        assert_eq!(envelope.phases.len(), 2);
+        assert_eq!(
+            envelope.phases[0].tasks[0].completion_criteria.summary,
+            "Report exists and renders"
+        );
+        assert_eq!(
+            envelope.phases[0].tasks[0].expected_deliverables[0].id,
+            "report_html"
+        );
+        assert_eq!(
+            envelope.phases[1].depends_on.as_deref(),
+            Some("phase_build")
+        );
+    }
+
+    #[test]
+    fn normalization_preserves_structured_criteria_objects() {
+        let plan = serde_json::json!({
+            "phases": [
+                {
+                    "id": "phase_build",
+                    "tasks": [
+                        {
+                            "description": "Build",
+                            "soul": "CODING",
+                            "completionCriteria": { "summary": "done", "mustHave": ["artifact"] }
+                        }
+                    ]
+                }
+            ]
+        });
+        let envelope = normalize_plan_value(plan, "req").expect("envelope");
+        let criteria = &envelope.phases[0].tasks[0].completion_criteria;
+        assert_eq!(criteria.summary, "done");
+        assert_eq!(criteria.must_have, vec!["artifact".to_string()]);
+    }
+
+    #[test]
+    fn json_directive_forbids_tools_and_worker_caveman() {
+        let directive = json_only_directive();
+        assert!(directive.contains("Do not call tools"));
+        assert!(directive.contains("Never assign CAVEMAN or REVIEWER"));
+    }
+
+    #[test]
+    fn repair_prompt_contains_original_plan_and_localized_errors() {
+        let original = r#"{ "phases": [] }"#;
+        let errors = vec![
+            ValidationError::DanglingDependency {
+                phase_id: "phase_write".to_string(),
+                depends_on: "phase_missing".to_string(),
+            },
+            ValidationError::MissingCompletionCriteria {
+                phase_id: "phase_build".to_string(),
+                task_description: "Build it".to_string(),
+            },
+            ValidationError::InvalidSoul {
+                phase_id: "phase_review".to_string(),
+                task_description: "Review it".to_string(),
+                soul: "CAVEMAN".to_string(),
+            },
+        ];
+
+        let prompt = build_repair_prompt(original, &errors);
+
+        assert!(prompt.contains("Original plan JSON:"));
+        assert!(prompt.contains(original));
+        assert!(prompt.contains("phase_write has dependsOn \"phase_missing\""));
+        assert!(prompt.contains("has no completionCriteria"));
+        assert!(prompt.contains("uses invalid soul \"CAVEMAN\""));
+        assert!(prompt.contains("Return only the corrected JSON"));
+    }
+
+    #[tokio::test]
+    async fn repair_plan_loop_uses_successful_repair() {
+        let (base, paths) = temp_paths();
+        let original = envelope_with(vec![phase(
+            "phase_build",
+            None,
+            vec![plan_task("Build it", "CODING", "")],
+        )]);
+        let original_json = serde_json::to_string_pretty(&original).unwrap();
+        let repaired = serde_json::json!({
+            "phases": [{
+                "id": "phase_build",
+                "description": "phase phase_build",
+                "tasks": [{
+                    "description": "Build it",
+                    "soul": "CODING",
+                    "completionCriteria": "Report exists and renders"
+                }]
+            }]
+        })
+        .to_string();
+        let seen_messages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&seen_messages);
+
+        let outcome = repair_plan_loop(
+            &paths,
+            original,
+            original_json,
+            "Build a report",
+            &["CODING".to_string()],
+            move |messages| {
+                let repaired = repaired.clone();
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(
+                        messages[1]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    Ok(repaired)
+                }
+            },
+        )
+        .await;
+
+        assert!(outcome.valid);
+        assert!(outcome.repair_attempted);
+        assert_eq!(outcome.repair_count, 1);
+        assert!(outcome.repair_succeeded);
+        assert_eq!(
+            outcome.envelope.phases[0].tasks[0]
+                .completion_criteria
+                .summary,
+            "Report exists and renders"
+        );
+        assert!(seen_messages.lock().unwrap()[0].contains("has no completionCriteria"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn repair_plan_loop_exhausts_three_invalid_repairs() {
+        let (base, paths) = temp_paths();
+        let original = envelope_with(vec![
+            phase(
+                "phase_build",
+                None,
+                vec![plan_task("Build it", "CODING", "done")],
+            ),
+            phase(
+                "phase_write",
+                Some("phase_missing"),
+                vec![plan_task("Write it", "WRITER", "done")],
+            ),
+        ]);
+        let original_json = serde_json::to_string_pretty(&original).unwrap();
+        let attempts = Arc::new(Mutex::new(0u32));
+        let attempts_seen = Arc::clone(&attempts);
+        let invalid_repair = serde_json::json!({
+            "phases": [{
+                "id": "phase_write",
+                "dependsOn": "phase_missing",
+                "tasks": [{
+                    "description": "Write it",
+                    "soul": "WRITER",
+                    "completionCriteria": "done"
+                }]
+            }]
+        })
+        .to_string();
+
+        let outcome = repair_plan_loop(
+            &paths,
+            original,
+            original_json,
+            "Build a report",
+            &["CODING".to_string(), "WRITER".to_string()],
+            move |_messages| {
+                let invalid_repair = invalid_repair.clone();
+                let attempts = Arc::clone(&attempts_seen);
+                async move {
+                    *attempts.lock().unwrap() += 1;
+                    Ok(invalid_repair)
+                }
+            },
+        )
+        .await;
+
+        assert!(!outcome.valid);
+        assert!(outcome.repair_attempted);
+        assert_eq!(outcome.repair_count, MAX_PLAN_REPAIR_ATTEMPTS);
+        assert_eq!(*attempts.lock().unwrap(), MAX_PLAN_REPAIR_ATTEMPTS);
+        assert!(outcome
+            .final_errors
+            .iter()
+            .any(|error| error.code() == "DANGLING_DEPENDENCY"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+}

@@ -135,7 +135,10 @@ pub struct EvidenceRequirement {
 #[serde(tag = "code", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ValidationError {
     #[serde(rename_all = "camelCase")]
-    DanglingDependency { phase_id: String, depends_on: String },
+    DanglingDependency {
+        phase_id: String,
+        depends_on: String,
+    },
     #[serde(rename_all = "camelCase")]
     MissingCompletionCriteria {
         phase_id: String,
@@ -168,6 +171,43 @@ impl ValidationError {
             ValidationError::EmptyNonDependentPhase { .. } => "EMPTY_NON_DEPENDENT_PHASE",
         }
     }
+}
+
+/// Localized, human-readable explanation for one validation error, including
+/// the fix the planner should apply. Port of Electron's
+/// `validationErrorToMessage` — used in the repair prompt and the planSurface
+/// failure payloads so failures are never bare codes.
+pub(crate) fn validation_error_message(error: &ValidationError) -> String {
+    match error {
+        ValidationError::DanglingDependency { phase_id, depends_on } => format!(
+            "{phase_id} has dependsOn \"{depends_on}\" but no phase with that id exists in the plan.\n    Fix: either add a phase with id \"{depends_on}\", or correct the dependsOn value to reference an existing phase id."
+        ),
+        ValidationError::MissingCompletionCriteria { phase_id, task_description } => format!(
+            "task \"{task_description}\" in {phase_id} has no completionCriteria.\n    Fix: add a specific, measurable completionCriteria string to that task."
+        ),
+        ValidationError::InvalidSoul { phase_id, task_description, soul } => format!(
+            "task \"{task_description}\" in {phase_id} uses invalid soul \"{soul}\".\n    Fix: assign that task to a registered enabled worker soul. CAVEMAN is not a worker soul."
+        ),
+        ValidationError::CircularDependency { cycle } => format!(
+            "phase dependency cycle detected: {}.\n    Fix: remove or correct one dependsOn value so phases do not depend on themselves directly or transitively.",
+            cycle.join(" -> ")
+        ),
+        ValidationError::DuplicatePhaseId { phase_id } => format!(
+            "phase id \"{phase_id}\" appears more than once.\n    Fix: rename duplicate phase ids and update dependsOn references to match."
+        ),
+        ValidationError::EmptyNonDependentPhase { phase_id } => format!(
+            "{phase_id} has dependsOn null or empty and no tasks.\n    Fix: add at least one task, or make it depend on another phase if it is intended to be populated dynamically."
+        ),
+    }
+}
+
+/// All errors joined into one localized summary block.
+pub(crate) fn validation_summary(errors: &[ValidationError]) -> String {
+    errors
+        .iter()
+        .map(validation_error_message)
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Result of `validate_plan`. `{ valid: true }` or `{ valid: false, errors }`,
@@ -555,11 +595,7 @@ mod tests {
         // to be populated — not an error.
         let plan = PlanEnvelope {
             phases: vec![
-                phase(
-                    "phase_build",
-                    None,
-                    vec![task("Build", "CODING", "builds")],
-                ),
+                phase("phase_build", None, vec![task("Build", "CODING", "builds")]),
                 phase("phase_final_judgment", Some("phase_build"), vec![]),
             ],
             ..Default::default()

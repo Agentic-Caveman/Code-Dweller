@@ -1,0 +1,99 @@
+// ---------------------------------------------------------------------------
+// Agentic Caveman send-routing contracts: the fake queued-task path is gone.
+//
+// Source-level contracts pin the routing shape (no placeholder task creation,
+// no raw notice strings); behavioral tests prove the raw notice can never
+// reach the model payload or saved sessions even if one exists in old data.
+// ---------------------------------------------------------------------------
+
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import {
+  appendToLastUserPayloadMessage,
+  buildPayloadMessages,
+  serializeSessionMessages,
+  toModelHistory,
+  type ChatTimelineMessage,
+} from "../src/stores/chatHistoryStore";
+
+const storeSource = readFileSync("src/stores/chatHistoryStore.ts", "utf-8");
+
+describe("agentic send routing source contracts", () => {
+  test("raw queued-task notice text is gone from the send path", () => {
+    expect(storeSource).not.toContain("Queued agentic task");
+    expect(storeSource).not.toContain('source: "chat-agentic"');
+  });
+
+  test("agentic branch is gated on the planning trigger, not the mode alone", () => {
+    expect(storeSource).toContain("shouldUseAgenticPlanning({ mode, message: userContent })");
+  });
+
+  test("agentic branch routes to the backend planner command", () => {
+    expect(storeSource).toContain("agenticPlanRequest({");
+    expect(storeSource).toContain("describePlanResponse(response)");
+  });
+
+  test("status follow-ups append task-board context to the payload only", () => {
+    expect(storeSource).toContain("looksLikeTaskStateFollowUp(userContent)");
+    expect(storeSource).toContain("appendToLastUserPayloadMessage(payloadMessages, taskStateContext)");
+  });
+
+  test("planner summary surface never embeds raw soul filenames", () => {
+    const plannerIpc = readFileSync("src/ipc/agenticPlanner.ts", "utf-8");
+    expect(plannerIpc).not.toContain("CAVEMAN.md");
+    expect(plannerIpc).not.toContain("task.taskId");
+  });
+});
+
+function message(partial: Partial<ChatTimelineMessage>): ChatTimelineMessage {
+  return {
+    id: partial.id ?? "m-1",
+    role: partial.role ?? "assistant",
+    content: partial.content ?? "",
+    status: partial.status ?? "ready",
+    createdAt: 0,
+    ...partial,
+  } as ChatTimelineMessage;
+}
+
+const LEGACY_NOTICE = "Queued agentic task task-123. User-facing soul remains CAVEMAN.md.";
+
+describe("legacy raw notices stay out of model history and saved sessions", () => {
+  const messages = [
+    message({ id: "u-1", role: "user", content: "hello" }),
+    message({ id: "n-1", role: "assistant", content: LEGACY_NOTICE, status: "notice" }),
+    message({ id: "a-1", role: "assistant", content: "Hi there." }),
+  ];
+
+  test("notice messages are excluded from the model payload", () => {
+    const payload = buildPayloadMessages("SYSTEM", messages);
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain("Queued agentic task");
+    expect(serialized).not.toContain("CAVEMAN.md");
+    expect(toModelHistory(messages)).toHaveLength(2);
+  });
+
+  test("notice messages are excluded from session serialization", () => {
+    const serialized = JSON.stringify(serializeSessionMessages(messages));
+    expect(serialized).not.toContain("Queued agentic task");
+  });
+});
+
+describe("appendToLastUserPayloadMessage", () => {
+  test("appends context to the last user payload message only", () => {
+    const payload = [
+      { role: "system" as const, content: "SYS" },
+      { role: "user" as const, content: "first" },
+      { role: "assistant" as const, content: "reply" },
+      { role: "user" as const, content: "what is the status" },
+    ];
+    const next = appendToLastUserPayloadMessage(payload, "TASK CONTEXT");
+    expect(next[1].content).toBe("first");
+    expect(next[3].content).toBe("what is the status\n\nTASK CONTEXT");
+  });
+
+  test("returns the payload untouched when no user message exists", () => {
+    const payload = [{ role: "system" as const, content: "SYS" }];
+    expect(appendToLastUserPayloadMessage(payload, "CTX")).toEqual(payload);
+  });
+});

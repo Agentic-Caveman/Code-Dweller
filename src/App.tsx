@@ -131,6 +131,12 @@ import {
 import type { MessagingBridgeId } from "./ipc/messaging";
 
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
+import {
+  taskCardControls,
+  taskReviewDetails,
+  taskStatusMeta,
+  taskStatusOrder,
+} from "./components/taskBoardModel";
 import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "./ipc/inference";
 import { useAutonomousModeStore, deriveMode, type PermissionMode } from "./stores/autonomousModeStore";
 import { useModelControlStore } from "./stores/modelControlStore";
@@ -1405,37 +1411,8 @@ function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiv
   );
 }
 
-const taskStatusMeta: Record<TaskStatus, { label: string; tone: Tone }> = {
-  queued: { label: "QUEUED", tone: "blue" },
-  active: { label: "ACTIVE", tone: "green" },
-  delegated: { label: "DELEGATED", tone: "cyan" },
-  needs_planning_review: { label: "PLANNING REVIEW", tone: "gold" },
-  pending_agent_review: { label: "AGENT REVIEW", tone: "gold" },
-  failed_pending_review: { label: "FAILURE REVIEW", tone: "red" },
-  pending_user_review: { label: "USER REVIEW", tone: "amber" },
-  completed: { label: "COMPLETED", tone: "green" },
-  failed: { label: "FAILED", tone: "red" },
-  cancelled: { label: "CANCELLED", tone: "muted" },
-};
-
-function isTerminalTaskStatus(status: TaskStatus): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
-}
-
-function taskStatusOrder(status: TaskStatus): number {
-  return [
-    "active",
-    "delegated",
-    "queued",
-    "needs_planning_review",
-    "pending_agent_review",
-    "failed_pending_review",
-    "pending_user_review",
-    "completed",
-    "failed",
-    "cancelled",
-  ].indexOf(status);
-}
+// Task Board state presentation + per-card control model lives in
+// components/taskBoardModel.ts (TASKBOARD-POLISH-001) so it is unit-testable.
 
 type NormalizedTaskObservation =
   | { kind: "reasoning-group"; key: string; content: string; count: number }
@@ -1697,14 +1674,58 @@ function TaskBoardDrawer({
   );
 }
 
+type FailureDecisionMode = "retry" | "accept_partial" | "abandon" | "insert_prerequisite";
+
 function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const [open, setOpen] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
+  const [rejectReason, setRejectReason] = useState("");
+  const [failureMode, setFailureMode] = useState<FailureDecisionMode | null>(null);
+  const [failureReason, setFailureReason] = useState("");
+  const [prerequisiteTitle, setPrerequisiteTitle] = useState("");
+  const [prerequisiteCriteria, setPrerequisiteCriteria] = useState("");
   const removeTask = useTaskBoardStore((state) => state.removeTask);
   const verifyTask = useTaskBoardStore((state) => state.verifyTask);
   const rejectTask = useTaskBoardStore((state) => state.rejectTask);
+  const failureDecision = useTaskBoardStore((state) => state.failureDecision);
+  const setStatus = useTaskBoardStore((state) => state.setStatus);
   const meta = taskStatusMeta[task.status];
-  const active = task.status === "active" || task.status === "delegated";
-  const showReviewActions = task.status === "pending_user_review";
+  const controls = taskCardControls(task);
+  const live = task.status === "active" || task.status === "delegated";
+  const StateIcon = meta.icon;
+
+  const submitReject = () => {
+    void rejectTask(task.taskId, rejectReason.trim() || "Rejected from task card");
+    setRejecting(false);
+    setRejectReason("");
+  };
+  const submitFailureDecision = () => {
+    if (!failureMode) return;
+    const reason = failureReason.trim() || "Resolved from failure review";
+    if (failureMode === "insert_prerequisite") {
+      const title = prerequisiteTitle.trim();
+      const criteria = prerequisiteCriteria.trim();
+      if (!title || !criteria) return;
+      void failureDecision(task.taskId, {
+        decision: failureMode,
+        reason,
+        blockerType: "dependency_missing",
+        prerequisite: {
+          blockedTaskId: task.taskId,
+          reason,
+          requiredEvidence: [criteria],
+          prerequisiteTitle: title,
+          successCriteria: [criteria],
+        },
+      });
+    } else {
+      void failureDecision(task.taskId, { decision: failureMode, reason });
+    }
+    setFailureMode(null);
+    setFailureReason("");
+    setPrerequisiteTitle("");
+    setPrerequisiteCriteria("");
+  };
 
   return (
     <>
@@ -1712,15 +1733,12 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
       data-task-card
       data-task-id={task.taskId}
       data-task-status={task.status}
-      className={cn(
-        "rounded-[10px] border px-3 py-3",
-        active
-          ? "border-[rgba(58,123,213,0.32)] bg-[rgba(58,123,213,0.1)]"
-          : "border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)]",
-      )}
+      className={cn("rounded-[10px] border px-3 py-3", meta.cardClass)}
     >
       <div className="mb-2 flex items-center gap-2">
-        <StatusDot tone={meta.tone} pulse={active} size={5} />
+        <span data-task-state-icon={task.status} className={cn("flex items-center", meta.accentClass)}>
+          <StateIcon size={12} className={live ? "animate-pulse" : undefined} />
+        </span>
         {task.status === "active" && (
           <span
             data-active-task-dot="true"
@@ -1728,7 +1746,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           />
         )}
         <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold tracking-[1px] text-[var(--text-secondary)]">{task.taskId}</span>
-        <span className={cn("mono text-[8.5px] font-semibold uppercase tracking-[1px]", active ? "text-[var(--accent-blue)]" : "text-[var(--text-secondary)]")}>
+        <span className={cn("mono text-[8.5px] font-semibold uppercase tracking-[1px]", meta.accentClass)}>
           {meta.label}
         </span>
       </div>
@@ -1736,11 +1754,12 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
       <div className="mt-2 flex items-center gap-2">
         <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">
           {task.assignedAgent ? `${task.assignedAgent} · ` : ""}
+          {task.agentic?.soulId && task.agentic.soulId !== task.assignedAgent ? `${task.agentic.soulId} · ` : ""}
           {new Date(task.created).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
         </span>
         <button
           type="button"
-          title="Task activity"
+          title="Task activity & review details"
           data-task-activity-button
           onClick={() => setOpen(true)}
           className="relative flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
@@ -1753,29 +1772,84 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             />
           )}
         </button>
-        {showReviewActions && (
-          <>
-            <button
-              type="button"
-              title="Verify task"
-              data-task-verify-button
-              onClick={() => void verifyTask(task.taskId)}
-              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
-            >
-              <Check size={12} />
-            </button>
-            <button
-              type="button"
-              title="Reject task"
-              data-task-reject-button
-              onClick={() => void rejectTask(task.taskId, "Rejected from task card")}
-              className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
-            >
-              <X size={12} />
-            </button>
-          </>
+        {controls.cancel && (
+          <button
+            type="button"
+            title="Cancel task"
+            data-task-cancel-button
+            onClick={() => void setStatus(task.taskId, "cancelled", "user-cancelled")}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+          >
+            <X size={12} />
+          </button>
         )}
-        {isTerminalTaskStatus(task.status) && (
+        {controls.verify && (
+          <button
+            type="button"
+            title="Verify task"
+            data-task-verify-button
+            onClick={() => void verifyTask(task.taskId)}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
+          >
+            <Check size={12} />
+          </button>
+        )}
+        {controls.rejectWithNotes && (
+          <button
+            type="button"
+            title="Reject task with notes"
+            data-task-reject-button
+            onClick={() => setRejecting((prev) => !prev)}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+          >
+            <X size={12} />
+          </button>
+        )}
+        {controls.retryFailure && (
+          <button
+            type="button"
+            title="Retry failed task"
+            data-task-failure-retry-button
+            onClick={() => setFailureMode("retry")}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(77,184,200,0.32)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)]"
+          >
+            <RefreshCw size={12} />
+          </button>
+        )}
+        {controls.acceptPartialFailure && (
+          <button
+            type="button"
+            title="Accept partial result"
+            data-task-failure-accept-partial-button
+            onClick={() => setFailureMode("accept_partial")}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
+          >
+            <Check size={12} />
+          </button>
+        )}
+        {controls.abandonFailure && (
+          <button
+            type="button"
+            title="Abandon failed task"
+            data-task-failure-abandon-button
+            onClick={() => setFailureMode("abandon")}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+          >
+            <X size={12} />
+          </button>
+        )}
+        {controls.insertPrerequisite && (
+          <button
+            type="button"
+            title="Insert prerequisite task"
+            data-task-failure-insert-prerequisite-button
+            onClick={() => setFailureMode("insert_prerequisite")}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.32)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
+          >
+            <Plus size={12} />
+          </button>
+        )}
+        {controls.archive && (
           <button
             type="button"
             title="Archive task"
@@ -1787,14 +1861,109 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           </button>
         )}
       </div>
+      {rejecting && (
+        <form
+          data-task-reject-form
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitReject();
+          }}
+          className="mt-2 flex items-center gap-1.5"
+        >
+          <input
+            data-task-reject-reason-input
+            autoFocus
+            value={rejectReason}
+            onChange={(event) => setRejectReason(event.currentTarget.value)}
+            placeholder="Rejection notes"
+            className="min-w-0 flex-1 rounded-[6px] border border-[rgba(217,85,85,0.28)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          />
+          <button
+            type="submit"
+            title="Confirm rejection"
+            className="mono rounded-[6px] border border-[rgba(217,85,85,0.32)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+          >
+            Reject
+          </button>
+        </form>
+      )}
+      {failureMode && (
+        <form
+          data-task-failure-decision-form
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitFailureDecision();
+          }}
+          className="mt-2 flex flex-col gap-1.5"
+        >
+          <input
+            data-task-failure-reason-input
+            value={failureReason}
+            onChange={(event) => setFailureReason(event.currentTarget.value)}
+            placeholder="Failure decision notes"
+            className="min-w-0 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          />
+          {failureMode === "insert_prerequisite" && (
+            <>
+              <input
+                data-task-prerequisite-title-input
+                value={prerequisiteTitle}
+                onChange={(event) => setPrerequisiteTitle(event.currentTarget.value)}
+                placeholder="Prerequisite task"
+                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              />
+              <input
+                data-task-prerequisite-criteria-input
+                value={prerequisiteCriteria}
+                onChange={(event) => setPrerequisiteCriteria(event.currentTarget.value)}
+                placeholder="Success criteria"
+                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              />
+            </>
+          )}
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setFailureMode(null)}
+              className="mono rounded-[6px] border border-[var(--glass-border)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              title="Apply failure decision"
+              disabled={
+                failureMode === "insert_prerequisite" &&
+                (!prerequisiteTitle.trim() || !prerequisiteCriteria.trim())
+              }
+              className="mono rounded-[6px] border border-[rgba(77,184,200,0.32)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Apply
+            </button>
+          </div>
+        </form>
+      )}
     </div>
     {open && <TaskActivityModal task={task} onClose={() => setOpen(false)} />}
     </>
   );
 }
 
+function ReviewDetailRow({ label, value, tone }: { label: string; value: string | null; tone?: "red" }) {
+  if (!value) return null;
+  return (
+    <div data-review-detail-row={label}>
+      <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--text-muted)]">{label}</div>
+      <div className={cn("text-[10.5px] font-semibold leading-[1.4]", tone === "red" ? "text-[var(--status-red)]" : "text-[var(--text-secondary)]")}>
+        {value}
+      </div>
+    </div>
+  );
+}
+
 function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: () => void }) {
   const meta = taskStatusMeta[task.status];
+  const review = taskReviewDetails(task);
   const loadObservations = useTaskBoardStore((state) => state.loadObservations);
   const [observations, setObservations] = useState<unknown[]>([]);
   const normalizedObservations = normalizeTaskObservations(observations);
@@ -1825,6 +1994,70 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <span>source</span><span>{task.source}</span>
           <span>created</span><span>{new Date(task.created).toLocaleString()}</span>
           <span>agent</span><span>{task.assignedAgent ?? "unbound"}</span>
+          {review.soulId && (<><span>soul</span><span>{review.soulId}</span></>)}
+          {review.phaseId && (<><span>phase</span><span>{review.phaseId}</span></>)}
+          {review.parentTaskId && (<><span>parent</span><span className="truncate">{review.parentTaskId}</span></>)}
+        </div>
+        <div
+          data-task-review-details
+          className="mt-3 flex max-h-[200px] flex-col gap-2 overflow-auto rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
+        >
+          <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Review details</div>
+          <ReviewDetailRow label="Completion criteria" value={review.completionCriteria} />
+          <ReviewDetailRow label="Agent summary" value={review.agentSummary} />
+          <ReviewDetailRow label="Review verdict" value={review.reviewVerdict} />
+          {review.reviewFindings.length > 0 && (
+            <div data-review-findings>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Findings</div>
+              {review.reviewFindings.map((finding, index) => (
+                <div key={index} className="text-[10.5px] font-semibold text-[var(--text-secondary)]">- {finding}</div>
+              ))}
+            </div>
+          )}
+          <ReviewDetailRow label="Reviewer notes" value={review.reviewerNotes} />
+          <ReviewDetailRow label="Error" value={review.error} tone="red" />
+          <ReviewDetailRow label="Blocked reason" value={review.blockedReason} tone="red" />
+          {review.expectedDeliverables.length > 0 && (
+            <div data-review-deliverables>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Expected deliverables</div>
+              {review.expectedDeliverables.map((deliverable) => (
+                <div key={deliverable.id} className="mono truncate text-[10px] text-[var(--text-secondary)]">
+                  {deliverable.id} ({deliverable.kind}){deliverable.path ? ` — ${deliverable.path}` : ""}
+                </div>
+              ))}
+            </div>
+          )}
+          {review.evidenceChecks.length > 0 && (
+            <div data-review-evidence-checks>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Evidence checks</div>
+              {review.evidenceChecks.map((check) => (
+                <div key={check.id} className="mono truncate text-[10px] text-[var(--text-secondary)]">
+                  <span className={check.satisfied ? "text-[var(--status-green)]" : "text-[var(--status-amber)]"}>
+                    {check.satisfied ? "✓" : "·"}
+                  </span>{" "}
+                  {check.id} [{check.severity}]{check.description ? ` — ${check.description}` : ""}
+                </div>
+              ))}
+            </div>
+          )}
+          {review.rejectionHistory.length > 0 && (
+            <div data-review-rejection-history>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--status-red)]">Rejection history</div>
+              {review.rejectionHistory.map((entry, index) => (
+                <div key={index} className="text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                  {new Date(entry.rejectedAt).toLocaleString()} · {entry.rejectedBy}: {entry.reason}
+                </div>
+              ))}
+            </div>
+          )}
+          <ReviewDetailRow label="Evidence fingerprint" value={review.lastEvidenceFingerprint} />
+          {!review.completionCriteria && !review.agentSummary && !review.reviewVerdict && !review.reviewerNotes &&
+            !review.error && !review.blockedReason && review.expectedDeliverables.length === 0 &&
+            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && (
+            <div data-review-empty className="text-[10.5px] font-semibold text-[var(--text-muted)]">
+              No review details recorded for this task yet.
+            </div>
+          )}
         </div>
         {normalizedObservations.length > 0 && (
           <div

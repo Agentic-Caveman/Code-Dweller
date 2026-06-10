@@ -1,5 +1,6 @@
 mod agentic_evidence;
 mod agentic_plan;
+mod agentic_planner;
 mod agentic_runtime;
 mod agentic_types;
 mod assistant_output_markup;
@@ -33,19 +34,19 @@ mod reviewer_lane;
 mod runtime_lanes;
 mod secure_keyring;
 mod sessions;
-mod soul_defaults;
 mod sidecar;
 mod slash;
 mod snapshot;
+mod soul_defaults;
 mod sub_agents;
 mod subscription;
 mod task_board;
 mod task_executor;
+mod task_intake;
 mod tool_permission_gate;
 mod tool_timeline;
 mod tools;
 mod tts;
-
 
 use tauri::{Listener, Manager};
 
@@ -74,7 +75,6 @@ pub fn run() {
         .manage(model_control::ModelDownloadManager::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
-
             commands::panel_get_runtime_paths,
             boot::boot_get_context,
             boot::preferences_get,
@@ -205,6 +205,8 @@ pub fn run() {
             task_board::task_board_issue_binding,
             task_board::task_board_remove_task,
             task_executor::task_executor_wake,
+            agentic_planner::agentic_plan_request,
+            reviewer_lane::task_board_failure_decision,
             pulse::pulse_snapshot,
             pulse::pulse_list_behaviors,
             pulse::pulse_list,
@@ -239,7 +241,6 @@ pub fn run() {
             code_mode::workspace_git_checkout_branch,
             code_mode::workspace_git_create_and_checkout_branch,
             sub_agents::sub_agent_snapshot,
-
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
@@ -261,7 +262,12 @@ pub fn run() {
             app.listen(execution_stream::EXECUTION_EVENT_NAME, move |event| {
                 let is_model_loaded = serde_json::from_str::<serde_json::Value>(event.payload())
                     .ok()
-                    .and_then(|value| value.get("type").and_then(serde_json::Value::as_str).map(str::to_string))
+                    .and_then(|value| {
+                        value
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
                     .as_deref()
                     == Some("modelLoaded");
                 if is_model_loaded {

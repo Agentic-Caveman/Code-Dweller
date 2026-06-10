@@ -1,0 +1,208 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import {
+  isTerminalTaskStatus,
+  taskCardControls,
+  taskReviewDetails,
+  taskStatusMeta,
+  taskStatusOrder,
+} from "../src/components/taskBoardModel";
+import type { TaskBoardTask, TaskStatus } from "../src/ipc/taskBoard";
+
+const ALL_STATUSES: TaskStatus[] = [
+  "queued",
+  "active",
+  "delegated",
+  "needs_planning_review",
+  "pending_agent_review",
+  "failed_pending_review",
+  "pending_user_review",
+  "completed",
+  "failed",
+  "cancelled",
+];
+
+describe("taskStatusMeta", () => {
+  test("every task state maps to a state-shaped icon (not color only)", () => {
+    for (const status of ALL_STATUSES) {
+      const meta = taskStatusMeta[status];
+      expect(meta).toBeDefined();
+      expect(typeof meta.icon).not.toBe("undefined");
+      expect(meta.label.length).toBeGreaterThan(0);
+    }
+  });
+
+  test("every task state maps to a full-card tone class", () => {
+    for (const status of ALL_STATUSES) {
+      expect(taskStatusMeta[status].cardClass).toMatch(/border-/);
+      expect(taskStatusMeta[status].cardClass).toMatch(/bg-/);
+    }
+  });
+
+  test("distinct states use distinct icons for the key groups", () => {
+    const icons = new Set(
+      ["queued", "active", "delegated", "failed", "pending_agent_review", "pending_user_review", "completed", "cancelled"].map(
+        (status) => taskStatusMeta[status as TaskStatus].icon,
+      ),
+    );
+    expect(icons.size).toBe(8);
+  });
+
+  test("severe red tone is reserved for failure/blocking states", () => {
+    for (const status of ALL_STATUSES) {
+      const severe = taskStatusMeta[status].cardClass.includes("217,85,85");
+      const isFailureState = status === "failed" || status === "failed_pending_review";
+      expect(severe).toBe(isFailureState);
+    }
+  });
+
+  test("ordering and terminal classification stay stable", () => {
+    expect(taskStatusOrder("active")).toBeLessThan(taskStatusOrder("queued"));
+    expect(isTerminalTaskStatus("completed")).toBe(true);
+    expect(isTerminalTaskStatus("queued")).toBe(false);
+  });
+});
+
+describe("taskCardControls", () => {
+  test("live/queued work exposes cancel, never verify/archive", () => {
+    for (const status of ["queued", "active", "delegated"] as TaskStatus[]) {
+      const controls = taskCardControls({ status });
+      expect(controls.cancel).toBe(true);
+      expect(controls.verify).toBe(false);
+      expect(controls.archive).toBe(false);
+    }
+  });
+
+  test("pending user review exposes verify and reject-with-notes", () => {
+    const controls = taskCardControls({ status: "pending_user_review" });
+    expect(controls.verify).toBe(true);
+    expect(controls.rejectWithNotes).toBe(true);
+    expect(controls.cancel).toBe(false);
+  });
+
+  test("planning and agent-review states expose details only — no fake accept/reject", () => {
+    for (const status of ["pending_agent_review", "needs_planning_review"] as TaskStatus[]) {
+      const controls = taskCardControls({ status });
+      expect(controls.verify).toBe(false);
+      expect(controls.rejectWithNotes).toBe(false);
+      expect(controls.retryFailure).toBe(false);
+      expect(controls.acceptPartialFailure).toBe(false);
+      expect(controls.abandonFailure).toBe(false);
+      expect(controls.insertPrerequisite).toBe(false);
+      expect(controls.archive).toBe(false);
+      expect(controls.details).toBe(true);
+    }
+  });
+
+  test("failed pending review exposes real failure-lane decisions", () => {
+    const controls = taskCardControls({ status: "failed_pending_review" });
+    expect(controls.retryFailure).toBe(true);
+    expect(controls.acceptPartialFailure).toBe(true);
+    expect(controls.abandonFailure).toBe(true);
+    expect(controls.insertPrerequisite).toBe(true);
+    expect(controls.verify).toBe(false);
+    expect(controls.rejectWithNotes).toBe(false);
+    expect(controls.archive).toBe(false);
+  });
+
+  test("terminal states expose safe archive only", () => {
+    for (const status of ["completed", "failed", "cancelled"] as TaskStatus[]) {
+      const controls = taskCardControls({ status });
+      expect(controls.archive).toBe(true);
+      expect(controls.cancel).toBe(false);
+      expect(controls.verify).toBe(false);
+    }
+  });
+
+  test("no pause control exists — backend has no pause command", () => {
+    const controls = taskCardControls({ status: "active" }) as Record<string, unknown>;
+    expect("pause" in controls).toBe(false);
+  });
+});
+
+describe("failure lane decision wiring", () => {
+  test("typed IPC wrapper and Zustand action call the backend decision command", () => {
+    const ipcSource = readFileSync("src/ipc/taskBoard.ts", "utf-8");
+    const storeSource = readFileSync("src/stores/taskBoardStore.ts", "utf-8");
+    expect(ipcSource).toContain('failureDecision: "task_board_failure_decision"');
+    expect(ipcSource).toContain("export function taskBoardFailureDecision");
+    expect(storeSource).toContain("failureDecision:");
+    expect(storeSource).toContain("taskBoardFailureDecision(taskId, decision)");
+  });
+
+  test("TaskBoardCard renders real failed_pending_review controls and required inputs", () => {
+    const appSource = readFileSync("src/App.tsx", "utf-8");
+    expect(appSource).toContain("data-task-failure-retry-button");
+    expect(appSource).toContain("data-task-failure-accept-partial-button");
+    expect(appSource).toContain("data-task-failure-abandon-button");
+    expect(appSource).toContain("data-task-failure-insert-prerequisite-button");
+    expect(appSource).toContain("data-task-failure-reason-input");
+    expect(appSource).toContain("data-task-prerequisite-title-input");
+    expect(appSource).toContain("data-task-prerequisite-criteria-input");
+    expect(appSource).toContain("failureDecision(task.taskId");
+  });
+});
+
+function fullTask(): TaskBoardTask {
+  return {
+    id: "task-1",
+    taskId: "task-1",
+    description: "Render the html report",
+    status: "pending_agent_review",
+    created: "2026-06-10T00:00:00Z",
+    source: "agentic-intake",
+    completionCriteria: "Report exists and renders",
+    agentSummary: "Wrote report.html",
+    reviewerNotes: "Verify the chart section",
+    error: null,
+    lastEvidenceFingerprint: "abc123",
+    rejectionHistory: [
+      { rejectedAt: "2026-06-10T01:00:00Z", rejectedBy: "REVIEWER", reason: "Missing chart", summaryAtRejection: "" },
+    ],
+    agentic: {
+      parentTaskId: "parent-1",
+      phaseId: "phase_build",
+      soulId: "CODING",
+      reviewerVerdict: { decision: "reject", summary: "chart missing", findings: ["no chart svg"] },
+      expectedDeliverables: [{ id: "report_html", kind: "file", path: "the_cave/report.html", description: "" }],
+      evidenceChecks: [{ id: "report_exists", description: "file exists", severity: "hard_blocker", satisfied: false }],
+      blockedReason: null,
+    },
+    stateHistory: [],
+  } as TaskBoardTask;
+}
+
+describe("taskReviewDetails", () => {
+  test("surfaces verdict, notes, evidence, deliverables, and history when present", () => {
+    const details = taskReviewDetails(fullTask());
+    expect(details.completionCriteria).toBe("Report exists and renders");
+    expect(details.agentSummary).toBe("Wrote report.html");
+    expect(details.reviewVerdict).toBe("reject — chart missing");
+    expect(details.reviewFindings).toEqual(["no chart svg"]);
+    expect(details.reviewerNotes).toBe("Verify the chart section");
+    expect(details.expectedDeliverables[0]).toEqual({ id: "report_html", kind: "file", path: "the_cave/report.html" });
+    expect(details.evidenceChecks[0].satisfied).toBe(false);
+    expect(details.rejectionHistory[0].reason).toBe("Missing chart");
+    expect(details.lastEvidenceFingerprint).toBe("abc123");
+    expect(details.soulId).toBe("CODING");
+    expect(details.phaseId).toBe("phase_build");
+  });
+
+  test("missing data yields nulls/empties, never invented values", () => {
+    const details = taskReviewDetails({
+      id: "task-2",
+      taskId: "task-2",
+      description: "plain",
+      status: "queued",
+      created: "2026-06-10T00:00:00Z",
+      source: "user-direct",
+      stateHistory: [],
+    } as TaskBoardTask);
+    expect(details.completionCriteria).toBeNull();
+    expect(details.reviewVerdict).toBeNull();
+    expect(details.reviewFindings).toEqual([]);
+    expect(details.expectedDeliverables).toEqual([]);
+    expect(details.evidenceChecks).toEqual([]);
+    expect(details.rejectionHistory).toEqual([]);
+  });
+});
