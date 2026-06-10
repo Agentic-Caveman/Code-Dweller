@@ -1,0 +1,850 @@
+// ---------------------------------------------------------------------------
+// tool_timeline — concrete, versioned schema for the shared tool-call timeline
+//
+// This module owns the *types* and the *validation/migration* boundary for the
+// mode-neutral tool timeline that attaches to a chat assistant message. It is
+// authority-side (Rust): the renderer only ever displays what these types
+// describe, and persistence round-trips `ToolTimeline` as a concrete schema —
+// never an opaque `serde_json::Value` blob.
+//
+// Step 1 scope (this pass): schema types, lifecycle status, correlation/host
+// metadata, permission detail, sanitized target view, schema versioning, the
+// validate/migrate boundary, and the redacting/truncating target-view builder.
+// No runtime event wiring, no persistence wiring, no frontend changes.
+// ---------------------------------------------------------------------------
+
+#![allow(dead_code)] // Wired up in later steps (events, persistence, rendering).
+
+use crate::agentic_evidence::sanitize_content;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Current on-disk schema version for a persisted `ToolTimeline`. Bump this when
+/// the shape changes and add a migration arm in [`migrate_to_current`].
+pub const TOOL_TIMELINE_SCHEMA_VERSION: u32 = 1;
+
+// --- Field length caps for the frontend-facing sanitized target view --------
+// Inputs are redacted *and* length-capped here, in Rust, before any value can
+// reach a frontend-facing payload. Caps are deliberately small: the target view
+// is a glanceable label, not the full argument record.
+const MAX_PATH_CHARS: usize = 256;
+const MAX_COMMAND_PREVIEW_CHARS: usize = 200;
+const MAX_QUERY_CHARS: usize = 160;
+const MAX_URL_CHARS: usize = 256;
+const MAX_SUMMARY_CHARS: usize = 200;
+const MAX_GENERIC_VALUE_CHARS: usize = 120;
+
+// ---------------------------------------------------------------------------
+// Lifecycle status — exactly one row per toolCallId transitions through these.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    Pending,
+    PermissionRequired,
+    Running,
+    Success,
+    Failed,
+    Denied,
+    Cancelled,
+}
+
+impl ToolCallStatus {
+    /// Terminal states never transition further.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            ToolCallStatus::Success
+                | ToolCallStatus::Failed
+                | ToolCallStatus::Denied
+                | ToolCallStatus::Cancelled
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Correlation + host metadata (backend-owned).
+// ---------------------------------------------------------------------------
+
+/// Display-only label for which subsystem produced a timeline. Never drives
+/// render branching — the renderer uses one component for all sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolTimelineSource {
+    Chat,
+    Agentic,
+    Code,
+}
+
+/// How a timeline (and every event feeding it) is correlated. `tool_call_id` is
+/// the row key; the other ids are lookup indexes. `host_message_id` is assigned
+/// and owned by the backend — never inferred on the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCorrelation {
+    pub tool_call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_message_id: Option<String>,
+}
+
+/// The assistant message a timeline renders inside, plus its correlation keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolTimelineHost {
+    pub message_id: String,
+    pub source: ToolTimelineSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Sanitized target view — the ONLY input representation that reaches the
+// frontend. Raw `call.arguments` is never forwarded.
+// ---------------------------------------------------------------------------
+
+/// A redacted, truncated, user-understandable view of a tool's inputs. Every
+/// field has already passed through secret-redaction and length-capping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolTargetView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Always present: a one-line human label for the call.
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Permission detail — backend permission truth as carried on the row.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionDetail {
+    /// Canonical action class for the audit log (secondary in the UI).
+    pub action_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_facing_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_facing_risk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Tool output view — typed, NOT a raw Value passthrough. Heterogeneous tool
+// output is reduced to named display fields plus a sanitized text fallback.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutputView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_count: Option<u32>,
+    /// Sanitized/truncated fallback rendering for output that has no structured
+    /// shape — so the timeline never needs a raw `Value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Tool call — exactly one per toolCallId; lifecycle events mutate in place.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub status: ToolCallStatus,
+    pub target: ToolTargetView,
+    pub correlation: ToolCorrelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<ToolOutputView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<PermissionDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Timeline items — prose narration vs. grouped tool calls.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ToolTimelineItem {
+    /// Model-generated prose only. Tool I/O/permission metadata must NEVER land
+    /// here — it belongs inside the keyed tool row.
+    Progress { id: String, content: String },
+    ToolGroup {
+        id: String,
+        title: String,
+        tools: Vec<ToolCall>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Top-level timeline.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolTimeline {
+    /// Defaults to 0 when absent so a version-less blob is *detected* (and
+    /// rejected as `MissingVersion`) rather than silently deserializing.
+    #[serde(default)]
+    pub schema_version: u32,
+    pub host: ToolTimelineHost,
+    #[serde(default)]
+    pub items: Vec<ToolTimelineItem>,
+}
+
+// ---------------------------------------------------------------------------
+// Validation / migration boundary.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolTimelineError {
+    /// serde could not deserialize the JSON into the typed schema, or a
+    /// structural invariant (non-empty ids/titles) was violated.
+    Malformed(String),
+    /// `schemaVersion` was absent (deserialized to 0).
+    MissingVersion,
+    /// `schemaVersion` is newer than this binary understands.
+    UnsupportedVersion(u32),
+}
+
+impl fmt::Display for ToolTimelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ToolTimelineError::Malformed(detail) => {
+                write!(f, "malformed tool timeline: {detail}")
+            }
+            ToolTimelineError::MissingVersion => {
+                write!(f, "tool timeline is missing schemaVersion")
+            }
+            ToolTimelineError::UnsupportedVersion(version) => {
+                write!(
+                    f,
+                    "tool timeline schemaVersion {version} is newer than supported ({TOOL_TIMELINE_SCHEMA_VERSION})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ToolTimelineError {}
+
+/// Structural + version validation for an already-deserialized timeline.
+pub fn validate_timeline(timeline: &ToolTimeline) -> Result<(), ToolTimelineError> {
+    match timeline.schema_version {
+        0 => return Err(ToolTimelineError::MissingVersion),
+        v if v == TOOL_TIMELINE_SCHEMA_VERSION => {}
+        v => return Err(ToolTimelineError::UnsupportedVersion(v)),
+    }
+
+    if timeline.host.message_id.trim().is_empty() {
+        return Err(ToolTimelineError::Malformed(
+            "host.messageId must not be empty".to_string(),
+        ));
+    }
+
+    for (index, item) in timeline.items.iter().enumerate() {
+        match item {
+            ToolTimelineItem::Progress { id, .. } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (progress) must not be empty"
+                    )));
+                }
+            }
+            ToolTimelineItem::ToolGroup { id, tools, .. } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (toolGroup) must not be empty"
+                    )));
+                }
+                for tool in tools {
+                    if tool.tool_call_id.trim().is_empty() {
+                        return Err(ToolTimelineError::Malformed(format!(
+                            "items[{index}] tool has empty toolCallId"
+                        )));
+                    }
+                    if tool.correlation.tool_call_id != tool.tool_call_id {
+                        return Err(ToolTimelineError::Malformed(format!(
+                            "items[{index}] tool '{}' correlation.toolCallId mismatch",
+                            tool.tool_call_id
+                        )));
+                    }
+                    if tool.tool_name.trim().is_empty() {
+                        return Err(ToolTimelineError::Malformed(format!(
+                            "items[{index}] tool '{}' has empty toolName",
+                            tool.tool_call_id
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Migrate an older but recognized timeline up to the current schema version.
+/// Only v1 exists today, so this is the seam where future `v1 -> v2` upgrades
+/// slot in. Missing/unknown versions are surfaced as errors, not guessed.
+pub fn migrate_to_current(timeline: ToolTimeline) -> Result<ToolTimeline, ToolTimelineError> {
+    match timeline.schema_version {
+        0 => Err(ToolTimelineError::MissingVersion),
+        v if v == TOOL_TIMELINE_SCHEMA_VERSION => Ok(timeline),
+        // Example future arm:
+        //   1 => { /* upgrade fields */; timeline.schema_version = 2; migrate_to_current(timeline) }
+        v => Err(ToolTimelineError::UnsupportedVersion(v)),
+    }
+}
+
+/// Boundary helper: deserialize JSON into the typed schema, then validate. This
+/// is how the persistence layer will turn the on-disk JSON into a concrete
+/// `ToolTimeline`. There is no `Value` passthrough — the typed value is the
+/// product.
+pub fn timeline_from_json(value: &Value) -> Result<ToolTimeline, ToolTimelineError> {
+    let timeline: ToolTimeline = serde_json::from_value(value.clone())
+        .map_err(|error| ToolTimelineError::Malformed(error.to_string()))?;
+    validate_timeline(&timeline)?;
+    Ok(timeline)
+}
+
+/// Optional-field load boundary: `None`/`null` is a valid absent timeline (no
+/// error); anything present must parse and validate.
+pub fn timeline_from_optional_json(
+    value: Option<&Value>,
+) -> Result<Option<ToolTimeline>, ToolTimelineError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(present) => timeline_from_json(present).map(Some),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sanitized target-view builder.
+// ---------------------------------------------------------------------------
+
+/// Redact secrets, collapse to a single line, and length-cap a string for a
+/// frontend-facing label. `single_line` is used for command/query previews
+/// where embedded newlines would break the one-line affordance.
+fn redact_and_cap(raw: &str, max_chars: usize, single_line: bool) -> String {
+    let sanitized = sanitize_content(raw);
+    let collapsed = if single_line {
+        sanitized.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        sanitized.trim().to_string()
+    };
+    cap_chars(&collapsed, max_chars)
+}
+
+/// Truncate to at most `max_chars` characters (not bytes), appending an
+/// ellipsis when content was removed.
+fn cap_chars(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn str_arg(args: &BTreeMap<String, Value>, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn first_str_arg(args: &BTreeMap<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| str_arg(args, key))
+}
+
+fn filename_of(path: &str) -> &str {
+    path.rsplit(|c| c == '/' || c == '\\')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path)
+}
+
+/// Build the sanitized, truncated, redacted target view for a tool call. This
+/// is the single place where raw inputs are turned into the frontend-facing
+/// representation; callers must never forward `args` directly.
+pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> ToolTargetView {
+    match tool_name {
+        "read_file" | "read_file_range" | "read_around_match" | "read_json"
+        | "search_large_file" | "read_large_file_range" => {
+            let path = first_str_arg(args, &["path", "file"])
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let summary = match &path {
+                Some(p) => format!("Read {}", filename_of(p)),
+                None => "Read file".to_string(),
+            };
+            ToolTargetView {
+                path,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "list_directory" => {
+            let path = first_str_arg(args, &["path", "dir", "directory"])
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let summary = match &path {
+                Some(p) => format!("List {p}"),
+                None => "List directory".to_string(),
+            };
+            ToolTargetView {
+                path,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "write_file" | "write_file_chunked" | "knowledge_write" => {
+            let path = first_str_arg(args, &["path", "file"])
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let summary = match &path {
+                Some(p) => format!("Write {}", filename_of(p)),
+                None => "Write file".to_string(),
+            };
+            ToolTargetView {
+                path,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "run_command" => {
+            let command_preview = first_str_arg(args, &["command", "cmd"])
+                .map(|value| redact_and_cap(&value, MAX_COMMAND_PREVIEW_CHARS, true));
+            let cwd = first_str_arg(args, &["cwd", "workingDirectory", "working_directory"])
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let summary = match &command_preview {
+                Some(c) => format!("Ran {c}"),
+                None => "Ran command".to_string(),
+            };
+            ToolTargetView {
+                command_preview,
+                cwd,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "search_files" | "search" | "grep_search" | "search_large_file_query" => {
+            let query = first_str_arg(args, &["keyword", "query", "pattern", "q"])
+                .map(|value| redact_and_cap(&value, MAX_QUERY_CHARS, true));
+            let path = first_str_arg(args, &["path", "dir", "directory"])
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let summary = match (&query, &path) {
+                (Some(q), Some(p)) => format!("Searched \"{q}\" in {p}"),
+                (Some(q), None) => format!("Searched \"{q}\""),
+                (None, Some(p)) => format!("Searched {p}"),
+                (None, None) => "Searched files".to_string(),
+            };
+            ToolTargetView {
+                query,
+                path,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "http_request" | "fetch" | "web_request" => {
+            let url = first_str_arg(args, &["url", "uri", "endpoint"])
+                .map(|value| redact_and_cap(&value, MAX_URL_CHARS, true));
+            let method = first_str_arg(args, &["method"]).map(|m| m.to_uppercase());
+            let summary = match (&method, &url) {
+                (Some(m), Some(u)) => format!("{m} {u}"),
+                (None, Some(u)) => format!("Request {u}"),
+                _ => "HTTP request".to_string(),
+            };
+            ToolTargetView {
+                url,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        _ => {
+            // Unknown tool: never forward raw args. Surface a redacted, capped,
+            // compact key=value preview of string args so the user can still see
+            // roughly what was asked, with secrets stripped.
+            let preview = compact_arg_preview(args);
+            let summary = if preview.is_empty() {
+                format!("Used {tool_name}")
+            } else {
+                format!("Used {tool_name} ({preview})")
+            };
+            ToolTargetView {
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+/// Redacted, capped `key=value` preview of an unknown tool's string args.
+fn compact_arg_preview(args: &BTreeMap<String, Value>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (key, value) in args {
+        if let Some(text) = value.as_str() {
+            let redacted = redact_and_cap(text, MAX_GENERIC_VALUE_CHARS, true);
+            if !redacted.trim().is_empty() {
+                parts.push(format!("{key}={redacted}"));
+            }
+        }
+        if parts.len() >= 3 {
+            break;
+        }
+    }
+    cap_chars(&parts.join(", "), MAX_SUMMARY_CHARS)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn args(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect()
+    }
+
+    fn valid_timeline() -> ToolTimeline {
+        ToolTimeline {
+            schema_version: TOOL_TIMELINE_SCHEMA_VERSION,
+            host: ToolTimelineHost {
+                message_id: "assistant-1".to_string(),
+                source: ToolTimelineSource::Chat,
+                request_id: Some("chat-req-1".to_string()),
+                task_id: None,
+            },
+            items: vec![
+                ToolTimelineItem::Progress {
+                    id: "progress-1".to_string(),
+                    content: "Looking at the IPC graph.".to_string(),
+                },
+                ToolTimelineItem::ToolGroup {
+                    id: "group-1".to_string(),
+                    title: "Read 1 file".to_string(),
+                    tools: vec![ToolCall {
+                        tool_call_id: "call-1".to_string(),
+                        tool_name: "read_file".to_string(),
+                        status: ToolCallStatus::Success,
+                        target: build_target_view(
+                            "read_file",
+                            &args(&[("path", json!("E:\\code_dweller_dev\\electron\\main.ts"))]),
+                        ),
+                        correlation: ToolCorrelation {
+                            tool_call_id: "call-1".to_string(),
+                            request_id: Some("chat-req-1".to_string()),
+                            task_id: None,
+                            host_message_id: Some("assistant-1".to_string()),
+                        },
+                        runtime: None,
+                        output: Some(ToolOutputView {
+                            text: Some("import ...".to_string()),
+                            ..Default::default()
+                        }),
+                        error: None,
+                        permission: Some(PermissionDetail {
+                            action_class: "action:read-file".to_string(),
+                            decision: Some("allow".to_string()),
+                            scope: Some("once".to_string()),
+                            user_facing_title: Some("Local read/inspect".to_string()),
+                            user_facing_risk: Some("Normal read-only access.".to_string()),
+                            reason: Some("read-only tool".to_string()),
+                        }),
+                        started_at: Some("2026-06-09T10:00:00Z".to_string()),
+                        updated_at: Some("2026-06-09T10:00:01Z".to_string()),
+                    }],
+                },
+            ],
+        }
+    }
+
+    // --- Validation -------------------------------------------------------
+
+    #[test]
+    fn valid_timeline_round_trips_and_validates() {
+        let timeline = valid_timeline();
+        assert!(validate_timeline(&timeline).is_ok());
+
+        // Round-trip through JSON and back into the typed schema.
+        let as_json = serde_json::to_value(&timeline).unwrap();
+        let parsed = timeline_from_json(&as_json).expect("valid timeline parses");
+        assert_eq!(parsed, timeline);
+    }
+
+    #[test]
+    fn missing_version_is_rejected() {
+        let mut as_json = serde_json::to_value(valid_timeline()).unwrap();
+        as_json
+            .as_object_mut()
+            .unwrap()
+            .remove("schemaVersion");
+        let err = timeline_from_json(&as_json).unwrap_err();
+        assert_eq!(err, ToolTimelineError::MissingVersion);
+    }
+
+    #[test]
+    fn unknown_future_version_is_rejected() {
+        let mut as_json = serde_json::to_value(valid_timeline()).unwrap();
+        as_json.as_object_mut().unwrap().insert(
+            "schemaVersion".to_string(),
+            json!(TOOL_TIMELINE_SCHEMA_VERSION + 99),
+        );
+        let err = timeline_from_json(&as_json).unwrap_err();
+        assert_eq!(
+            err,
+            ToolTimelineError::UnsupportedVersion(TOOL_TIMELINE_SCHEMA_VERSION + 99)
+        );
+    }
+
+    #[test]
+    fn malformed_serde_shape_is_rejected() {
+        // `status` is not a valid ToolCallStatus -> serde fails -> Malformed.
+        let bad = json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "m1", "source": "chat" },
+            "items": [{
+                "kind": "toolGroup",
+                "id": "g1",
+                "title": "x",
+                "tools": [{
+                    "toolCallId": "c1",
+                    "toolName": "read_file",
+                    "status": "not_a_real_status",
+                    "target": { "summary": "Read file" },
+                    "correlation": { "toolCallId": "c1" }
+                }]
+            }]
+        });
+        let err = timeline_from_json(&bad).unwrap_err();
+        assert!(matches!(err, ToolTimelineError::Malformed(_)));
+    }
+
+    #[test]
+    fn structural_invariant_violation_is_malformed() {
+        // Well-typed JSON, but an empty toolCallId violates the row-key invariant.
+        let bad = json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "m1", "source": "chat" },
+            "items": [{
+                "kind": "toolGroup",
+                "id": "g1",
+                "title": "x",
+                "tools": [{
+                    "toolCallId": "",
+                    "toolName": "read_file",
+                    "status": "success",
+                    "target": { "summary": "Read file" },
+                    "correlation": { "toolCallId": "" }
+                }]
+            }]
+        });
+        let err = timeline_from_json(&bad).unwrap_err();
+        assert!(matches!(err, ToolTimelineError::Malformed(_)));
+    }
+
+    #[test]
+    fn correlation_key_mismatch_is_malformed() {
+        let mut timeline = valid_timeline();
+        if let Some(ToolTimelineItem::ToolGroup { tools, .. }) = timeline.items.last_mut() {
+            tools[0].correlation.tool_call_id = "different".to_string();
+        }
+        let err = validate_timeline(&timeline).unwrap_err();
+        assert!(matches!(err, ToolTimelineError::Malformed(_)));
+    }
+
+    #[test]
+    fn absent_timeline_is_ok_none() {
+        assert_eq!(timeline_from_optional_json(None), Ok(None));
+        assert_eq!(timeline_from_optional_json(Some(&Value::Null)), Ok(None));
+    }
+
+    #[test]
+    fn present_optional_timeline_parses() {
+        let as_json = serde_json::to_value(valid_timeline()).unwrap();
+        let parsed = timeline_from_optional_json(Some(&as_json)).unwrap();
+        assert!(parsed.is_some());
+    }
+
+    #[test]
+    fn migrate_current_is_identity_and_rejects_bad_versions() {
+        let timeline = valid_timeline();
+        assert_eq!(migrate_to_current(timeline.clone()), Ok(timeline));
+
+        let mut missing = valid_timeline();
+        missing.schema_version = 0;
+        assert_eq!(
+            migrate_to_current(missing),
+            Err(ToolTimelineError::MissingVersion)
+        );
+
+        let mut future = valid_timeline();
+        future.schema_version = 999;
+        assert_eq!(
+            migrate_to_current(future),
+            Err(ToolTimelineError::UnsupportedVersion(999))
+        );
+    }
+
+    // --- Target-view builder ---------------------------------------------
+
+    #[test]
+    fn read_file_target_view() {
+        let view = build_target_view(
+            "read_file",
+            &args(&[("path", json!("E:\\code_dweller_dev\\electron\\main.ts"))]),
+        );
+        assert_eq!(
+            view.path.as_deref(),
+            Some("E:\\code_dweller_dev\\electron\\main.ts")
+        );
+        assert_eq!(view.summary, "Read main.ts");
+        assert!(view.command_preview.is_none());
+        assert!(view.query.is_none());
+    }
+
+    #[test]
+    fn list_directory_target_view() {
+        let view = build_target_view("list_directory", &args(&[("path", json!("E:\\src"))]));
+        assert_eq!(view.path.as_deref(), Some("E:\\src"));
+        assert_eq!(view.summary, "List E:\\src");
+    }
+
+    #[test]
+    fn run_command_target_view() {
+        let view = build_target_view(
+            "run_command",
+            &args(&[("command", json!("where lms")), ("cwd", json!("E:\\repo"))]),
+        );
+        assert_eq!(view.command_preview.as_deref(), Some("where lms"));
+        assert_eq!(view.cwd.as_deref(), Some("E:\\repo"));
+        assert_eq!(view.summary, "Ran where lms");
+    }
+
+    #[test]
+    fn search_files_target_view() {
+        let view = build_target_view(
+            "search_files",
+            &args(&[
+                ("keyword", json!("ipcMain.handle")),
+                ("path", json!("E:\\electron")),
+            ]),
+        );
+        assert_eq!(view.query.as_deref(), Some("ipcMain.handle"));
+        assert_eq!(view.path.as_deref(), Some("E:\\electron"));
+        assert_eq!(view.summary, "Searched \"ipcMain.handle\" in E:\\electron");
+    }
+
+    #[test]
+    fn unknown_tool_target_view() {
+        let view = build_target_view(
+            "tavily_search",
+            &args(&[("value", json!("ok")), ("count", json!(3))]),
+        );
+        // Non-string args (count) are omitted; string args are previewed.
+        assert!(view.summary.starts_with("Used tavily_search"));
+        assert!(view.summary.contains("value=ok"));
+        assert!(view.path.is_none());
+        assert!(view.command_preview.is_none());
+    }
+
+    // --- Redaction / truncation BEFORE any frontend-facing payload --------
+
+    #[test]
+    fn command_secret_is_redacted_in_target_view() {
+        let view = build_target_view(
+            "run_command",
+            &args(&[("command", json!("export API_KEY=supersecretvalue && run"))]),
+        );
+        let preview = view.command_preview.unwrap();
+        assert!(
+            preview.contains("[REDACTED_SECRET]"),
+            "expected redaction, got: {preview}"
+        );
+        assert!(!preview.contains("supersecretvalue"));
+    }
+
+    #[test]
+    fn unknown_tool_arg_secret_is_redacted() {
+        let view = build_target_view(
+            "mystery_tool",
+            &args(&[("auth_key", json!("auth_key=topsecret123"))]),
+        );
+        assert!(view.summary.contains("[REDACTED_SECRET]"));
+        assert!(!view.summary.contains("topsecret123"));
+    }
+
+    #[test]
+    fn oversized_path_is_truncated_with_ellipsis() {
+        let long = format!("E:\\{}", "a".repeat(500));
+        let view = build_target_view("read_file", &args(&[("path", json!(long))]));
+        let path = view.path.unwrap();
+        assert!(path.chars().count() <= MAX_PATH_CHARS + 1, "len {}", path.chars().count());
+        assert!(path.ends_with('…'));
+    }
+
+    #[test]
+    fn oversized_command_preview_is_truncated() {
+        let long = "echo ".to_string() + &"x".repeat(1000);
+        let view = build_target_view("run_command", &args(&[("command", json!(long))]));
+        let preview = view.command_preview.unwrap();
+        assert!(preview.chars().count() <= MAX_COMMAND_PREVIEW_CHARS + 1);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn command_preview_is_single_line() {
+        let view = build_target_view(
+            "run_command",
+            &args(&[("command", json!("line1\n  line2\tline3"))]),
+        );
+        let preview = view.command_preview.unwrap();
+        assert!(!preview.contains('\n'));
+        assert_eq!(preview, "line1 line2 line3");
+    }
+}

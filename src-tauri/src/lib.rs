@@ -42,6 +42,7 @@ mod subscription;
 mod task_board;
 mod task_executor;
 mod tool_permission_gate;
+mod tool_timeline;
 mod tools;
 mod tts;
 
