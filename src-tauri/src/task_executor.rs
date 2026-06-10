@@ -619,6 +619,7 @@ mod slice_c_tests {
             status,
             created: now_str(),
             source: "test".to_string(),
+            host_message_id: None,
             locked_at: None,
             assigned_agent: None,
             priority: None,

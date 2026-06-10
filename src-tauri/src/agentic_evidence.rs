@@ -638,6 +638,7 @@ mod tests {
             status: TaskStatus::Delegated,
             created: "2026-06-05T00:00:00Z".to_string(),
             source: "test".to_string(),
+            host_message_id: None,
             locked_at: None,
             assigned_agent: Some("CODING".to_string()),
             priority: None,

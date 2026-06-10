@@ -110,8 +110,17 @@ export async function inferenceGenerate(
   messages: ChatMessage[],
   params: GenerateParams,
   requestId: string,
+  hostMessageId?: string,
 ): Promise<InferenceDonePayload> {
-  return invoke<InferenceDonePayload>(INFERENCE_COMMANDS.generate, { messages, params, requestId });
+  // hostMessageId is the backend-owned correlation for the assistant chat
+  // bubble this run's tool timeline renders inside; forwarded so every
+  // tool/permission event the backend emits carries it.
+  return invoke<InferenceDonePayload>(INFERENCE_COMMANDS.generate, {
+    messages,
+    params,
+    requestId,
+    hostMessageId,
+  });
 }
 
 export async function inferenceCancel(requestId: string): Promise<boolean> {

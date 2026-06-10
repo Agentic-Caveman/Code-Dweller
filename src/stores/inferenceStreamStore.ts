@@ -35,6 +35,10 @@ export interface InferenceStreamRun {
 interface StreamOptions {
   cancelOnFirstToken?: boolean;
   onToken?: (payload: InferenceTokenPayload, run: InferenceStreamRun) => void;
+  // Backend-owned host correlation: the assistant chat message id this run's
+  // tool timeline renders inside. Forwarded to inference_generate so every
+  // tool/permission event the backend emits carries it.
+  hostMessageId?: string;
 }
 
 interface InferenceStreamStore {
@@ -152,7 +156,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
     run.subscribedBeforeCommand = run.subscribedAt <= run.commandStartedAt;
 
     try {
-      const done = await inferenceGenerate(messages, params, requestId);
+      const done = await inferenceGenerate(messages, params, requestId, options.hostMessageId);
       if (!run.done) {
         run.done = done;
         run.doneAt = Date.now();

@@ -796,14 +796,19 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       createdAt: Date.now() };
     const mode = get().interactionMode;
     if (mode === "agentic") {
+      // Assign the host bubble id up front and persist it on the task record so
+      // task-bound tool/permission events carry hostMessageId (backend-owned;
+      // never inferred from lastAgenticTaskId on the client).
+      const assistantMessageId = createChatMessageId("assistant");
       const task = await taskBoardCreateTask({
         description: userContent,
         status: "queued",
         source: "chat-agentic",
-        priority: "normal" });
+        priority: "normal",
+        hostMessageId: assistantMessageId });
       await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
       const assistantMessage: ChatTimelineMessage = {
-        id: createChatMessageId("assistant"),
+        id: assistantMessageId,
         role: "assistant",
         content: `Queued agentic task ${task.taskId}. User-facing soul remains CAVEMAN.md.`,
         status: "notice",
@@ -831,14 +836,19 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         reasoningLength: 0 };
     }
     if (mode === "code") {
+      // Assign the host bubble id up front and persist it on the task record so
+      // task-bound tool/permission events carry hostMessageId (backend-owned;
+      // never inferred from lastAgenticTaskId on the client).
+      const assistantMessageId = createChatMessageId("assistant");
       const task = await taskBoardCreateTask({
         description: userContent,
         status: "queued",
         source: "chat-code",
-        priority: "normal" });
+        priority: "normal",
+        hostMessageId: assistantMessageId });
       await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
       const assistantMessage: ChatTimelineMessage = {
-        id: createChatMessageId("assistant"),
+        id: assistantMessageId,
         role: "assistant",
         content: `Queued Code Dweller task ${task.taskId}. File edits appear as pending diffs for review before any write. User-facing soul remains CAVEMAN.md.`,
         status: "notice",
@@ -944,7 +954,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         .getState()
         .startStream(payloadMessages, options.params ?? get().generationParams, requestId, {
           cancelOnFirstToken: options.cancelOnFirstToken,
-          onToken: appendToken });
+          onToken: appendToken,
+          // Backend-owned host correlation: the assistant bubble this run's tool
+          // timeline renders inside. Supplied here so chat tool/permission events
+          // carry a non-null hostMessageId.
+          hostMessageId: assistantMessage.id });
       const stopped = run.done?.finishReason === "abort";
       const finalStreamContent = useStreamingMessageStore.getState().content;
       const finalStreamReasoning = useStreamingMessageStore.getState().reasoningContent;

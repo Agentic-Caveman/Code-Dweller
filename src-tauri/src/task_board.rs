@@ -103,6 +103,12 @@ pub struct TaskBoardTask {
     pub assigned_agent: Option<String>,
     pub priority: Option<String>,
     pub error: Option<String>,
+    /// Backend-owned id of the originating chat assistant (host) message. Set at
+    /// task creation for chat-launched agentic/code tasks so task-bound
+    /// tool/permission events correlate to the right chat bubble without any
+    /// client-side inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +170,8 @@ pub struct CreateTaskRequest {
     status: Option<TaskStatus>,
     source: Option<String>,
     priority: Option<String>,
+    /// Host assistant message id assigned by chat at launch (agentic/code mode).
+    host_message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -405,6 +413,7 @@ pub fn task_board_create_task(
         status: status.clone(),
         created: now(),
         source: request.source.unwrap_or_else(|| "user-direct".to_string()),
+        host_message_id: request.host_message_id,
         locked_at: None,
         assigned_agent: None,
         priority: request.priority,
@@ -835,6 +844,7 @@ fn blank_task(id: String, description: String, status: TaskStatus, source: &str)
         status,
         created: now(),
         source: source.to_string(),
+        host_message_id: None,
         locked_at: None,
         assigned_agent: None,
         priority: None,
@@ -1503,12 +1513,47 @@ mod tests {
         assert!(task.last_evidence_fingerprint.is_none());
         assert!(task.blocker_type.is_none());
         assert!(task.review_retry.is_none());
+        // Absent host_message_id defaults to None (no migration needed).
+        assert!(task.host_message_id.is_none());
 
         // Missing pre-existing optional/defaulted agentic fields still default.
         assert!(task.agentic.is_none());
         assert!(task.phase_registry.is_none());
         assert!(task.completion_criteria.is_none());
         assert!(task.state_history.is_empty());
+    }
+
+    #[test]
+    fn create_request_parses_and_persists_host_message_id() {
+        // Chat (agentic/code) launch supplies the host bubble id; it must parse
+        // off the camelCase IPC payload and survive the persistence round-trip
+        // (write_tasks/read_tasks use the same serde path).
+        let request: CreateTaskRequest = serde_json::from_value(serde_json::json!({
+            "description": "wire the agentic toggle",
+            "status": "queued",
+            "source": "chat-agentic",
+            "priority": "normal",
+            "hostMessageId": "assistant-notice-42",
+        }))
+        .expect("create request parses");
+        assert_eq!(request.host_message_id.as_deref(), Some("assistant-notice-42"));
+
+        // The task built from it carries the id, and a serialize→deserialize
+        // (the persistence path) preserves it under the camelCase key.
+        let task = blank_task(
+            "task-x".to_string(),
+            request.description.clone(),
+            TaskStatus::Queued,
+            "chat-agentic",
+        );
+        let task = TaskBoardTask {
+            host_message_id: request.host_message_id.clone(),
+            ..task
+        };
+        let json = serde_json::to_string(&task).expect("serialize");
+        assert!(json.contains("\"hostMessageId\":\"assistant-notice-42\""));
+        let restored: TaskBoardTask = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.host_message_id.as_deref(), Some("assistant-notice-42"));
     }
 
     #[test]
