@@ -7,11 +7,24 @@ import {
   type PermissionDecision,
   type PermissionRequestInput,
   type PermissionSecurityState,
-  type PermissionStandingEntry } from "../ipc/permissions";
+  type PermissionStandingEntry,
+} from "../ipc/permissions";
+import type { ToolTargetView } from "../lib/toolTimeline";
 
 export interface PermissionRequestEvent extends ExecutionEvent, PermissionRequestInput {
   type: "permissionRequested";
   requestId: string;
+  permissionId?: string;
+  actionClass?: string;
+  toolName?: string;
+  toolCallId?: string;
+  userFacingTitle?: string;
+  userFacingRisk?: string;
+  reason?: string;
+  targetView?: ToolTargetView;
+  hostRequestId?: string;
+  taskId?: string;
+  hostMessageId?: string;
   suggestionPayload?: {
     suggest: boolean;
     actionType: string;

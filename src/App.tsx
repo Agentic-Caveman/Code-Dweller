@@ -89,6 +89,7 @@ import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
 import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
 import { contextRingMetrics } from "./components/chat/contextMetrics";
+import { ToolTimelineBlock } from "./components/chat/ToolTimelineBlock";
 import { TokenCounter } from "./components/chat/TokenCounter";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
 import {
@@ -2300,7 +2301,10 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         ) : isUser || message.noModel ? (
           <span className="whitespace-pre-wrap">{liveContent}</span>
         ) : (
-          <ChatMarkdown content={liveContent} />
+          <>
+            <ToolTimelineBlock timeline={message.toolTimeline} />
+            <ChatMarkdown content={liveContent} />
+          </>
         )}
         {isUser && message.attachments && message.attachments.length > 0 && (
           <SmartPasteTimelineCards attachments={message.attachments} />
