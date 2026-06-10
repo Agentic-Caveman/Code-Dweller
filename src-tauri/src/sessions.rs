@@ -2,9 +2,10 @@ use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
     snapshot,
+    tool_timeline::{timeline_from_optional_json, validate_timeline, ToolTimeline},
 };
 use chrono::{Duration as ChronoDuration, Local};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::{
     fs::{self, File},
@@ -34,6 +35,35 @@ pub struct PersistedMessage {
     stopped: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at: Option<u64>,
+    // Typed, versioned tool-call timeline (display/session artifact only — never
+    // part of model-facing history). Deserialized through the Step 1 validator
+    // so malformed/unsupported timelines are quarantined to `None` with a
+    // diagnostic rather than failing the whole session load or being silently
+    // accepted. Absent on legacy sessions -> `None` (no migration needed).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tool_timeline"
+    )]
+    tool_timeline: Option<ToolTimeline>,
+}
+
+/// Load-boundary deserializer: capture the timeline as JSON first, then run it
+/// through the Step 1 typed validator. A malformed or unsupported timeline is
+/// quarantined to `None` with a stderr diagnostic so one bad timeline can never
+/// fail an otherwise-valid session, and bad data is never silently accepted.
+fn deserialize_tool_timeline<'de, D>(deserializer: D) -> Result<Option<ToolTimeline>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match timeline_from_optional_json(raw.as_ref()) {
+        Ok(timeline) => Ok(timeline),
+        Err(error) => {
+            eprintln!("[sessions] quarantined tool timeline on load: {error}");
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -208,11 +238,16 @@ pub fn save_session(
     } else {
         Local::now().to_rfc3339()
     };
+    let mut messages = session.messages;
+    // Save-boundary validation: timelines arriving from the frontend deserialize
+    // through the same validating path, but in-process callers (and future
+    // runtime assembly) may not, so re-validate and quarantine before writing.
+    quarantine_invalid_message_timelines(&mut messages);
     let data = SessionData {
         session_id: session.session_id,
         created_at,
         updated_at: Local::now().to_rfc3339(),
-        messages: session.messages,
+        messages,
         token_count: session.token_count,
         context_size: session.context_size,
         compact_boundary_message_count: session.compact_boundary_message_count,
@@ -430,6 +465,20 @@ fn normalize_session_data(mut data: SessionData) -> SessionData {
     data.interaction_mode = normalize_interaction_mode(&data.interaction_mode);
     data.workspace_root = normalize_workspace_root(data.workspace_root);
     data
+}
+
+/// Drop any structurally-invalid tool timeline before persisting, emitting a
+/// diagnostic. Timelines loaded from disk are already validated by the load
+/// deserializer; this guards in-process/runtime-built ones at the save boundary.
+fn quarantine_invalid_message_timelines(messages: &mut [PersistedMessage]) {
+    for message in messages.iter_mut() {
+        if let Some(timeline) = &message.tool_timeline {
+            if let Err(error) = validate_timeline(timeline) {
+                eprintln!("[sessions] dropping invalid tool timeline on save: {error}");
+                message.tool_timeline = None;
+            }
+        }
+    }
 }
 
 fn validate_session_id(session_id: &str) -> CommandResult<()> {
@@ -890,6 +939,169 @@ fn run_session_trash_auto_purge_sync(
         trash_ids: result.trash_ids,
         snapshot_id: result.snapshot_id,
     })
+}
+
+#[cfg(test)]
+mod timeline_persistence_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn message_json_with_timeline(timeline: serde_json::Value) -> serde_json::Value {
+        json!({
+            "id": "assistant-1",
+            "role": "assistant",
+            "content": "done",
+            "toolTimeline": timeline,
+        })
+    }
+
+    fn valid_timeline_json() -> serde_json::Value {
+        json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "assistant-1", "source": "chat", "requestId": "chat-req-1" },
+            "items": [{
+                "kind": "toolGroup",
+                "id": "group-1",
+                "title": "Read 1 file",
+                "tools": [{
+                    "toolCallId": "call-1",
+                    "toolName": "read_file",
+                    "status": "success",
+                    "target": { "path": "E:\\src\\main.ts", "summary": "Read main.ts" },
+                    "correlation": { "toolCallId": "call-1", "hostMessageId": "assistant-1" }
+                }]
+            }]
+        })
+    }
+
+    fn parse_message(value: serde_json::Value) -> PersistedMessage {
+        serde_json::from_value(value).expect("message must deserialize")
+    }
+
+    #[test]
+    fn absent_timeline_loads_as_none() {
+        let message = parse_message(json!({
+            "id": "assistant-1", "role": "assistant", "content": "hello",
+        }));
+        assert!(message.tool_timeline.is_none());
+    }
+
+    #[test]
+    fn valid_v1_timeline_loads_typed() {
+        let message = parse_message(message_json_with_timeline(valid_timeline_json()));
+        let timeline = message.tool_timeline.expect("valid timeline loads as Some");
+        assert_eq!(timeline.schema_version, 1);
+        assert_eq!(timeline.items.len(), 1);
+    }
+
+    #[test]
+    fn missing_schema_version_is_quarantined() {
+        let mut timeline = valid_timeline_json();
+        timeline.as_object_mut().unwrap().remove("schemaVersion");
+        let message = parse_message(message_json_with_timeline(timeline));
+        // Quarantined to None — the message still loads, bad data not accepted.
+        assert!(message.tool_timeline.is_none());
+        assert_eq!(message.content, "done");
+    }
+
+    #[test]
+    fn unknown_schema_version_is_quarantined() {
+        let mut timeline = valid_timeline_json();
+        timeline
+            .as_object_mut()
+            .unwrap()
+            .insert("schemaVersion".to_string(), json!(999));
+        let message = parse_message(message_json_with_timeline(timeline));
+        assert!(message.tool_timeline.is_none());
+        assert_eq!(message.content, "done");
+    }
+
+    #[test]
+    fn malformed_timeline_is_quarantined_without_failing_message() {
+        // `status` is not a valid ToolCallStatus -> serde shape error -> quarantine.
+        let bad = json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "assistant-1", "source": "chat" },
+            "items": [{
+                "kind": "toolGroup", "id": "g1", "title": "x",
+                "tools": [{
+                    "toolCallId": "c1", "toolName": "read_file",
+                    "status": "not_a_real_status",
+                    "target": { "summary": "Read file" },
+                    "correlation": { "toolCallId": "c1" }
+                }]
+            }]
+        });
+        let message = parse_message(message_json_with_timeline(bad));
+        assert!(message.tool_timeline.is_none());
+        assert_eq!(message.content, "done");
+    }
+
+    #[test]
+    fn saved_json_uses_camelcase_tooltimeline_and_typed_fields() {
+        let message = parse_message(message_json_with_timeline(valid_timeline_json()));
+        let serialized = serde_json::to_string(&message).expect("serialize");
+        assert!(serialized.contains("\"toolTimeline\""));
+        assert!(serialized.contains("\"schemaVersion\":1"));
+        assert!(serialized.contains("\"hostMessageId\":\"assistant-1\""));
+        assert!(serialized.contains("\"toolCallId\":\"call-1\""));
+        assert!(serialized.contains("\"status\":\"success\""));
+        // Round-trips back into the typed schema unchanged.
+        let again: PersistedMessage =
+            serde_json::from_str(&serialized).expect("round-trip deserialize");
+        assert!(again.tool_timeline.is_some());
+    }
+
+    #[test]
+    fn message_without_timeline_omits_field_in_saved_json() {
+        let message = parse_message(json!({
+            "id": "u1", "role": "user", "content": "hi",
+        }));
+        let serialized = serde_json::to_string(&message).expect("serialize");
+        assert!(!serialized.contains("toolTimeline"));
+    }
+
+    #[test]
+    fn legacy_session_without_tooltimeline_still_loads() {
+        let legacy = json!({
+            "sessionId": "sess-legacy",
+            "createdAt": "2026-01-01T00:00:00+00:00",
+            "updatedAt": "2026-01-01T00:00:00+00:00",
+            "messages": [
+                { "id": "u1", "role": "user", "content": "hello" },
+                { "id": "a1", "role": "assistant", "content": "hi there" }
+            ],
+            "title": "Legacy session"
+        });
+        let data: SessionData = serde_json::from_value(legacy).expect("legacy session loads");
+        assert_eq!(data.messages.len(), 2);
+        assert!(data.messages.iter().all(|m| m.tool_timeline.is_none()));
+    }
+
+    #[test]
+    fn save_boundary_quarantines_invalid_timeline() {
+        // A message holding a structurally-invalid timeline (empty toolCallId)
+        // built in-process — the save guard drops it with a diagnostic.
+        let mut timeline = valid_timeline_json();
+        timeline["items"][0]["tools"][0]["toolCallId"] = json!("");
+        timeline["items"][0]["tools"][0]["correlation"]["toolCallId"] = json!("");
+        // Bypass the load deserializer to simulate a runtime-built bad timeline.
+        let parsed: ToolTimeline = serde_json::from_value(timeline).expect("shape ok");
+        let mut messages = vec![PersistedMessage {
+            id: "a1".to_string(),
+            role: "assistant".to_string(),
+            content: "x".to_string(),
+            reasoning_content: None,
+            previous_response: None,
+            attachments: None,
+            status: None,
+            stopped: None,
+            created_at: None,
+            tool_timeline: Some(parsed),
+        }];
+        quarantine_invalid_message_timelines(&mut messages);
+        assert!(messages[0].tool_timeline.is_none());
+    }
 }
 
 
