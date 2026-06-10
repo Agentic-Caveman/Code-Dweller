@@ -502,6 +502,7 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::PermissionFailed(message)
         | CommandError::AutonomousFailed(message)
         | CommandError::ToolFailed(message)
+        | CommandError::GitFailed(message)
         | CommandError::InferenceFailed(message)
         | CommandError::ModelProfileFailed(message)
         | CommandError::EmbeddingFailed(message)

@@ -4,6 +4,8 @@ import {
   buildWorkspaceTreeNodes,
   diffScopeLabel,
   diffsInScope,
+  isFolderExpanded,
+  toggleFolderExpansion,
   touchedFiles,
   type WorkspaceTreeFolderNode,
 } from "../src/lib/workspaceTreeModel";
@@ -111,6 +113,54 @@ describe("diffsInScope", () => {
     expect(diffsInScope(prefixed, { path: "electron", kind: "folder" }).map((d) => d.path)).toEqual([
       "electron/x.ts",
     ]);
+  });
+});
+
+describe("folder expansion state", () => {
+  test("every folder is collapsed by default", () => {
+    const initial: ReadonlySet<string> = new Set();
+    const nodes = buildWorkspaceTreeNodes(FILES);
+    const folderPaths = nodes.filter((node) => node.kind === "folder").map((node) => node.path);
+
+    expect(folderPaths.length).toBeGreaterThan(0);
+    for (const path of folderPaths) {
+      expect(isFolderExpanded(initial, path)).toBe(false);
+    }
+  });
+
+  test("user can expand and collapse a folder", () => {
+    const initial: ReadonlySet<string> = new Set();
+    const opened = toggleFolderExpansion(initial, "electron");
+    expect(isFolderExpanded(opened, "electron")).toBe(true);
+
+    const closed = toggleFolderExpansion(opened, "electron");
+    expect(isFolderExpanded(closed, "electron")).toBe(false);
+  });
+
+  test("expanding one folder leaves siblings collapsed", () => {
+    const opened = toggleFolderExpansion(new Set(), "electron");
+    expect(isFolderExpanded(opened, "src")).toBe(false);
+    expect(isFolderExpanded(opened, "electron/modules")).toBe(false);
+  });
+
+  test("a tree refresh preserves user expansion instead of re-expanding everything", () => {
+    // Expansion state lives outside the node list, so rebuilding the tree
+    // (what a workspace refresh does) cannot change which folders are open.
+    const opened = toggleFolderExpansion(new Set(), "electron");
+    const refreshedNodes = buildWorkspaceTreeNodes([...FILES, entry("src/new-file.ts", 5, 0)]);
+    const refreshedFolders = refreshedNodes.filter((node) => node.kind === "folder").map((node) => node.path);
+
+    expect(isFolderExpanded(opened, "electron")).toBe(true);
+    for (const path of refreshedFolders.filter((folder) => folder !== "electron")) {
+      expect(isFolderExpanded(opened, path)).toBe(false);
+    }
+  });
+
+  test("toggle does not mutate the previous state snapshot", () => {
+    const initial: ReadonlySet<string> = new Set();
+    const next = toggleFolderExpansion(initial, "src");
+    expect(initial.has("src")).toBe(false);
+    expect(next.has("src")).toBe(true);
   });
 });
 

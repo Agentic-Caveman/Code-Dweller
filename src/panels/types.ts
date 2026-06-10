@@ -1,6 +1,7 @@
 import { Code2, Diff, Eye, Folder, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
 
 export const PANEL_IDS = ["agentViewport", "codeViewport", "taskBoard", "taskDetails", "console", "projectRoot"] as const;
+export const MAX_DOCKED_PANEL_WIDTH = 860;
 
 export type PanelId = (typeof PANEL_IDS)[number];
 export type PanelMode = "closed" | "docked" | "detached";

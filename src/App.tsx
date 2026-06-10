@@ -13,6 +13,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -91,7 +92,8 @@ import { contextRingMetrics } from "./components/chat/contextMetrics";
 import { ToolTimelineBlock } from "./components/chat/ToolTimelineBlock";
 import { TokenCounter } from "./components/chat/TokenCounter";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
-import { buildWorkspaceTreeNodes, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
+import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
+import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import {
   closePanel,
   detachPanel,
@@ -619,6 +621,7 @@ function PanelDockLayer() {
   useTransitionLifecycle("PanelDockLayer");
   const panels = useSessionUiStore((state) => state.panels);
   const dockOrder = useSessionUiStore((state) => state.dockOrder);
+  const panelDockWidth = useSessionUiStore((state) => state.panelDockWidth);
   // Project Root docks on the left edge (rendered by PanelOverlay); every other
   // docked panel stacks against the right edge. The most recently opened panel
   // takes the rightmost slot and earlier ones shift left, so e.g. Task Board
@@ -636,7 +639,7 @@ function PanelDockLayer() {
     <>
       {rightDocked.map((panelId) => {
         const currentOffset = rightOffset;
-        rightOffset += PANEL_CONFIG[panelId].width;
+        rightOffset += panelDockWidth(panelId);
         return <DockedPanel key={panelId} panelId={panelId} rightOffset={currentOffset} />;
       })}
     </>
@@ -682,12 +685,39 @@ function PanelChrome({
   const config = PANEL_CONFIG[panelId];
   const Icon = config.icon;
   const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
+  const panelWidth = useSessionUiStore((state) => state.panelDockWidth(panelId));
+  const setPanelWidth = useSessionUiStore((state) => state.setPanelWidth);
   const showViewportCodePath = panelId === "codeViewport" && Boolean(codeActiveFilePath);
-  const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: config.width } : undefined;
+  const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: panelWidth } : undefined;
   const dockedInset =
     panelId === "taskBoard" || panelId === "agentViewport" || panelId === "codeViewport" || panelId === "console"
       ? "absolute bottom-4 top-4 rounded-[18px]"
       : "absolute bottom-6 top-[60px] rounded-[18px]";
+  const startCodeViewportResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (mode !== "docked" || panelId !== "codeViewport") return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const startX = event.clientX;
+    const startWidth = panelWidth;
+    const previousUserSelect = document.body.style.userSelect;
+    const previousCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "ew-resize";
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      setPanelWidth("codeViewport", startWidth + (startX - moveEvent.clientX));
+    };
+    const onPointerUp = () => {
+      document.removeEventListener("pointermove", onPointerMove);
+      document.removeEventListener("pointerup", onPointerUp);
+      document.body.style.userSelect = previousUserSelect;
+      document.body.style.cursor = previousCursor;
+    };
+
+    document.addEventListener("pointermove", onPointerMove);
+    document.addEventListener("pointerup", onPointerUp, { once: true });
+  };
 
   return (
     <motion.aside
@@ -699,10 +729,18 @@ function PanelChrome({
       transition={{ duration: 0.22, ease: "easeOut" }}
       style={panelStyle}
       className={cn(
-        "z-20 flex flex-col overflow-hidden border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[32px]",
+        "relative z-20 flex flex-col overflow-hidden border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[32px]",
         mode === "docked" ? dockedInset : "absolute inset-0 rounded-none border-l-0",
       )}
     >
+      {mode === "docked" && panelId === "codeViewport" && (
+        <div
+          aria-hidden
+          data-panel-resize-edge="left"
+          onPointerDown={startCodeViewportResize}
+          className="absolute bottom-0 left-[-4px] top-0 z-10 w-2 cursor-ew-resize bg-transparent"
+        />
+      )}
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3.5">
         <Icon size={13} style={{ color: toneVar[config.tone] }} />
         <span className="mono min-w-0 shrink-0 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
@@ -758,22 +796,41 @@ function CodeFilesDrawer() {
   const selectFile = useCodeModeStore((state) => state.selectFile);
   const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
   const pickWorkspaceRoot = useCodeModeStore((state) => state.pickWorkspaceRoot);
+  const gitStatus = useCodeModeStore((state) => state.gitStatus);
+  const gitBranches = useCodeModeStore((state) => state.gitBranches);
+  const gitBranchError = useCodeModeStore((state) => state.gitBranchError);
+  const gitBranchLoading = useCodeModeStore((state) => state.gitBranchLoading);
+  const refreshGitStatus = useCodeModeStore((state) => state.refreshGitStatus);
+  const refreshGitBranches = useCodeModeStore((state) => state.refreshGitBranches);
+  const checkoutBranch = useCodeModeStore((state) => state.checkoutBranch);
+  const createAndCheckoutBranch = useCodeModeStore((state) => state.createAndCheckoutBranch);
   const lastError = useCodeModeStore((state) => state.lastError);
   const files = tree?.files ?? [];
   const nodes = useMemo(() => buildWorkspaceTreeNodes(files), [files]);
-  const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(new Set());
+  const branchLabel = gitStatus?.currentBranch || gitBranches?.current || tree?.branch || "no-root";
+  // Folders start collapsed: the set holds only folders the user opened, so a
+  // tree refresh can never re-expand anything the user didn't open themselves.
+  const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(new Set());
+  const [branchPickerOpen, setBranchPickerOpen] = useState(false);
 
   useEffect(() => {
     void loadWorkspace(sessionWorkspaceRoot);
   }, [loadWorkspace, sessionWorkspaceRoot]);
 
+  useEffect(() => {
+    // A different root is a different tree; the previous root's expansion
+    // paths are not user intent for this one.
+    setExpandedFolders(new Set());
+  }, [workspaceRoot]);
+
+  useEffect(() => {
+    if (!branchPickerOpen) return;
+    void refreshGitStatus();
+    void refreshGitBranches();
+  }, [branchPickerOpen, refreshGitBranches, refreshGitStatus]);
+
   const handleFolderClick = (path: string) => {
-    setCollapsedFolders((current) => {
-      const next = new Set(current);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
+    setExpandedFolders((current) => toggleFolderExpansion(current, path));
     // Selecting a folder scopes the diff area to the combined diffs of every
     // changed file beneath it; selecting a file narrows to that file alone.
     setDiffScope({ path, kind: "folder" });
@@ -849,16 +906,42 @@ function CodeFilesDrawer() {
           <WorkspaceTreeRows
             nodes={nodes}
             depth={0}
-            collapsedFolders={collapsedFolders}
+            expandedFolders={expandedFolders}
             activeFilePath={activeFilePath}
             onFolderClick={handleFolderClick}
             onFileClick={handleFileClick}
           />
         )}
       </div>
+      {branchPickerOpen && workspaceRoot && (
+        <BranchPicker
+          branches={gitBranches}
+          loading={gitBranchLoading}
+          error={gitBranchError}
+          onClose={() => setBranchPickerOpen(false)}
+          onCheckout={async (branchName) => {
+            await checkoutBranch(branchName);
+            setBranchPickerOpen(false);
+          }}
+          onCreate={async (branchName) => {
+            await createAndCheckoutBranch(branchName);
+            setBranchPickerOpen(false);
+          }}
+        />
+      )}
       <div className="mono flex items-center gap-2 border-t border-[var(--glass-border)] px-4 py-3 text-[10px] text-[var(--text-secondary)]">
         <GitBranch size={11} />
-        <span className="min-w-0 flex-1 truncate">{tree?.branch ?? "no-root"}</span>
+        <button
+          type="button"
+          data-project-root-branch-trigger="true"
+          data-branch-picker-open={branchPickerOpen}
+          disabled={!workspaceRoot}
+          onClick={() => setBranchPickerOpen((open) => !open)}
+          className="min-w-0 flex-1 truncate rounded-[5px] text-left font-semibold text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-default disabled:hover:text-[var(--text-secondary)]"
+          title={branchLabel}
+        >
+          {branchLabel}
+        </button>
         <span className="text-[var(--status-green)]">+{tree?.aggregateAdded ?? 0}</span>
         <span className="text-[var(--status-red)]">-{tree?.aggregateRemoved ?? 0}</span>
       </div>
@@ -869,14 +952,14 @@ function CodeFilesDrawer() {
 function WorkspaceTreeRows({
   nodes,
   depth,
-  collapsedFolders,
+  expandedFolders,
   activeFilePath,
   onFolderClick,
   onFileClick,
 }: {
   nodes: WorkspaceTreeNode[];
   depth: number;
-  collapsedFolders: ReadonlySet<string>;
+  expandedFolders: ReadonlySet<string>;
   activeFilePath: string | null;
   onFolderClick: (path: string) => void;
   onFileClick: (path: string) => void;
@@ -889,29 +972,29 @@ function WorkspaceTreeRows({
             <button
               type="button"
               data-code-mode-folder={node.path}
-              data-folder-collapsed={collapsedFolders.has(node.path)}
+              data-folder-collapsed={!isFolderExpanded(expandedFolders, node.path)}
               onClick={() => onFolderClick(node.path)}
               className="mono flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               style={{ paddingLeft: 8 + depth * 14 }}
             >
               <ChevronDown
                 size={9}
-                className={cn("shrink-0 text-[var(--text-muted)] transition-transform", collapsedFolders.has(node.path) && "-rotate-90")}
+                className={cn("shrink-0 text-[var(--text-muted)] transition-transform", !isFolderExpanded(expandedFolders, node.path) && "-rotate-90")}
               />
               <Folder size={11} className="shrink-0 text-[var(--accent-cyan)]" />
               <span className="min-w-0 flex-1 truncate">{node.name}</span>
-              {(node.added > 0 || node.removed > 0) && collapsedFolders.has(node.path) && (
+              {(node.added > 0 || node.removed > 0) && !isFolderExpanded(expandedFolders, node.path) && (
                 <span className="shrink-0 text-[10px]">
                   <span className="text-[var(--status-green)]">+{node.added}</span>{" "}
                   <span className="text-[var(--status-red)]">-{node.removed}</span>
                 </span>
               )}
             </button>
-            {!collapsedFolders.has(node.path) && (
+            {isFolderExpanded(expandedFolders, node.path) && (
               <WorkspaceTreeRows
                 nodes={node.children}
                 depth={depth + 1}
-                collapsedFolders={collapsedFolders}
+                expandedFolders={expandedFolders}
                 activeFilePath={activeFilePath}
                 onFolderClick={onFolderClick}
                 onFileClick={onFileClick}
@@ -963,6 +1046,114 @@ function FileRow({
       <span className="min-w-0 flex-1 truncate">{node.name}</span>
       {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
     </button>
+  );
+}
+
+function BranchPicker({
+  branches,
+  loading,
+  error,
+  onClose,
+  onCheckout,
+  onCreate,
+}: {
+  branches: ReturnType<typeof useCodeModeStore.getState>["gitBranches"];
+  loading: boolean;
+  error: string | null;
+  onClose: () => void;
+  onCheckout: (branchName: string) => Promise<void>;
+  onCreate: (branchName: string) => Promise<void>;
+}) {
+  const [query, setQuery] = useState("");
+  const entries = useMemo(() => branchEntries(branches), [branches]);
+  const filtered = useMemo(() => filterBranches(entries, query), [entries, query]);
+  const createName = query.trim();
+  const offerCreate = canOfferCreateBranch(createName, entries);
+
+  const runCheckout = async (entry: BranchListEntry) => {
+    if (entry.isCurrent) return;
+    await onCheckout(checkoutTargetFor(entry)).catch(() => undefined);
+  };
+
+  const runCreate = async () => {
+    if (!offerCreate) return;
+    await onCreate(createName).catch(() => undefined);
+  };
+
+  return (
+    <div
+      data-branch-picker="true"
+      className="border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] px-3 py-3"
+    >
+      <div className="mb-2 flex items-center gap-2">
+        <div className="relative min-w-0 flex-1">
+          <Search size={11} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+          <input
+            data-branch-search="true"
+            value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            placeholder="Search branches"
+            className="mono h-8 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.56)] pl-8 pr-2 text-[10.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          />
+        </div>
+        <button
+          type="button"
+          title="Close branch picker"
+          onClick={onClose}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--status-red)]"
+        >
+          <X size={12} />
+        </button>
+      </div>
+      {error && (
+        <div data-branch-error="true" className="mb-2 rounded-[7px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[10px] font-semibold text-[var(--status-red)]">
+          {error}
+        </div>
+      )}
+      <div className="flex max-h-[188px] flex-col gap-1 overflow-auto">
+        {filtered.map((entry) => (
+          <button
+            key={`${entry.isRemote ? "remote" : "local"}:${entry.name}`}
+            type="button"
+            data-branch-option={entry.name}
+            data-branch-current={entry.isCurrent}
+            data-branch-remote={entry.isRemote}
+            disabled={entry.isCurrent || loading}
+            onClick={() => void runCheckout(entry)}
+            className={cn(
+              "grid h-8 grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 text-left text-[10.5px] transition",
+              entry.isCurrent
+                ? "border-[rgba(77,184,200,0.36)] bg-[rgba(77,184,200,0.1)] text-[var(--accent-cyan)]"
+                : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+              loading && "opacity-60",
+            )}
+          >
+            {entry.isCurrent ? <Check size={11} /> : <GitBranch size={11} />}
+            <span className="min-w-0 truncate">{entry.name}</span>
+            <span className="text-[9px] uppercase tracking-[0.6px] text-[var(--text-muted)]">
+              {entry.isCurrent ? "current" : entry.isRemote ? "remote" : ""}
+            </span>
+          </button>
+        ))}
+        {filtered.length === 0 && !offerCreate && (
+          <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] px-2 py-2 text-[10px] text-[var(--text-muted)]">
+            No matching branches.
+          </div>
+        )}
+        {offerCreate && (
+          <button
+            type="button"
+            data-branch-create={createName}
+            disabled={loading}
+            onClick={() => void runCreate()}
+            className="grid h-8 grid-cols-[14px_minmax(0,1fr)] items-center gap-2 rounded-[7px] border border-[rgba(201,168,76,0.34)] bg-[rgba(201,168,76,0.08)] px-2 text-left text-[10.5px] font-semibold text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)] disabled:opacity-60"
+          >
+            <Plus size={11} />
+            <span className="min-w-0 truncate">Create {createName}</span>
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 

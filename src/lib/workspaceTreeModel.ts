@@ -111,3 +111,24 @@ export function diffScopeLabel(scope: DiffScope): string {
   if (!scope) return "All changes";
   return scope.kind === "folder" ? `${scope.path}/` : scope.path;
 }
+
+/**
+ * Folder expansion state for the Project Root tree. The set holds only the
+ * folders the user explicitly opened, so every folder starts collapsed: a
+ * fresh tree, a workspace refresh, or a rebuilt node list can never re-open
+ * folders the user did not open themselves.
+ */
+export function isFolderExpanded(expandedFolders: ReadonlySet<string>, path: string): boolean {
+  return expandedFolders.has(path);
+}
+
+/** Flips one folder open/closed without touching the rest of the user's state. */
+export function toggleFolderExpansion(
+  expandedFolders: ReadonlySet<string>,
+  path: string,
+): ReadonlySet<string> {
+  const next = new Set(expandedFolders);
+  if (next.has(path)) next.delete(path);
+  else next.add(path);
+  return next;
+}

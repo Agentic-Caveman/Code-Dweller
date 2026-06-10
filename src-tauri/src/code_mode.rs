@@ -93,6 +93,45 @@ pub struct AcceptAllDiffsResult {
     tree: WorkspaceTree,
 }
 
+/// Diff scope requested by the frontend. The frontend only ever names a
+/// root-relative path; it never passes raw command text.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum GitDiffScope {
+    File { path: String },
+    Folder { path: String },
+    All,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitDiff {
+    scope_kind: String,
+    path: Option<String>,
+    diff: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitStatus {
+    current_branch: String,
+    detached: bool,
+    has_changes: bool,
+    staged_count: u32,
+    unstaged_count: u32,
+    untracked_count: u32,
+    ahead: Option<i64>,
+    behind: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitBranches {
+    current: Option<String>,
+    local: Vec<String>,
+    remote: Vec<String>,
+}
+
 
 
 #[tauri::command]
@@ -242,6 +281,54 @@ pub fn reject_diff(
     state.pending_diffs.lock().unwrap().remove(&path);
     emit_code_mode_event(&app, &paths, "codeModeDiffRejected", json!({ "path": path }))?;
     build_tree(&root, &state.pending_diffs.lock().unwrap())
+}
+
+#[tauri::command]
+pub fn workspace_git_diff(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    scope: GitDiffScope,
+) -> CommandResult<WorkspaceGitDiff> {
+    let root = require_root(&paths, &state)?;
+    git_diff_for_scope(&root, &scope)
+}
+
+#[tauri::command]
+pub fn workspace_git_status(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+) -> CommandResult<WorkspaceGitStatus> {
+    let root = require_root(&paths, &state)?;
+    git_status_for_root(&root)
+}
+
+#[tauri::command]
+pub fn workspace_git_branches(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+) -> CommandResult<WorkspaceGitBranches> {
+    let root = require_root(&paths, &state)?;
+    git_branches_for_root(&root)
+}
+
+#[tauri::command]
+pub fn workspace_git_checkout_branch(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    branch_name: String,
+) -> CommandResult<WorkspaceGitStatus> {
+    let root = require_root(&paths, &state)?;
+    checkout_branch_at(&root, &branch_name)
+}
+
+#[tauri::command]
+pub fn workspace_git_create_and_checkout_branch(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    branch_name: String,
+) -> CommandResult<WorkspaceGitStatus> {
+    let root = require_root(&paths, &state)?;
+    create_and_checkout_branch_at(&root, &branch_name)
 }
 
 
@@ -494,5 +581,463 @@ fn run_git(root: &Path, args: &[&str]) -> Option<String> {
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Like `run_git` but keeps git's stderr so failures (dirty checkout, bad
+/// refs, ...) can be surfaced to the user instead of swallowed.
+fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|error| format!("failed to run git: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if stderr.is_empty() {
+        Err(format!("git {} failed", args.first().copied().unwrap_or("command")))
+    } else {
+        Err(stderr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command_error_text(error: CommandError) -> String {
+        match error {
+            CommandError::GitFailed(message) => message,
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        run_git_checked(root, args)
+            .unwrap_or_else(|error| panic!("git {args:?} failed in test setup: {error}"));
+    }
+
+    fn write(root: &Path, relative: &str, content: &str) {
+        let target = root.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(target, content).unwrap();
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cd-code-mode-{label}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    /// A repo on branch `main` with one committed file in `src/` and one at
+    /// the root, both modified in the working tree.
+    fn temp_repo(label: &str) -> PathBuf {
+        let root = temp_dir(label);
+        git(&root, &["init", "--initial-branch=main"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "Code Dweller Test"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        write(&root, "src/app.ts", "line one\nline two\n");
+        write(&root, "src/util.ts", "util one\n");
+        write(&root, "readme.md", "hello\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "initial"]);
+        root
+    }
+
+    #[test]
+    fn file_scope_returns_that_files_diff_body() {
+        let root = temp_repo("file-diff");
+        write(&root, "src/app.ts", "line one\nline two changed\n");
+        write(&root, "readme.md", "hello changed\n");
+
+        let result = git_diff_for_scope(&root, &GitDiffScope::File { path: "src/app.ts".into() }).unwrap();
+
+        assert_eq!(result.scope_kind, "file");
+        assert_eq!(result.path.as_deref(), Some("src/app.ts"));
+        assert!(result.diff.contains("diff --git a/src/app.ts b/src/app.ts"));
+        assert!(result.diff.contains("+line two changed"));
+        assert!(!result.diff.contains("readme.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_scope_returns_combined_diff_for_files_under_folder() {
+        let root = temp_repo("folder-diff");
+        write(&root, "src/app.ts", "line one\nline two changed\n");
+        write(&root, "src/util.ts", "util one changed\n");
+        write(&root, "readme.md", "hello changed\n");
+
+        let result = git_diff_for_scope(&root, &GitDiffScope::Folder { path: "src".into() }).unwrap();
+
+        assert_eq!(result.scope_kind, "folder");
+        assert!(result.diff.contains("a/src/app.ts"));
+        assert!(result.diff.contains("a/src/util.ts"));
+        assert!(!result.diff.contains("readme.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_scope_returns_full_working_tree_diff() {
+        let root = temp_repo("all-diff");
+        write(&root, "src/app.ts", "line one\nline two changed\n");
+        write(&root, "readme.md", "hello changed\n");
+
+        let result = git_diff_for_scope(&root, &GitDiffScope::All).unwrap();
+
+        assert_eq!(result.scope_kind, "all");
+        assert_eq!(result.path, None);
+        assert!(result.diff.contains("a/src/app.ts"));
+        assert!(result.diff.contains("a/readme.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchanged_scope_returns_empty_diff_not_an_error() {
+        let root = temp_repo("empty-diff");
+        let result = git_diff_for_scope(&root, &GitDiffScope::File { path: "src/app.ts".into() }).unwrap();
+        assert_eq!(result.diff, "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_rejects_path_traversal_and_absolute_paths() {
+        let root = temp_repo("traversal");
+        for path in ["../outside.txt", "src/../../outside.txt", "C:/Windows/system.ini", "/etc/passwd"] {
+            let error = git_diff_for_scope(&root, &GitDiffScope::File { path: path.into() })
+                .expect_err("traversal path must be rejected");
+            let text = command_error_text(error);
+            assert!(
+                text.contains("project root"),
+                "expected user-facing path error for {path}, got: {text}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_rejects_non_git_root_with_user_facing_error() {
+        let root = temp_dir("non-git");
+        let error = git_diff_for_scope(&root, &GitDiffScope::All).expect_err("non-git root must fail");
+        assert_eq!(
+            command_error_text(error),
+            "The selected project root is not a git repository."
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_reports_current_branch_and_change_counts() {
+        let root = temp_repo("status");
+        let clean = git_status_for_root(&root).unwrap();
+        assert_eq!(clean.current_branch, "main");
+        assert!(!clean.detached);
+        assert!(!clean.has_changes);
+
+        write(&root, "src/app.ts", "line one\nline two changed\n");
+        write(&root, "brand-new.txt", "untracked\n");
+        let dirty = git_status_for_root(&root).unwrap();
+        assert!(dirty.has_changes);
+        assert_eq!(dirty.unstaged_count, 1);
+        assert_eq!(dirty.untracked_count, 1);
+        assert_eq!(dirty.staged_count, 0);
+
+        git(&root, &["add", "src/app.ts"]);
+        let staged = git_status_for_root(&root).unwrap();
+        assert_eq!(staged.staged_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branches_lists_local_branches_and_marks_current() {
+        let root = temp_repo("branches");
+        git(&root, &["branch", "feature/one"]);
+        git(&root, &["branch", "feature/two"]);
+
+        let branches = git_branches_for_root(&root).unwrap();
+        assert_eq!(branches.current.as_deref(), Some("main"));
+        assert!(branches.local.contains(&"main".to_string()));
+        assert!(branches.local.contains(&"feature/one".to_string()));
+        assert!(branches.local.contains(&"feature/two".to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_switches_branches_on_a_clean_tree() {
+        let root = temp_repo("checkout");
+        git(&root, &["branch", "feature/clean"]);
+
+        let status = checkout_branch_at(&root, "feature/clean").unwrap();
+        assert_eq!(status.current_branch, "feature/clean");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dirty_conflicting_checkout_fails_without_forcing_or_discarding() {
+        let root = temp_repo("dirty-checkout");
+        // `other` commits a conflicting version of src/app.ts, then the
+        // working tree on main is modified so checkout would overwrite it.
+        git(&root, &["checkout", "-b", "other"]);
+        write(&root, "src/app.ts", "branch version\n");
+        git(&root, &["add", "src/app.ts"]);
+        git(&root, &["commit", "-m", "branch version"]);
+        git(&root, &["checkout", "main"]);
+        write(&root, "src/app.ts", "local uncommitted work\n");
+
+        let error = checkout_branch_at(&root, "other").expect_err("conflicting checkout must fail");
+        let text = command_error_text(error);
+        assert!(
+            text.to_lowercase().contains("local changes") || text.to_lowercase().contains("overwritten"),
+            "expected git's overwrite refusal, got: {text}"
+        );
+        // No force, no stash, no discard: the local edit and branch survive.
+        assert_eq!(fs::read_to_string(root.join("src/app.ts")).unwrap(), "local uncommitted work\n");
+        assert_eq!(git_status_for_root(&root).unwrap().current_branch, "main");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_and_checkout_creates_new_branch() {
+        let root = temp_repo("create-branch");
+        let status = create_and_checkout_branch_at(&root, "feature/created").unwrap();
+        assert_eq!(status.current_branch, "feature/created");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_rejects_existing_branch() {
+        let root = temp_repo("create-existing");
+        let error = create_and_checkout_branch_at(&root, "main").expect_err("existing branch must be rejected");
+        assert!(command_error_text(error).contains("already exists"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branch_name_validation_blocks_injection_and_invalid_refs() {
+        for name in ["feature/one", "fix-123", "release/2026.06", "user/nested/branch"] {
+            assert!(validate_branch_name(name).is_ok(), "expected '{name}' to be valid");
+        }
+        for name in [
+            "", " ", "-rf", "--force", "/leading", "trailing/", "a..b", "a//b",
+            "has space", "has~tilde", "has^caret", "has:colon", "has?mark",
+            "has*star", "has[bracket", "back\\slash", "@", "a@{b", "dot/.hidden",
+            "ends.lock", "ends.",
+        ] {
+            assert!(validate_branch_name(name).is_err(), "expected '{name}' to be rejected");
+        }
+    }
+}
+
+fn ensure_git_repo(root: &Path) -> CommandResult<()> {
+    let inside = run_git_checked(root, &["rev-parse", "--is-inside-work-tree"])
+        .map(|stdout| stdout.trim() == "true")
+        .unwrap_or(false);
+    if inside {
+        Ok(())
+    } else {
+        Err(CommandError::GitFailed(
+            "The selected project root is not a git repository.".to_string(),
+        ))
+    }
+}
+
+/// Validates a frontend-supplied diff scope path: it must stay a relative
+/// path under the project root. The target itself may no longer exist (a
+/// deleted file still has a diff), so existence is only checked to harden
+/// against symlinks that resolve outside the root.
+fn validate_scope_path(root: &Path, raw: &str) -> CommandResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::GitFailed("diff scope path is empty".to_string()));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let candidate = Path::new(&normalized);
+    if candidate.is_absolute() || normalized.contains(':') {
+        return Err(CommandError::GitFailed(
+            "diff scope path must be relative to the project root".to_string(),
+        ));
+    }
+    for component in candidate.components() {
+        match component {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            _ => {
+                return Err(CommandError::GitFailed(
+                    "diff scope path escapes the project root".to_string(),
+                ))
+            }
+        }
+    }
+    if let Ok(canonical) = root.join(&normalized).canonicalize() {
+        if !canonical.starts_with(root) {
+            return Err(CommandError::GitFailed(
+                "diff scope path escapes the project root".to_string(),
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
+fn git_diff_for_scope(root: &Path, scope: &GitDiffScope) -> CommandResult<WorkspaceGitDiff> {
+    ensure_git_repo(root)?;
+    let (scope_kind, path) = match scope {
+        GitDiffScope::File { path } => ("file", Some(validate_scope_path(root, path)?)),
+        GitDiffScope::Folder { path } => ("folder", Some(validate_scope_path(root, path)?)),
+        GitDiffScope::All => ("all", None),
+    };
+    let mut args = vec!["diff", "--no-color", "--"];
+    if let Some(path) = path.as_deref() {
+        args.push(path);
+    }
+    let diff = run_git_checked(root, &args).map_err(CommandError::GitFailed)?;
+    Ok(WorkspaceGitDiff {
+        scope_kind: scope_kind.to_string(),
+        path,
+        diff,
+    })
+}
+
+fn git_status_for_root(root: &Path) -> CommandResult<WorkspaceGitStatus> {
+    ensure_git_repo(root)?;
+    let raw = run_git_checked(root, &["status", "--porcelain=v2", "--branch"])
+        .map_err(CommandError::GitFailed)?;
+    let mut current_branch = String::new();
+    let mut detached = false;
+    let mut staged_count = 0u32;
+    let mut unstaged_count = 0u32;
+    let mut untracked_count = 0u32;
+    let mut ahead = None;
+    let mut behind = None;
+    for line in raw.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            if head == "(detached)" {
+                detached = true;
+                current_branch = run_git(root, &["rev-parse", "--short", "HEAD"])
+                    .map(|stdout| format!("detached @ {}", stdout.trim()))
+                    .unwrap_or_else(|| "detached".to_string());
+            } else {
+                current_branch = head.to_string();
+            }
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            ahead = parts
+                .next()
+                .and_then(|part| part.trim_start_matches('+').parse::<i64>().ok());
+            behind = parts
+                .next()
+                .and_then(|part| part.trim_start_matches('-').parse::<i64>().ok());
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            let xy = line.split_whitespace().nth(1).unwrap_or("..");
+            let mut states = xy.chars();
+            if states.next().unwrap_or('.') != '.' {
+                staged_count += 1;
+            }
+            if states.next().unwrap_or('.') != '.' {
+                unstaged_count += 1;
+            }
+        } else if line.starts_with("? ") {
+            untracked_count += 1;
+        } else if line.starts_with("u ") {
+            // Unmerged conflict entries need user attention like unstaged ones.
+            unstaged_count += 1;
+        }
+    }
+    Ok(WorkspaceGitStatus {
+        has_changes: staged_count + unstaged_count + untracked_count > 0,
+        current_branch,
+        detached,
+        staged_count,
+        unstaged_count,
+        untracked_count,
+        ahead,
+        behind,
+    })
+}
+
+fn git_branches_for_root(root: &Path) -> CommandResult<WorkspaceGitBranches> {
+    ensure_git_repo(root)?;
+    let local = run_git_checked(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .map_err(CommandError::GitFailed)?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect::<Vec<_>>();
+    // Remote refs come from the local ref store only; listing them never
+    // touches the network.
+    let remote = run_git_checked(root, &["for-each-ref", "--format=%(refname:short)", "refs/remotes"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.ends_with("/HEAD"))
+        .map(String::from)
+        .collect::<Vec<_>>();
+    let current = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|stdout| stdout.trim().to_string())
+        .filter(|branch| !branch.is_empty() && branch != "HEAD");
+    Ok(WorkspaceGitBranches { current, local, remote })
+}
+
+/// Conservative subset of `git check-ref-format --branch`: rejects anything
+/// git would reject plus anything that could be parsed as a command flag, so
+/// a branch name can never smuggle arguments into the git invocation.
+fn validate_branch_name(name: &str) -> CommandResult<String> {
+    let name = name.trim();
+    let invalid =
+        |reason: &str| Err(CommandError::GitFailed(format!("invalid branch name: {reason}")));
+    if name.is_empty() {
+        return invalid("name is empty");
+    }
+    if name.len() > 200 {
+        return invalid("name is too long");
+    }
+    if name == "@" {
+        return invalid("'@' is reserved");
+    }
+    if name.starts_with('-') || name.starts_with('/') {
+        return invalid("name cannot start with '-' or '/'");
+    }
+    if name.ends_with('/') {
+        return invalid("name cannot end with '/'");
+    }
+    if name.contains("..") || name.contains("//") || name.contains("@{") {
+        return invalid("name contains a forbidden sequence");
+    }
+    const FORBIDDEN: [char; 9] = ['~', '^', ':', '?', '*', '[', '\\', ' ', '\t'];
+    if name.chars().any(|ch| ch.is_control() || FORBIDDEN.contains(&ch)) {
+        return invalid("name contains forbidden characters");
+    }
+    if name
+        .split('/')
+        .any(|segment| segment.is_empty() || segment.starts_with('.') || segment.ends_with('.') || segment.ends_with(".lock"))
+    {
+        return invalid("name has an invalid path segment");
+    }
+    Ok(name.to_string())
+}
+
+fn checkout_branch_at(root: &Path, branch_name: &str) -> CommandResult<WorkspaceGitStatus> {
+    ensure_git_repo(root)?;
+    let branch = validate_branch_name(branch_name)?;
+    // Plain checkout only — no --force, no stash, no merge. When local
+    // changes would be overwritten git refuses, and that refusal is returned
+    // to the user verbatim.
+    run_git_checked(root, &["checkout", &branch]).map_err(CommandError::GitFailed)?;
+    git_status_for_root(root)
+}
+
+fn create_and_checkout_branch_at(root: &Path, branch_name: &str) -> CommandResult<WorkspaceGitStatus> {
+    ensure_git_repo(root)?;
+    let branch = validate_branch_name(branch_name)?;
+    if run_git_checked(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
+        return Err(CommandError::GitFailed(format!(
+            "branch '{branch}' already exists; pick it from the branch list instead"
+        )));
+    }
+    run_git_checked(root, &["checkout", "-b", &branch]).map_err(CommandError::GitFailed)?;
+    git_status_for_root(root)
 }
 

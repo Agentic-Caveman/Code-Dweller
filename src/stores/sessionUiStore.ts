@@ -31,7 +31,7 @@ import {
   type ConsolePreferences,
   type ConsoleShell,
   type ConsoleStateSnapshot } from "../ipc/console";
-import { PANEL_CONFIG, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
+import { MAX_DOCKED_PANEL_WIDTH, PANEL_CONFIG, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
 
 interface ConsoleOutputEvent {
   sessionId: string;
@@ -160,6 +160,11 @@ function errorText(error: unknown) {
   return String(error);
 }
 
+function clampPanelWidth(panelId: PanelId, width: number): number {
+  const minWidth = PANEL_CONFIG[panelId].minWidth;
+  return Math.min(MAX_DOCKED_PANEL_WIDTH, Math.max(minWidth, Math.round(width)));
+}
+
 function percentFromEvent(event: ExecutionEvent): number {
   const max = Number(event.max ?? event.contextMax ?? 0);
   const contextSize = Number(event.context_size ?? event.contextSize ?? event.current ?? 0);
@@ -217,6 +222,8 @@ interface SessionUiStore {
   incognito: boolean;
   setPanelMode: (panelId: PanelId, mode: PanelMode) => void;
   setPanelBounds: (panelId: PanelId, bounds: PanelBounds, persisted: boolean) => void;
+  setPanelWidth: (panelId: PanelId, width: number) => void;
+  panelDockWidth: (panelId: PanelId) => number;
   setPanelAlwaysOnTop: (panelId: PanelId, alwaysOnTop: boolean) => void;
   toggleNoThink: () => void;
   toggleIncognito: () => void;
@@ -293,6 +300,21 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       panels: {
         ...state.panels,
         [panelId]: { ...state.panels[panelId], bounds, persisted } } })),
+  setPanelWidth: (panelId, width) => {
+    const nextWidth = clampPanelWidth(panelId, width);
+    instrumentedSet((state) => ({
+      panels: {
+        ...state.panels,
+        [panelId]: {
+          ...state.panels[panelId],
+          bounds: { ...state.panels[panelId].bounds, width: nextWidth },
+          persisted: true } } }));
+  },
+  panelDockWidth: (panelId) => {
+    const panel = get().panels[panelId];
+    if (panelId !== "codeViewport") return PANEL_CONFIG[panelId].width;
+    return clampPanelWidth(panelId, panel.bounds.width || PANEL_CONFIG[panelId].width);
+  },
   setPanelAlwaysOnTop: (panelId, alwaysOnTop) =>
     instrumentedSet((state) => ({
       panels: {
