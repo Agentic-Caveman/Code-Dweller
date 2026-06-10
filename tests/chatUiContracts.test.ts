@@ -24,19 +24,45 @@ describe("contextRingMetrics", () => {
 });
 
 describe("buildToolsDrawerItems", () => {
-  test("lists Project Root under Terminal and uses accurate one-line terminal copy", () => {
+  test("lists both explicit viewports in the required Tools menu order", () => {
     const items = buildToolsDrawerItems(false);
 
-    expect(items.map((item) => item.title)).toEqual(["Viewport", "Task Board", "Terminal", "Project Root", "Sessions"]);
+    expect(items.map((item) => item.title)).toEqual([
+      "Task Board",
+      "Agentic Viewport",
+      "Code Viewport",
+      "Project Root",
+      "Terminal",
+      "Sessions",
+    ]);
     expect(items.find((item) => item.title === "Terminal")?.meta).toBe("shell · project workspace");
     expect(items.find((item) => item.title === "Project Root")?.action).toBe("projectRoot");
+    expect(items.find((item) => item.title === "Agentic Viewport")?.action).toBe("agentViewport");
+    expect(items.find((item) => item.title === "Code Viewport")?.action).toBe("codeViewport");
+    expect(items.find((item) => item.title === "Agentic Viewport")?.meta).toBe("task status · tools · reasoning");
+    expect(items.find((item) => item.title === "Code Viewport")?.meta).toBe("live diff · preview · logs");
     expect(items.every((item) => item.keyHint === null)).toBe(true);
+  });
+
+  test("there is no single ambiguous Viewport action", () => {
+    const actions = buildToolsDrawerItems(false).map((item) => item.action);
+    expect(actions).not.toContain("viewport");
+    expect(actions).toContain("agentViewport");
+    expect(actions).toContain("codeViewport");
+    expect(buildToolsDrawerItems(false).some((item) => item.title === "Viewport")).toBe(false);
   });
 
   test("keeps readable shortcut labels only when shortcuts are wired", () => {
     const items = buildToolsDrawerItems(true);
 
-    expect(items.map((item) => item.keyHint)).toEqual(["Ctrl+\\", "Ctrl+B", "Ctrl+`", null, "Ctrl+Shift+S"]);
+    expect(items.map((item) => item.keyHint)).toEqual([
+      "Ctrl+B",
+      "Ctrl+\\",
+      null,
+      null,
+      "Ctrl+`",
+      "Ctrl+Shift+S",
+    ]);
   });
 });
 
@@ -76,9 +102,10 @@ describe("chat transcript mode invariants", () => {
     expect(appSource.match(/<ChatBubble\s/g)).toHaveLength(1);
     expect(appSource).toContain("const messages = useChatHistoryStore((state) => state.messages);");
     expect(appSource).toContain("isEmptySession={messages.length === 0}");
-    expect(appSource).toContain('void openPanelDocked("viewport");');
+    expect(appSource).toContain('void openPanelDocked("agentViewport");');
+    expect(appSource).toContain('void openPanelDocked("codeViewport");');
     expect(appSource).toContain('void openPanelDocked("projectRoot");');
-    expect(appSource).toContain('if (interactionMode === "agentic") void openPanelDocked("taskBoard");');
+    expect(appSource).toContain('void openPanelDocked("taskBoard");');
     expect(appSource).not.toContain("openSoloDockedPanel");
     expect(appSource).toContain('left-[calc(60px+min(18vw,360px))] right-[min(18vw,360px)]');
     expect(appSource).not.toContain('left-[300px] right-[520px]');

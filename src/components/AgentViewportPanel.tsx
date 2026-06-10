@@ -19,7 +19,6 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBoardStore";
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
-import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useCodeModeStore } from "../stores/codeModeStore";
 import { diffScopeLabel, diffsInScope, type DiffScope } from "../lib/workspaceTreeModel";
 import type { PendingDiff } from "../ipc/codeMode";
@@ -149,14 +148,16 @@ function countByType(observations: ObservationRecord[], type: string) {
 }
 
 export function AgentViewportPanel({
+  panelId,
   mode,
   rightOffset,
   PanelChrome,
 }: {
+  panelId: "agentViewport" | "codeViewport";
   mode: "docked" | "detached";
   rightOffset?: number;
   PanelChrome: (props: {
-    panelId: "viewport";
+    panelId: "agentViewport" | "codeViewport";
     mode: "docked" | "detached";
     rightOffset?: number;
     children: ReactNode;
@@ -164,9 +165,12 @@ export function AgentViewportPanel({
 }) {
   useTransitionLifecycle("AgentViewportPanel", { mode });
   const initialTaskId = useMemo(() => new URLSearchParams(window.location.search).get("taskId") ?? "", []);
-  const isCodeMode = useChatHistoryStore((state) => state.interactionMode) === "code";
+  // Viewport identity is fixed by panel id, not by interaction mode: the Code
+  // Viewport always renders the live-diff/code experience and the Agentic
+  // Viewport always renders the task-centric experience.
+  const isCodeViewport = panelId === "codeViewport";
   const [selectedTaskId, setSelectedTaskId] = useState(initialTaskId);
-  const [activeTab, setActiveTabState] = useState<ViewportTabId>(() => (isCodeMode ? "live_diff" : "status"));
+  const [activeTab, setActiveTabState] = useState<ViewportTabId>(() => (isCodeViewport ? "live_diff" : "status"));
   const [activityByTab, setActivityByTab] = useState<Record<ViewportTabId, boolean>>(EMPTY_ACTIVITY);
   const activitySeedRef = useRef("");
   const liveRef = useRef({ activeTab: "status" as ViewportTabId, selectedTaskId: "", live: false });
@@ -180,7 +184,7 @@ export function AgentViewportPanel({
   const acceptAllCodeDiffs = useCodeModeStore((state) => state.acceptAllDiffs);
   const diffScope = useCodeModeStore((state) => state.diffScope);
   const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
-  const tabs = isCodeMode ? CODE_TABS : BASE_TABS;
+  const tabs = isCodeViewport ? CODE_TABS : BASE_TABS;
 
   const selectedTask = useMemo(
     () => tasks.find((task) => taskKey(task) === selectedTaskId) ?? null,
@@ -216,13 +220,13 @@ export function AgentViewportPanel({
   }, [activeTab, live, selectedTaskKey]);
 
   useEffect(() => {
-    if (isCodeMode && activeTab === "status") {
+    if (isCodeViewport && activeTab === "status") {
       setActiveTabState("live_diff");
     }
-    if (!isCodeMode && activeTab === "live_diff") {
+    if (!isCodeViewport && activeTab === "live_diff") {
       setActiveTabState("status");
     }
-  }, [activeTab, codePendingDiffs.length, isCodeMode]);
+  }, [activeTab, codePendingDiffs.length, isCodeViewport]);
 
   useEffect(() => {
     let disposed = false;
@@ -275,7 +279,7 @@ export function AgentViewportPanel({
   const selectorLabels = new Set(tasks.map((task) => STATUS_META[task.status]?.label).filter(Boolean));
 
   return (
-    <PanelChrome panelId="viewport" mode={mode} rightOffset={rightOffset}>
+    <PanelChrome panelId={panelId} mode={mode} rightOffset={rightOffset}>
       <section
         data-agent-viewport-panel="true"
         data-task-centric="true"
@@ -284,7 +288,7 @@ export function AgentViewportPanel({
         data-all-tabs-listen="true"
         data-live-source="execution-event"
         data-historical-source="task-observations"
-        data-code-dweller-tabs={isCodeMode}
+        data-code-dweller-tabs={isCodeViewport}
         data-code-active-file={codeActiveFilePath ?? ""}
         data-code-pending-count={codePendingDiffs.length}
         data-selected-task={selectedTaskKey}
@@ -292,7 +296,7 @@ export function AgentViewportPanel({
         data-observation-count={observations.length}
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
       >
-        <div className={`flex h-11 shrink-0 items-center border-b border-[var(--glass-border)] px-3 ${isCodeMode ? "gap-0.5" : "gap-1"}`}>
+        <div className={`flex h-11 shrink-0 items-center border-b border-[var(--glass-border)] px-3 ${isCodeViewport ? "gap-0.5" : "gap-1"}`}>
           {tabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -303,7 +307,7 @@ export function AgentViewportPanel({
               onClick={() => setActiveTab(id)}
               title={label}
               className={`relative flex h-8 min-w-0 shrink-0 items-center gap-1.5 border-b-2 transition ${
-                isCodeMode
+                isCodeViewport
                   ? "gap-1 px-1.5 text-[10.5px] font-semibold tracking-normal"
                   : "mono px-2 text-[9.5px] font-semibold uppercase tracking-[0.7px]"
               } ${
@@ -327,7 +331,7 @@ export function AgentViewportPanel({
               )}
             </button>
           ))}
-          {isCodeMode && activeTab === "live_diff" && (
+          {isCodeViewport && activeTab === "live_diff" && (
             <button
               type="button"
               data-code-mode-accept-all="true"
@@ -357,7 +361,7 @@ export function AgentViewportPanel({
             />
           )}
           {activeTab === "code" &&
-            (isCodeMode ? (
+            (isCodeViewport ? (
               <WorkspaceCodeTab path={codeActiveFilePath} content={codeActiveFileContent} />
             ) : (
               <CodeTab observations={codeObservations} live={live} historical={historical} />
@@ -370,7 +374,7 @@ export function AgentViewportPanel({
             <ReasoningTab observations={reasoningObservations} live={live} historical={historical} />
           )}
         </div>
-        {!isCodeMode && (
+        {!isCodeViewport && (
           <div
             data-viewport-task-selector="true"
             data-selector-secondary-labels={selectorLabels.size > 0}
