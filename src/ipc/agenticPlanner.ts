@@ -1,0 +1,58 @@
+import { invoke } from "../diagnostics/transitionInstrumentation";
+
+export const AGENTIC_PLANNER_COMMANDS = {
+  planRequest: "agentic_plan_request",
+} as const;
+
+/** Mirrors `agentic_planner::AgenticPlanOutcome` on the Rust side. */
+export type AgenticPlanOutcomeKind =
+  | "created"
+  | "needs_planning_review"
+  | "blocked"
+  | "parse_failed"
+  | "inference_failed";
+
+export interface AgenticPlanRequest {
+  /** The user's original work request (the planner plans for this verbatim). */
+  userRequest: string;
+  /** Backend-owned chat bubble id so plan/worker events correlate to chat. */
+  hostMessageId: string;
+}
+
+export interface AgenticPlanResponse {
+  outcome: AgenticPlanOutcomeKind;
+  taskCount: number;
+  phaseCount: number;
+  /** Human-readable failure reason. Never contains raw task ids. */
+  reason: string | null;
+  validationCodes: string[];
+  repairAttempted: boolean;
+  repairCount: number;
+  repairSucceeded: boolean;
+  originalPlanChecksum: string | null;
+  repairedPlanChecksum: string | null;
+}
+
+export function agenticPlanRequest(request: AgenticPlanRequest): Promise<AgenticPlanResponse> {
+  return invoke<AgenticPlanResponse>(AGENTIC_PLANNER_COMMANDS.planRequest, { request });
+}
+
+/** Clean, user-facing summary for a planner result. No task ids, no soul files. */
+export function describePlanResponse(response: AgenticPlanResponse): string {
+  if (response.outcome === "created") {
+    const tasks = `${response.taskCount} task${response.taskCount === 1 ? "" : "s"}`;
+    const phases = `${response.phaseCount} phase${response.phaseCount === 1 ? "" : "s"}`;
+    return `Created an agentic plan with ${tasks} across ${phases}. Work is queued on the Task Board.`;
+  }
+  const reason = response.reason?.trim() ? `: ${response.reason.trim()}` : ".";
+  if (response.outcome === "needs_planning_review") {
+    return `Planning failed validation${reason} A non-executable planning review item was added to the Task Board.`;
+  }
+  if (response.outcome === "blocked") {
+    return `Planning was blocked before any work was created${reason}`;
+  }
+  if (response.outcome === "parse_failed") {
+    return `I couldn't structure that into a runnable plan${reason} A non-executable planning review item was added to the Task Board.`;
+  }
+  return `Planning failed${reason}`;
+}

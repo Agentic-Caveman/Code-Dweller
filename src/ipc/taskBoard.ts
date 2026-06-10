@@ -7,6 +7,7 @@ export const TASK_BOARD_COMMANDS = {
   setStatus: "task_board_set_status",
   verifyTask: "task_board_verify_task",
   rejectTask: "task_board_reject_task",
+  failureDecision: "task_board_failure_decision",
   issueBinding: "task_board_issue_binding",
   removeTask: "task_board_remove_task",} as const;
 
@@ -27,6 +28,54 @@ export interface TaskStateTransition {
   from: TaskStatus;
   to: TaskStatus;
   by?: string | null;
+}
+
+export interface ExpectedDeliverable {
+  id: string;
+  kind: "file" | "directory" | "inline_summary";
+  path: string;
+  description: string;
+}
+
+export interface EvidenceCheck {
+  id: string;
+  description: string;
+  severity: "hard_blocker" | "soft_finding" | "review_note";
+  satisfied: boolean;
+}
+
+export interface ReviewerVerdict {
+  decision: string;
+  scope?: string | null;
+  findings?: string[];
+  summary: string;
+  preserve?: string[];
+  changeOnly?: string[];
+  forbidden?: string[];
+  blockerType?: string | null;
+  missingEvidence?: string[];
+}
+
+/** Agentic plan metadata mirrored from `agentic_types::AgenticTaskMetadata`.
+ *  Fields are read-only display data — controls never mutate these. */
+export interface AgenticTaskMetadata {
+  parentTaskId?: string | null;
+  phaseId?: string | null;
+  soulId?: string | null;
+  executable?: boolean | null;
+  expectedDeliverables?: ExpectedDeliverable[];
+  evidenceChecks?: EvidenceCheck[];
+  reviewerVerdict?: ReviewerVerdict | null;
+  blockedReason?: string | null;
+  scopedTools?: string[];
+}
+
+export interface PhaseRecord {
+  id: string;
+  description: string;
+  dependsOn?: string | null;
+  tasks: string[];
+  state: "waiting" | "active" | "completed" | "skipped" | "blocked";
 }
 
 export interface TaskBoardTask {
@@ -50,6 +99,11 @@ export interface TaskBoardTask {
   agentSummary?: string | null;
   reviewerNotes?: string | null;
   rejectionHistory?: TaskRejection[];
+  phaseRegistry?: Record<string, PhaseRecord> | null;
+  agentic?: AgenticTaskMetadata | null;
+  waitingForPrerequisite?: string | null;
+  lastEvidenceFingerprint?: string | null;
+  blockerType?: string | null;
   stateHistory: TaskStateTransition[];
 }
 
@@ -76,6 +130,30 @@ export interface CreateTaskRequest {
   priority?: string;
   /** Backend-owned host bubble id for the chat message that launched this task. */
   hostMessageId?: string;
+}
+
+export type FailureLaneDecisionKind = "retry" | "accept_partial" | "abandon" | "insert_prerequisite";
+
+export type BlockerType =
+  | "quality_defect"
+  | "missing_input"
+  | "tool_limitation"
+  | "dependency_missing"
+  | "scope_mismatch";
+
+export interface PrerequisiteTaskRequest {
+  blockedTaskId: string;
+  reason: string;
+  requiredEvidence?: string[];
+  prerequisiteTitle: string;
+  successCriteria?: string[];
+}
+
+export interface FailureLaneDecision {
+  decision: FailureLaneDecisionKind;
+  reason?: string;
+  blockerType?: BlockerType | null;
+  prerequisite?: PrerequisiteTaskRequest | null;
 }
 
 export interface TaskArchiveResult {
@@ -110,6 +188,10 @@ export function taskBoardVerifyTask(taskId: string): Promise<TaskBoardTask> {
 
 export function taskBoardRejectTask(taskId: string, reason: string): Promise<TaskBoardTask> {
   return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.rejectTask, { taskId, reason });
+}
+
+export function taskBoardFailureDecision(taskId: string, decision: FailureLaneDecision): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.failureDecision, { taskId, decision });
 }
 
 export function taskBoardIssueBinding(agentId: string, taskId: string): Promise<BindingSnapshot> {

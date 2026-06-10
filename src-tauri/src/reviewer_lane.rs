@@ -6,8 +6,8 @@ use crate::{
     agentic_types::{
         AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry, BlockerType,
         DeliverableRecord, EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
-        ExpectedDeliverableKind, InferenceFailureClass, PrerequisiteTaskRequest,
-        ReviewRetryState, ReviewerDecision, ReviewerVerdict, RetryConstraints, RetryScope,
+        ExpectedDeliverableKind, InferenceFailureClass, PrerequisiteTaskRequest, RetryConstraints,
+        RetryScope, ReviewRetryState, ReviewerDecision, ReviewerVerdict,
     },
     commands::{CommandError, CommandResult},
     execution_stream::ExecutionEventType,
@@ -89,21 +89,24 @@ pub(crate) struct ReviewRouteOutcome {
     pub events: Vec<ReviewerLaneEvent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) enum FailureLaneDecisionKind {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureLaneDecisionKind {
     Retry,
     AcceptPartial,
     Abandon,
     InsertPrerequisite,
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub(crate) struct FailureLaneDecision {
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureLaneDecision {
     pub decision: FailureLaneDecisionKind,
+    #[serde(default)]
     pub reason: String,
+    #[serde(default)]
     pub blocker_type: Option<BlockerType>,
+    #[serde(default)]
     pub prerequisite: Option<PrerequisiteTaskRequest>,
 }
 
@@ -164,7 +167,10 @@ fn event(event_type: ReviewerLaneEventType, mut payload: Value) -> ReviewerLaneE
     if let Value::Object(object) = &mut payload {
         object.insert("timestamp".to_string(), json!(now()));
     }
-    ReviewerLaneEvent { event_type, payload }
+    ReviewerLaneEvent {
+        event_type,
+        payload,
+    }
 }
 
 fn ensure_metadata(task: &mut TaskBoardTask) -> &mut AgenticTaskMetadata {
@@ -255,7 +261,8 @@ pub(crate) fn normalize_reviewer_verdict(
         }
         ReviewerDecision::Reject => {
             if verdict.blocker_type.is_none() {
-                verdict.blocker_type = Some(infer_blocker_type(&verdict, readiness_report, evidence));
+                verdict.blocker_type =
+                    Some(infer_blocker_type(&verdict, readiness_report, evidence));
             }
         }
         ReviewerDecision::AcceptPartial => {
@@ -279,7 +286,9 @@ fn infer_blocker_type(
 ) -> BlockerType {
     if !evidence.search_coverage_complete
         || !evidence.skipped_large_file_handled
-        || readiness_report.coverage_status.eq_ignore_ascii_case("INCOMPLETE")
+        || readiness_report
+            .coverage_status
+            .eq_ignore_ascii_case("INCOMPLETE")
     {
         return BlockerType::ToolLimitation;
     }
@@ -483,7 +492,10 @@ fn quality_retry_constraints(verdict: &ReviewerVerdict, attempt: u32) -> RetryCo
         attempt,
         scope: verdict.scope.clone().or(Some(RetryScope::LogicOnly)),
         preserve: if verdict.preserve.is_empty() {
-            vec!["prior attempt history".to_string(), "usable evidence".to_string()]
+            vec![
+                "prior attempt history".to_string(),
+                "usable evidence".to_string(),
+            ]
         } else {
             verdict.preserve.clone()
         },
@@ -546,7 +558,11 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
                 record_acceptance(task, &verdict.summary, false);
                 let lane = lane_record(task, AgentLaneStatus::Completed, true);
                 ensure_metadata(task).lane_state = Some(lane);
-                transition_task_status(task, TaskStatus::Completed, Some(REVIEWER_SOUL.to_string()));
+                transition_task_status(
+                    task,
+                    TaskStatus::Completed,
+                    Some(REVIEWER_SOUL.to_string()),
+                );
             }
             events.push(event(
                 ReviewerLaneEventType::DeliverableAccepted,
@@ -666,9 +682,8 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
                     TaskStatus::FailedPendingReview,
                     Some(REVIEWER_SOUL.to_string()),
                 );
-                let reason = format!(
-                    "review rejection cap reached after {MAX_REVIEW_ATTEMPTS} attempts"
-                );
+                let reason =
+                    format!("review rejection cap reached after {MAX_REVIEW_ATTEMPTS} attempts");
                 tasks[index].reviewer_notes = Some(reason.clone());
                 events.push(event(
                     ReviewerLaneEventType::SubtaskFailureDecision,
@@ -729,7 +744,11 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
                 record_acceptance(task, &format!("PARTIAL: {}", verdict.summary), true);
                 let lane = lane_record(task, AgentLaneStatus::Completed, true);
                 ensure_metadata(task).lane_state = Some(lane);
-                transition_task_status(task, TaskStatus::Completed, Some(REVIEWER_SOUL.to_string()));
+                transition_task_status(
+                    task,
+                    TaskStatus::Completed,
+                    Some(REVIEWER_SOUL.to_string()),
+                );
             }
             events.push(event(
                 ReviewerLaneEventType::DeliverableAccepted,
@@ -789,7 +808,10 @@ pub(crate) fn apply_failure_lane_decision_to_tasks(
     match decision.decision {
         FailureLaneDecisionKind::Retry => {
             let blocker_type = decision.blocker_type.unwrap_or(BlockerType::QualityDefect);
-            if !matches!(blocker_type, BlockerType::QualityDefect | BlockerType::ScopeMismatch) {
+            if !matches!(
+                blocker_type,
+                BlockerType::QualityDefect | BlockerType::ScopeMismatch
+            ) {
                 return Err(CommandError::SubAgentFailed(format!(
                     "failure lane retry not allowed for blocker {}",
                     blocker_type_str(blocker_type)
@@ -798,21 +820,26 @@ pub(crate) fn apply_failure_lane_decision_to_tasks(
             let retry = RetryConstraints {
                 attempt: reviewer_rejection_count(&tasks[index]).saturating_add(1),
                 scope: Some(RetryScope::LogicOnly),
-                preserve: vec!["prior attempt history".to_string(), "usable evidence".to_string()],
+                preserve: vec![
+                    "prior attempt history".to_string(),
+                    "usable evidence".to_string(),
+                ],
                 change_only: vec!["failure-lane scoped work".to_string()],
                 forbidden: vec!["restart from scratch without guidance".to_string()],
                 required_tools: Vec::new(),
                 reason: reason.clone(),
             };
             ensure_metadata(&mut tasks[index]).retry_constraints = Some(retry.clone());
-            ensure_metadata(&mut tasks[index]).attempt_ledger.push(AttemptLedgerEntry {
-                at: now(),
-                actor: FAILURE_LANE_ACTOR.to_string(),
-                decision: "retry".to_string(),
-                summary: reason.clone(),
-                model_called: false,
-                retry_constraints: Some(retry),
-            });
+            ensure_metadata(&mut tasks[index])
+                .attempt_ledger
+                .push(AttemptLedgerEntry {
+                    at: now(),
+                    actor: FAILURE_LANE_ACTOR.to_string(),
+                    decision: "retry".to_string(),
+                    summary: reason.clone(),
+                    model_called: false,
+                    retry_constraints: Some(retry),
+                });
             tasks[index].blocker_type = Some(blocker_type);
             transition_task_status(
                 &mut tasks[index],
@@ -896,14 +923,16 @@ pub(crate) fn apply_failure_lane_decision_to_tasks(
             tasks[index].reviewer_notes = Some(format!(
                 "waiting for prerequisite {prerequisite_id}: {reason}"
             ));
-            ensure_metadata(&mut tasks[index]).attempt_ledger.push(AttemptLedgerEntry {
-                at: now(),
-                actor: FAILURE_LANE_ACTOR.to_string(),
-                decision: "insert_prerequisite".to_string(),
-                summary: reason.clone(),
-                model_called: false,
-                retry_constraints: None,
-            });
+            ensure_metadata(&mut tasks[index])
+                .attempt_ledger
+                .push(AttemptLedgerEntry {
+                    at: now(),
+                    actor: FAILURE_LANE_ACTOR.to_string(),
+                    decision: "insert_prerequisite".to_string(),
+                    summary: reason.clone(),
+                    model_called: false,
+                    retry_constraints: None,
+                });
             transition_task_status(
                 &mut tasks[index],
                 TaskStatus::FailedPendingReview,
@@ -997,6 +1026,9 @@ fn prerequisite_task(
                 "read_json".to_string(),
                 "search_files".to_string(),
             ],
+            // The success criteria come from the reviewer's prerequisite
+            // request — CAVEMAN-authority — so the delegation gate passes.
+            completion_criteria_source: Some("CAVEMAN".to_string()),
             ..AgenticTaskMetadata::default()
         }),
         state_history: Vec::new(),
@@ -1064,7 +1096,11 @@ pub(crate) fn resume_tasks_waiting_on_prerequisite(
                 retry_constraints: metadata.retry_constraints.clone(),
             });
         }
-        transition_task_status(task, TaskStatus::Queued, Some(FAILURE_LANE_ACTOR.to_string()));
+        transition_task_status(
+            task,
+            TaskStatus::Queued,
+            Some(FAILURE_LANE_ACTOR.to_string()),
+        );
         resumed.push(task.task_id.clone());
     }
     Ok(resumed)
@@ -1077,7 +1113,9 @@ pub(crate) fn classify_reviewer_inference_failure(message: &str) -> InferenceFai
         || lower.contains("call load_model")
     {
         InferenceFailureClass::LocalModelUnavailable
-    } else if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
+    } else if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
     {
         InferenceFailureClass::RateLimit
     } else if lower.contains("401")
@@ -1140,7 +1178,11 @@ pub(crate) fn apply_reviewer_inference_failure_to_task(
     class: InferenceFailureClass,
 ) -> CommandResult<Vec<ReviewerLaneEvent>> {
     let mut events = Vec::new();
-    let current_count = task.review_retry.as_ref().map(|retry| retry.retry_count).unwrap_or(0);
+    let current_count = task
+        .review_retry
+        .as_ref()
+        .map(|retry| retry.retry_count)
+        .unwrap_or(0);
     match class {
         InferenceFailureClass::LocalModelUnavailable => {
             task.review_retry = Some(ReviewRetryState {
@@ -1182,8 +1224,8 @@ pub(crate) fn apply_reviewer_inference_failure_to_task(
                 ));
             } else {
                 let delay_ms = review_retry_delay_ms(next_count);
-                let next_retry_ts = (Local::now() + Duration::milliseconds(delay_ms as i64))
-                    .to_rfc3339();
+                let next_retry_ts =
+                    (Local::now() + Duration::milliseconds(delay_ms as i64)).to_rfc3339();
                 task.review_retry = Some(ReviewRetryState {
                     retry_count: next_count,
                     next_retry_ts: Some(next_retry_ts.clone()),
@@ -1269,10 +1311,16 @@ pub(crate) fn apply_reviewer_verdict_inner(
     crate::task_board::try_recompute_phases(app, paths, &outcome.task);
     emit_reviewer_events(app, paths, &outcome.events)?;
     task_board::emit_board_updated(app, paths)?;
+    // A verdict can complete a phase or requeue rework — re-pump so newly
+    // eligible queued work spawns without waiting for an external wake.
+    crate::task_executor::wake_from_app(
+        app,
+        crate::task_executor::QueueWakeTrigger::PhaseComplete,
+        "reviewer verdict applied",
+    );
     Ok(outcome.task)
 }
 
-#[allow(dead_code)]
 pub(crate) fn apply_failure_lane_decision_inner(
     app: &tauri::AppHandle,
     paths: &CodeDwellerPaths,
@@ -1286,6 +1334,37 @@ pub(crate) fn apply_failure_lane_decision_inner(
     emit_reviewer_events(app, paths, &outcome.events)?;
     task_board::emit_board_updated(app, paths)?;
     Ok(outcome.task)
+}
+
+/// User-facing failure-lane decision for a `failed_pending_review` task:
+/// retry (with constraints carried into the next attempt context), accept
+/// partial (records deliverables and re-checks the phase), abandon (terminal),
+/// or insert prerequisite (parks the task behind generated prerequisite work).
+#[tauri::command]
+pub fn task_board_failure_decision(
+    app: tauri::AppHandle,
+    paths: tauri::State<'_, CodeDwellerPaths>,
+    task_id: String,
+    decision: FailureLaneDecision,
+) -> CommandResult<TaskBoardTask> {
+    let current = task_board::read_tasks(&paths)?
+        .into_iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    if current.status != TaskStatus::FailedPendingReview {
+        return Err(CommandError::SubAgentFailed(format!(
+            "failure decision requires failed_pending_review (task is {:?})",
+            current.status
+        )));
+    }
+    let task = apply_failure_lane_decision_inner(&app, &paths, &task_id, decision)?;
+    // A retry/prerequisite/partial decision can unblock queued work.
+    crate::task_executor::wake_from_app(
+        &app,
+        crate::task_executor::QueueWakeTrigger::TaskStateChanged,
+        "failure lane decision",
+    );
+    Ok(task)
 }
 
 fn command_error_message(error: &CommandError) -> String {
@@ -1341,7 +1420,9 @@ pub(crate) fn start_reviewer_recovery_sweep(app: &tauri::AppHandle) {
             let should_start = task.review_retry.is_none()
                 || retry_state_due(&task)
                 || matches!(
-                    task.review_retry.as_ref().and_then(|retry| retry.failure_class),
+                    task.review_retry
+                        .as_ref()
+                        .and_then(|retry| retry.failure_class),
                     Some(InferenceFailureClass::LocalModelUnavailable)
                 );
             if should_start {
@@ -1454,7 +1535,9 @@ pub(crate) async fn run_reviewer_for_task_from_app(
                 normalize_reviewer_verdict(verdict, &packet.readiness_report, &packet.evidence)
             });
             match parsed {
-                Ok(normalized) => apply_reviewer_verdict_inner(app, paths.inner(), task_id, normalized),
+                Ok(normalized) => {
+                    apply_reviewer_verdict_inner(app, paths.inner(), task_id, normalized)
+                }
                 Err(error) => {
                     handle_reviewer_inference_failure_inner(
                         app,
@@ -1532,7 +1615,11 @@ pub(crate) fn handle_reviewer_inference_failure_inner(
         .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
     let events = apply_reviewer_inference_failure_to_task(&mut tasks[index], class)?;
     let task = tasks[index].clone();
-    let retry_count = task.review_retry.as_ref().map(|retry| retry.retry_count).unwrap_or(0);
+    let retry_count = task
+        .review_retry
+        .as_ref()
+        .map(|retry| retry.retry_count)
+        .unwrap_or(0);
     let retry_delay = task
         .review_retry
         .as_ref()
@@ -1697,7 +1784,10 @@ mod tests {
 
         assert_eq!(outcome.action, ReviewRouteAction::Accepted);
         assert_eq!(tasks[0].status, TaskStatus::Completed);
-        assert_eq!(tasks[0].last_evidence_fingerprint.as_deref(), Some("fingerprint-a"));
+        assert_eq!(
+            tasks[0].last_evidence_fingerprint.as_deref(),
+            Some("fingerprint-a")
+        );
         let deliverables = &tasks[0].agentic.as_ref().unwrap().deliverables;
         assert_eq!(deliverables.len(), 1);
     }
@@ -1734,7 +1824,12 @@ mod tests {
         assert_eq!(tasks[0].status, TaskStatus::Queued);
         assert_eq!(tasks[0].last_evidence_fingerprint.as_deref(), Some("newer"));
         assert_eq!(tasks[0].agentic.as_ref().unwrap().attempt_ledger.len(), 1);
-        assert!(tasks[0].agentic.as_ref().unwrap().retry_constraints.is_some());
+        assert!(tasks[0]
+            .agentic
+            .as_ref()
+            .unwrap()
+            .retry_constraints
+            .is_some());
     }
 
     #[test]
@@ -1774,12 +1869,9 @@ mod tests {
         evidence.search_coverage_complete = false;
         let mut report = ready_report();
         report.coverage_status = "INCOMPLETE".to_string();
-        let normalized = normalize_reviewer_verdict(
-            verdict(ReviewerDecision::Reject, None),
-            &report,
-            &evidence,
-        )
-        .unwrap();
+        let normalized =
+            normalize_reviewer_verdict(verdict(ReviewerDecision::Reject, None), &report, &evidence)
+                .unwrap();
 
         assert_eq!(normalized.blocker_type, Some(BlockerType::ToolLimitation));
     }
@@ -1822,7 +1914,10 @@ mod tests {
         let outcome = apply_reviewer_verdict_to_tasks(
             &mut tasks,
             "sub-1",
-            verdict(ReviewerDecision::AcceptPartial, Some(BlockerType::ScopeMismatch)),
+            verdict(
+                ReviewerDecision::AcceptPartial,
+                Some(BlockerType::ScopeMismatch),
+            ),
             "fingerprint-a",
             &ready_report(),
             &ready_evidence(),
@@ -1832,7 +1927,11 @@ mod tests {
         assert_eq!(outcome.action, ReviewRouteAction::AcceptedPartial);
         assert_eq!(tasks[1].status, TaskStatus::Completed);
         assert_eq!(tasks[0].status, TaskStatus::Queued);
-        assert!(tasks[1].reviewer_notes.as_deref().unwrap().contains("partial"));
+        assert!(tasks[1]
+            .reviewer_notes
+            .as_deref()
+            .unwrap()
+            .contains("partial"));
     }
 
     #[test]
@@ -1850,7 +1949,11 @@ mod tests {
 
         assert_eq!(outcome.action, ReviewRouteAction::Abandoned);
         assert_eq!(tasks[0].status, TaskStatus::Failed);
-        assert!(tasks[0].error.as_deref().unwrap().contains("review summary"));
+        assert!(tasks[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("review summary"));
     }
 
     #[test]
@@ -1869,7 +1972,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(outcome.action, ReviewRouteAction::RetryPreventedNoNewEvidence);
+        assert_eq!(
+            outcome.action,
+            ReviewRouteAction::RetryPreventedNoNewEvidence
+        );
         assert_eq!(tasks[0].status, TaskStatus::FailedPendingReview);
         assert!(outcome
             .events
@@ -1925,19 +2031,24 @@ mod tests {
             }),
         };
 
-        let inserted = apply_failure_lane_decision_to_tasks(&mut tasks, "blocked", decision)
-            .unwrap();
+        let inserted =
+            apply_failure_lane_decision_to_tasks(&mut tasks, "blocked", decision).unwrap();
         assert!(inserted
             .events
             .iter()
             .any(|event| event.event_type == ReviewerLaneEventType::PrerequisiteInserted));
         let prerequisite_id = match inserted.action {
-            FailureLaneAction::PrerequisiteInserted { prerequisite_task_id } => prerequisite_task_id,
+            FailureLaneAction::PrerequisiteInserted {
+                prerequisite_task_id,
+            } => prerequisite_task_id,
             other => panic!("expected prerequisite insertion, got {other:?}"),
         };
 
         let blocked = tasks.iter().find(|task| task.task_id == "blocked").unwrap();
-        assert_eq!(blocked.waiting_for_prerequisite.as_deref(), Some(prerequisite_id.as_str()));
+        assert_eq!(
+            blocked.waiting_for_prerequisite.as_deref(),
+            Some(prerequisite_id.as_str())
+        );
         assert!(tasks.iter().any(|task| task.task_id == prerequisite_id));
 
         let prerequisite = tasks
@@ -1945,14 +2056,19 @@ mod tests {
             .find(|task| task.task_id == prerequisite_id)
             .unwrap();
         prerequisite.status = TaskStatus::Completed;
-        prerequisite.agentic.as_mut().unwrap().deliverables.push(DeliverableRecord {
-            id: "evidence".to_string(),
-            task_id: prerequisite_id.clone(),
-            kind: ExpectedDeliverableKind::InlineSummary,
-            path: String::new(),
-            summary: "logs attached".to_string(),
-            accepted_at: "2026-06-05T00:00:00Z".to_string(),
-        });
+        prerequisite
+            .agentic
+            .as_mut()
+            .unwrap()
+            .deliverables
+            .push(DeliverableRecord {
+                id: "evidence".to_string(),
+                task_id: prerequisite_id.clone(),
+                kind: ExpectedDeliverableKind::InlineSummary,
+                path: String::new(),
+                summary: "logs attached".to_string(),
+                accepted_at: "2026-06-05T00:00:00Z".to_string(),
+            });
 
         let resumed = resume_tasks_waiting_on_prerequisite(&mut tasks, &prerequisite_id).unwrap();
         assert_eq!(resumed, vec!["blocked".to_string()]);
@@ -1963,6 +2079,33 @@ mod tests {
             .context_injections
             .iter()
             .any(|entry| entry.contains("logs attached")));
+    }
+
+    #[test]
+    fn failure_lane_decision_deserializes_frontend_payload_shape() {
+        let decision: FailureLaneDecision = serde_json::from_value(serde_json::json!({
+            "decision": "insert_prerequisite",
+            "reason": "missing logs",
+            "blockerType": "tool_limitation",
+            "prerequisite": {
+                "blockedTaskId": "blocked",
+                "reason": "missing logs",
+                "requiredEvidence": ["runtime logs"],
+                "prerequisiteTitle": "Collect logs",
+                "successCriteria": ["logs attached"]
+            }
+        }))
+        .expect("frontend payload should deserialize");
+
+        assert_eq!(
+            decision.decision,
+            FailureLaneDecisionKind::InsertPrerequisite
+        );
+        assert_eq!(decision.blocker_type, Some(BlockerType::ToolLimitation));
+        assert_eq!(
+            decision.prerequisite.unwrap().success_criteria,
+            vec!["logs attached".to_string()]
+        );
     }
 
     #[test]
@@ -2034,10 +2177,7 @@ mod tests {
             readiness_report: report,
             evidence_fingerprint: "fingerprint".to_string(),
         };
-        let root = std::env::temp_dir().join(format!(
-            "cd-reviewer-lane-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("cd-reviewer-lane-{}", std::process::id()));
         let paths = crate::paths::CodeDwellerPaths::from_roots(
             root.clone(),
             "test".to_string(),

@@ -89,8 +89,169 @@ pub(crate) fn start_worker_for_task(
         if let Some(runtime) = app.try_state::<AgenticRuntimeState>() {
             runtime.finish_running(&task_id);
         }
+        if let Some(executor) = app.try_state::<crate::task_executor::TaskExecutorState>() {
+            executor.untrack_sub_agent(&task_id);
+        }
+        // Re-pump: a freed worker slot may unblock the next queued subtask.
+        crate::task_executor::wake_from_app(
+            &app,
+            crate::task_executor::QueueWakeTrigger::TaskRunFinished,
+            "worker run finished",
+        );
     });
     Ok(WorkerStartOutcome::Started)
+}
+
+// ---------------------------------------------------------------------------
+// CAVEMAN slot-0 task run — the missing half of the old "bind and stop"
+// executor. Lives here (the wake/run layer), never inside the pure pump.
+// ---------------------------------------------------------------------------
+
+/// Spawn the inference run for a CAVEMAN task the executor just promoted and
+/// bound. Completion (success or failure) clears `caveman_task_in_flight` and
+/// re-wakes the executor, so the slot can never strand.
+pub(crate) fn start_caveman_task_run(app: &AppHandle, task_id: &str) {
+    let app = app.clone();
+    let task_id = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let _ = run_caveman_task_from_app(&app, &task_id).await;
+        if let Some(executor) = app.try_state::<crate::task_executor::TaskExecutorState>() {
+            executor.clear_caveman_in_flight(&task_id);
+        }
+        crate::task_executor::wake_from_app(
+            &app,
+            crate::task_executor::QueueWakeTrigger::TaskRunFinished,
+            "caveman task run finished",
+        );
+    });
+}
+
+pub(crate) async fn run_caveman_task_from_app(
+    app: &AppHandle,
+    task_id: &str,
+) -> CommandResult<TaskBoardTask> {
+    let paths = app
+        .try_state::<CodeDwellerPaths>()
+        .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    let board_state = app
+        .try_state::<TaskBoardState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("task board state unavailable".to_string()))?;
+    let sidecar = app.try_state::<LlamaSidecarState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("inference sidecar state unavailable".to_string())
+    })?;
+    let inference_state = app
+        .try_state::<InferenceState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("inference state unavailable".to_string()))?;
+    let autonomous_state = app
+        .try_state::<AutonomousState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("autonomous state unavailable".to_string()))?;
+    let subscription_state = app.try_state::<SubscriptionState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("subscription state unavailable".to_string())
+    })?;
+    let browser_state = app.try_state::<BrowserControllerState>();
+
+    let task = read_tasks(paths.inner())?
+        .into_iter()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    if task.status != TaskStatus::Active {
+        return Err(CommandError::SubAgentFailed(format!(
+            "task not active: {task_id}"
+        )));
+    }
+    let bound_agent = task_bound(board_state.inner(), task_id)
+        .map(|agent| normalize_agent(&agent))
+        .unwrap_or_default();
+    if bound_agent != "CAVEMAN" {
+        return Err(CommandError::SubAgentFailed(format!(
+            "task is not bound to CAVEMAN: {task_id}"
+        )));
+    }
+
+    // Criteria ratification gate (Electron `prepareCavemanTask` parity): a
+    // CAVEMAN-owned task never runs against unratified criteria. Idempotent —
+    // plan tasks arrive already stamped; board tasks get a focused CAVEMAN
+    // ratification of the intake proposal here.
+    let task = crate::task_intake::ensure_ratified_criteria(app, task).await?;
+
+    let messages = crate::task_executor::build_task_messages(paths.inner(), &task)?;
+    let tool_config = InferenceToolConfig {
+        enabled: true,
+        model_tool_transport_policy: None,
+        metadata: Some(ToolExecutionMetadata {
+            task_id: Some(task_id.to_string()),
+            request_id: None,
+            tool_call_id: None,
+            // Carried from the task record (assigned at chat launch) so
+            // task-bound tool/permission events attach to the chat bubble.
+            host_message_id: task.host_message_id.clone(),
+            autonomous_mode: Some(AutonomousMode::Autonomous),
+            explicit_permission_granted: None,
+            agent_id: Some("CAVEMAN".to_string()),
+            binding_id: Some(worker_binding_id("CAVEMAN", task_id)),
+            allowed_tools: None,
+            require_active_binding: true,
+        }),
+        allowed_tools: Vec::new(),
+    };
+    let request_id = format!("caveman-task-{task_id}-{}", Uuid::new_v4());
+    let result = inference::generate_internal(
+        app,
+        paths.inner(),
+        sidecar.inner(),
+        inference_state.inner(),
+        autonomous_state.inner(),
+        subscription_state.inner(),
+        browser_state.as_ref().map(|state| state.inner()),
+        Some(board_state.inner()),
+        tool_config,
+        messages,
+        worker_generate_params(),
+        request_id,
+    )
+    .await;
+
+    match result {
+        Ok(outcome) if worker_outcome_failed(outcome.done.finish_reason.as_deref()) => {
+            let reason = outcome
+                .done
+                .finish_reason
+                .clone()
+                .unwrap_or_else(|| "caveman_task_inference_failed".to_string());
+            crate::task_board::fail_caveman_task_inner(
+                app,
+                paths.inner(),
+                board_state.inner(),
+                task_id,
+                &reason,
+            )
+        }
+        Ok(outcome) => {
+            let summary = if outcome.generated_content.trim().is_empty() {
+                "Task run finished without a visible summary.".to_string()
+            } else {
+                outcome.generated_content
+            };
+            crate::task_board::submit_caveman_for_review_inner(
+                app,
+                paths.inner(),
+                board_state.inner(),
+                task_id,
+                &summary,
+            )
+        }
+        Err(error) => {
+            let reason = command_error_message(&error);
+            let _ = crate::task_board::fail_caveman_task_inner(
+                app,
+                paths.inner(),
+                board_state.inner(),
+                task_id,
+                &reason,
+            );
+            Err(error)
+        }
+    }
 }
 
 pub(crate) async fn run_delegated_worker_from_app(
@@ -204,6 +365,382 @@ pub(crate) async fn run_delegated_worker_from_app(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Auxiliary inference — isolated CAVEMAN-side calls (planner repair, intake
+// triage, criteria ratification, dynamic phase population). No session
+// history, no tools, bounded tokens, deterministic temperature.
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn run_auxiliary_inference(
+    app: &AppHandle,
+    messages: Vec<Value>,
+    max_tokens: u32,
+    temperature: f32,
+    request_prefix: &str,
+) -> CommandResult<String> {
+    let paths = app
+        .try_state::<CodeDwellerPaths>()
+        .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    let board_state = app
+        .try_state::<TaskBoardState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("task board state unavailable".to_string()))?;
+    let sidecar = app.try_state::<LlamaSidecarState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("inference sidecar state unavailable".to_string())
+    })?;
+    let inference_state = app
+        .try_state::<InferenceState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("inference state unavailable".to_string()))?;
+    let autonomous_state = app
+        .try_state::<AutonomousState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("autonomous state unavailable".to_string()))?;
+    let subscription_state = app.try_state::<SubscriptionState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("subscription state unavailable".to_string())
+    })?;
+    let browser_state = app.try_state::<BrowserControllerState>();
+    let tool_config = InferenceToolConfig {
+        enabled: false,
+        model_tool_transport_policy: None,
+        metadata: None,
+        allowed_tools: Vec::new(),
+    };
+    let params = GenerateParams {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        ..GenerateParams::default()
+    };
+    let request_id = format!("{request_prefix}-{}", Uuid::new_v4());
+    let outcome = inference::generate_internal(
+        app,
+        paths.inner(),
+        sidecar.inner(),
+        inference_state.inner(),
+        autonomous_state.inner(),
+        subscription_state.inner(),
+        browser_state.as_ref().map(|state| state.inner()),
+        Some(board_state.inner()),
+        tool_config,
+        messages,
+        params,
+        request_id,
+    )
+    .await?;
+    Ok(outcome.generated_content)
+}
+
+pub(crate) fn model_route_loaded(app: &AppHandle) -> bool {
+    match (
+        app.try_state::<LlamaSidecarState>(),
+        app.try_state::<InferenceState>(),
+    ) {
+        (Some(sidecar), Some(inference_state)) => {
+            crate::inference::inference_status_snapshot(sidecar.inner(), inference_state.inner())
+                .loaded
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic phase population — when a dependency phase completes and a dependent
+// phase was registered empty, CAVEMAN (not the backend) decides what tasks the
+// waiting phase needs, given the completed phase's accepted outputs.
+// ---------------------------------------------------------------------------
+
+/// Collect the completed dependency phase's outputs for the population prompt:
+/// each child's description, summary, and accepted deliverable records.
+pub(crate) fn dependency_phase_outputs(
+    tasks: &[TaskBoardTask],
+    completed_phase: &crate::agentic_types::PhaseRecord,
+) -> Value {
+    let outputs: Vec<Value> = completed_phase
+        .tasks
+        .iter()
+        .filter_map(|task_id| tasks.iter().find(|task| &task.task_id == task_id))
+        .map(|task| {
+            let deliverables: Vec<Value> = task
+                .agentic
+                .as_ref()
+                .map(|metadata| {
+                    metadata
+                        .deliverables
+                        .iter()
+                        .map(|record| {
+                            json!({ "id": record.id, "path": record.path, "summary": record.summary })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "taskDescription": task.description,
+                "summary": task.agent_summary,
+                "deliverables": deliverables,
+            })
+        })
+        .collect();
+    Value::Array(outputs)
+}
+
+/// Focused population prompt: parent goal, completed phase outputs, waiting
+/// phase description, required output schema, available worker souls, and the
+/// planning skill. No session history. The judgment of WHAT tasks the phase
+/// needs belongs entirely to CAVEMAN — the backend only validates/registers.
+pub(crate) fn build_population_messages(
+    paths: &CodeDwellerPaths,
+    parent: &TaskBoardTask,
+    completed_phase: &crate::agentic_types::PhaseRecord,
+    dependency_outputs: &Value,
+    waiting_phase: &crate::agentic_types::PhaseRecord,
+) -> CommandResult<Vec<Value>> {
+    let system = crate::boot::caveman_prompt_for_paths(paths)?;
+    let skill = crate::agentic_planner::read_planning_skill(paths);
+    let souls = crate::soul_defaults::worker_soul_allowlist().join(" | ");
+    let user = [
+        "You are populating one phase of an execution plan you previously authored. This is not a conversation — return only structured JSON.".to_string(),
+        String::new(),
+        format!("Overall task: {}", parent.description),
+        format!(
+            "Completed phase: \"{}\" — {}",
+            completed_phase.id, completed_phase.description
+        ),
+        format!(
+            "Accepted outputs from that phase: {}",
+            serde_json::to_string_pretty(dependency_outputs).unwrap_or_default()
+        ),
+        String::new(),
+        format!(
+            "Now produce the tasks for the waiting phase \"{}\" — {}.",
+            waiting_phase.id, waiting_phase.description
+        ),
+        "Return ONLY this JSON object for THIS phase (not a full plan):".to_string(),
+        format!(
+            "{{ \"tasks\": [ {{ \"description\": \"...\", \"soul\": \"{souls}\", \"completionCriteria\": \"...\", \"deliverables\": [\"...\"] }} ] }}"
+        ),
+        "If the waiting phase is only final completeness judgment, final verification, or readiness-for-user-review, return { \"tasks\": [] }; CAVEMAN performs that review.".to_string(),
+        String::new(),
+        skill,
+    ]
+    .join("\n");
+    Ok(vec![
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": user.trim() }),
+    ])
+}
+
+/// Spawn dynamic population for one waiting phase. Deduplicated per
+/// parent+phase via the runtime running set.
+pub(crate) fn start_phase_population(
+    app: &AppHandle,
+    parent_task_id: &str,
+    completed_phase_id: &str,
+    waiting_phase_id: &str,
+) {
+    let Some(runtime) = app.try_state::<AgenticRuntimeState>() else {
+        return;
+    };
+    let key = format!("populate:{parent_task_id}:{waiting_phase_id}");
+    if !runtime.try_mark_running(&key) {
+        return;
+    }
+    let app = app.clone();
+    let parent_task_id = parent_task_id.to_string();
+    let completed_phase_id = completed_phase_id.to_string();
+    let waiting_phase_id = waiting_phase_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let _ = run_phase_population_from_app(
+            &app,
+            &parent_task_id,
+            &completed_phase_id,
+            &waiting_phase_id,
+        )
+        .await;
+        if let Some(runtime) = app.try_state::<AgenticRuntimeState>() {
+            runtime.finish_running(&key);
+        }
+    });
+}
+
+/// Re-scan for waiting empty phases whose dependency is already complete (e.g.
+/// population deferred because no model was loaded). Called on executor wakes.
+pub(crate) fn start_pending_population_scan(app: &AppHandle) {
+    if !model_route_loaded(app) {
+        return;
+    }
+    let Some(paths) = app.try_state::<CodeDwellerPaths>() else {
+        return;
+    };
+    let Ok(tasks) = read_tasks(paths.inner()) else {
+        return;
+    };
+    for parent in tasks
+        .iter()
+        .filter(|task| task.phase_registry.is_some() && !task_terminal(task))
+    {
+        let Some(registry) = parent.phase_registry.as_ref() else {
+            continue;
+        };
+        for phase in registry.values() {
+            if phase.state != crate::agentic_types::PhaseState::Active || !phase.tasks.is_empty() {
+                continue;
+            }
+            let Some(dep_id) = phase.depends_on.as_deref() else {
+                continue;
+            };
+            start_phase_population(app, &parent.task_id, dep_id, &phase.id);
+        }
+    }
+}
+
+fn task_terminal(task: &TaskBoardTask) -> bool {
+    matches!(
+        task.status,
+        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+    )
+}
+
+async fn run_phase_population_from_app(
+    app: &AppHandle,
+    parent_task_id: &str,
+    completed_phase_id: &str,
+    waiting_phase_id: &str,
+) -> CommandResult<()> {
+    let paths = app
+        .try_state::<CodeDwellerPaths>()
+        .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    // No inference route: leave the phase Active+empty. The pending-population
+    // scan retries on a later wake — never silently invent tasks.
+    if !model_route_loaded(app) {
+        return Ok(());
+    }
+    let tasks = read_tasks(paths.inner())?;
+    let parent = tasks
+        .iter()
+        .find(|task| task.task_id == parent_task_id)
+        .cloned()
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}"))
+        })?;
+    let registry = parent.phase_registry.clone().ok_or_else(|| {
+        CommandError::SubAgentFailed(format!("parent has no phase registry: {parent_task_id}"))
+    })?;
+    let Some(waiting_phase) = registry.get(waiting_phase_id).cloned() else {
+        return Ok(());
+    };
+    if !waiting_phase.tasks.is_empty() {
+        return Ok(()); // already populated
+    }
+    let Some(completed_phase) = registry.get(completed_phase_id).cloned() else {
+        return Ok(());
+    };
+
+    let outputs = dependency_phase_outputs(&tasks, &completed_phase);
+    let messages = build_population_messages(
+        paths.inner(),
+        &parent,
+        &completed_phase,
+        &outputs,
+        &waiting_phase,
+    )?;
+    let raw = match run_auxiliary_inference(app, messages, 2048, 0.3, "phase-populate").await {
+        Ok(raw) => raw,
+        Err(error) => {
+            return crate::task_board::mark_phase_population_failed(
+                app,
+                paths.inner(),
+                parent_task_id,
+                waiting_phase_id,
+                &format!(
+                    "the planning inference failed ({})",
+                    command_error_message(&error)
+                ),
+            );
+        }
+    };
+
+    let Some(tasks_value) = crate::agentic_planner::extract_json_object_with_key(&raw, "tasks")
+    else {
+        return crate::task_board::mark_phase_population_failed(
+            app,
+            paths.inner(),
+            parent_task_id,
+            waiting_phase_id,
+            "no { \"tasks\": [...] } structure was found in the response",
+        );
+    };
+    let plan_tasks = match crate::agentic_planner::normalize_phase_tasks(tasks_value) {
+        Ok(plan_tasks) => plan_tasks,
+        Err(error) => {
+            return crate::task_board::mark_phase_population_failed(
+                app,
+                paths.inner(),
+                parent_task_id,
+                waiting_phase_id,
+                &command_error_message(&error),
+            );
+        }
+    };
+
+    if plan_tasks.is_empty() {
+        // CAVEMAN judged this a review-only phase: complete it by CAVEMAN's
+        // explicit decision (never by backend rule).
+        return crate::task_board::complete_populated_phase(
+            app,
+            paths.inner(),
+            parent_task_id,
+            waiting_phase_id,
+        );
+    }
+
+    // Validate the generated tasks with the same semantic checks as a full plan.
+    let synthetic = crate::agentic_plan::PlanEnvelope {
+        user_request: parent.description.clone(),
+        phases: vec![crate::agentic_plan::PhasePlan {
+            id: waiting_phase_id.to_string(),
+            description: waiting_phase.description.clone(),
+            depends_on: None,
+            completion_criteria: Default::default(),
+            tasks: plan_tasks.clone(),
+        }],
+        ..Default::default()
+    };
+    let validation = crate::agentic_plan::validate_plan(
+        &synthetic,
+        &crate::soul_defaults::worker_soul_allowlist(),
+    );
+    if !validation.is_valid() {
+        return crate::task_board::mark_phase_population_failed(
+            app,
+            paths.inner(),
+            parent_task_id,
+            waiting_phase_id,
+            &crate::agentic_plan::validation_summary(&validation.errors),
+        );
+    }
+
+    match crate::task_board::register_phase_tasks(
+        app,
+        paths.inner(),
+        parent_task_id,
+        waiting_phase_id,
+        &plan_tasks,
+    ) {
+        Ok(_) => {
+            crate::task_executor::wake_from_app(
+                app,
+                crate::task_executor::QueueWakeTrigger::TaskQueued,
+                "phase populated",
+            );
+            Ok(())
+        }
+        Err(error) => crate::task_board::mark_phase_population_failed(
+            app,
+            paths.inner(),
+            parent_task_id,
+            waiting_phase_id,
+            &command_error_message(&error),
+        ),
+    }
+}
+
 pub(crate) fn start_final_synthesis(app: AppHandle, parent_task_id: String) {
     // Dedup guard: only one synthesis job may run per parent at a time. Near-
     // simultaneous final-child completions can each pass
@@ -247,14 +784,17 @@ pub(crate) async fn run_final_synthesis_from_app(
     let browser_state = app.try_state::<BrowserControllerState>();
 
     let tasks = read_tasks(paths.inner())?;
-    crate::sub_agents::parent_ready_for_synthesis(&tasks, parent_task_id)
-        .map_err(|reason| CommandError::SubAgentFailed(format!("parent not ready for synthesis: {}", reason)))?;
+    crate::sub_agents::parent_ready_for_synthesis(&tasks, parent_task_id).map_err(|reason| {
+        CommandError::SubAgentFailed(format!("parent not ready for synthesis: {}", reason))
+    })?;
 
     let parent = tasks
         .iter()
         .find(|candidate| candidate.task_id == parent_task_id)
         .cloned()
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("parent not found: {}", parent_task_id)))?;
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!("parent not found: {}", parent_task_id))
+        })?;
 
     let results = crate::sub_agents::aggregate_accepted_results(&tasks, parent_task_id);
     let messages = crate::sub_agents::build_synthesis_messages(paths.inner(), &parent, &results)?;
@@ -280,7 +820,7 @@ pub(crate) async fn run_final_synthesis_from_app(
     };
 
     let request_id = format!("synthesis-{parent_task_id}-{}", Uuid::new_v4());
-    
+
     let _ = crate::task_board::emit_task_event(
         app,
         paths.inner(),
@@ -311,7 +851,12 @@ pub(crate) async fn run_final_synthesis_from_app(
             } else {
                 outcome.generated_content
             };
-            crate::sub_agents::complete_parent_for_user_review(app, paths.inner(), parent_task_id, &synthesis)
+            crate::sub_agents::complete_parent_for_user_review(
+                app,
+                paths.inner(),
+                parent_task_id,
+                &synthesis,
+            )
         }
         Err(error) => {
             let reason = command_error_message(&error);
@@ -321,14 +866,17 @@ pub(crate) async fn run_final_synthesis_from_app(
                 crate::execution_stream::ExecutionEventType::FinalSynthesisFailed,
                 json!({ "taskId": parent_task_id, "reason": reason }),
             );
-            
+
             let mut mutable_tasks = read_tasks(paths.inner())?;
-            if let Some(p) = mutable_tasks.iter_mut().find(|candidate| candidate.task_id == parent_task_id) {
+            if let Some(p) = mutable_tasks
+                .iter_mut()
+                .find(|candidate| candidate.task_id == parent_task_id)
+            {
                 p.error = Some(format!("Final synthesis failed: {}", reason));
                 let _ = crate::task_board::write_tasks(paths.inner(), &mutable_tasks);
                 let _ = crate::task_board::emit_board_updated(app, paths.inner());
             }
-            
+
             Err(error)
         }
     }

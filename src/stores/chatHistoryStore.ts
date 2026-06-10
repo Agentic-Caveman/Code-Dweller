@@ -22,6 +22,8 @@ import {
   type SessionMetadata } from "../ipc/sessions";
 
 import { taskBoardCreateTask } from "../ipc/taskBoard";
+import { agenticPlanRequest, describePlanResponse } from "../ipc/agenticPlanner";
+import { buildTaskStateContext, looksLikeTaskStateFollowUp, shouldUseAgenticPlanning } from "../lib/agenticTrigger";
 
 import {
   compactRun,
@@ -351,6 +353,22 @@ export function attachmentModelContext(attachment: SmartPasteAttachment, index: 
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+/** Append context to the LAST user payload message (a new system-like turn
+ *  between user turns breaks strict chat templates — Electron parity). */
+export function appendToLastUserPayloadMessage(payload: ChatMessage[], context: string): ChatMessage[] {
+  let lastUserIndex = -1;
+  for (let index = payload.length - 1; index >= 0; index -= 1) {
+    if (payload[index].role === "user") {
+      lastUserIndex = index;
+      break;
+    }
+  }
+  if (lastUserIndex < 0) return payload;
+  return payload.map((message, index) =>
+    index === lastUserIndex ? { ...message, content: `${message.content}\n\n${context}` } : message,
+  );
 }
 
 export function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessage[]): ChatMessage[] {
@@ -804,45 +822,79 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       status: "ready",
       createdAt: Date.now() };
     const mode = get().interactionMode;
-    if (mode === "agentic") {
-      // Assign the host bubble id up front and persist it on the task record so
-      // task-bound tool/permission events carry hostMessageId (backend-owned;
-      // never inferred from lastAgenticTaskId on the client).
+    if (mode === "agentic" && status.loaded && shouldUseAgenticPlanning({ mode, message: userContent })) {
+      // Agentic Caveman planning is a per-message decision (Electron parity):
+      // only a work-request message starts a planning transaction. Everything
+      // else — greetings, questions, status follow-ups — falls through to the
+      // normal conversational inference path below. No placeholder task is
+      // ever created here; the backend planner owns plan intake.
       const assistantMessageId = createChatMessageId("assistant");
-      const task = await taskBoardCreateTask({
-        description: userContent,
-        status: "queued",
-        source: "chat-agentic",
-        priority: "normal",
-        hostMessageId: assistantMessageId });
-      await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
-      const assistantMessage: ChatTimelineMessage = {
+      const planningMessage: ChatTimelineMessage = {
         id: assistantMessageId,
         role: "assistant",
-        content: `Queued agentic task ${task.taskId}. User-facing soul remains CAVEMAN.md.`,
-        status: "notice",
+        content: "",
+        status: "streaming",
         createdAt: Date.now() };
       set({
-        messages: [...baseMessages, userMessage, assistantMessage],
+        messages: [...baseMessages, userMessage, planningMessage],
+        activeAssistantMessageId: assistantMessageId,
+        isStreaming: true,
         smartPasteAttachments: [],
         smartPasteError: null,
         lastPayloadMessages: [],
         lastCavemanPrompt: null,
-        lastError: null,
-        lastAgenticTaskId: task.taskId });
-      if (options.persist !== false) {
-        await get().saveCurrentSession().catch(() => undefined);
+        lastError: null });
+      try {
+        const response = await agenticPlanRequest({
+          userRequest: userContent,
+          hostMessageId: assistantMessageId });
+        const summary = describePlanResponse(response);
+        set((state) => ({
+          messages: updateAssistantMessage(state.messages, assistantMessageId, (message) => ({
+            ...message,
+            content: summary,
+            status: "ready" })),
+          activeAssistantMessageId: null,
+          isStreaming: false }));
+        await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+        if (options.persist !== false) {
+          await get().saveCurrentSession().catch(() => undefined);
+        }
+        return {
+          kind: "streamed",
+          requestId: null,
+          assistantMessageId,
+          payloadMessages: [],
+          cavemanPrompt: null,
+          run: null,
+          stopped: false,
+          contentLength: summary.length,
+          reasoningLength: 0 };
+      } catch (error) {
+        const message = formatError(error);
+        set((state) => ({
+          messages: updateAssistantMessage(state.messages, assistantMessageId, (chatMessage) => ({
+            ...chatMessage,
+            status: "error",
+            error: message,
+            content: `Planning failed: ${message}` })),
+          activeAssistantMessageId: null,
+          isStreaming: false,
+          lastError: message }));
+        if (options.persist !== false) {
+          await get().saveCurrentSession().catch(() => undefined);
+        }
+        return {
+          kind: "error",
+          requestId: null,
+          assistantMessageId,
+          payloadMessages: [],
+          cavemanPrompt: null,
+          run: null,
+          stopped: false,
+          contentLength: 0,
+          reasoningLength: 0 };
       }
-      return {
-        kind: "streamed",
-        requestId: task.taskId,
-        assistantMessageId: assistantMessage.id,
-        payloadMessages: [],
-        cavemanPrompt: null,
-        run: null,
-        stopped: false,
-        contentLength: assistantMessage.content.length,
-        reasoningLength: 0 };
     }
     if (mode === "code") {
       // Assign the host bubble id up front and persist it on the task record so
@@ -929,7 +981,17 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       requestId,
       createdAt: Date.now() };
     const nextMessages = [...baseMessages, userMessage, assistantMessage];
-    const payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
+    let payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
+    if (mode === "agentic" && looksLikeTaskStateFollowUp(userContent)) {
+      // Status/follow-up questions get current Task Board context appended to
+      // the model payload only (never the visible bubble), so CAVEMAN can
+      // answer from real state instead of inventing a new task.
+      await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+      const taskStateContext = buildTaskStateContext(useTaskBoardStore.getState().tasks);
+      if (taskStateContext) {
+        payloadMessages = appendToLastUserPayloadMessage(payloadMessages, taskStateContext);
+      }
+    }
 
     useStreamingMessageStore.getState().startStream(assistantMessage.id);
     set((state) => {

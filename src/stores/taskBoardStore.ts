@@ -3,6 +3,7 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import { subAgentSnapshot, type AgentLaneRecord, type SubAgentSnapshot } from "../ipc/subAgents";
 import {
   taskBoardCreateTask,
+  taskBoardFailureDecision,
   taskBoardGetObservations,
   taskBoardIssueBinding,
   taskBoardRejectTask,
@@ -12,6 +13,7 @@ import {
   taskBoardVerifyTask,
   type BindingSnapshot,
   type CreateTaskRequest,
+  type FailureLaneDecision,
   type TaskArchiveResult,
   type TaskBoardTask,
   type TaskStatus,
@@ -71,6 +73,7 @@ interface TaskBoardStore {
   setStatus: (taskId: string, status: TaskStatus, by?: string) => Promise<TaskBoardTask>;
   verifyTask: (taskId: string) => Promise<TaskBoardTask>;
   rejectTask: (taskId: string, reason: string) => Promise<TaskBoardTask>;
+  failureDecision: (taskId: string, decision: FailureLaneDecision) => Promise<TaskBoardTask>;
   issueBinding: (agentId: string, taskId: string) => Promise<BindingSnapshot>;
   removeTask: (taskId: string) => Promise<TaskArchiveResult>;
 }
@@ -180,6 +183,12 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
 
   rejectTask: async (taskId, reason) => {
     const task = await taskBoardRejectTask(taskId, reason);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  failureDecision: async (taskId, decision) => {
+    const task = await taskBoardFailureDecision(taskId, decision);
     await get().loadSnapshot();
     return task;
   },

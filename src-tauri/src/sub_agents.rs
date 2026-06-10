@@ -1,25 +1,22 @@
 use crate::{
     agentic_types::{
         AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, DependencyContract, EvidenceCheck,
-        ExpectedDeliverable, ExpectedDeliverableKind, PhaseRegistry, PhaseState, ResolvedTaskInputs,
-        RetryConstraints, ReviewerDecision,
+        ExpectedDeliverable, ExpectedDeliverableKind, PhaseRegistry, PhaseState,
+        ResolvedTaskInputs, RetryConstraints, ReviewerDecision,
     },
     commands::{CommandError, CommandResult},
     execution_stream::ExecutionEventType,
     paths::CodeDwellerPaths,
     task_board::{
-        dissolve_binding_inner, emit_board_updated, emit_task_event,
-        issue_subagent_binding_inner, normalize_agent, read_tasks, transition_task_status,
-        write_tasks, TaskBoardState, TaskBoardTask, TaskStatus,
+        dissolve_binding_inner, emit_board_updated, emit_task_event, issue_subagent_binding_inner,
+        normalize_agent, read_tasks, transition_task_status, write_tasks, TaskBoardState,
+        TaskBoardTask, TaskStatus,
     },
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    fs,
-};
+use std::{collections::HashMap, fs};
 use tauri::{AppHandle, State};
 
 const T23_PREFIX: &str = "t23-";
@@ -85,8 +82,6 @@ pub fn sub_agent_snapshot(paths: State<'_, CodeDwellerPaths>) -> CommandResult<S
     })
 }
 
-
-
 struct VerifierReadinessFailureResult {
     status: TaskStatus,
     transition_by: Option<String>,
@@ -130,8 +125,6 @@ fn verifier_readiness_failure_result(
 fn now() -> String {
     Local::now().to_rfc3339()
 }
-
-
 
 fn scoped_tools_for_soul(soul_id: &str) -> Vec<String> {
     match soul_id {
@@ -320,8 +313,6 @@ pub(crate) fn build_context_package(
     })
 }
 
-
-
 pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
     let inputs = metadata.resolved_inputs.as_ref()?;
     for input in &inputs.source_inputs {
@@ -429,18 +420,9 @@ pub(crate) fn submit_subagent_for_review_inner(
         let _ = crate::task_board::append_observation(paths, task_id, &failure.observation);
         task.error = Some(failure.error.clone());
         if let Some(metadata) = task.agentic.as_mut() {
-            metadata.lane_state = Some(lane_record(
-                agent_id,
-                task_id,
-                failure.lane_status,
-                false,
-            ));
+            metadata.lane_state = Some(lane_record(agent_id, task_id, failure.lane_status, false));
         }
-        transition_task_status(
-            task,
-            failure.status,
-            failure.transition_by.clone(),
-        );
+        transition_task_status(task, failure.status, failure.transition_by.clone());
         let next = task.clone();
         write_tasks(paths, &tasks)?;
         crate::task_board::try_recompute_phases(app, paths, &next);
@@ -503,10 +485,6 @@ pub(crate) fn fail_subagent_for_review_inner(
     Ok(next)
 }
 
-
-
-
-
 // ---------------------------------------------------------------------------
 // Slice G — phase auto-completion, parent readiness, accepted-result
 // aggregation, final synthesis transition.
@@ -530,15 +508,17 @@ pub(crate) struct PhaseTransition {
 /// persist and emit events. Operates on plan-derived dynamic phase IDs and the
 /// `dependsOn` edges — never hardcoded phase names.
 ///
-/// Rules (Slice G):
+/// Rules (Slice G + dynamic population):
 /// * A phase with tasks completes only when every task is terminal-accepted
 ///   (`Completed`). Any queued/delegated/active/pending-review/failed task keeps
 ///   the phase out of `Completed`.
 /// * A dependent phase activates (`Waiting → Active`) only once its dependency
 ///   phase is `Completed`.
-/// * An empty dependent phase (e.g. a final-judgment phase producing no subtasks
-///   of its own) completes by rule once its dependency is `Completed` — there is
-///   no work left to produce.
+/// * An empty dependent phase NEVER completes by backend rule. When its
+///   dependency completes it activates and waits for CAVEMAN to populate it
+///   (`agentic_runtime::start_phase_population`). Only CAVEMAN's explicit
+///   `{ "tasks": [] }` decision completes an empty phase
+///   (`task_board::complete_populated_phase`).
 pub(crate) fn recompute_phase_registry(
     registry: &mut PhaseRegistry,
     status_of: &impl Fn(&str) -> Option<TaskStatus>,
@@ -552,8 +532,12 @@ pub(crate) fn recompute_phase_registry(
             .map(|(id, phase)| (id.clone(), phase.state == PhaseState::Completed))
             .collect();
         for phase in registry.values_mut() {
-            // Terminal phases are never reopened.
-            if matches!(phase.state, PhaseState::Completed | PhaseState::Skipped) {
+            // Terminal phases are never reopened; a population-failure Blocked
+            // phase stays blocked (visible) until resolved.
+            if matches!(
+                phase.state,
+                PhaseState::Completed | PhaseState::Skipped | PhaseState::Blocked
+            ) {
                 continue;
             }
             let dep_complete = phase
@@ -568,9 +552,10 @@ pub(crate) fn recompute_phase_registry(
                     .all(|task_id| status_of(task_id) == Some(TaskStatus::Completed));
 
             let next_state = if phase.tasks.is_empty() {
-                // Empty phase: completes by rule once its dependency is done.
+                // Empty phase: activates for CAVEMAN population once its
+                // dependency completes — never completed by rule.
                 if dep_complete {
-                    PhaseState::Completed
+                    PhaseState::Active
                 } else {
                     PhaseState::Waiting
                 }
@@ -626,6 +611,22 @@ pub(crate) fn recompute_and_persist_phases(
     if transitions.is_empty() {
         return Ok(transitions);
     }
+    // Capture empty phases that just activated — they need CAVEMAN population.
+    let needs_population: Vec<(String, String)> = transitions
+        .iter()
+        .filter(|transition| transition.to == PhaseState::Active)
+        .filter_map(|transition| {
+            let phase = registry.get(&transition.phase_id)?;
+            if phase.tasks.is_empty() {
+                phase
+                    .depends_on
+                    .clone()
+                    .map(|dep| (dep, transition.phase_id.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
     write_tasks(paths, &tasks)?;
     for transition in &transitions {
         match transition.to {
@@ -645,6 +646,16 @@ pub(crate) fn recompute_and_persist_phases(
         }
     }
     emit_board_updated(app, paths)?;
+    // Dynamic phase population: CAVEMAN decides what the activated empty
+    // phases need, given the completed dependency outputs.
+    for (completed_phase_id, waiting_phase_id) in needs_population {
+        crate::agentic_runtime::start_phase_population(
+            app,
+            parent_task_id,
+            &completed_phase_id,
+            &waiting_phase_id,
+        );
+    }
     Ok(transitions)
 }
 
@@ -789,7 +800,11 @@ pub(crate) fn aggregate_accepted_results(
             accepted_deliverables,
             evidence_summary: sanitize(&verdict.summary),
             partial_acceptance_notes,
-            findings: verdict.findings.iter().map(|finding| sanitize(finding)).collect(),
+            findings: verdict
+                .findings
+                .iter()
+                .map(|finding| sanitize(finding))
+                .collect(),
         });
     }
     results
@@ -883,7 +898,11 @@ pub(crate) fn complete_parent_for_user_review(
     let sanitized_summary = sanitize(synthesis);
     parent.agent_summary = Some(sanitized_summary.clone());
     parent.has_unread_activity = Some(true);
-    transition_task_status(parent, TaskStatus::PendingUserReview, Some("CAVEMAN".to_string()));
+    transition_task_status(
+        parent,
+        TaskStatus::PendingUserReview,
+        Some("CAVEMAN".to_string()),
+    );
     let next = parent.clone();
     write_tasks(paths, &tasks)?;
     crate::task_board::append_observation(paths, parent_task_id, &payload)?;
@@ -900,8 +919,6 @@ pub(crate) fn complete_parent_for_user_review(
     emit_board_updated(app, paths)?;
     Ok(next)
 }
-
-
 
 fn lane_record(
     agent_id: &str,
@@ -1039,7 +1056,10 @@ mod readiness_tests {
             Some("readiness_failure")
         );
         assert_eq!(
-            result.observation.get("failureKind").and_then(Value::as_str),
+            result
+                .observation
+                .get("failureKind")
+                .and_then(Value::as_str),
             Some("verifier_readiness")
         );
     }
@@ -1079,67 +1099,184 @@ mod readiness_tests {
     #[test]
     fn test_parent_ready_for_synthesis_ok() {
         let mut phases = std::collections::BTreeMap::new();
-        phases.insert("phase-1".to_string(), crate::agentic_types::PhaseRecord {
-            id: "phase-1".to_string(),
-            state: crate::agentic_types::PhaseState::Completed,
-            description: "".to_string(),
-            depends_on: None,
-            tasks: vec![],
-        });
-        
+        phases.insert(
+            "phase-1".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase-1".to_string(),
+                state: crate::agentic_types::PhaseState::Completed,
+                description: "".to_string(),
+                depends_on: None,
+                tasks: vec![],
+            },
+        );
+
         let parent = TaskBoardTask {
             phase_registry: Some(phases),
             ..base_task("parent-1", TaskStatus::Active)
         };
         let mut sub = base_task("sub-1", TaskStatus::Completed);
         sub.agentic.as_mut().unwrap().parent_task_id = Some("parent-1".to_string());
-        
+
         let tasks = vec![parent, sub];
-        assert_eq!(super::parent_ready_for_synthesis(&tasks, "parent-1"), Ok(()));
+        assert_eq!(
+            super::parent_ready_for_synthesis(&tasks, "parent-1"),
+            Ok(())
+        );
     }
 
     #[test]
     fn test_parent_ready_for_synthesis_err_incomplete_phase() {
         let mut phases = std::collections::BTreeMap::new();
-        phases.insert("phase-1".to_string(), crate::agentic_types::PhaseRecord {
-            id: "phase-1".to_string(),
-            state: crate::agentic_types::PhaseState::Active,
-            description: "".to_string(),
-            depends_on: None,
-            tasks: vec![],
-        });
-        
+        phases.insert(
+            "phase-1".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase-1".to_string(),
+                state: crate::agentic_types::PhaseState::Active,
+                description: "".to_string(),
+                depends_on: None,
+                tasks: vec![],
+            },
+        );
+
         let parent = TaskBoardTask {
             phase_registry: Some(phases),
             ..base_task("parent-1", TaskStatus::Active)
         };
         let mut sub = base_task("sub-1", TaskStatus::Active);
         sub.agentic.as_mut().unwrap().parent_task_id = Some("parent-1".to_string());
-        
+
         let tasks = vec![parent, sub];
-        assert_eq!(super::parent_ready_for_synthesis(&tasks, "parent-1"), Err("phase not complete: phase-1".to_string()));
+        assert_eq!(
+            super::parent_ready_for_synthesis(&tasks, "parent-1"),
+            Err("phase not complete: phase-1".to_string())
+        );
     }
 
     #[test]
     fn test_parent_ready_for_synthesis_err_pending_review() {
         let mut phases = std::collections::BTreeMap::new();
-        phases.insert("phase-1".to_string(), crate::agentic_types::PhaseRecord {
-            id: "phase-1".to_string(),
-            state: crate::agentic_types::PhaseState::Completed,
-            description: "".to_string(),
-            depends_on: None,
-            tasks: vec![],
-        });
-        
+        phases.insert(
+            "phase-1".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase-1".to_string(),
+                state: crate::agentic_types::PhaseState::Completed,
+                description: "".to_string(),
+                depends_on: None,
+                tasks: vec![],
+            },
+        );
+
         let parent = TaskBoardTask {
             phase_registry: Some(phases),
             ..base_task("parent-1", TaskStatus::Active)
         };
         let mut sub = base_task("sub-1", TaskStatus::PendingAgentReview);
         sub.agentic.as_mut().unwrap().parent_task_id = Some("parent-1".to_string());
-        
+
         let tasks = vec![parent, sub];
-        assert_eq!(super::parent_ready_for_synthesis(&tasks, "parent-1"), Err("child not completed: sub-1 (PendingAgentReview)".to_string()));
+        assert_eq!(
+            super::parent_ready_for_synthesis(&tasks, "parent-1"),
+            Err("child not completed: sub-1 (PendingAgentReview)".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_dependent_phase_activates_instead_of_completing() {
+        let mut phases = std::collections::BTreeMap::new();
+        phases.insert(
+            "phase_build".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase_build".to_string(),
+                state: crate::agentic_types::PhaseState::Completed,
+                description: "build".to_string(),
+                depends_on: None,
+                tasks: vec!["sub-build".to_string()],
+            },
+        );
+        phases.insert(
+            "phase_finalize".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase_finalize".to_string(),
+                state: crate::agentic_types::PhaseState::Waiting,
+                description: "finalize after build".to_string(),
+                depends_on: Some("phase_build".to_string()),
+                tasks: vec![],
+            },
+        );
+
+        let transitions = super::recompute_phase_registry(&mut phases, &|task_id| {
+            (task_id == "sub-build").then_some(TaskStatus::Completed)
+        });
+
+        assert_eq!(
+            phases["phase_finalize"].state,
+            crate::agentic_types::PhaseState::Active
+        );
+        assert!(transitions.iter().any(|transition| {
+            transition.phase_id == "phase_finalize"
+                && transition.from == crate::agentic_types::PhaseState::Waiting
+                && transition.to == crate::agentic_types::PhaseState::Active
+        }));
+    }
+
+    #[test]
+    fn failed_population_block_remains_visible() {
+        let mut phases = std::collections::BTreeMap::new();
+        phases.insert(
+            "phase_finalize".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase_finalize".to_string(),
+                state: crate::agentic_types::PhaseState::Blocked,
+                description: "finalize after build".to_string(),
+                depends_on: Some("phase_build".to_string()),
+                tasks: vec![],
+            },
+        );
+
+        let transitions =
+            super::recompute_phase_registry(&mut phases, &|_| Some(TaskStatus::Completed));
+
+        assert!(transitions.is_empty());
+        assert_eq!(
+            phases["phase_finalize"].state,
+            crate::agentic_types::PhaseState::Blocked
+        );
+    }
+
+    #[test]
+    fn parent_waits_for_empty_populated_phase_to_complete() {
+        let mut phases = std::collections::BTreeMap::new();
+        phases.insert(
+            "phase_build".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase_build".to_string(),
+                state: crate::agentic_types::PhaseState::Completed,
+                description: "build".to_string(),
+                depends_on: None,
+                tasks: vec!["sub-build".to_string()],
+            },
+        );
+        phases.insert(
+            "phase_finalize".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "phase_finalize".to_string(),
+                state: crate::agentic_types::PhaseState::Active,
+                description: "await population".to_string(),
+                depends_on: Some("phase_build".to_string()),
+                tasks: vec![],
+            },
+        );
+        let parent = TaskBoardTask {
+            phase_registry: Some(phases),
+            ..base_task("parent-1", TaskStatus::Active)
+        };
+        let mut sub = base_task("sub-build", TaskStatus::Completed);
+        sub.agentic.as_mut().unwrap().parent_task_id = Some("parent-1".to_string());
+
+        assert_eq!(
+            super::parent_ready_for_synthesis(&[parent, sub], "parent-1"),
+            Err("phase not complete: phase_finalize".to_string())
+        );
     }
 
     #[test]
@@ -1148,48 +1285,52 @@ mod readiness_tests {
         let mut sub1 = base_task("sub-1", TaskStatus::Completed);
         sub1.agentic.as_mut().unwrap().parent_task_id = Some("parent-1".to_string());
         sub1.agent_summary = Some("Worker 1 did stuff.".to_string());
-        sub1.agentic.as_mut().unwrap().deliverables.push(crate::agentic_types::DeliverableRecord {
-            id: "d1".to_string(),
-            task_id: "sub-1".to_string(),
-            kind: crate::agentic_types::ExpectedDeliverableKind::File,
-            path: "file1.txt".to_string(),
-            summary: "created file1".to_string(),
-            accepted_at: chrono::Utc::now().to_rfc3339(),
-        });
-        sub1.agentic.as_mut().unwrap().reviewer_verdict = Some(crate::agentic_types::ReviewerVerdict {
-            decision: crate::agentic_types::ReviewerDecision::Accept,
-            scope: None,
-            findings: vec![],
-            summary: "Looks good".to_string(),
-            preserve: vec![],
-            change_only: vec![],
-            forbidden: vec![],
-            blocker_type: None,
-            missing_evidence: vec![],
-            required_prerequisite: None,
-        });
-        
+        sub1.agentic
+            .as_mut()
+            .unwrap()
+            .deliverables
+            .push(crate::agentic_types::DeliverableRecord {
+                id: "d1".to_string(),
+                task_id: "sub-1".to_string(),
+                kind: crate::agentic_types::ExpectedDeliverableKind::File,
+                path: "file1.txt".to_string(),
+                summary: "created file1".to_string(),
+                accepted_at: chrono::Utc::now().to_rfc3339(),
+            });
+        sub1.agentic.as_mut().unwrap().reviewer_verdict =
+            Some(crate::agentic_types::ReviewerVerdict {
+                decision: crate::agentic_types::ReviewerDecision::Accept,
+                scope: None,
+                findings: vec![],
+                summary: "Looks good".to_string(),
+                preserve: vec![],
+                change_only: vec![],
+                forbidden: vec![],
+                blocker_type: None,
+                missing_evidence: vec![],
+                required_prerequisite: None,
+            });
+
         let mut sub2 = base_task("sub-2", TaskStatus::Completed);
         sub2.agentic.as_mut().unwrap().parent_task_id = Some("parent-1".to_string());
         sub2.agent_summary = Some("Worker 2 did stuff.".to_string());
-        sub2.agentic.as_mut().unwrap().reviewer_verdict = Some(crate::agentic_types::ReviewerVerdict {
-            decision: crate::agentic_types::ReviewerDecision::Accept,
-            scope: None,
-            findings: vec![],
-            summary: "Looks good too".to_string(),
-            preserve: vec![],
-            change_only: vec![],
-            forbidden: vec![],
-            blocker_type: None,
-            missing_evidence: vec![],
-            required_prerequisite: None,
-        });
-        
+        sub2.agentic.as_mut().unwrap().reviewer_verdict =
+            Some(crate::agentic_types::ReviewerVerdict {
+                decision: crate::agentic_types::ReviewerDecision::Accept,
+                scope: None,
+                findings: vec![],
+                summary: "Looks good too".to_string(),
+                preserve: vec![],
+                change_only: vec![],
+                forbidden: vec![],
+                blocker_type: None,
+                missing_evidence: vec![],
+                required_prerequisite: None,
+            });
+
         let tasks = vec![parent, sub1, sub2];
         let agg = super::aggregate_accepted_results(&tasks, "parent-1");
         assert_eq!(agg.len(), 2);
         assert!(agg[0].task_id == "sub-1" || agg[0].task_id == "sub-2");
     }
 }
-
-

@@ -7,16 +7,14 @@ use crate::{
     sub_agents::{spawn_sub_agent_inner, SpawnOutcome},
     task_board::{
         emit_task_event, held_binding, issue_binding_inner, normalize_agent, read_tasks,
-        task_bound, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
+        task_bound, write_tasks, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus,
+        TaskStatus,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::HashSet,
-    sync::Mutex,
-};
-use tauri::{AppHandle, State};
+use std::{collections::HashSet, sync::Mutex};
+use tauri::{AppHandle, Manager, State};
 
 const CAVEMAN_AGENT_ID: &str = "CAVEMAN";
 
@@ -42,6 +40,26 @@ impl TaskExecutorState {
             .unwrap()
             .active_sub_agents
             .insert(task_id.to_string());
+    }
+
+    /// Drop the worker from the active set when its run finishes so the pump
+    /// can spawn the next eligible subtask.
+    pub(crate) fn untrack_sub_agent(&self, task_id: &str) {
+        self.runtime
+            .lock()
+            .unwrap()
+            .active_sub_agents
+            .remove(task_id);
+    }
+
+    /// Clear the CAVEMAN slot-0 in-flight marker when a run completes or
+    /// errors. Only clears when the marker still names `task_id`, so a stale
+    /// completion can never release a newer run's slot.
+    pub(crate) fn clear_caveman_in_flight(&self, task_id: &str) {
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.caveman_task_in_flight.as_deref() == Some(task_id) {
+            runtime.caveman_task_in_flight = None;
+        }
     }
 
     #[allow(dead_code)] // reader for the Slice D worker loop; populated in Slice C.
@@ -95,8 +113,6 @@ impl QueueWakeTrigger {
             Self::TaskRunFinished => "task-run-finished",
         }
     }
-
-
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,8 +144,6 @@ pub struct TaskExecutorDecision {
     pub binding_released: bool,
 }
 
-
-
 #[tauri::command]
 pub fn task_executor_wake(
     app: AppHandle,
@@ -147,8 +161,6 @@ pub fn task_executor_wake(
     )
 }
 
-
-
 pub(crate) fn task_executor_has_in_flight(state: &TaskExecutorState) -> bool {
     state
         .runtime
@@ -156,6 +168,51 @@ pub(crate) fn task_executor_has_in_flight(state: &TaskExecutorState) -> bool {
         .unwrap()
         .caveman_task_in_flight
         .is_some()
+}
+
+/// Backend-internal executor ignition (Electron parity: the executor's own
+/// event subscriptions). Called after plan intake, worker completion, and
+/// reviewer verdicts — direct Rust call, no event bus. Failures are observed
+/// through the wake's own emitted events, never propagated to the caller.
+pub(crate) fn wake_from_app(app: &AppHandle, trigger: QueueWakeTrigger, reason: &str) {
+    let (Some(paths), Some(board_state), Some(executor_state)) = (
+        app.try_state::<CodeDwellerPaths>(),
+        app.try_state::<TaskBoardState>(),
+        app.try_state::<TaskExecutorState>(),
+    ) else {
+        return;
+    };
+    // Never bind CAVEMAN slot-0 work when no inference route is available —
+    // binding without a runnable model would fail (or strand) the task.
+    let model_loaded = match (
+        app.try_state::<crate::sidecar::LlamaSidecarState>(),
+        app.try_state::<crate::inference::InferenceState>(),
+    ) {
+        (Some(sidecar), Some(inference)) => {
+            crate::inference::inference_status_snapshot(sidecar.inner(), inference.inner()).loaded
+        }
+        _ => false,
+    };
+    let _ = wake_inner(
+        app,
+        &paths,
+        board_state.inner(),
+        executor_state.inner(),
+        TaskExecutorWakeRequest {
+            trigger,
+            reason: Some(reason.to_string()),
+            model_loaded: Some(model_loaded),
+            inference_busy: None,
+            task_id_scope: None,
+        },
+    );
+    if model_loaded {
+        // Deferred loop work that needs an inference route: pending intake
+        // triage and waiting empty-phase population. Both are deduplicated and
+        // no-ops when nothing is pending.
+        crate::task_intake::start_intake_sweep(app);
+        crate::agentic_runtime::start_pending_population_scan(app);
+    }
 }
 
 fn wake_inner(
@@ -176,7 +233,11 @@ fn wake_inner(
     // Workers run on slots independent of CAVEMAN's slot 0, so the pump runs even
     // when a CAVEMAN task is in flight. A pump failure must not break the CAVEMAN
     // wake decision, so its result is observed via its own events, not the return.
-    let _ = pump_sub_agents(app, paths, board_state, executor_state);
+    // When the caller knows no inference route is available, do not bind workers
+    // either — they would only fail at the inference boundary.
+    if request.model_loaded != Some(false) {
+        let _ = pump_sub_agents(app, paths, board_state, executor_state);
+    }
 
     {
         let mut runtime = executor_state.runtime.lock().unwrap();
@@ -202,6 +263,16 @@ fn wake_inner(
             }
             Err(_) => {
                 runtime.caveman_task_in_flight = None;
+            }
+        }
+    }
+    // Binding alone is not enough (the old gap): a promoted CAVEMAN task must
+    // actually run. The run lives in agentic_runtime (wake/run layer), never in
+    // the pump; its completion clears `caveman_task_in_flight` and re-wakes.
+    if let Ok(next) = &decision {
+        if next.started && !next.binding_released {
+            if let Some(task_id) = next.task_id.as_deref() {
+                crate::agentic_runtime::start_caveman_task_run(app, task_id);
             }
         }
     }
@@ -296,6 +367,11 @@ fn next_eligible_task(tasks: &[TaskBoardTask], trigger: QueueWakeTrigger) -> Opt
         // non-executable parent (`executable == false`) is a plan container, not
         // a standalone task — never grab it as CAVEMAN work.
         .filter(|task| !is_agentic_subtask(task) && !is_non_executable(task))
+        // Code-mode chat still queues a per-message placeholder (separate,
+        // untouched flow). Those records are not slot-0 runnable work — running
+        // them would double-respond in code mode. Legacy `chat-agentic`
+        // placeholders from before the planner fix are equally not runnable.
+        .filter(|task| task.source != "chat-code" && task.source != "chat-agentic")
         .filter(|task| {
             normalize_agent(task.assigned_agent.as_deref().unwrap_or(CAVEMAN_AGENT_ID))
                 == CAVEMAN_AGENT_ID
@@ -382,6 +458,17 @@ fn subtask_gate(task: &TaskBoardTask, all_tasks: &[TaskBoardTask]) -> SubtaskGat
     if task.waiting_for_prerequisite.is_some() {
         return SubtaskGate::Blocked("waiting_for_prerequisite");
     }
+    // Ratification gate: never delegate against criteria CAVEMAN has not
+    // authored/ratified. Stored state only — a criteria string existing is not
+    // ratification.
+    let criteria_present = task
+        .completion_criteria
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|criteria| !criteria.is_empty());
+    if !criteria_present || metadata.completion_criteria_source.as_deref() != Some("CAVEMAN") {
+        return SubtaskGate::Blocked("criteria_not_ratified");
+    }
     let Some(parent) = all_tasks.iter().find(|t| t.task_id == parent_id) else {
         return SubtaskGate::Skip("parent_missing");
     };
@@ -447,12 +534,17 @@ pub(crate) fn pump_sub_agents(
         let agent_id = match subtask_gate(&task, &tasks) {
             SubtaskGate::Eligible { agent_id } => agent_id,
             SubtaskGate::Skip(reason) => {
-                summary.skipped.push((task.task_id.clone(), reason.to_string()));
+                summary
+                    .skipped
+                    .push((task.task_id.clone(), reason.to_string()));
                 continue;
             }
             SubtaskGate::Blocked(reason) => {
                 emit_worker_blocked(app, paths, &task.task_id, reason)?;
-                summary.blocked.push((task.task_id.clone(), reason.to_string()));
+                persist_blocked_reason(paths, &task.task_id, reason);
+                summary
+                    .blocked
+                    .push((task.task_id.clone(), reason.to_string()));
                 continue;
             }
         };
@@ -512,7 +604,27 @@ fn emit_worker_blocked(
     )
 }
 
-fn build_task_messages(
+/// Make a pump-blocked reason visible on the task record (cards render
+/// `agentic.blockedReason`). Best-effort — a write failure never breaks the
+/// pump pass.
+fn persist_blocked_reason(paths: &CodeDwellerPaths, task_id: &str, reason: &str) {
+    let Ok(mut tasks) = read_tasks(paths) else {
+        return;
+    };
+    let Some(task) = tasks.iter_mut().find(|task| task.task_id == task_id) else {
+        return;
+    };
+    let Some(metadata) = task.agentic.as_mut() else {
+        return;
+    };
+    if metadata.blocked_reason.as_deref() == Some(reason) {
+        return;
+    }
+    metadata.blocked_reason = Some(reason.to_string());
+    let _ = write_tasks(paths, &tasks);
+}
+
+pub(crate) fn build_task_messages(
     paths: &CodeDwellerPaths,
     task: &TaskBoardTask,
 ) -> CommandResult<Vec<Value>> {
@@ -544,8 +656,6 @@ fn build_task_messages(
         json!({ "role": "user", "content": user_content }),
     ])
 }
-
-
 
 fn blocked_decision(
     trigger: QueueWakeTrigger,
@@ -592,10 +702,6 @@ fn emit_queue_blocked(
         json!({ "trigger": trigger.as_str(), "reason": reason, "agentId": CAVEMAN_AGENT_ID }),
     )
 }
-
-
-
-
 
 // SLICE_C_TEST_BOUNDARY — source below is test-only; the guard tests scan only
 // the production source above this marker.
@@ -646,11 +752,13 @@ mod slice_c_tests {
     fn subtask(task_id: &str, parent_id: &str, phase_id: &str, soul: &str) -> TaskBoardTask {
         let mut task = base_task(task_id, TaskStatus::Queued);
         task.task_type = Some("agentic_subtask".to_string());
+        task.completion_criteria = Some(format!("{task_id} meets its acceptance criteria"));
         task.agentic = Some(AgenticTaskMetadata {
             parent_task_id: Some(parent_id.to_string()),
             phase_id: Some(phase_id.to_string()),
             soul_id: Some(soul.to_string()),
             executable: Some(true),
+            completion_criteria_source: Some("CAVEMAN".to_string()),
             ..AgenticTaskMetadata::default()
         });
         task
@@ -687,7 +795,12 @@ mod slice_c_tests {
 
     #[test]
     fn queued_subtask_in_active_phase_is_eligible() {
-        let reg = registry(vec![phase("phase_build", None, PhaseState::Active, &["sub-1"])]);
+        let reg = registry(vec![phase(
+            "phase_build",
+            None,
+            PhaseState::Active,
+            &["sub-1"],
+        )]);
         let p = parent("parent-1", reg);
         let sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
         let all = vec![p, sub.clone()];
@@ -710,7 +823,10 @@ mod slice_c_tests {
         let p = parent("parent-1", reg);
         let sub = subtask("sub-1", "parent-1", "phase_write", "WRITER");
         let all = vec![p, sub.clone()];
-        assert_eq!(subtask_gate(&sub, &all), SubtaskGate::Blocked("phase_not_active"));
+        assert_eq!(
+            subtask_gate(&sub, &all),
+            SubtaskGate::Blocked("phase_not_active")
+        );
     }
 
     #[test]
@@ -719,7 +835,12 @@ mod slice_c_tests {
         // the dependency-phase gate still refuses to spawn.
         let reg = registry(vec![
             phase("phase_build", None, PhaseState::Active, &["sub-build"]),
-            phase("phase_write", Some("phase_build"), PhaseState::Active, &["sub-write"]),
+            phase(
+                "phase_write",
+                Some("phase_build"),
+                PhaseState::Active,
+                &["sub-write"],
+            ),
         ]);
         let p = parent("parent-1", reg);
         let sub = subtask("sub-write", "parent-1", "phase_write", "WRITER");
@@ -734,7 +855,12 @@ mod slice_c_tests {
     fn dependent_phase_spawns_once_dependency_complete() {
         let reg = registry(vec![
             phase("phase_build", None, PhaseState::Completed, &["sub-build"]),
-            phase("phase_write", Some("phase_build"), PhaseState::Active, &["sub-write"]),
+            phase(
+                "phase_write",
+                Some("phase_build"),
+                PhaseState::Active,
+                &["sub-write"],
+            ),
         ]);
         let p = parent("parent-1", reg);
         let sub = subtask("sub-write", "parent-1", "phase_write", "WRITER");
@@ -749,7 +875,12 @@ mod slice_c_tests {
 
     #[test]
     fn parked_prerequisite_subtask_does_not_spawn() {
-        let reg = registry(vec![phase("phase_build", None, PhaseState::Active, &["sub-1"])]);
+        let reg = registry(vec![phase(
+            "phase_build",
+            None,
+            PhaseState::Active,
+            &["sub-1"],
+        )]);
         let p = parent("parent-1", reg);
         let mut sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
         sub.waiting_for_prerequisite = Some("prereq-task".to_string());
@@ -761,12 +892,68 @@ mod slice_c_tests {
     }
 
     #[test]
+    fn subtask_without_completion_criteria_is_blocked() {
+        let reg = registry(vec![phase(
+            "phase_build",
+            None,
+            PhaseState::Active,
+            &["sub-1"],
+        )]);
+        let p = parent("parent-1", reg);
+        let mut sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
+        sub.completion_criteria = None;
+        let all = vec![p, sub.clone()];
+        assert_eq!(
+            subtask_gate(&sub, &all),
+            SubtaskGate::Blocked("criteria_not_ratified")
+        );
+    }
+
+    #[test]
+    fn criteria_string_without_caveman_source_is_blocked() {
+        let reg = registry(vec![phase(
+            "phase_build",
+            None,
+            PhaseState::Active,
+            &["sub-1"],
+        )]);
+        let p = parent("parent-1", reg);
+        let mut sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
+        sub.agentic.as_mut().unwrap().completion_criteria_source =
+            Some("TASK_BOARD_AGENT".to_string());
+        let all = vec![p, sub.clone()];
+        assert_eq!(
+            subtask_gate(&sub, &all),
+            SubtaskGate::Blocked("criteria_not_ratified")
+        );
+    }
+
+    #[test]
+    fn slot0_does_not_pick_tasks_still_waiting_for_intake() {
+        let mut task = base_task("direct-1", TaskStatus::Queued);
+        task.source = "user-direct".to_string();
+        task.intake_status = Some(TaskIntakeStatus::Needed);
+        assert!(next_eligible_task(&[task], QueueWakeTrigger::TaskQueued).is_none());
+    }
+
+    #[test]
+    fn slot0_does_not_pick_failed_intake_tasks() {
+        let mut task = base_task("direct-1", TaskStatus::Queued);
+        task.source = "user-direct".to_string();
+        task.intake_status = Some(TaskIntakeStatus::Failed);
+        assert!(next_eligible_task(&[task], QueueWakeTrigger::TaskQueued).is_none());
+    }
+
+    #[test]
     fn binding_prevents_two_actors_on_one_task() {
         let state = TaskBoardState::default();
         reserve_binding(&state, "CODING", "sub-1").expect("first binding");
         // A second agent cannot take the same task.
         let err = reserve_binding(&state, "WRITER", "sub-1");
-        assert!(err.is_err(), "task already bound must reject a second actor");
+        assert!(
+            err.is_err(),
+            "task already bound must reject a second actor"
+        );
     }
 
     #[test]
@@ -788,8 +975,61 @@ mod slice_c_tests {
     }
 
     #[test]
+    fn caveman_in_flight_clears_only_for_matching_task() {
+        let state = TaskExecutorState::default();
+        state.runtime.lock().unwrap().caveman_task_in_flight = Some("task-a".to_string());
+        state.clear_caveman_in_flight("task-b");
+        assert!(
+            task_executor_has_in_flight(&state),
+            "non-matching clear must be a no-op"
+        );
+        state.clear_caveman_in_flight("task-a");
+        assert!(
+            !task_executor_has_in_flight(&state),
+            "matching clear must release the slot"
+        );
+    }
+
+    #[test]
+    fn untrack_sub_agent_releases_the_worker_slot() {
+        let state = TaskExecutorState::default();
+        state.track_sub_agent("sub-1");
+        assert_eq!(state.active_sub_agents(), vec!["sub-1".to_string()]);
+        state.untrack_sub_agent("sub-1");
+        assert!(state.active_sub_agents().is_empty());
+    }
+
+    #[test]
+    fn chat_placeholder_tasks_are_never_slot0_eligible() {
+        let mut code_task = base_task("code-1", TaskStatus::Queued);
+        code_task.source = "chat-code".to_string();
+        let mut legacy_agentic = base_task("agentic-1", TaskStatus::Queued);
+        legacy_agentic.source = "chat-agentic".to_string();
+        let all = vec![code_task, legacy_agentic];
+        assert!(next_eligible_task(&all, QueueWakeTrigger::TaskQueued).is_none());
+        assert!(next_eligible_task(&all, QueueWakeTrigger::UserStart).is_none());
+    }
+
+    #[test]
+    fn needs_planning_review_items_are_never_slot0_eligible() {
+        let mut review_item = base_task("review-1", TaskStatus::NeedsPlanningReview);
+        review_item.task_type = Some("agentic_parent".to_string());
+        review_item.agentic = Some(AgenticTaskMetadata {
+            executable: Some(false),
+            ..AgenticTaskMetadata::default()
+        });
+        let all = vec![review_item];
+        assert!(next_eligible_task(&all, QueueWakeTrigger::TaskQueued).is_none());
+    }
+
+    #[test]
     fn caveman_path_skips_worker_subtasks_and_nonexecutable_parents() {
-        let reg = registry(vec![phase("phase_build", None, PhaseState::Active, &["sub-1"])]);
+        let reg = registry(vec![phase(
+            "phase_build",
+            None,
+            PhaseState::Active,
+            &["sub-1"],
+        )]);
         let p = parent("parent-1", reg);
         let sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
         // A plain CAVEMAN task is the only thing the slot-0 path should pick.
