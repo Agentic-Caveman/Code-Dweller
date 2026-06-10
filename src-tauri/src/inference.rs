@@ -499,6 +499,9 @@ fn record_transport_diagnostics(inference: &InferenceState, diagnostics: ToolTra
 }
 
 fn clear_active_transport_state(inference: &InferenceState, request_id: &str) {
+    // The run is terminating on every caller of this function, so drop its
+    // per-run timeline sequence counter (TIMELINE-ORDER-001) to bound the table.
+    crate::execution_stream::clear_run_seq(request_id);
     let mut inner = inference.inner.lock().unwrap();
     if inner.transport_state.active_request_id.as_deref() == Some(request_id) {
         inner.transport_state.current_tool_nonce = None;
@@ -2547,7 +2550,15 @@ fn inference_status_with_context_max(
 }
 
 fn emit_token(app: &AppHandle, payload: &InferenceTokenPayload) -> CommandResult<()> {
-    app.emit(INFERENCE_TOKEN_EVENT, payload)
+    // TIMELINE-ORDER-001: stamp the per-run sequence so the frontend orders
+    // assistant text against tool lifecycle events from the same run.
+    let seq = crate::execution_stream::next_run_seq(&payload.request_id);
+    let mut value = serde_json::to_value(payload)
+        .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("seq".to_string(), serde_json::Value::from(seq));
+    }
+    app.emit(INFERENCE_TOKEN_EVENT, &value)
         .map_err(|error| CommandError::EventEmitFailed(error.to_string()))
 }
 

@@ -17,6 +17,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
 import { useChatHistoryStore } from "./chatHistoryStore";
 import { useStreamingMessageStore } from "./streamingMessageStore";
+import { submitOrdered } from "../lib/timelineSequencer";
 import {
   applyToolEvent,
   ensureTimeline,
@@ -91,7 +92,25 @@ export function ingestExecutionEvent(event: ExecutionEvent): void {
 
 export async function ensureToolTimelineSubscription(): Promise<void> {
   if (unlisten) return;
-  unlisten = await listenExecutionEvents(ingestExecutionEvent);
+  unlisten = await listenExecutionEvents((event: ExecutionEvent) => {
+    // Order tool events against the assistant token stream per run
+    // (TIMELINE-ORDER-001), but ONLY for the active chat run — that is the only
+    // run whose tokens are submitted to the sequencer, so it is the only one
+    // whose seq space is complete. Task-bound runs (whose worker tokens are not
+    // displayed in chat) have FIFO-correct execution events already, so they are
+    // ingested directly to avoid waiting on token seqs that never arrive.
+    const runId =
+      (typeof event.hostRequestId === "string" && event.hostRequestId) ||
+      (typeof event.requestId === "string" && event.requestId) ||
+      undefined;
+    const seq = typeof event.seq === "number" ? event.seq : undefined;
+    const activeChatRequest = useChatHistoryStore.getState().activeRequestId;
+    if (!runId || seq === undefined || runId !== activeChatRequest) {
+      ingestExecutionEvent(event);
+      return;
+    }
+    submitOrdered(runId, seq, () => ingestExecutionEvent(event));
+  });
 }
 
 // Test/maintenance hook: clear the cross-event correlation cache.

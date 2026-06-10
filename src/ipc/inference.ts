@@ -57,6 +57,9 @@ export interface InferenceTokenPayload {
   requestId: string;
   token: string;
   kind?: "content" | "reasoning" | "toolCall" | string;
+  // Backend-owned per-run sequence (TIMELINE-ORDER-001) so the frontend can
+  // order assistant text against tool lifecycle events from the same run.
+  seq?: number;
 }
 
 export interface InferenceDonePayload {

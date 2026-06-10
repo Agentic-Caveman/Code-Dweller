@@ -893,6 +893,9 @@ async fn await_tool_permission_decision(
                 "allowed": decision.is_allow(),
                 "source": "tool",
                 "timestamp": Local::now().to_rfc3339(),
+                "hostRequestId": request_id,
+                "taskId": task_id,
+                "hostMessageId": host_message_id,
             }),
         },
     );
@@ -909,6 +912,9 @@ async fn await_tool_permission_decision(
                     "toolCallId": tool_call_id,
                     "actionClass": action_class,
                     "timestamp": Local::now().to_rfc3339(),
+                    "hostRequestId": request_id,
+                    "taskId": task_id,
+                    "hostMessageId": host_message_id,
                 }),
             },
         );
@@ -931,6 +937,9 @@ async fn await_tool_permission_decision(
                 "actionClass": action_class,
                 "decision": decision.as_str(),
                 "timestamp": Local::now().to_rfc3339(),
+                "hostRequestId": request_id,
+                "taskId": task_id,
+                "hostMessageId": host_message_id,
             }),
         },
     );
