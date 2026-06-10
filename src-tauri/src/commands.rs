@@ -21,6 +21,7 @@ pub enum CommandError {
     PermissionFailed(String),
     AutonomousFailed(String),
     ToolFailed(String),
+    GitFailed(String),
     InferenceFailed(String),
     ModelProfileFailed(String),
     EmbeddingFailed(String),

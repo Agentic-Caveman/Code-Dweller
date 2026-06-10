@@ -152,6 +152,31 @@ describe("viewport identity", () => {
     expect(panelSource).not.toContain("useChatHistoryStore");
     expect(panelSource).not.toContain('interactionMode) === "code"');
   });
+
+  test("Code Viewport stores a clamped docked width without mutating Agentic Viewport", () => {
+    withCleanStore(() => {
+      const agentBefore = useSessionUiStore.getState().panels.agentViewport;
+
+      useSessionUiStore.getState().setPanelWidth("codeViewport", 760);
+      expect(useSessionUiStore.getState().panels.codeViewport.bounds.width).toBe(760);
+      expect(useSessionUiStore.getState().panels.agentViewport).toEqual(agentBefore);
+
+      useSessionUiStore.getState().setPanelWidth("codeViewport", 1);
+      expect(useSessionUiStore.getState().panels.codeViewport.bounds.width).toBe(PANEL_CONFIG.codeViewport.minWidth);
+
+      useSessionUiStore.getState().setPanelWidth("codeViewport", 10_000);
+      expect(useSessionUiStore.getState().panels.codeViewport.bounds.width).toBe(860);
+    });
+  });
+
+  test("Code Viewport uses stored width while Agentic Viewport keeps configured width", () => {
+    withCleanStore(() => {
+      useSessionUiStore.getState().setPanelWidth("codeViewport", 720);
+
+      expect(useSessionUiStore.getState().panelDockWidth("codeViewport")).toBe(720);
+      expect(useSessionUiStore.getState().panelDockWidth("agentViewport")).toBe(PANEL_CONFIG.agentViewport.width);
+    });
+  });
 });
 
 describe("panel control wiring", () => {
@@ -267,6 +292,19 @@ describe("panel control wiring", () => {
     expect(layer).toContain("state.dockOrder");
     expect(layer).toContain(".reverse()");
     expect(layer).toContain('panelId !== "projectRoot"');
+    expect(layer).toContain("panelDockWidth(panelId)");
+  });
+
+  test("Code Viewport resize uses an invisible left-border hit zone", () => {
+    const chrome = appSource.match(/function PanelChrome\([\s\S]*?\n\}\n\nfunction CodeFilesDrawer/)?.[0] ?? "";
+
+    expect(chrome).toContain('panelId === "codeViewport"');
+    expect(chrome).toContain("onPointerDown={startCodeViewportResize}");
+    expect(chrome).toContain('data-panel-resize-edge="left"');
+    expect(chrome).toContain("cursor-ew-resize");
+    expect(chrome).toContain("aria-hidden");
+    expect(chrome).not.toContain("Grip");
+    expect(chrome).not.toContain("resize handle");
   });
 
   test("composer workspace root chip launches the folder picker", () => {

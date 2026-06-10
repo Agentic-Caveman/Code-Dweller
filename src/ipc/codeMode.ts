@@ -10,6 +10,11 @@ export const CODE_MODE_COMMANDS = {
   acceptDiff: "accept_diff",
   acceptAllDiffs: "accept_all_diffs",
   rejectDiff: "reject_diff",
+  workspaceGitDiff: "workspace_git_diff",
+  workspaceGitStatus: "workspace_git_status",
+  workspaceGitBranches: "workspace_git_branches",
+  workspaceGitCheckoutBranch: "workspace_git_checkout_branch",
+  workspaceGitCreateAndCheckoutBranch: "workspace_git_create_and_checkout_branch",
 } as const;
 
 export interface WorkspaceRootState {
@@ -67,6 +72,35 @@ export interface AcceptAllDiffsResult {
   tree: WorkspaceTree;
 }
 
+/** Typed diff scope sent to the backend; never raw command text. */
+export type GitDiffScopeInput =
+  | { kind: "file"; path: string }
+  | { kind: "folder"; path: string }
+  | { kind: "all" };
+
+export interface WorkspaceGitDiff {
+  scopeKind: "file" | "folder" | "all";
+  path?: string | null;
+  diff: string;
+}
+
+export interface WorkspaceGitStatus {
+  currentBranch: string;
+  detached: boolean;
+  hasChanges: boolean;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  ahead?: number | null;
+  behind?: number | null;
+}
+
+export interface WorkspaceGitBranches {
+  current?: string | null;
+  local: string[];
+  remote: string[];
+}
+
 
 
 export async function codeModeSetWorkspaceRoot(path: string): Promise<WorkspaceRootState> {
@@ -103,4 +137,24 @@ export async function codeModeAcceptAllDiffs(): Promise<AcceptAllDiffsResult> {
 
 export async function codeModeRejectDiff(path: string): Promise<WorkspaceTree> {
   return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.rejectDiff, { path });
+}
+
+export async function codeModeWorkspaceGitDiff(scope: GitDiffScopeInput): Promise<WorkspaceGitDiff> {
+  return invoke<WorkspaceGitDiff>(CODE_MODE_COMMANDS.workspaceGitDiff, { scope });
+}
+
+export async function codeModeWorkspaceGitStatus(): Promise<WorkspaceGitStatus> {
+  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitStatus);
+}
+
+export async function codeModeWorkspaceGitBranches(): Promise<WorkspaceGitBranches> {
+  return invoke<WorkspaceGitBranches>(CODE_MODE_COMMANDS.workspaceGitBranches);
+}
+
+export async function codeModeWorkspaceGitCheckoutBranch(branchName: string): Promise<WorkspaceGitStatus> {
+  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCheckoutBranch, { branchName });
+}
+
+export async function codeModeWorkspaceGitCreateAndCheckoutBranch(branchName: string): Promise<WorkspaceGitStatus> {
+  return invoke<WorkspaceGitStatus>(CODE_MODE_COMMANDS.workspaceGitCreateAndCheckoutBranch, { branchName });
 }

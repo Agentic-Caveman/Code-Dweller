@@ -233,6 +233,11 @@ pub fn run() {
             code_mode::accept_diff,
             code_mode::accept_all_diffs,
             code_mode::reject_diff,
+            code_mode::workspace_git_diff,
+            code_mode::workspace_git_status,
+            code_mode::workspace_git_branches,
+            code_mode::workspace_git_checkout_branch,
+            code_mode::workspace_git_create_and_checkout_branch,
             sub_agents::sub_agent_snapshot,
 
         ])

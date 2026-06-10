@@ -10,10 +10,20 @@ import {
   codeModeRegisterPendingDiff,
   codeModeRejectDiff,
   codeModeSetWorkspaceRoot,
+  codeModeWorkspaceGitBranches,
+  codeModeWorkspaceGitCheckoutBranch,
+  codeModeWorkspaceGitCreateAndCheckoutBranch,
+  codeModeWorkspaceGitDiff,
+  codeModeWorkspaceGitStatus,
   codeModeWorkspaceTree,
   type PendingDiff,
+  type WorkspaceGitBranches,
+  type WorkspaceGitDiff,
+  type WorkspaceGitStatus,
   type WorkspaceTree,
 } from "../ipc/codeMode";
+import { gitDiffScopeForSelection } from "../lib/gitDiffModel";
+import { performBranchAction } from "../lib/gitBranchModel";
 import { useChatHistoryStore } from "./chatHistoryStore";
 
 interface CodeModeStore {
@@ -24,9 +34,21 @@ interface CodeModeStore {
   activeFilePath: string | null;
   activeFileContent: string;
   diffScope: DiffScope;
+  gitDiff: WorkspaceGitDiff | null;
+  gitDiffLoading: boolean;
+  gitDiffError: string | null;
+  gitStatus: WorkspaceGitStatus | null;
+  gitBranches: WorkspaceGitBranches | null;
+  gitBranchError: string | null;
+  gitBranchLoading: boolean;
   loading: boolean;
   lastError: string | null;
   setDiffScope: (scope: DiffScope) => void;
+  loadGitDiff: (scope?: DiffScope) => Promise<void>;
+  refreshGitStatus: () => Promise<void>;
+  refreshGitBranches: () => Promise<void>;
+  checkoutBranch: (branchName: string) => Promise<void>;
+  createAndCheckoutBranch: (branchName: string) => Promise<void>;
   loadWorkspace: (preferredRoot?: string | null) => Promise<void>;
   pickWorkspaceRoot: () => Promise<string | null>;
   setWorkspaceRoot: (path: string, options?: { persistSession?: boolean }) => Promise<void>;
@@ -58,6 +80,13 @@ function firstFile(tree: WorkspaceTree | null, pending: PendingDiff[]): string |
   return pending[0]?.path ?? tree?.files.find((file) => file.pending)?.path ?? tree?.files[0]?.path ?? null;
 }
 
+function activeFileOrFirst(tree: WorkspaceTree, pending: PendingDiff[], current: string | null): string | null {
+  if (current && (pending.some((diff) => diff.path === current) || tree.files.some((file) => file.path === current))) {
+    return current;
+  }
+  return firstFile(tree, pending);
+}
+
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
@@ -70,10 +99,109 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   activeFilePath: null,
   activeFileContent: "",
   diffScope: null,
+  gitDiff: null,
+  gitDiffLoading: false,
+  gitDiffError: null,
+  gitStatus: null,
+  gitBranches: null,
+  gitBranchError: null,
+  gitBranchLoading: false,
   loading: false,
   lastError: null,
 
-  setDiffScope: (scope) => set({ diffScope: scope }),
+  setDiffScope: (scope) => {
+    set({ diffScope: scope });
+    void get().loadGitDiff(scope);
+  },
+
+  loadGitDiff: async (scope = get().diffScope) => {
+    if (!get().workspaceRoot) {
+      set({ gitDiff: null, gitDiffLoading: false, gitDiffError: null });
+      return;
+    }
+    set({ gitDiffLoading: true, gitDiffError: null });
+    try {
+      const gitDiff = await codeModeWorkspaceGitDiff(gitDiffScopeForSelection(scope));
+      set({ gitDiff, gitDiffLoading: false, gitDiffError: null });
+    } catch (error) {
+      set({ gitDiff: null, gitDiffLoading: false, gitDiffError: errorText(error) });
+    }
+  },
+
+  refreshGitStatus: async () => {
+    if (!get().workspaceRoot) {
+      set({ gitStatus: null, gitBranchError: null });
+      return;
+    }
+    try {
+      const gitStatus = await codeModeWorkspaceGitStatus();
+      set({ gitStatus, gitBranchError: null });
+    } catch (error) {
+      set({ gitStatus: null, gitBranchError: errorText(error) });
+    }
+  },
+
+  refreshGitBranches: async () => {
+    if (!get().workspaceRoot) {
+      set({ gitBranches: null, gitBranchLoading: false, gitBranchError: null });
+      return;
+    }
+    set({ gitBranchLoading: true, gitBranchError: null });
+    try {
+      const gitBranches = await codeModeWorkspaceGitBranches();
+      set({ gitBranches, gitBranchLoading: false, gitBranchError: null });
+    } catch (error) {
+      set({ gitBranches: null, gitBranchLoading: false, gitBranchError: errorText(error) });
+    }
+  },
+
+  checkoutBranch: async (branchName) => {
+    set({ gitBranchLoading: true, gitBranchError: null });
+    const result = await performBranchAction(
+      {
+        checkoutBranch: codeModeWorkspaceGitCheckoutBranch,
+        createAndCheckoutBranch: codeModeWorkspaceGitCreateAndCheckoutBranch,
+      },
+      "checkout",
+      branchName,
+    );
+    if (!result.ok) {
+      set({ gitBranchLoading: false, gitBranchError: result.error });
+      throw new Error(result.error);
+    }
+    set({ gitStatus: result.status });
+    try {
+      await get().refresh();
+      set({ gitBranchLoading: false, gitBranchError: null });
+    } catch (error) {
+      set({ gitBranchLoading: false, lastError: errorText(error) });
+      throw error;
+    }
+  },
+
+  createAndCheckoutBranch: async (branchName) => {
+    set({ gitBranchLoading: true, gitBranchError: null });
+    const result = await performBranchAction(
+      {
+        checkoutBranch: codeModeWorkspaceGitCheckoutBranch,
+        createAndCheckoutBranch: codeModeWorkspaceGitCreateAndCheckoutBranch,
+      },
+      "create",
+      branchName,
+    );
+    if (!result.ok) {
+      set({ gitBranchLoading: false, gitBranchError: result.error });
+      throw new Error(result.error);
+    }
+    set({ gitStatus: result.status });
+    try {
+      await get().refresh();
+      set({ gitBranchLoading: false, gitBranchError: null });
+    } catch (error) {
+      set({ gitBranchLoading: false, lastError: errorText(error) });
+      throw error;
+    }
+  },
 
   loadWorkspace: async (preferredRoot) => {
     set({ loading: true, lastError: null });
@@ -91,7 +219,22 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
       if (!workspaceRoot) {
         // No root selected is a normal empty state, not an error: the panel
         // renders its own "select a project root" copy.
-        set({ tree: null, pendingDiffs: [], activeFilePath: null, activeFileContent: "", diffScope: null, loading: false, lastError: null });
+        set({
+          tree: null,
+          pendingDiffs: [],
+          activeFilePath: null,
+          activeFileContent: "",
+          diffScope: null,
+          gitDiff: null,
+          gitDiffLoading: false,
+          gitDiffError: null,
+          gitStatus: null,
+          gitBranches: null,
+          gitBranchError: null,
+          gitBranchLoading: false,
+          loading: false,
+          lastError: null,
+        });
         return;
       }
       await get().refresh();
@@ -123,6 +266,11 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         workspaceRoot,
         dialogAvailable: rootState.dialogAvailable,
         diffScope: null,
+        gitDiff: null,
+        gitDiffError: null,
+        gitStatus: null,
+        gitBranches: null,
+        gitBranchError: null,
         activeFilePath: null,
         activeFileContent: "" });
       if (options.persistSession !== false) {
@@ -139,9 +287,14 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   refresh: async () => {
     const tree = await codeModeWorkspaceTree();
     const pendingDiffs = await codeModePendingDiffs();
-    const activeFilePath = get().activeFilePath ?? firstFile(tree, pendingDiffs);
+    const activeFilePath = activeFileOrFirst(tree, pendingDiffs, get().activeFilePath);
     set({ tree, pendingDiffs, activeFilePath, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
+    await Promise.all([
+      get().refreshGitStatus(),
+      get().refreshGitBranches(),
+      get().loadGitDiff(),
+    ]);
   },
 
   selectFile: async (path) => {
@@ -168,6 +321,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     const pendingDiffs = await codeModePendingDiffs();
     set({ tree: result.tree, pendingDiffs, activeFilePath: path, lastError: null });
     await get().selectFile(path);
+    await get().loadGitDiff();
   },
 
   acceptAllDiffs: async () => {
@@ -176,6 +330,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     const activeFilePath = firstFile(result.tree, pendingDiffs);
     set({ tree: result.tree, pendingDiffs, activeFilePath, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
+    await get().loadGitDiff();
   },
 
   rejectDiff: async (path) => {
@@ -184,5 +339,6 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     const activeFilePath = firstFile(tree, pendingDiffs);
     set({ tree, pendingDiffs, activeFilePath, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
+    await get().loadGitDiff();
   },
 }));

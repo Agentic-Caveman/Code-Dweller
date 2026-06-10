@@ -20,8 +20,10 @@ import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBoardStore";
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
 import { useCodeModeStore } from "../stores/codeModeStore";
-import { diffScopeLabel, diffsInScope, type DiffScope } from "../lib/workspaceTreeModel";
-import type { PendingDiff } from "../ipc/codeMode";
+import { diffScopeLabel, type DiffScope } from "../lib/workspaceTreeModel";
+import type { PendingDiff, WorkspaceGitDiff } from "../ipc/codeMode";
+import { buildLiveDiffRenderState } from "../lib/liveDiffModel";
+import type { GitDiffLine, GitDiffLineType } from "../lib/gitDiffModel";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 
 type ViewportTabId = "live_diff" | "status" | "code" | "terminal" | "browser" | "reasoning";
@@ -184,6 +186,10 @@ export function AgentViewportPanel({
   const acceptAllCodeDiffs = useCodeModeStore((state) => state.acceptAllDiffs);
   const diffScope = useCodeModeStore((state) => state.diffScope);
   const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
+  const gitDiff = useCodeModeStore((state) => state.gitDiff);
+  const gitDiffLoading = useCodeModeStore((state) => state.gitDiffLoading);
+  const gitDiffError = useCodeModeStore((state) => state.gitDiffError);
+  const loadGitDiff = useCodeModeStore((state) => state.loadGitDiff);
   const tabs = isCodeViewport ? CODE_TABS : BASE_TABS;
 
   const selectedTask = useMemo(
@@ -227,6 +233,11 @@ export function AgentViewportPanel({
       setActiveTabState("status");
     }
   }, [activeTab, codePendingDiffs.length, isCodeViewport]);
+
+  useEffect(() => {
+    if (!isCodeViewport) return;
+    void loadGitDiff(diffScope);
+  }, [diffScope, isCodeViewport, loadGitDiff]);
 
   useEffect(() => {
     let disposed = false;
@@ -348,6 +359,9 @@ export function AgentViewportPanel({
             <LiveDiffTab
               pendingDiffs={codePendingDiffs}
               scope={diffScope}
+              gitDiff={gitDiff}
+              gitDiffLoading={gitDiffLoading}
+              gitDiffError={gitDiffError}
               onClearScope={() => setDiffScope(null)}
             />
           )}
@@ -434,19 +448,35 @@ export function AgentViewportPanel({
 function LiveDiffTab({
   pendingDiffs,
   scope,
+  gitDiff,
+  gitDiffLoading,
+  gitDiffError,
   onClearScope,
 }: {
   pendingDiffs: PendingDiff[];
   scope: DiffScope;
+  gitDiff: WorkspaceGitDiff | null;
+  gitDiffLoading: boolean;
+  gitDiffError: string | null;
   onClearScope: () => void;
 }) {
   // Scope follows the Project Root tree selection: a file shows only its own
   // diff, a folder shows the combined diffs of changed files beneath it.
-  const scopedDiffs = diffsInScope(pendingDiffs, scope);
+  const renderState = buildLiveDiffRenderState({
+    pendingDiffs,
+    scope,
+    gitDiff,
+    gitDiffLoading,
+    gitDiffError,
+  });
+  const pendingCount = renderState.kind === "pending" ? renderState.scopedDiffs.length : 0;
+  const gitLineCount = renderState.kind === "git" ? renderState.lines.length : 0;
   return (
     <div
       data-viewport-live-diff-tab="true"
-      data-pending-count={scopedDiffs.length}
+      data-pending-count={pendingCount}
+      data-git-diff-state={renderState.kind}
+      data-git-diff-lines={gitLineCount}
       data-diff-scope={scope ? scope.path : ""}
       data-diff-scope-kind={scope ? scope.kind : "all"}
       className="mono h-full overflow-auto py-1.5 text-[10.5px] leading-[1.65]"
@@ -464,16 +494,8 @@ function LiveDiffTab({
           </button>
         </div>
       )}
-      {scopedDiffs.length === 0 ? (
-        <div className="px-3 py-2">
-          <EmptyLine>
-            {pendingDiffs.length === 0
-              ? "No pending changes yet. Edits the agent proposes will show up here."
-              : `No pending changes in ${diffScopeLabel(scope)}.`}
-          </EmptyLine>
-        </div>
-      ) : (
-        scopedDiffs.map((diff, index) => (
+      {renderState.kind === "pending" ? (
+        renderState.scopedDiffs.map((diff, index) => (
           <div
             key={diff.path}
             data-live-diff-pending-file={diff.path}
@@ -488,9 +510,48 @@ function LiveDiffTab({
             <DiffPreview diff={diff} />
           </div>
         ))
+      ) : renderState.kind === "git" ? (
+        <div data-live-diff-git-body="true">
+          <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
+            <Diff size={10} className="text-[var(--accent-cyan)]" />
+            <span className="min-w-0 flex-1 truncate">Git working tree · {renderState.scopeLabel}</span>
+          </div>
+          <GitDiffPreview lines={renderState.lines} />
+        </div>
+      ) : (
+        <div className="px-3 py-2">
+          <EmptyLine>{renderState.message}</EmptyLine>
+        </div>
       )}
     </div>
   );
+}
+
+function GitDiffPreview({ lines }: { lines: GitDiffLine[] }) {
+  return (
+    <div className="min-w-full py-1">
+      {lines.map((line, index) => (
+        <div
+          key={`${index}-${line.text}`}
+          data-git-diff-line-type={line.type}
+          className={`grid min-w-full grid-cols-[42px_minmax(0,1fr)] px-0 pr-3 ${gitDiffLineClass(line.type)}`}
+        >
+          <span className="select-none pr-2 text-right text-[var(--text-muted)] opacity-65">
+            {line.type === "meta" || line.type === "hunk" ? "" : index + 1}
+          </span>
+          <span className="min-w-0 overflow-hidden whitespace-pre">{line.text}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function gitDiffLineClass(type: GitDiffLineType): string {
+  if (type === "add") return "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]";
+  if (type === "rem") return "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]";
+  if (type === "hunk") return "bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)]";
+  if (type === "meta") return "text-[var(--text-muted)]";
+  return "text-[var(--text-secondary)]";
 }
 
 function WorkspaceCodeTab({ path, content }: { path: string | null; content: string }) {
