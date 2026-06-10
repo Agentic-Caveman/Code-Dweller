@@ -1,4 +1,4 @@
-export type ToolsDrawerAction = "viewport" | "taskBoard" | "console" | "sessions";
+export type ToolsDrawerAction = "viewport" | "taskBoard" | "console" | "projectRoot" | "sessions";
 export type ToolsDrawerTone = "gold" | "blue" | "cyan" | "muted";
 
 export interface ToolsDrawerItem {
@@ -31,6 +31,13 @@ export function buildToolsDrawerItems(shortcutsWired: boolean): ToolsDrawerItem[
       meta: "shell · project workspace",
       keyHint: shortcutsWired ? "Ctrl+`" : null,
       tone: "cyan",
+    },
+    {
+      action: "projectRoot",
+      title: "Project Root",
+      meta: "workspace tree · file diffs",
+      keyHint: null,
+      tone: "gold",
     },
     {
       action: "sessions",

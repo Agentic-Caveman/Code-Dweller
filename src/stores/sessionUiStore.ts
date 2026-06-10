@@ -196,10 +196,18 @@ const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
     mode: "closed",
     bounds: PANEL_CONFIG.console.defaultBounds,
     alwaysOnTop: false,
+    persisted: false },
+  projectRoot: {
+    mode: "closed",
+    bounds: PANEL_CONFIG.projectRoot.defaultBounds,
+    alwaysOnTop: false,
     persisted: false } });
 
 interface SessionUiStore {
   panels: Record<PanelId, PanelRuntimeState>;
+  // Chronological docked-open order; the most recently opened panel docks
+  // closest to the right edge. Panels leave the list when closed/detached.
+  dockOrder: PanelId[];
   noThink: boolean;
   incognito: boolean;
   setPanelMode: (panelId: PanelId, mode: PanelMode) => void;
@@ -258,6 +266,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   const instrumentedSet = instrumentSessionUiSet<SessionUiStore>(set);
   return {
   panels: createInitialPanels(),
+  dockOrder: [],
   noThink: false,
   incognito: false,
   setPanelMode: (panelId, mode) =>
@@ -267,7 +276,13 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
         [panelId]: {
           ...state.panels[panelId],
           mode,
-          alwaysOnTop: mode === "detached" ? state.panels[panelId].alwaysOnTop : false } } })),
+          alwaysOnTop: mode === "detached" ? state.panels[panelId].alwaysOnTop : false } },
+      dockOrder:
+        mode === "docked"
+          ? state.dockOrder.includes(panelId)
+            ? state.dockOrder
+            : [...state.dockOrder, panelId]
+          : state.dockOrder.filter((id) => id !== panelId) })),
   setPanelBounds: (panelId, bounds, persisted) =>
     instrumentedSet((state) => ({
       panels: {

@@ -21,6 +21,7 @@ import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBo
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
 import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useCodeModeStore } from "../stores/codeModeStore";
+import { diffScopeLabel, diffsInScope, type DiffScope } from "../lib/workspaceTreeModel";
 import type { PendingDiff } from "../ipc/codeMode";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 
@@ -177,6 +178,8 @@ export function AgentViewportPanel({
   const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
   const codeActiveFileContent = useCodeModeStore((state) => state.activeFileContent);
   const acceptAllCodeDiffs = useCodeModeStore((state) => state.acceptAllDiffs);
+  const diffScope = useCodeModeStore((state) => state.diffScope);
+  const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
   const tabs = isCodeMode ? CODE_TABS : BASE_TABS;
 
   const selectedTask = useMemo(
@@ -287,7 +290,7 @@ export function AgentViewportPanel({
         data-selected-task={selectedTaskKey}
         data-live-updating={live}
         data-observation-count={observations.length}
-        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[rgba(8,14,24,0.22)]"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden"
       >
         <div className={`flex h-11 shrink-0 items-center border-b border-[var(--glass-border)] px-3 ${isCodeMode ? "gap-0.5" : "gap-1"}`}>
           {tabs.map(({ id, label, icon: Icon }) => (
@@ -340,6 +343,8 @@ export function AgentViewportPanel({
           {activeTab === "live_diff" && (
             <LiveDiffTab
               pendingDiffs={codePendingDiffs}
+              scope={diffScope}
+              onClearScope={() => setDiffScope(null)}
             />
           )}
           {activeTab === "status" && (
@@ -422,32 +427,60 @@ export function AgentViewportPanel({
   );
 }
 
-function LiveDiffTab({ pendingDiffs }: { pendingDiffs: PendingDiff[] }) {
+function LiveDiffTab({
+  pendingDiffs,
+  scope,
+  onClearScope,
+}: {
+  pendingDiffs: PendingDiff[];
+  scope: DiffScope;
+  onClearScope: () => void;
+}) {
+  // Scope follows the Project Root tree selection: a file shows only its own
+  // diff, a folder shows the combined diffs of changed files beneath it.
+  const scopedDiffs = diffsInScope(pendingDiffs, scope);
   return (
     <div
       data-viewport-live-diff-tab="true"
-      data-pending-count={pendingDiffs.length}
-      className="mono h-full overflow-auto bg-[rgba(3,7,13,0.6)] py-1.5 text-[10.5px] leading-[1.65]"
+      data-pending-count={scopedDiffs.length}
+      data-diff-scope={scope ? scope.path : ""}
+      data-diff-scope-kind={scope ? scope.kind : "all"}
+      className="mono h-full overflow-auto py-1.5 text-[10.5px] leading-[1.65]"
     >
-      {pendingDiffs.length === 0 ? (
+      {scope && (
+        <div className="flex items-center gap-2 px-3 pb-1.5 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
+          <span className="min-w-0 flex-1 truncate">Showing changes in {diffScopeLabel(scope)}</span>
+          <button
+            type="button"
+            data-diff-scope-clear="true"
+            onClick={onClearScope}
+            className="shrink-0 rounded-[5px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+          >
+            Show all
+          </button>
+        </div>
+      )}
+      {scopedDiffs.length === 0 ? (
         <div className="px-3 py-2">
-          <EmptyLine>No pending code diffs</EmptyLine>
+          <EmptyLine>
+            {pendingDiffs.length === 0
+              ? "No pending changes yet. Edits the agent proposes will show up here."
+              : `No pending changes in ${diffScopeLabel(scope)}.`}
+          </EmptyLine>
         </div>
       ) : (
-        pendingDiffs.map((diff, index) => (
+        scopedDiffs.map((diff, index) => (
           <div
             key={diff.path}
             data-live-diff-pending-file={diff.path}
             className={index > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : undefined}
           >
-            {pendingDiffs.length > 1 && (
-              <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
-                <Diff size={10} className="text-[var(--accent-gold)]" />
-                <span className="min-w-0 flex-1 truncate">{diff.path}</span>
-                <span className="text-[var(--status-green)]">+{diff.added}</span>
-                <span className="text-[var(--status-red)]">-{diff.removed}</span>
-              </div>
-            )}
+            <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
+              <Diff size={10} className="text-[var(--accent-gold)]" />
+              <span className="min-w-0 flex-1 truncate">{diff.path}</span>
+              <span className="text-[var(--status-green)]">+{diff.added}</span>
+              <span className="text-[var(--status-red)]">-{diff.removed}</span>
+            </div>
             <DiffPreview diff={diff} />
           </div>
         ))

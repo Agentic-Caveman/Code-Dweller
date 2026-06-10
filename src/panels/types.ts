@@ -1,6 +1,6 @@
-import { Code2, Eye, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
+import { Code2, Eye, Folder, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
 
-export const PANEL_IDS = ["viewport", "taskBoard", "taskDetails", "console"] as const;
+export const PANEL_IDS = ["viewport", "taskBoard", "taskDetails", "console", "projectRoot"] as const;
 
 export type PanelId = (typeof PANEL_IDS)[number];
 export type PanelMode = "closed" | "docked" | "detached";
@@ -81,7 +81,19 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     minHeight: 300,
     icon: Terminal,
     tone: "cyan",
-    defaultBounds: { x: 920, y: 180, width: 760, height: 440 } } };
+    defaultBounds: { x: 920, y: 180, width: 760, height: 440 } },
+  projectRoot: {
+    id: "projectRoot",
+    label: "panel-project-root",
+    route: "projectRoot",
+    title: "Project Root - Code Dweller",
+    chromeTitle: "Project Root",
+    width: 288,
+    minWidth: 288,
+    minHeight: 300,
+    icon: Folder,
+    tone: "gold",
+    defaultBounds: { x: 80, y: 140, width: 360, height: 620 } } };
 
 export function isPanelId(value: string | null): value is PanelId {
   return PANEL_IDS.includes(value as PanelId);
