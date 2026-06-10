@@ -258,6 +258,19 @@ describe("correlation", () => {
     expect(normalizeExecutionEvent({ type: "modelLoaded", modelId: "x" })).toBeNull();
     expect(normalizeExecutionEvent({ type: "toolExecuted" })).toBeNull(); // no toolCallId
   });
+
+  test("permission prompt correlation uses hostRequestId, not permission requestId", () => {
+    const event = normalizeExecutionEvent({
+      type: "permissionRequested",
+      requestId: "toolperm-1",
+      hostRequestId: "chat-req-1",
+      toolCallId: "call-perm-1",
+      actionClass: "action:read-file",
+      hostMessageId: "assistant-1",
+      targetView: { summary: "Read file" },
+    });
+    expect(event?.correlation.requestId).toBe("chat-req-1");
+  });
 });
 
 // --- 3. session reload / re-save survival ----------------------------------

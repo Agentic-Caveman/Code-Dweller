@@ -33,6 +33,7 @@ import { ttsSpeak } from "../ipc/tts";
 import { useStreamingMessageStore, finalAssistantContent } from "./streamingMessageStore";
 import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
 import type { ToolTimeline } from "../lib/toolTimeline";
+import { flushTimelineRun, submitOrdered } from "../lib/timelineSequencer";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
@@ -949,12 +950,18 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
     const appendToken = (payload: InferenceTokenPayload) => {
       const token = payload.token;
-      if (!token) return;
-      if (payload.kind === "reasoning") {
-        useStreamingMessageStore.getState().appendReasoning(token);
-      } else if (payload.kind !== "toolCall") {
-        useStreamingMessageStore.getState().appendContent(token);
-      }
+      // Apply tokens in backend per-run seq order (TIMELINE-ORDER-001) through
+      // the same sequencer the tool events use, so pre-tool prose is committed
+      // before the ToolCallStarted that should flush it. Unstamped tokens run
+      // immediately (backward compatible).
+      submitOrdered(requestId, payload.seq, () => {
+        if (!token) return;
+        if (payload.kind === "reasoning") {
+          useStreamingMessageStore.getState().appendReasoning(token);
+        } else if (payload.kind !== "toolCall") {
+          useStreamingMessageStore.getState().appendContent(token);
+        }
+      });
     };
 
     try {
@@ -967,6 +974,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           // timeline renders inside. Supplied here so chat tool/permission events
           // carry a non-null hostMessageId.
           hostMessageId: assistantMessage.id });
+      flushTimelineRun(requestId);
       const stopped = run.done?.finishReason === "abort";
       const streaming = useStreamingMessageStore.getState();
       // Model-facing content is the post-flush slice only: any pre-tool prose was
@@ -1006,6 +1014,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         contentLength: finalMessage?.content.length ?? run.content.length,
         reasoningLength: finalMessage?.reasoningContent?.length ?? run.reasoningContent.length };
     } catch (error) {
+      flushTimelineRun(requestId);
       const message = formatError(error);
       set((state) => ({
         messages: updateAssistantMessage(state.messages, assistantMessage.id, (chatMessage) => ({

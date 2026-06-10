@@ -85,6 +85,10 @@ export interface ToolCall {
   permission?: PermissionDetail;
   startedAt?: string;
   updatedAt?: string;
+  // Highest backend per-run seq applied to this row (TIMELINE-ORDER-001). Used
+  // to reject stale lifecycle events. Transient: not part of the persisted Rust
+  // schema (ignored on the Rust load boundary) and stripped on round-trip.
+  lastEventSeq?: number;
 }
 
 export type ToolTimelineItem =
@@ -160,7 +164,7 @@ function makeId(prefix: string): string {
 // backend execution-stream payloads (Step 2).
 // ---------------------------------------------------------------------------
 
-export type NormalizedToolEvent =
+type NormalizedToolEventBody =
   | {
       kind: "started";
       toolCallId: string;
@@ -203,6 +207,9 @@ export type NormalizedToolEvent =
       timestamp?: string;
     };
 
+// Every normalized event carries the backend per-run `seq` (TIMELINE-ORDER-001).
+export type NormalizedToolEvent = NormalizedToolEventBody & { seq?: number };
+
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
@@ -240,7 +247,7 @@ function asOutputView(value: unknown): ToolOutputView | undefined {
 function correlationFrom(event: ExecutionEvent, toolCallId: string): ToolCorrelation {
   return {
     toolCallId,
-    requestId: str(event.requestId) ?? str(event.hostRequestId),
+    requestId: str(event.hostRequestId) ?? str(event.requestId),
     taskId: str(event.taskId),
     hostMessageId: str(event.hostMessageId),
   };
@@ -254,11 +261,13 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
   if (!type || !toolCallId) return null;
   const correlation = correlationFrom(event, toolCallId);
   const timestamp = str(event.timestamp);
+  const seq = typeof event.seq === "number" ? event.seq : undefined;
+  const withSeq = (body: NormalizedToolEventBody): NormalizedToolEvent => ({ ...body, seq });
 
   switch (type) {
     case "toolCallStarted": {
       const status = event.status === "running" ? "running" : "pending";
-      return {
+      return withSeq({
         kind: "started",
         toolCallId,
         toolName: str(event.toolName) ?? "tool",
@@ -266,7 +275,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         target: asTargetView(event.targetView),
         correlation,
         timestamp,
-      };
+      });
     }
     case "permissionRequested": {
       const permission: PermissionDetail = {
@@ -275,7 +284,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         userFacingRisk: str(event.userFacingRisk),
         reason: str(event.reason),
       };
-      return {
+      return withSeq({
         kind: "permissionRequested",
         toolCallId,
         toolName: str(event.toolName),
@@ -283,26 +292,26 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         target: asTargetView(event.targetView),
         correlation,
         timestamp,
-      };
+      });
     }
     case "toolExecutionResumed":
-      return { kind: "resumed", toolCallId, correlation, timestamp };
+      return withSeq({ kind: "resumed", toolCallId, correlation, timestamp });
     case "permissionResolved":
-      return {
+      return withSeq({
         kind: "permissionResolved",
         toolCallId,
         allowed: event.allowed === true,
         decision: str(event.decision),
         correlation,
         timestamp,
-      };
+      });
     case "toolExecutionDenied":
-      return { kind: "denied", toolCallId, correlation, timestamp };
+      return withSeq({ kind: "denied", toolCallId, correlation, timestamp });
     case "permissionTimedOut":
-      return { kind: "timedOut", toolCallId, correlation, timestamp };
+      return withSeq({ kind: "timedOut", toolCallId, correlation, timestamp });
     case "toolExecuted": {
       const status = (str(event.status) as ToolCallStatus | undefined) ?? (event.ok === true ? "success" : "failed");
-      return {
+      return withSeq({
         kind: "executed",
         toolCallId,
         toolName: str(event.toolName) ?? "tool",
@@ -313,7 +322,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         error: str(event.error),
         correlation,
         timestamp,
-      };
+      });
     }
     default:
       return null;
@@ -409,12 +418,22 @@ function createRowFromEvent(event: NormalizedToolEvent): ToolCall {
     permission: "permission" in event ? event.permission : undefined,
     startedAt: event.timestamp,
     updatedAt: event.timestamp,
+    lastEventSeq: event.seq,
   };
 }
 
 function mergeRow(row: ToolCall, event: NormalizedToolEvent): ToolCall {
+  // Stale-event guard (TIMELINE-ORDER-001): a lower-seq event arriving after a
+  // higher-seq one must not mutate the row. This protects a terminal state
+  // (denied/cancelled/success/failed) from being overwritten by a late earlier
+  // event — including a stale authoritative `toolExecuted`.
+  if (event.seq !== undefined && row.lastEventSeq !== undefined && event.seq < row.lastEventSeq) {
+    return row;
+  }
   const candidate = statusForEvent(event);
   const status = nextStatus(row.status, candidate, event.kind === "executed");
+  const lastEventSeq =
+    event.seq !== undefined ? Math.max(row.lastEventSeq ?? 0, event.seq) : row.lastEventSeq;
   return {
     ...row,
     status,
@@ -427,6 +446,7 @@ function mergeRow(row: ToolCall, event: NormalizedToolEvent): ToolCall {
     output: ("output" in event && event.output) || row.output,
     error: ("error" in event && event.error) || row.error,
     updatedAt: event.timestamp ?? row.updatedAt,
+    lastEventSeq,
   };
 }
 
