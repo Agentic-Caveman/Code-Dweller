@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { Brain, Cpu, Download, Eye, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Pause, Play, Power, QrCode, Search, ShieldCheck, Volume2, Wrench, X } from "lucide-react";
+import { Brain, Cpu, Download, Eye, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Pause, Play, Power, QrCode, Search, ShieldCheck, Star, Volume2, Wrench, X } from "lucide-react";
+import { useFavoritesStore } from "../stores/favoritesStore";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
@@ -185,9 +186,16 @@ function LocalModelPanel() {
   const [loading, setLoading] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
+  const { favorites, toggle: toggleFavorite } = useFavoritesStore();
   const models = state?.models ?? [];
   const selected = models.find((model) => model.id === selectedModelId) ?? models.find((model) => !model.isMmproj) ?? null;
-  const filtered = models.filter((model) => model.id.toLowerCase().includes(query.toLowerCase()));
+  const filtered = models
+    .filter((model) => model.id.toLowerCase().includes(query.toLowerCase()))
+    .sort((a, b) => {
+      const af = favorites.has(a.id) ? 0 : 1;
+      const bf = favorites.has(b.id) ? 0 : 1;
+      return af - bf;
+    });
   const layerCount = selected?.layerCount ?? 1;
   const offloadLayers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), layerCount));
   const gpuCount = state?.hardware.gpus.length ?? 0;
@@ -311,33 +319,45 @@ function LocalModelPanel() {
             />
           </label>
           <div className="rail-scroll flex-1 overflow-auto px-2 pb-3">
-            {filtered.map((model) => (
-              <button
-                key={model.id}
-                type="button"
-                data-model-library-row={model.id}
-                data-active={model.id === selected?.id}
-                onClick={() => void selectModel(model.id)}
-                className={`mb-1.5 w-full rounded-[8px] border px-3 py-2.5 text-left transition ${
-                  model.id === selected?.id
-                    ? "border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.08)]"
-                    : "border-transparent bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <StatusDot
-                    tone={state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/") ? "green" : "muted"}
-                    pulse={state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/")}
-                  />
-                  <span className="mono min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--text-primary)]">{model.name}</span>
-                  <Badge tone={model.isMmproj ? "amber" : "blue"}>{model.isMmproj ? "MMPROJ" : model.quant}</Badge>
+            {filtered.map((model) => {
+              const isFav = favorites.has(model.id);
+              return (
+                <div key={model.id} className="group relative mb-1.5">
+                  <button
+                    type="button"
+                    data-model-library-row={model.id}
+                    data-active={model.id === selected?.id}
+                    onClick={() => void selectModel(model.id)}
+                    className={`w-full rounded-[8px] border px-3 py-2.5 text-left transition ${
+                      model.id === selected?.id
+                        ? "border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.08)]"
+                        : "border-transparent bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 pr-4">
+                      <StatusDot
+                        tone={state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/") ? "green" : "muted"}
+                        pulse={state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/")}
+                      />
+                      <span className="mono min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--text-primary)]">{model.name}</span>
+                      <Badge tone={model.isMmproj ? "amber" : "blue"}>{model.isMmproj ? "MMPROJ" : model.quant}</Badge>
+                    </div>
+                    <div className="mono mt-1.5 flex items-center justify-between text-[9.5px] text-[var(--text-muted)]">
+                      <span>{formatBytes(model.sizeBytes)}</span>
+                      <span>{formatDate(model.lastModified)}</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); toggleFavorite(model.id); }}
+                    className={`absolute right-2 top-2 flex h-5 w-5 items-center justify-center rounded-[5px] transition ${isFav ? "opacity-100" : "opacity-0 group-hover:opacity-60 hover:!opacity-100"}`}
+                    title={isFav ? "Remove from favorites" : "Add to favorites"}
+                  >
+                    <Star size={11} fill={isFav ? "var(--accent-gold)" : "none"} stroke={isFav ? "var(--accent-gold)" : "var(--text-muted)"} />
+                  </button>
                 </div>
-                <div className="mono mt-1.5 flex items-center justify-between text-[9.5px] text-[var(--text-muted)]">
-                  <span>{formatBytes(model.sizeBytes)}</span>
-                  <span>{formatDate(model.lastModified)}</span>
-                </div>
-              </button>
-            ))}
+              );
+            })}
           </div>
         </div>
       </aside>

@@ -47,6 +47,7 @@ import {
   KeyRound,
   Layers,
   Mic,
+  Minus,
   PenLine,
   Plus,
   Pencil,
@@ -57,6 +58,7 @@ import {
   Settings,
   Shield,
   Sparkles,
+  Star,
   MessageCircle,
   Terminal,
   Trash2,
@@ -65,6 +67,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useSessionUiStore } from "./stores/sessionUiStore";
+import { useFavoritesStore } from "./stores/favoritesStore";
+import { useZoomStore } from "./stores/zoomStore";
 
 import type { SessionMetadata, TrashSessionMetadata } from "./ipc/sessions";
 import { useTts } from "./hooks/useTts";
@@ -199,10 +203,7 @@ function App() {
   const [activeView, setActiveView] = useStoredView();
   const panelRoute = getDetachedPanelRoute();
   useConsoleShortcut(panelRoute);
-
-  useEffect(() => {
-    // Intentionally empty
-  }, []);
+  useZoomShortcuts();
 
   if (panelRoute) {
     return <DetachedPanelShell panelId={panelRoute} />;
@@ -286,6 +287,20 @@ function useConsoleShortcut(panelRoute: PanelId | null) {
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [panelRoute]);
+}
+
+function useZoomShortcuts() {
+  useEffect(() => {
+    const { step, reset } = useZoomStore.getState();
+    const handler = (e: globalThis.KeyboardEvent) => {
+      if (!e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (e.key === "=" || e.key === "+") { e.preventDefault(); step(1); }
+      else if (e.key === "-") { e.preventDefault(); step(-1); }
+      else if (e.key === "0") { e.preventDefault(); reset(); }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
 }
 
 // Panels are independent open/closed states: opening one never closes another.
@@ -3712,7 +3727,19 @@ function ModelPicker() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const localModels = models.filter((model) => !model.isMmproj);
+  const favoritesStore = useFavoritesStore();
+  const { favorites, toggle: toggleFavorite } = favoritesStore;
+
+  const localModels = models.filter((model) => !model.isMmproj).sort((a, b) => {
+    const af = favorites.has(a.id) ? 0 : 1;
+    const bf = favorites.has(b.id) ? 0 : 1;
+    return af - bf;
+  });
+  const sortedSubModels = [...subModels].sort((a, b) => {
+    const af = favorites.has(`sub:${a.id}`) ? 0 : 1;
+    const bf = favorites.has(`sub:${b.id}`) ? 0 : 1;
+    return af - bf;
+  });
   const subscriptionConnected = Boolean(subStatus?.connected);
   const loaded = Boolean(status?.loaded);
   const activeId = status?.modelId ?? "";
@@ -3795,28 +3822,41 @@ function ModelPicker() {
             localModels.map((model) => {
               const selected = activeRoute === "local" && loaded && activeId.replace(/\\/g, "/") === model.id.replace(/\\/g, "/");
               const isBusy = busy === model.id;
+              const isFav = favorites.has(model.id);
               return (
-                <button
-                  type="button"
-                  key={model.id}
-                  data-model-picker-local={model.id}
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  disabled={Boolean(busy)}
-                  onClick={() => void selectLocal(model.id)}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
-                    selected && "bg-[rgba(255,255,255,0.045)]",
-                  )}
-                >
-                  <Cpu size={13} className="shrink-0" style={{ color: toneVar.gold }} />
-                  <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.name}</span>
-                  {isBusy ? (
-                    <span className="mono text-[9px] text-[var(--text-muted)]">loading…</span>
-                  ) : (
-                    selected && <StatusDot tone="green" size={6} />
-                  )}
-                </button>
+                <div key={model.id} className="group relative flex items-center">
+                  <button
+                    type="button"
+                    data-model-picker-local={model.id}
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    disabled={Boolean(busy)}
+                    onClick={() => void selectLocal(model.id)}
+                    className={cn(
+                      "flex min-w-0 flex-1 items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                      selected && "bg-[rgba(255,255,255,0.045)]",
+                    )}
+                  >
+                    <Cpu size={13} className="shrink-0" style={{ color: toneVar.gold }} />
+                    <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.name}</span>
+                    {isBusy ? (
+                      <span className="mono text-[9px] text-[var(--text-muted)]">loading…</span>
+                    ) : (
+                      selected && <StatusDot tone="green" size={6} />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); toggleFavorite(model.id); }}
+                    className={cn(
+                      "absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition",
+                      isFav ? "opacity-100" : "opacity-0 group-hover:opacity-60 hover:!opacity-100",
+                    )}
+                    title={isFav ? "Remove from favorites" : "Add to favorites"}
+                  >
+                    <Star size={11} fill={isFav ? "var(--accent-gold)" : "none"} stroke={isFav ? "var(--accent-gold)" : "var(--text-muted)"} />
+                  </button>
+                </div>
               );
             })
           )}
@@ -3829,31 +3869,44 @@ function ModelPicker() {
               {subModels.length === 0 ? (
                 <div className="px-3 pb-2 text-[10.5px] text-[var(--text-muted)]">No subscription models available.</div>
               ) : (
-                subModels.map((model) => {
+                sortedSubModels.map((model) => {
                   const selected = activeRoute === "subscription" && loaded && activeId === model.id;
                   const isBusy = busy === `sub:${model.id}`;
+                  const isFav = favorites.has(`sub:${model.id}`);
                   return (
-                    <button
-                      type="button"
-                      key={model.id}
-                      data-model-picker-subscription={model.id}
-                      role="menuitemradio"
-                      aria-checked={selected}
-                      disabled={Boolean(busy)}
-                      onClick={() => void selectSubscription(model.id)}
-                      className={cn(
-                        "flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
-                        selected && "bg-[rgba(255,255,255,0.045)]",
-                      )}
-                    >
-                      <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.cyan }} />
-                      <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.label}</span>
-                      {isBusy ? (
-                        <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
-                      ) : (
-                        selected && <StatusDot tone="cyan" size={6} />
-                      )}
-                    </button>
+                    <div key={model.id} className="group relative flex items-center">
+                      <button
+                        type="button"
+                        data-model-picker-subscription={model.id}
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        disabled={Boolean(busy)}
+                        onClick={() => void selectSubscription(model.id)}
+                        className={cn(
+                          "flex min-w-0 flex-1 items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                          selected && "bg-[rgba(255,255,255,0.045)]",
+                        )}
+                      >
+                        <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.cyan }} />
+                        <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.label}</span>
+                        {isBusy ? (
+                          <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
+                        ) : (
+                          selected && <StatusDot tone="cyan" size={6} />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); toggleFavorite(`sub:${model.id}`); }}
+                        className={cn(
+                          "absolute right-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition",
+                          isFav ? "opacity-100" : "opacity-0 group-hover:opacity-60 hover:!opacity-100",
+                        )}
+                        title={isFav ? "Remove from favorites" : "Add to favorites"}
+                      >
+                        <Star size={11} fill={isFav ? "var(--accent-gold)" : "none"} stroke={isFav ? "var(--accent-gold)" : "var(--text-muted)"} />
+                      </button>
+                    </div>
                   );
                 })
               )}
@@ -5037,6 +5090,42 @@ function SettingsNav() {
   );
 }
 
+function ZoomSettingsRow() {
+  const zoom = useZoomStore((s) => s.zoom);
+  const { step, reset } = useZoomStore.getState();
+  const pct = Math.round(zoom * 100);
+  return (
+    <SettingsRow label="Zoom" desc="Ctrl + / Ctrl − to adjust, Ctrl 0 to reset.">
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => step(-1)}
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+          title="Zoom out (Ctrl -)"
+        >
+          <Minus size={12} />
+        </button>
+        <button
+          type="button"
+          onClick={reset}
+          className="mono flex h-7 min-w-[46px] items-center justify-center rounded-[7px] border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[10.5px] font-semibold text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+          title="Reset zoom (Ctrl 0)"
+        >
+          {pct}%
+        </button>
+        <button
+          type="button"
+          onClick={() => step(1)}
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border-hi)] bg-[rgba(255,255,255,0.03)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.07)] hover:text-[var(--text-primary)] transition"
+          title="Zoom in (Ctrl +)"
+        >
+          <Plus size={12} />
+        </button>
+      </div>
+    </SettingsRow>
+  );
+}
+
 function SettingsBody() {
   const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
   return (
@@ -5057,6 +5146,7 @@ function SettingsBody() {
         <SettingsRow label="Information density">
           <Segmented options={["Compact", "Balanced"]} active="Balanced" />
         </SettingsRow>
+        <ZoomSettingsRow />
         <SettingsRow label="Agent Viewport open by default">
           <Toggle on label="Agent Viewport open by default" />
         </SettingsRow>
