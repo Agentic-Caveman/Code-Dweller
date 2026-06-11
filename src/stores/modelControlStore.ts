@@ -15,9 +15,10 @@ import {
   type ModelControlState,
   type ModelDownloadProgress,
   type ModelDownloadRequest,
+  type ModelGpuInfo,
   type ModelLibraryEntry,
 } from "../ipc/modelControl";
-import { loadModelProfile, saveModelProfile, type ModelProfileSaveResult } from "../ipc/modelProfiles";
+import { loadModelProfile, saveModelProfile } from "../ipc/modelProfiles";
 import {
   getSidecarStatus,
   loadEmbeddingModel,
@@ -45,7 +46,6 @@ interface ModelControlStore {
   updateProfile: (patch: Partial<ModelProfile>) => void;
   setOffloadLayers: (layers: number) => void;
   setTensorSplitText: (value: string) => void;
-  saveSelectedProfile: () => Promise<ModelProfileSaveResult>;
   loadSelectedModel: () => Promise<SidecarStatus>;
   unloadActiveModel: () => Promise<void>;
   selectEmbeddingModel: (modelId: string | null) => Promise<SidecarStatus | null>;
@@ -79,18 +79,31 @@ function parseTensorSplit(value: string | number[] | null | undefined): number[]
   return parsed.length > 0 ? parsed : null;
 }
 
+function detectedGpus(state: ModelControlState | null): ModelGpuInfo[] {
+  return state?.hardware.gpus ?? [];
+}
+
 function detectedGpuCount(state: ModelControlState | null): number {
   return state?.hardware.gpus.length ?? 0;
 }
 
+// VRAM-proportional default split, mirroring the Electron build's behaviour.
+function defaultTensorSplitForGpus(gpus: ModelGpuInfo[]): number[] | null {
+  if (gpus.length <= 1) return null;
+  const total = gpus.reduce((sum, gpu) => sum + gpu.vramTotalMb, 0);
+  if (total <= 0) return null;
+  return gpus.map((gpu) => Number((gpu.vramTotalMb / total).toFixed(3)));
+}
+
 // On zero- and single-GPU systems tensor split is never valid, so drop any
 // stale value so it can never leak back into the launch path. On multi-GPU
-// systems keep the parsed value as-is (count is validated separately).
-function profileForDetectedHardware(profile: ModelProfile, gpuCount: number): ModelProfile {
-  if (gpuCount <= 1) {
+// systems keep the user-parsed value, or fill VRAM-ratio defaults when null.
+function profileForDetectedHardware(profile: ModelProfile, gpus: ModelGpuInfo[]): ModelProfile {
+  if (gpus.length <= 1) {
     return { ...profile, tensorSplit: null };
   }
-  return { ...profile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
+  const parsed = parseTensorSplit(profile.tensorSplit);
+  return { ...profile, tensorSplit: parsed ?? defaultTensorSplitForGpus(gpus) };
 }
 
 function tensorSplitLaunchError(profile: ModelProfile, gpuCount: number): string | null {
@@ -110,6 +123,34 @@ function profileForLaunch(profile: ModelProfile, gpuCount: number): ModelProfile
     return { ...profile, tensorSplit: null };
   }
   return { ...profile, tensorSplit: parseTensorSplit(profile.tensorSplit) };
+}
+
+// ---------------------------------------------------------------------------
+// Auto-persist: every profile mutation is written to disk immediately.
+// A short debounce (300 ms) batches rapid slider drags into a single write.
+// ---------------------------------------------------------------------------
+let autoPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleAutoPersist(): void {
+  if (autoPersistTimer !== null) clearTimeout(autoPersistTimer);
+  autoPersistTimer = setTimeout(() => {
+    autoPersistTimer = null;
+    const s = useModelControlStore.getState();
+    const { selectedModelId } = s;
+    if (!selectedModelId) return;
+    const profileSnapshot = s.profile;
+    const cleanProfile = profileForDetectedHardware(profileSnapshot, detectedGpus(s.state));
+    saveModelProfile(selectedModelId, cleanProfile)
+      .then((result) => {
+        // Only apply Rust-normalized values if neither the model nor the
+        // profile object has changed since this timer fired.
+        useModelControlStore.setState((cur) => {
+          if (cur.selectedModelId !== selectedModelId || cur.profile !== profileSnapshot) return {};
+          return { profile: result.profile };
+        });
+      })
+      .catch(() => undefined);
+  }, 300);
 }
 
 // Guards a single app-lifetime subscription to the download-progress event so
@@ -139,12 +180,10 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       : nextState.models.find((model) => !model.isMmproj)?.id ?? null;
     let profile = get().profile;
     if (selected && selected !== existingSelected) {
-      profile = profileForDetectedHardware(
-        profileOrDefault(await loadModelProfile(selected).catch(() => null)),
-        nextState.hardware.gpus.length,
-      );
+      const raw = await loadModelProfile(selected).catch(() => null);
+      profile = profileForDetectedHardware(profileOrDefault(raw), nextState.hardware.gpus);
     } else {
-      profile = profileForDetectedHardware(profile, nextState.hardware.gpus.length);
+      profile = profileForDetectedHardware(profile, nextState.hardware.gpus);
     }
     set({
       state: nextState,
@@ -156,35 +195,31 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
   },
 
   selectModel: async (modelId) => {
-    const profile = profileForDetectedHardware(
-      profileOrDefault(await loadModelProfile(modelId).catch(() => null)),
-      detectedGpuCount(get().state),
-    );
+    const gpus = detectedGpus(get().state);
+    const raw = await loadModelProfile(modelId).catch(() => null);
+    const profile = profileForDetectedHardware(profileOrDefault(raw), gpus);
     set({ selectedModelId: modelId, profile, error: null, statusMessage: "Profile loaded" });
   },
 
   updateProfile: (patch) => {
-    set((state) => ({ profile: { ...state.profile, ...patch } }));
+    // Strip undefined values so they can never shadow a user-set field.
+    const safePatch = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined)
+    ) as Partial<ModelProfile>;
+    set((state) => ({ profile: { ...state.profile, ...safePatch } }));
+    scheduleAutoPersist();
   },
 
   setOffloadLayers: (layers) => {
     set((state) => ({
       profile: { ...state.profile, nGpuLayers: Math.max(0, Math.floor(layers)) } }));
+    scheduleAutoPersist();
   },
 
   setTensorSplitText: (value) => {
     set((state) => ({
       profile: { ...state.profile, tensorSplit: parseTensorSplit(value) } }));
-  },
-
-  saveSelectedProfile: async () => {
-    const selected = get().selectedModelId;
-    if (!selected) throw new Error("No model selected.");
-    const profile = profileForDetectedHardware(get().profile, detectedGpuCount(get().state));
-    const result = await saveModelProfile(selected, profile);
-    set({ profile: result.profile, statusMessage: "Profile saved", error: null });
-    await get().refresh(false);
-    return result;
+    scheduleAutoPersist();
   },
 
   loadSelectedModel: async () => {

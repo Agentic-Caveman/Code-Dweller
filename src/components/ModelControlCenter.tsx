@@ -175,27 +175,33 @@ function LocalModelPanel() {
   const updateProfile = useModelControlStore((store) => store.updateProfile);
   const setOffloadLayers = useModelControlStore((store) => store.setOffloadLayers);
   const setTensorSplitText = useModelControlStore((store) => store.setTensorSplitText);
-  const saveSelectedProfile = useModelControlStore((store) => store.saveSelectedProfile);
   const loadSelectedModel = useModelControlStore((store) => store.loadSelectedModel);
   const unloadActiveModel = useModelControlStore((store) => store.unloadActiveModel);
   const selectEmbeddingModel = useModelControlStore((store) => store.selectEmbeddingModel);
   const generationParams = useChatHistoryStore((store) => store.generationParams);
   const updateGenerationParams = useChatHistoryStore((store) => store.updateGenerationParams);
+  const loadGenerationParamsFromDisk = useChatHistoryStore((store) => store.loadGenerationParamsFromDisk);
   const [query, setQuery] = useState("");
-  const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadProgress, setLoadProgress] = useState(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const { favorites, toggle: toggleFavorite } = useFavoritesStore();
+
+  useEffect(() => {
+    void loadGenerationParamsFromDisk();
+  // Run once on mount.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const models = state?.models ?? [];
-  const selected = models.find((model) => model.id === selectedModelId) ?? models.find((model) => !model.isMmproj) ?? null;
-  const filtered = models
-    .filter((model) => model.id.toLowerCase().includes(query.toLowerCase()))
-    .sort((a, b) => {
-      const af = favorites.has(a.id) ? 0 : 1;
-      const bf = favorites.has(b.id) ? 0 : 1;
-      return af - bf;
-    });
+  const sortedModels = [...models].sort((a, b) => {
+    const af = favorites.has(a.id) ? 0 : 1;
+    const bf = favorites.has(b.id) ? 0 : 1;
+    if (af !== bf) return af - bf;
+    return b.lastModified.localeCompare(a.lastModified);
+  });
+  const selected = models.find((model) => model.id === selectedModelId) ?? sortedModels.find((model) => !model.isMmproj) ?? null;
+  const filtered = sortedModels.filter((model) => model.id.toLowerCase().includes(query.toLowerCase()));
   const layerCount = selected?.layerCount ?? 1;
   const offloadLayers = Math.max(0, Math.min(Number(profile.nGpuLayers ?? 0), layerCount));
   const gpuCount = state?.hardware.gpus.length ?? 0;
@@ -280,21 +286,21 @@ function LocalModelPanel() {
     : baseVramCopy;
   const projectedVramMb = vramRows.reduce((sum, row) => sum + row.estimatedAdditionalMb, 0);
 
-  const handleSave = async () => {
-    setSaving(true);
-    try {
-      await saveSelectedProfile();
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleLoad = async () => {
     setLoading(true);
+    setLoadProgress(1);
+    const progressTimer = window.setInterval(() => {
+      setLoadProgress((v) => Math.min(v + 3, 95));
+    }, 200);
     try {
       await loadSelectedModel();
+      setLoadProgress(100);
+    } catch {
+      setLoadProgress(100);
     } finally {
+      window.clearInterval(progressTimer);
       setLoading(false);
+      setTimeout(() => setLoadProgress(0), 400);
     }
   };
 
@@ -371,9 +377,6 @@ function LocalModelPanel() {
                 {formatBytes(selected.sizeBytes)} · {selected.layerCount} layers · {selected.contextLength.toLocaleString()} ctx
               </span>
               <span className="ml-auto" />
-              <SmallButton tone="blue" onClick={handleSave} disabled={saving}>
-                {saving ? "Saving" : "Save"}
-              </SmallButton>
               <SmallButton tone="amber" onClick={() => void unloadActiveModel()}>
                 Unload
               </SmallButton>
@@ -386,6 +389,9 @@ function LocalModelPanel() {
               <div className="col-span-full flex min-w-0 flex-col gap-4">
                 <PanelCard title={vramCopy.title}>
                   <VramMeters rows={vramRows} copy={vramCopy} />
+                  {loading && (
+                    <Meter label="Loading model…" value={`${loadProgress}%`} pct={loadProgress} />
+                  )}
                 </PanelCard>
                 <PanelCard title="GPU Offload">
                   <div className="mb-3 flex items-center justify-between">
@@ -413,6 +419,31 @@ function LocalModelPanel() {
                     onChange={(event) => setOffloadLayers(Number(event.currentTarget.value))}
                     className="mt-3 w-full accent-[var(--accent-gold)]"
                   />
+                  {(() => {
+                    const gpus = state?.hardware.gpus ?? [];
+                    if (gpus.length === 0) return null;
+                    const tensorSplitArr = profile.tensorSplit;
+                    const totalGpuVram = gpus.reduce((sum, gpu) => sum + gpu.vramTotalMb, 0);
+                    const tensorSplitSum = tensorSplitArr?.length ? tensorSplitArr.reduce((s, v) => s + v, 0) : 0;
+                    const gpuShares = tensorSplitSum > 0
+                      ? gpus.map((_, i) => (tensorSplitArr![i] ?? 0) / tensorSplitSum)
+                      : totalGpuVram > 0 ? gpus.map((gpu) => gpu.vramTotalMb / totalGpuVram) : gpus.map(() => 1 / gpus.length);
+                    const perGpuLayers = gpuShares.map((share, i) => {
+                      if (i === gpuShares.length - 1) {
+                        const allocated = gpuShares.slice(0, -1).reduce((sum, _, j) => sum + Math.round(offloadLayers * gpuShares[j]), 0);
+                        return offloadLayers - allocated;
+                      }
+                      return Math.round(offloadLayers * share);
+                    });
+                    return (
+                      <div className="flex flex-wrap gap-4 pt-1">
+                        {gpus.map((gpu, i) => (
+                          <span key={gpu.index} className="mono text-[10px] text-[var(--text-secondary)]">{gpu.name} · {perGpuLayers[i] ?? 0}</span>
+                        ))}
+                        <span className="mono text-[10px] text-[var(--text-secondary)]">CPU · {layerCount - offloadLayers}</span>
+                      </div>
+                    );
+                  })()}
                 </PanelCard>
               </div>
               <PanelCard title="Context + Placement">
@@ -459,21 +490,30 @@ function LocalModelPanel() {
                       <SectionLabel>Performance</SectionLabel>
                       <FieldNumber label="Parallel" value={Number(profile.parallel ?? 2)} min={1} max={16} step={1} onChange={(parallel) => updateProfile({ parallel: normalizeOptionalInteger(parallel, 1) })} />
                       <SelectRow
-                        label="MTP"
+                        label="Speculative"
                         value={profile.specType ?? "disabled"}
                         options={[...SPEC_TYPE_OPTIONS]}
-                        labels={["Disabled", "Draft MTP"]}
-                        onChange={(specType) => updateProfile({ specType: specType === "draft-mtp" ? "draft-mtp" : "disabled" })}
+                        labels={["Disabled", "Draft Simple", "Draft MTP"]}
+                        onChange={(specType) => updateProfile({ specType: (SPEC_TYPE_OPTIONS as readonly string[]).includes(specType) && specType !== "disabled" ? specType : "disabled" })}
                       />
-                      {profile.specType === "draft-mtp" && (
-                        <FieldNumber
-                          label="MTP Draft Max"
-                          value={Number(profile.specDraftNMax ?? 2)}
-                          min={MIN_SPEC_DRAFT_N_MAX}
-                          max={MAX_SPEC_DRAFT_N_MAX}
-                          step={1}
-                          onChange={(specDraftNMax) => updateProfile({ specDraftNMax: normalizeSpecDraftNMax(specDraftNMax) })}
-                        />
+                      {profile.specType && profile.specType !== "disabled" && (
+                        <>
+                          <FieldNumber
+                            label="Draft Max"
+                            value={Number(profile.specDraftNMax ?? 2)}
+                            min={MIN_SPEC_DRAFT_N_MAX}
+                            max={MAX_SPEC_DRAFT_N_MAX}
+                            step={1}
+                            onChange={(specDraftNMax) => updateProfile({ specDraftNMax: normalizeSpecDraftNMax(specDraftNMax) })}
+                          />
+                          <SelectRow
+                            label="Draft Model"
+                            value={profile.specDraftModel ?? ""}
+                            options={["", ...(models.filter((m) => !m.isMmproj).map((m) => m.id))]}
+                            labels={["None (embedded heads)", ...(models.filter((m) => !m.isMmproj).map((m) => m.name))]}
+                            onChange={(specDraftModel) => updateProfile({ specDraftModel: specDraftModel || null })}
+                          />
+                        </>
                       )}
                       <FieldNumber label="Batch Size" value={Number(profile.batchSize ?? 2048)} min={1} max={8192} step={64} onChange={(batchSize) => updateProfile({ batchSize: normalizeOptionalInteger(batchSize, 1) })} />
                       <FieldNumber label="Micro Batch Size" value={Number(profile.ubatchSize ?? 512)} min={1} max={4096} step={32} onChange={(ubatchSize) => updateProfile({ ubatchSize: normalizeOptionalInteger(ubatchSize, 1) })} />
@@ -499,7 +539,11 @@ function LocalModelPanel() {
                   step={0.05}
                   onChange={(temperature) => updateGenerationParams({ temperature })}
                 />
-                <FieldNumber label="Max Tokens" value={Number(generationParams.maxTokens ?? 8192)} min={1} max={Number(profile.ctxSize ?? selected.contextLength)} step={1} onChange={(maxTokens) => updateGenerationParams({ maxTokens: normalizeOptionalInteger(maxTokens, 1) })} />
+                <MaxTokensControl
+                  maxTokens={generationParams.maxTokens ?? 0}
+                  ctxSize={Number(profile.ctxSize ?? selected.contextLength)}
+                  onMaxTokensChange={(maxTokens) => updateGenerationParams({ maxTokens })}
+                />
                 <FieldNumber label="Top K" value={Number(generationParams.topK ?? 40)} min={0} max={500} step={1} onChange={(topK) => updateGenerationParams({ topK: normalizeOptionalInteger(topK, 0) })} />
                 <FieldNumber label="Top P" value={Number(generationParams.topP ?? 0.95)} min={0} max={1} step={0.01} onChange={(topP) => updateGenerationParams({ topP })} />
                 <FieldNumber label="Min P" value={Number(generationParams.minP ?? 0.05)} min={0} max={1} step={0.01} onChange={(minP) => updateGenerationParams({ minP })} />
@@ -537,8 +581,10 @@ function VramMeters({ rows, copy }: { rows: ReturnType<typeof buildVramMeterRows
   return (
     <>
       {rows.map((row) => {
-        const value = `${formatMb(row.liveUsedMb)} live + ${formatMb(row.estimatedAdditionalMb)} selected est / ${formatMb(row.displayTotalMb)}`;
-        return <Meter key={row.gpu.index} label={`${row.gpu.name} · ${formatMb(row.displayTotalMb)}`} value={value} pct={row.pct} tone={row.overCapacity ? "red" : "gold"} />;
+        const cumulativeMb = row.liveUsedMb + row.estimatedAdditionalMb;
+        const label = `${row.gpu.name} · ${formatMb(row.liveUsedMb)} live + ${formatMb(row.estimatedAdditionalMb)} selected est`;
+        const value = `${formatMb(cumulativeMb)} / ${formatMb(row.displayTotalMb)}`;
+        return <Meter key={row.gpu.index} label={label} value={value} pct={row.pct} tone={row.overCapacity ? "red" : "gold"} />;
       })}
       <p className="mono m-0 pt-1 text-[10px] text-[var(--text-muted)]">
         {copy.note}
@@ -1566,6 +1612,56 @@ function ContextWindowControl({ value, max, onChange, withheld }: { value: numbe
   );
 }
 
+function MaxTokensControl({
+  maxTokens,
+  ctxSize,
+  onMaxTokensChange,
+}: {
+  maxTokens: number;
+  ctxSize: number;
+  onMaxTokensChange: (value: number) => void;
+}) {
+  const isAuto = !maxTokens || maxTokens <= 0;
+  const displayValue = isAuto ? ctxSize : maxTokens;
+  return (
+    <div data-max-tokens-control data-max-tokens-auto={isAuto}>
+      <label className="grid grid-cols-[1fr_110px] items-center gap-3">
+        <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">Max Tokens</span>
+        <input
+          aria-label="Max Tokens"
+          data-help="Maximum number of tokens the model generates per response. 0 follows the context window."
+          value={Number.isFinite(displayValue) ? displayValue : 0}
+          min={0}
+          max={ctxSize}
+          step={1}
+          type="number"
+          onChange={(event) => {
+            const v = Math.max(0, Math.floor(Number(event.currentTarget.value) || 0));
+            onMaxTokensChange(v);
+          }}
+          className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+        />
+      </label>
+      <div className="mt-1 flex items-center justify-between">
+        <span className="mono text-[10px] text-[var(--text-muted)]">
+          {isAuto
+            ? `Auto · matches the context window (${ctxSize.toLocaleString()} tokens)`
+            : `User-set · context window is ${ctxSize.toLocaleString()} tokens`}
+        </span>
+        {!isAuto && (
+          <button
+            type="button"
+            onClick={() => onMaxTokensChange(0)}
+            className="mono text-[10px] text-[var(--accent-cyan)] hover:underline"
+          >
+            Reset to auto
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function RangeNumber({ label, value, min, max, step, onChange }: { label: string; value: number; min: number; max: number; step: number; onChange: (value: number) => void }) {
   return (
     <div>
@@ -1746,9 +1842,6 @@ function fitPrintPreloadUnsupportedReason(profile: ModelProfile): string | null 
   }
   if (profile.embeddingMode || profile.embeddingModelId) {
     return "Pre-load planning skipped: fit-print does not support embedding placement for this profile.";
-  }
-  if (profile.specType && profile.specType !== "disabled") {
-    return "Pre-load planning skipped: fit-print does not support speculative placement for this profile.";
   }
   return null;
 }

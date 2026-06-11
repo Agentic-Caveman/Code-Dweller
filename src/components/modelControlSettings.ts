@@ -60,7 +60,7 @@ export const advancedSettingSections: AdvancedSettingSection[] = [
   },
 ];
 
-export const SPEC_TYPE_OPTIONS = ["disabled", "draft-mtp"] as const;
+export const SPEC_TYPE_OPTIONS = ["disabled", "draft-simple", "draft-mtp"] as const;
 export const MIN_SPEC_DRAFT_N_MAX = 1;
 export const MAX_SPEC_DRAFT_N_MAX = 20;
 

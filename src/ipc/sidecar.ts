@@ -28,6 +28,7 @@ export interface ModelProfile {
   parallelSlots?: number;
   specType?: string;
   specDraftNMax?: number;
+  specDraftModel?: string | null;
   repairLoad?: boolean;
 }
 

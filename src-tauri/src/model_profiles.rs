@@ -15,7 +15,7 @@ use std::{
 use tauri::{AppHandle, State};
 
 const DEFAULT_CONTEXT_SIZE: u32 = 4096;
-const DEFAULT_PARALLEL: u32 = 2;
+const DEFAULT_PARALLEL: u32 = 4;
 const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
 const DEFAULT_BATCH_SIZE: u32 = 2048;
@@ -138,10 +138,11 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         parallel_slots: None,
         spec_type: Some(
             non_empty(profile.spec_type)
-                .filter(|value| value == "draft-mtp")
+                .filter(|value| value == "draft-mtp" || value == "draft-simple")
                 .unwrap_or_else(|| "disabled".to_string()),
         ),
         spec_draft_n_max: Some(profile.spec_draft_n_max.unwrap_or(2).clamp(1, 20)),
+        spec_draft_model: non_empty(profile.spec_draft_model),
         repair_load: profile.repair_load,
         tool_transport: normalize_tool_transport_probe(profile.tool_transport),
         tool_transport_policy: normalize_tool_transport_policy_string(
@@ -268,6 +269,159 @@ fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> io::Result<(
 
 fn profiles_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths.config.join("model-profiles.json")
+}
+
+fn migrations_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
+    paths.config.join("migrations.json")
+}
+
+fn read_migrations(paths: &CodeDwellerPaths) -> Map<String, Value> {
+    let path = migrations_path(paths);
+    if !path.exists() {
+        return Map::new();
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| if let Value::Object(m) = v { Some(m) } else { None })
+        .unwrap_or_default()
+}
+
+fn write_migrations(paths: &CodeDwellerPaths, migrations: &Map<String, Value>) -> CommandResult<()> {
+    fs::create_dir_all(&paths.config)
+        .map_err(|e| CommandError::ModelProfileFailed(format!("create config dir: {e}")))?;
+    let body = serde_json::to_vec_pretty(migrations)
+        .map_err(|e| CommandError::ModelProfileFailed(format!("serialize migrations: {e}")))?;
+    fs::write(migrations_path(paths), &body)
+        .map_err(|e| CommandError::ModelProfileFailed(format!("write migrations.json: {e}")))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationV1Result {
+    pub already_run: bool,
+    pub profiles_updated: usize,
+}
+
+/// One-time migration: bump profiles that still carry the old defaults
+/// (ctxSize=4096, parallel=2) to the new defaults (ctxSize=262144, parallel=4).
+/// Guarded by a flag in migrations.json; safe to call on every startup.
+#[tauri::command]
+pub async fn migrate_profile_defaults_v1(
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<MigrationV1Result> {
+    let paths = paths.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let migrations = read_migrations(&paths);
+        if migrations.get("profileDefaultsV1").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(MigrationV1Result { already_run: true, profiles_updated: 0 });
+        }
+
+        let mut profiles = read_profiles(&paths)?;
+        let mut updated = 0usize;
+        for value in profiles.values_mut() {
+            let obj = match value.as_object_mut() {
+                Some(o) => o,
+                None => continue,
+            };
+            // Only migrate the exact old defaults — don't clobber user-edited values.
+            let ctx_is_old_default = obj.get("ctxSize")
+                .and_then(Value::as_u64)
+                .map(|v| v == 4096)
+                .unwrap_or(true); // absent → was never set → also needs migration
+            let parallel_is_old_default = obj.get("parallel")
+                .and_then(Value::as_u64)
+                .map(|v| v == 2)
+                .unwrap_or(true);
+            let mut changed = false;
+            if ctx_is_old_default {
+                obj.insert("ctxSize".to_string(), Value::from(262144u32));
+                changed = true;
+            }
+            if parallel_is_old_default {
+                obj.insert("parallel".to_string(), Value::from(4u32));
+                changed = true;
+            }
+            if changed {
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            write_profiles_atomic(&paths, &profiles)?;
+        }
+
+        let mut migrations = migrations;
+        migrations.insert("profileDefaultsV1".to_string(), Value::from(true));
+        write_migrations(&paths, &migrations)?;
+
+        Ok(MigrationV1Result { already_run: false, profiles_updated: updated })
+    })
+    .await
+    .map_err(|e| CommandError::ModelProfileFailed(format!("migration task failed: {e}")))?
+}
+
+/// One-time migration: revert profiles that carry ctxSize=262144 (set by v1)
+/// back to 4096, and revert generation-config.json temperature=1.0 back to 0.7.
+/// Guarded by "profileDefaultsV2" flag in migrations.json.
+#[tauri::command]
+pub async fn migrate_profile_defaults_v2(
+    paths: State<'_, CodeDwellerPaths>,
+) -> CommandResult<MigrationV1Result> {
+    let paths = paths.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut migrations = read_migrations(&paths);
+        if migrations.get("profileDefaultsV2").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(MigrationV1Result { already_run: true, profiles_updated: 0 });
+        }
+
+        // --- model profiles ---
+        let mut profiles = read_profiles(&paths)?;
+        let mut updated = 0usize;
+        for value in profiles.values_mut() {
+            let obj = match value.as_object_mut() {
+                Some(o) => o,
+                None => continue,
+            };
+            let ctx_is_v1_default = obj.get("ctxSize")
+                .and_then(Value::as_u64)
+                .map(|v| v == 262144)
+                .unwrap_or(false);
+            if ctx_is_v1_default {
+                obj.insert("ctxSize".to_string(), Value::from(4096u32));
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            write_profiles_atomic(&paths, &profiles)?;
+        }
+
+        // --- generation-config.json ---
+        let gen_path = paths.config.join("generation-config.json");
+        if gen_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&gen_path) {
+                if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
+                    let temp_is_v1_default = obj.get("temperature")
+                        .and_then(Value::as_f64)
+                        .map(|v| (v - 1.0_f64).abs() < 1e-9)
+                        .unwrap_or(false);
+                    if temp_is_v1_default {
+                        obj.insert("temperature".to_string(), Value::from(0.7_f64));
+                        if let Ok(body) = serde_json::to_vec_pretty(&Value::Object(obj)) {
+                            let _ = fs::write(&gen_path, &body);
+                        }
+                    }
+                }
+            }
+        }
+
+        migrations.insert("profileDefaultsV2".to_string(), Value::from(true));
+        write_migrations(&paths, &migrations)?;
+
+        Ok(MigrationV1Result { already_run: false, profiles_updated: updated })
+    })
+    .await
+    .map_err(|e| CommandError::ModelProfileFailed(format!("migration v2 task failed: {e}")))?
 }
 
 fn validate_model_id(model_id: &str) -> CommandResult<()> {

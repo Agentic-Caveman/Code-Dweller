@@ -1,5 +1,10 @@
 import { create } from "zustand";
 import {
+  loadGenerationConfig,
+  saveGenerationConfig,
+  defaultGenerationConfig,
+} from "../ipc/generationConfig";
+import {
   createInferenceRequestId,
   inferenceGetStatus,
   inferenceRebaseTokenCounter,
@@ -165,6 +170,7 @@ interface ChatHistoryStore {
   statusCheckEventSequence: number;
   generationEventSequence: number;
   updateGenerationParams: (patch: Partial<GenerateParams>) => void;
+  loadGenerationParamsFromDisk: () => Promise<void>;
   sendMessage: (content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   setInteractionMode: (mode: InteractionMode, options?: { persist?: boolean; record?: boolean }) => Promise<InteractionMode>;
   setWorkspaceRootForSession: (root: string | null, options?: { persist?: boolean }) => Promise<void>;
@@ -218,8 +224,8 @@ export const SMART_PASTE_NO_MODEL_SUMMARY_ERROR =
   "Load a model in the Model Control Center before summarizing a smart paste.";
 
 const DEFAULT_CHAT_PARAMS: GenerateParams = {
-  temperature: 0,
-  maxTokens: 512,
+  temperature: 0.7,
+  maxTokens: 0,
   topP: 0.95,
   topK: 40,
   minP: 0.05,
@@ -514,7 +520,39 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   statusCheckEventSequence: 0,
   generationEventSequence: 0,
   updateGenerationParams: (patch) => {
-    set((state) => ({ generationParams: { ...state.generationParams, ...patch } }));
+    const next = { ...get().generationParams, ...patch };
+    set({ generationParams: next });
+    const cfg = defaultGenerationConfig();
+    void saveGenerationConfig({
+      temperature: next.temperature ?? cfg.temperature,
+      maxTokens: next.maxTokens ?? cfg.maxTokens,
+      topK: next.topK ?? cfg.topK,
+      topP: next.topP ?? cfg.topP,
+      minP: next.minP ?? cfg.minP,
+      repeatPenalty: next.repeatPenalty ?? cfg.repeatPenalty,
+      presencePenalty: next.presencePenalty ?? cfg.presencePenalty,
+      stop: next.stop ?? cfg.stop,
+    }).catch(() => undefined);
+  },
+
+  loadGenerationParamsFromDisk: async () => {
+    try {
+      const saved = await loadGenerationConfig();
+      set({
+        generationParams: {
+          temperature: saved.temperature,
+          maxTokens: saved.maxTokens,
+          topK: saved.topK,
+          topP: saved.topP,
+          minP: saved.minP,
+          repeatPenalty: saved.repeatPenalty,
+          presencePenalty: saved.presencePenalty,
+          stop: saved.stop,
+        },
+      });
+    } catch {
+      // Leave defaults in place if config hasn't been written yet.
+    }
   },
 
   createNewSession: async () => {
@@ -1027,9 +1065,16 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     };
 
     try {
+      const rawParams = options.params ?? get().generationParams;
+      const resolvedParams: GenerateParams = {
+        ...rawParams,
+        maxTokens: (!rawParams.maxTokens || rawParams.maxTokens <= 0)
+          ? (status.contextMax > 0 ? status.contextMax : undefined)
+          : rawParams.maxTokens,
+      };
       const run = await useInferenceStreamStore
         .getState()
-        .startStream(payloadMessages, options.params ?? get().generationParams, requestId, {
+        .startStream(payloadMessages, resolvedParams, requestId, {
           cancelOnFirstToken: options.cancelOnFirstToken,
           onToken: appendToken,
           // Backend-owned host correlation: the assistant bubble this run's tool
