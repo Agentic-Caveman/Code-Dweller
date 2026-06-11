@@ -1,12 +1,15 @@
 import {
   Ban,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   LoaderCircle,
   ShieldAlert,
   Terminal,
   XCircle,
 } from "lucide-react";
+import { useState } from "react";
 import type {
   ToolCall,
   ToolCallStatus,
@@ -162,12 +165,16 @@ function DetailList({ entries }: { entries: DetailEntry[] }) {
   );
 }
 
+const LIVE_STATUSES = new Set<ToolCallStatus>(["pending", "running", "permission_required"]);
+
 function ToolRow({ tool }: { tool: ToolCall }) {
   const status = STATUS_META[tool.status];
   const Icon = status.Icon;
+  const [open, setOpen] = useState(() => LIVE_STATUSES.has(tool.status));
   const targetEntries = toolTargetEntries(tool.target);
   const resultEntries = toolOutputEntries(tool);
   const auditEntries = permissionEntries(tool);
+  const Chevron = open ? ChevronDown : ChevronRight;
 
   return (
     <article
@@ -177,7 +184,12 @@ function ToolRow({ tool }: { tool: ToolCall }) {
       data-tool-status={tool.status}
       className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)]"
     >
-      <div className="flex min-w-0 items-center gap-2 border-b border-[var(--glass-border)] px-3 py-2">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex min-w-0 w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-[rgba(77,184,200,0.04)]"
+      >
+        <Chevron size={11} className="shrink-0 text-[var(--text-muted)]" />
         <Terminal size={12} className="shrink-0 text-[var(--accent-cyan)]" />
         <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">
           {tool.target.summary || tool.toolName}
@@ -189,16 +201,18 @@ function ToolRow({ tool }: { tool: ToolCall }) {
           <Icon size={10} className={tool.status === "running" ? "animate-spin" : undefined} />
           {status.label}
         </span>
-      </div>
-      <div className="px-3 py-2.5">
-        <div className="mono flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-[9.5px] text-[var(--text-muted)]">
-          <span>toolName: <span className="text-[var(--accent-cyan)]">{tool.toolName}</span></span>
-          <span>toolCallId: <span className="text-[var(--text-secondary)]">{tool.toolCallId}</span></span>
+      </button>
+      {open && (
+        <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
+          <div className="mono flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-[9.5px] text-[var(--text-muted)]">
+            <span>toolName: <span className="text-[var(--accent-cyan)]">{tool.toolName}</span></span>
+            <span>toolCallId: <span className="text-[var(--text-secondary)]">{tool.toolCallId}</span></span>
+          </div>
+          <DetailList entries={targetEntries} />
+          <DetailList entries={resultEntries} />
+          <DetailList entries={auditEntries} />
         </div>
-        <DetailList entries={targetEntries} />
-        <DetailList entries={resultEntries} />
-        <DetailList entries={auditEntries} />
-      </div>
+      )}
     </article>
   );
 }
