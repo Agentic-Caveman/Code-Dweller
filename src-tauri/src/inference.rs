@@ -42,6 +42,50 @@ pub struct InferenceState {
     inner: Mutex<InferenceInner>,
 }
 
+/// A stored non-local route assigned to a model role.
+#[derive(Debug, Clone)]
+enum ActiveRoute {
+    Frontier(FrontierRoute),
+    Subscription(SubscriptionRoute),
+}
+
+impl ActiveRoute {
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Frontier(f) => &f.model_id,
+            Self::Subscription(s) => &s.model_id,
+        }
+    }
+    fn route_name(&self) -> &'static str {
+        match self {
+            Self::Frontier(_) => "frontier",
+            Self::Subscription(_) => "subscription",
+        }
+    }
+    fn context_max(&self) -> u32 {
+        match self {
+            Self::Frontier(f) => f.context_max,
+            Self::Subscription(s) => s.context_max,
+        }
+    }
+    fn to_generation_route(&self) -> GenerationRoute {
+        match self {
+            Self::Frontier(f) => GenerationRoute::Frontier {
+                model_id: f.model_id.clone(),
+                provider_id: f.provider_id.clone(),
+                endpoint: f.endpoint.clone(),
+                context_max: f.context_max,
+            },
+            Self::Subscription(s) => GenerationRoute::Subscription {
+                model_id: s.model_id.clone(),
+                endpoint: s.endpoint.clone(),
+                context_max: s.context_max,
+                probe: s.probe,
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct InferenceInner {
     authoritative_context_used: u32,
@@ -49,8 +93,11 @@ struct InferenceInner {
     frontier_cost_usd: f64,
     auto_compact_emitted: bool,
     active_requests: HashMap<String, Arc<ActiveRequest>>,
-    frontier_route: Option<FrontierRoute>,
-    subscription_route: Option<SubscriptionRoute>,
+    /// Route for the main chat agent (caveman / both).
+    caveman_route: Option<ActiveRoute>,
+    /// Route for sub-agents. When None and caveman_route is Some, sub-agents
+    /// fall through to the caveman route (matching "both" semantics).
+    subagent_route: Option<ActiveRoute>,
     transport_state: ToolTransportState,
 }
 
@@ -154,6 +201,7 @@ impl ActiveRequest {
 #[derive(Debug, Clone)]
 struct FrontierRoute {
     model_id: String,
+    provider_id: String,
     endpoint: String,
     context_max: u32,
 }
@@ -175,6 +223,7 @@ enum GenerationRoute {
     },
     Frontier {
         model_id: String,
+        provider_id: String,
         endpoint: String,
         context_max: u32,
     },
@@ -218,6 +267,15 @@ impl GenerationRoute {
             Self::Subscription { .. } => "subscription",
         }
     }
+
+    // Frontier provider id ("openai" | "anthropic" | "google" | "openrouter")
+    // for routes that target an API-key provider; None for local/subscription.
+    fn frontier_provider(&self) -> Option<&str> {
+        match self {
+            Self::Frontier { provider_id, .. } => Some(provider_id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -231,6 +289,10 @@ pub struct GenerateParams {
     pub repeat_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
     pub stop: Option<Vec<String>>,
+    /// True when this generation originates from a sub-agent rather than the
+    /// main chat. Routes to subagent_route when one is configured.
+    #[serde(default)]
+    pub is_subagent: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,6 +305,11 @@ pub struct InferenceStatus {
     pub context_max: u32,
     pub cumulative_inferred_tokens: u32,
     pub frontier_cost_usd: f64,
+    /// Model id active for sub-agents, if different from the caveman route.
+    pub subagent_model_id: Option<String>,
+    /// Route name for sub-agents ("local" | "frontier" | "subscription"),
+    /// if different from the caveman route.
+    pub subagent_route: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +423,7 @@ pub fn inference_activate_subscription_model(
     inference: State<'_, InferenceState>,
     subscription_state: State<'_, SubscriptionState>,
     model_id: String,
+    role: Option<String>, // "caveman" | "subagent" | "both" (default "both")
 ) -> CommandResult<InferenceStatus> {
     let paths = paths.inner();
     if !subscription_state.inner().is_connected(paths) {
@@ -365,17 +433,85 @@ pub fn inference_activate_subscription_model(
     }
     let endpoint = subscription::subscription_responses_endpoint(paths)?;
     let (resolved_model, context_window) = subscription::subscription_model_target(paths, &model_id)?;
-    {
-        let mut inner = inference.inner().inner.lock().unwrap();
-        inner.subscription_route = Some(SubscriptionRoute {
-            model_id: resolved_model,
-            endpoint,
-            context_max: if context_window > 0 { context_window } else { 128_000 },
-            probe: false,
-        });
-        inner.frontier_route = None;
-    }
+    let route = ActiveRoute::Subscription(SubscriptionRoute {
+        model_id: resolved_model,
+        endpoint,
+        context_max: if context_window > 0 { context_window } else { 128_000 },
+        probe: false,
+    });
+    assign_role_routes(inference.inner(), role.as_deref(), route);
     Ok(inference_status(sidecar.inner(), inference.inner()))
+}
+
+/// Activate a connected API-key frontier provider model (OpenAI, Google, OpenRouter)
+/// as the active chat route. The API key is read from the OS keyring.
+/// Pass `context_max = 0` to fall back to the model's declared context window.
+#[tauri::command]
+pub fn inference_activate_frontier_model(
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    inference: State<'_, InferenceState>,
+    provider_id: String,
+    model_id: String,
+    context_max: u32,
+    role: Option<String>, // "caveman" | "subagent" | "both" (default "both")
+) -> CommandResult<InferenceStatus> {
+    let endpoint = frontier_chat_endpoint(&provider_id, &model_id);
+    let target = format!("CodeDweller_Frontier_{provider_id}");
+    let has_key = crate::secure_keyring::get(&target)
+        .map(|opt| opt.is_some())
+        .unwrap_or(false);
+    if !has_key {
+        return Err(CommandError::InferenceFailed(format!(
+            "Frontier provider '{provider_id}' is not connected. Add an API key in the Frontier panel.",
+        )));
+    }
+    let route = ActiveRoute::Frontier(FrontierRoute {
+        model_id: model_id.clone(),
+        provider_id: provider_id.clone(),
+        endpoint,
+        context_max: if context_max > 0 { context_max } else { 128_000 },
+    });
+    assign_role_routes(inference.inner(), role.as_deref(), route);
+    let _ = paths;
+    Ok(inference_status(sidecar.inner(), inference.inner()))
+}
+
+fn frontier_chat_endpoint(provider_id: &str, model_id: &str) -> String {
+    match provider_id {
+        "openai" => "https://api.openai.com/v1/chat/completions".to_string(),
+        "anthropic" => "https://api.anthropic.com/v1/messages".to_string(),
+        // Native Gemini streaming endpoint (matches the Electron reference). The
+        // OpenAI-compat shim drops usage metadata and tool calls, so we use the
+        // native :streamGenerateContent SSE endpoint instead.
+        "google" => format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model_id}:streamGenerateContent?alt=sse"
+        ),
+        "openrouter" => "https://openrouter.ai/api/v1/chat/completions".to_string(),
+        _ => format!("https://api.{provider_id}.com/v1/chat/completions"),
+    }
+}
+
+/// Assign an ActiveRoute to the appropriate role slots.
+/// "caveman" → caveman_route only. "subagent" → subagent_route only.
+/// Everything else (None / "both") → both slots (clears the other).
+fn assign_role_routes(inference: &InferenceState, role: Option<&str>, route: ActiveRoute) {
+    let mut inner = inference.inner.lock().unwrap();
+    match role {
+        Some("caveman") => {
+            inner.caveman_route = Some(route);
+            // leave subagent_route untouched
+        }
+        Some("subagent") => {
+            inner.subagent_route = Some(route);
+            // leave caveman_route untouched
+        }
+        _ => {
+            // "both" or unspecified: serve as the shared route for both roles.
+            inner.caveman_route = Some(route);
+            inner.subagent_route = None;
+        }
+    }
 }
 
 /// Drop any active frontier/subscription route so inference resolves against the
@@ -458,8 +594,8 @@ pub(crate) fn reset_tool_transport_state_for_app(app: &AppHandle) {
 
 pub(crate) fn clear_generation_routes(inference: &InferenceState) {
     let mut inner = inference.inner.lock().unwrap();
-    inner.subscription_route = None;
-    inner.frontier_route = None;
+    inner.caveman_route = None;
+    inner.subagent_route = None;
 }
 
 /// Clear any active frontier/subscription route. Called when a local model is
@@ -655,8 +791,18 @@ async fn generate_inner_with_options(
             "requestId is required before inference_generate".to_string(),
         ));
     }
-    let route = resolve_route(sidecar, inference)?;
-    let payload_tokens = estimate_payload_tokens(&messages);
+    let route = resolve_route(sidecar, inference, params.is_subagent)?;
+    // Anthropic/Google expose authoritative count endpoints; use them for the
+    // pre-generation context meter, falling back to the estimate on any failure.
+    // OpenAI/OpenRouter/local have no count endpoint, so the estimate stands.
+    let payload_tokens = match route.frontier_provider() {
+        Some(provider @ ("anthropic" | "google")) => {
+            count_frontier_input_tokens(provider, route.model_id(), &messages)
+                .await
+                .unwrap_or_else(|| estimate_payload_tokens(&messages))
+        }
+        _ => estimate_payload_tokens(&messages),
+    };
     let guard = build_context_guard_result(&messages, 0, route.context_max());
     if !guard.allowed {
         return Err(CommandError::InferenceFailed(guard.reason));
@@ -886,7 +1032,12 @@ fn should_recover_after_empty_stop(
 }
 
 fn is_normal_stop_finish_reason(finish_reason: Option<&str>) -> bool {
-    matches!(finish_reason, Some("stop"))
+    // Equivalent "natural end of turn" reasons across providers: OpenAI/OpenRouter
+    // "stop", Anthropic "end_turn", Google "STOP".
+    matches!(
+        finish_reason.map(str::to_ascii_lowercase).as_deref(),
+        Some("stop") | Some("end_turn")
+    )
 }
 
 fn command_failure_recovery_directive(failure: &CommandFailureContext) -> String {
@@ -1262,11 +1413,32 @@ async fn stream_chat_completion_once(
         &allowed_tools,
     );
 
-    let mut response = client
+    let mut request = client
         .post(route.endpoint())
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
-        .json(&body)
+        .json(&body);
+    if let GenerationRoute::Frontier { provider_id, .. } = route {
+        let target = format!("CodeDweller_Frontier_{provider_id}");
+        let api_key = crate::secure_keyring::get(&target)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !api_key.is_empty() {
+            request = match provider_id.as_str() {
+                "anthropic" => request
+                    .header("x-api-key", &api_key)
+                    .header("anthropic-version", "2023-06-01"),
+                "google" => request.header("x-goog-api-key", &api_key),
+                "openrouter" => request
+                    .bearer_auth(&api_key)
+                    .header("HTTP-Referer", "https://codedweller.local")
+                    .header("X-Title", "Code Dweller"),
+                _ => request.bearer_auth(&api_key),
+            };
+        }
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|error| {
@@ -1288,6 +1460,7 @@ async fn stream_chat_completion_once(
     let mut native_tool_calls = ChatToolCallAccumulator::default();
     let mut assistant_output_markup = AssistantOutputMarkupParser::default();
     let mut finish_reason = None;
+    let mut usage = FrontierUsage::default();
     let mut completed = false;
 
     loop {
@@ -1327,6 +1500,7 @@ async fn stream_chat_completion_once(
                 &mut native_tool_calls,
                 &mut assistant_output_markup,
                 &mut finish_reason,
+                &mut usage,
                 !buffer_visible_content,
             )? {
                 completed = true;
@@ -1376,6 +1550,11 @@ async fn stream_chat_completion_once(
         &parsed_remainder.reasoning,
     )?;
 
+    // Apply frontier cost from the provider-reported usage, if any.
+    if let Some(provider_id) = route.frontier_provider() {
+        apply_frontier_cost(app, paths, inference, provider_id, route.model_id(), &usage)?;
+    }
+
     Ok(ChatCompletionPassResult {
         done: InferenceDonePayload {
             request_id,
@@ -1398,6 +1577,13 @@ fn chat_completion_request_body(
     native_tools_enabled: bool,
     allowed_tools: &[String],
 ) -> Value {
+    // Frontier providers that diverge from the OpenAI chat-completions schema
+    // get their own request shape, mirroring the Electron reference.
+    match route.frontier_provider() {
+        Some("anthropic") => return anthropic_request_body(route, messages, params, native_tools_enabled, allowed_tools),
+        Some("google") => return google_request_body(messages, params, native_tools_enabled, allowed_tools),
+        _ => {}
+    }
     let mut body = json!({
         "model": route.model_id(),
         "messages": messages,
@@ -1407,6 +1593,10 @@ fn chat_completion_request_body(
     });
     if matches!(route, GenerationRoute::Local { .. }) {
         body["add_generation_prompt"] = json!(true);
+    } else {
+        // Ask OpenAI/OpenRouter to include token usage in the final stream chunk
+        // so cost tracking has authoritative input/output counts.
+        body["stream_options"] = json!({ "include_usage": true });
     }
     if let Some(max_tokens) = params.max_tokens {
         body["max_tokens"] = json!(max_tokens);
@@ -1431,6 +1621,114 @@ fn chat_completion_request_body(
         body["tool_choice"] = json!("auto");
     }
     body
+}
+
+// Split messages into an Anthropic-style system string + role-filtered messages.
+fn split_system_messages(messages: &[Value]) -> (String, Vec<Value>) {
+    let system = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+        .map(message_text_content)
+        .filter(|c| !c.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let rest = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+        .map(|m| {
+            let role = match m.get("role").and_then(Value::as_str) {
+                Some("assistant") => "assistant",
+                _ => "user",
+            };
+            json!({ "role": role, "content": message_text_content(m) })
+        })
+        .collect::<Vec<_>>();
+    (system, rest)
+}
+
+fn anthropic_request_body(
+    route: &GenerationRoute,
+    messages: &[Value],
+    params: &GenerateParams,
+    native_tools_enabled: bool,
+    allowed_tools: &[String],
+) -> Value {
+    let (system, rest) = split_system_messages(messages);
+    let mut body = json!({
+        "model": route.model_id(),
+        "messages": rest,
+        "stream": true,
+        "max_tokens": params.max_tokens.unwrap_or(4096),
+        "temperature": params.temperature.unwrap_or(0.7),
+    });
+    if !system.trim().is_empty() {
+        body["system"] = json!(system);
+    }
+    if native_tools_enabled {
+        body["tools"] = json!(anthropic_tools(allowed_tools));
+    }
+    body
+}
+
+fn anthropic_tools(allowed_tools: &[String]) -> Vec<Value> {
+    filtered_registry(allowed_tools)
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool_parameters(&tool),
+            })
+        })
+        .collect()
+}
+
+fn google_request_body(
+    messages: &[Value],
+    params: &GenerateParams,
+    native_tools_enabled: bool,
+    allowed_tools: &[String],
+) -> Value {
+    let (system, _) = split_system_messages(messages);
+    let contents = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+        .map(|m| {
+            let role = match m.get("role").and_then(Value::as_str) {
+                Some("assistant") => "model",
+                _ => "user",
+            };
+            json!({ "role": role, "parts": [{ "text": message_text_content(m) }] })
+        })
+        .collect::<Vec<_>>();
+    let mut body = json!({
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": params.max_tokens.unwrap_or(4096),
+            "temperature": params.temperature.unwrap_or(0.7),
+            "topP": params.top_p.unwrap_or(1.0),
+        },
+    });
+    if !system.trim().is_empty() {
+        body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+    }
+    if native_tools_enabled {
+        body["tools"] = json!([{ "functionDeclarations": google_tools(allowed_tools) }]);
+    }
+    body
+}
+
+fn google_tools(allowed_tools: &[String]) -> Vec<Value> {
+    filtered_registry(allowed_tools)
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool_parameters(&tool),
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -2292,6 +2590,15 @@ fn emit_reasoning_delta(
     Ok(())
 }
 
+// Authoritative input/output token counts reported by a frontier provider's
+// stream, used for cost accounting once the pass completes.
+#[derive(Debug, Default, Clone, Copy)]
+struct FrontierUsage {
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_sse_line(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2306,6 +2613,7 @@ fn process_sse_line(
     native_tool_calls: &mut ChatToolCallAccumulator,
     assistant_output_markup: &mut AssistantOutputMarkupParser,
     finish_reason: &mut Option<String>,
+    usage: &mut FrontierUsage,
     emit_content_immediately: bool,
 ) -> CommandResult<bool> {
     if line.is_empty() || !line.starts_with("data: ") {
@@ -2319,6 +2627,145 @@ fn process_sse_line(
         Ok(value) => value,
         Err(_) => return Ok(false),
     };
+    match route.frontier_provider() {
+        Some("anthropic") => process_anthropic_sse(
+            app, paths, inference, request_id, route, cancel, &parsed,
+            generated_content, generated_reasoning, generated_tool_calls,
+            native_tool_calls, assistant_output_markup, finish_reason, usage,
+            emit_content_immediately,
+        ),
+        Some("google") => process_google_sse(
+            app, paths, inference, request_id, route, cancel, &parsed,
+            generated_content, generated_reasoning, generated_tool_calls,
+            native_tool_calls, assistant_output_markup, finish_reason, usage,
+            emit_content_immediately,
+        ),
+        _ => process_openai_sse(
+            app, paths, inference, request_id, route, cancel, &parsed,
+            generated_content, generated_reasoning, generated_tool_calls,
+            native_tool_calls, assistant_output_markup, finish_reason, usage,
+            emit_content_immediately,
+        ),
+    }
+}
+
+// Shared: stream a visible content delta (markup-parsed), account tokens, emit,
+// and stop on live context overflow. Returns Ok(true) when the pass must stop.
+fn emit_content_chunk(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    request_id: &str,
+    route: &GenerationRoute,
+    assistant_output_markup: &mut AssistantOutputMarkupParser,
+    generated_content: &mut String,
+    generated_reasoning: &mut String,
+    token: &str,
+    emit_content_immediately: bool,
+) -> CommandResult<bool> {
+    if token.is_empty() {
+        return Ok(false);
+    }
+    let parsed = assistant_output_markup.consume(token);
+    if !parsed.visible.is_empty() {
+        generated_content.push_str(&parsed.visible);
+        apply_stream_token_accounting(
+            app,
+            paths,
+            inference,
+            estimate_text_tokens(&parsed.visible),
+            estimate_text_tokens(&parsed.visible),
+            route.context_max(),
+        )?;
+        if emit_content_immediately {
+            emit_token(
+                app,
+                &InferenceTokenPayload {
+                    request_id: request_id.to_string(),
+                    token: parsed.visible,
+                    kind: "content".to_string(),
+                },
+            )?;
+        }
+    }
+    emit_reasoning_delta(
+        app,
+        paths,
+        inference,
+        request_id,
+        route,
+        generated_reasoning,
+        &parsed.reasoning,
+    )?;
+    if route.context_max() > 0
+        && inference.inner.lock().unwrap().authoritative_context_used >= route.context_max()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+// Shared: record an OpenAI-format tool_calls delta (also used by adapters that
+// synthesize that shape from Anthropic/Google streams).
+fn record_tool_call_delta(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    request_id: &str,
+    route: &GenerationRoute,
+    native_tool_calls: &mut ChatToolCallAccumulator,
+    generated_tool_calls: &mut String,
+    tool_calls: &Value,
+) -> CommandResult<()> {
+    native_tool_calls.push_delta(tool_calls);
+    let serialized = serde_json::to_string(tool_calls).map_err(|error| {
+        CommandError::InferenceFailed(format!("serialize tool call delta: {error}"))
+    })?;
+    generated_tool_calls.push_str(&serialized);
+    apply_stream_token_accounting(
+        app,
+        paths,
+        inference,
+        estimate_text_tokens(&serialized),
+        estimate_text_tokens(&serialized),
+        route.context_max(),
+    )?;
+    emit_token(
+        app,
+        &InferenceTokenPayload {
+            request_id: request_id.to_string(),
+            token: serialized,
+            kind: "toolCall".to_string(),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_openai_sse(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    request_id: &str,
+    route: &GenerationRoute,
+    cancel: &Arc<ActiveRequest>,
+    parsed: &Value,
+    generated_content: &mut String,
+    generated_reasoning: &mut String,
+    generated_tool_calls: &mut String,
+    native_tool_calls: &mut ChatToolCallAccumulator,
+    assistant_output_markup: &mut AssistantOutputMarkupParser,
+    finish_reason: &mut Option<String>,
+    usage: &mut FrontierUsage,
+    emit_content_immediately: bool,
+) -> CommandResult<bool> {
+    if let Some(u) = parsed.get("usage") {
+        if let Some(v) = u.get("prompt_tokens").and_then(Value::as_u64) {
+            usage.input_tokens = Some(v as u32);
+        }
+        if let Some(v) = u.get("completion_tokens").and_then(Value::as_u64) {
+            usage.output_tokens = Some(v as u32);
+        }
+    }
     let Some(choice) = parsed
         .get("choices")
         .and_then(Value::as_array)
@@ -2333,26 +2780,9 @@ fn process_sse_line(
         return Ok(false);
     };
     if let Some(tool_calls) = delta.get("tool_calls") {
-        native_tool_calls.push_delta(tool_calls);
-        let serialized = serde_json::to_string(tool_calls).map_err(|error| {
-            CommandError::InferenceFailed(format!("serialize tool call delta: {error}"))
-        })?;
-        generated_tool_calls.push_str(&serialized);
-        apply_stream_token_accounting(
-            app,
-            paths,
-            inference,
-            estimate_text_tokens(&serialized),
-            estimate_text_tokens(&serialized),
-            route.context_max(),
-        )?;
-        emit_token(
-            app,
-            &InferenceTokenPayload {
-                request_id: request_id.to_string(),
-                token: serialized,
-                kind: "toolCall".to_string(),
-            },
+        record_tool_call_delta(
+            app, paths, inference, request_id, route,
+            native_tool_calls, generated_tool_calls, tool_calls,
         )?;
     }
     if let Some(reasoning) = delta
@@ -2361,54 +2791,201 @@ fn process_sse_line(
         .and_then(Value::as_str)
     {
         emit_reasoning_delta(
-            app,
-            paths,
-            inference,
-            request_id,
-            route,
-            generated_reasoning,
-            reasoning,
+            app, paths, inference, request_id, route, generated_reasoning, reasoning,
         )?;
     }
     if let Some(token) = delta.get("content").and_then(Value::as_str) {
-        if !token.is_empty() {
-            let parsed = assistant_output_markup.consume(token);
-            if !parsed.visible.is_empty() {
-                generated_content.push_str(&parsed.visible);
-                apply_stream_token_accounting(
-                    app,
-                    paths,
-                    inference,
-                    estimate_text_tokens(&parsed.visible),
-                    estimate_text_tokens(&parsed.visible),
-                    route.context_max(),
-                )?;
-                if emit_content_immediately {
-                    emit_token(
-                        app,
-                        &InferenceTokenPayload {
-                            request_id: request_id.to_string(),
-                            token: parsed.visible,
-                            kind: "content".to_string(),
-                        },
+        if emit_content_chunk(
+            app, paths, inference, request_id, route,
+            assistant_output_markup, generated_content, generated_reasoning,
+            token, emit_content_immediately,
+        )? {
+            *finish_reason = Some("live_context_overflow".to_string());
+            cancel.cancel();
+            return Ok(true);
+        }
+    }
+    Ok(cancel.is_cancelled())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_anthropic_sse(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    request_id: &str,
+    route: &GenerationRoute,
+    cancel: &Arc<ActiveRequest>,
+    parsed: &Value,
+    generated_content: &mut String,
+    generated_reasoning: &mut String,
+    generated_tool_calls: &mut String,
+    native_tool_calls: &mut ChatToolCallAccumulator,
+    assistant_output_markup: &mut AssistantOutputMarkupParser,
+    finish_reason: &mut Option<String>,
+    usage: &mut FrontierUsage,
+    emit_content_immediately: bool,
+) -> CommandResult<bool> {
+    let event_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
+    match event_type {
+        "message_start" => {
+            if let Some(v) = parsed
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+            {
+                usage.input_tokens = Some(v as u32);
+            }
+        }
+        "content_block_start" => {
+            // A tool_use block opens with its id + name; seed a synthetic
+            // OpenAI-format tool_call delta so the shared accumulator collects it.
+            if let Some(block) = parsed.get("content_block") {
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    let delta = json!([{
+                        "index": index,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": "" }
+                    }]);
+                    record_tool_call_delta(
+                        app, paths, inference, request_id, route,
+                        native_tool_calls, generated_tool_calls, &delta,
                     )?;
                 }
             }
-            emit_reasoning_delta(
-                app,
-                paths,
-                inference,
-                request_id,
-                route,
-                generated_reasoning,
-                &parsed.reasoning,
-            )?;
-            if route.context_max() > 0
-                && inference.inner.lock().unwrap().authoritative_context_used >= route.context_max()
+        }
+        "content_block_delta" => {
+            let delta = parsed.get("delta");
+            let delta_type = delta
+                .and_then(|d| d.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match delta_type {
+                "text_delta" => {
+                    if let Some(text) = delta.and_then(|d| d.get("text")).and_then(Value::as_str) {
+                        if emit_content_chunk(
+                            app, paths, inference, request_id, route,
+                            assistant_output_markup, generated_content, generated_reasoning,
+                            text, emit_content_immediately,
+                        )? {
+                            *finish_reason = Some("live_context_overflow".to_string());
+                            cancel.cancel();
+                            return Ok(true);
+                        }
+                    }
+                }
+                "input_json_delta" => {
+                    if let Some(partial) =
+                        delta.and_then(|d| d.get("partial_json")).and_then(Value::as_str)
+                    {
+                        let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        let tc = json!([{
+                            "index": index,
+                            "function": { "arguments": partial }
+                        }]);
+                        record_tool_call_delta(
+                            app, paths, inference, request_id, route,
+                            native_tool_calls, generated_tool_calls, &tc,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        "message_delta" => {
+            if let Some(reason) = parsed
+                .get("delta")
+                .and_then(|d| d.get("stop_reason"))
+                .and_then(Value::as_str)
             {
-                *finish_reason = Some("live_context_overflow".to_string());
-                cancel.cancel();
-                return Ok(true);
+                *finish_reason = Some(reason.to_string());
+            }
+            if let Some(v) = parsed
+                .get("usage")
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+            {
+                usage.output_tokens = Some(v as u32);
+            }
+        }
+        "message_stop" => return Ok(true),
+        _ => {}
+    }
+    Ok(cancel.is_cancelled())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_google_sse(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    request_id: &str,
+    route: &GenerationRoute,
+    cancel: &Arc<ActiveRequest>,
+    parsed: &Value,
+    generated_content: &mut String,
+    generated_reasoning: &mut String,
+    generated_tool_calls: &mut String,
+    native_tool_calls: &mut ChatToolCallAccumulator,
+    assistant_output_markup: &mut AssistantOutputMarkupParser,
+    finish_reason: &mut Option<String>,
+    usage: &mut FrontierUsage,
+    emit_content_immediately: bool,
+) -> CommandResult<bool> {
+    if let Some(meta) = parsed.get("usageMetadata") {
+        if let Some(v) = meta.get("promptTokenCount").and_then(Value::as_u64) {
+            usage.input_tokens = Some(v as u32);
+        }
+        if let Some(v) = meta.get("candidatesTokenCount").and_then(Value::as_u64) {
+            usage.output_tokens = Some(v as u32);
+        }
+    }
+    let Some(candidate) = parsed
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+    else {
+        return Ok(cancel.is_cancelled());
+    };
+    if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+        *finish_reason = Some(reason.to_string());
+    }
+    if let Some(parts) = candidate
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+    {
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if emit_content_chunk(
+                    app, paths, inference, request_id, route,
+                    assistant_output_markup, generated_content, generated_reasoning,
+                    text, emit_content_immediately,
+                )? {
+                    *finish_reason = Some("live_context_overflow".to_string());
+                    cancel.cancel();
+                    return Ok(true);
+                }
+            }
+            if let Some(call) = part.get("functionCall") {
+                let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                let tc = json!([{
+                    "index": 0,
+                    "id": format!("google-{}", Uuid::new_v4()),
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments }
+                }]);
+                record_tool_call_delta(
+                    app, paths, inference, request_id, route,
+                    native_tool_calls, generated_tool_calls, &tc,
+                )?;
             }
         }
     }
@@ -2463,22 +3040,17 @@ fn cancel_request(inference: &InferenceState, request_id: &str) -> bool {
 fn resolve_route(
     sidecar: &LlamaSidecarState,
     inference: &InferenceState,
+    is_subagent: bool,
 ) -> CommandResult<GenerationRoute> {
     let inner = inference.inner.lock().unwrap();
-    if let Some(subscription) = inner.subscription_route.clone() {
-        return Ok(GenerationRoute::Subscription {
-            model_id: subscription.model_id,
-            endpoint: subscription.endpoint,
-            context_max: subscription.context_max,
-            probe: subscription.probe,
-        });
-    }
-    if let Some(frontier) = inner.frontier_route.clone() {
-        return Ok(GenerationRoute::Frontier {
-            model_id: frontier.model_id,
-            endpoint: frontier.endpoint,
-            context_max: frontier.context_max,
-        });
+    // Pick the per-role route, falling back: subagent → caveman → local.
+    let active = if is_subagent {
+        inner.subagent_route.as_ref().or(inner.caveman_route.as_ref())
+    } else {
+        inner.caveman_route.as_ref()
+    };
+    if let Some(route) = active {
+        return Ok(route.to_generation_route());
     }
     drop(inner);
     let status = sidecar::sidecar_status_snapshot(sidecar);
@@ -2515,37 +3087,38 @@ fn inference_status_with_context_max(
     context_max_override: Option<u32>,
 ) -> InferenceStatus {
     let inner = inference.inner.lock().unwrap();
-    if let Some(subscription) = &inner.subscription_route {
+    // Subagent supplemental info: only populated when the subagent route differs
+    // from the caveman route (i.e. an explicit subagent assignment was made).
+    let (subagent_model_id, subagent_route_name) = match &inner.subagent_route {
+        Some(sub) => (Some(sub.model_id().to_string()), Some(sub.route_name().to_string())),
+        None => (None, None),
+    };
+    if let Some(caveman) = &inner.caveman_route {
         return InferenceStatus {
-            model_id: subscription.model_id.clone(),
+            model_id: caveman.model_id().to_string(),
             loaded: true,
-            route: "subscription".to_string(),
+            route: caveman.route_name().to_string(),
             context_used: inner.authoritative_context_used,
-            context_max: context_max_override.unwrap_or(subscription.context_max),
+            context_max: context_max_override.unwrap_or(caveman.context_max()),
             cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
             frontier_cost_usd: inner.frontier_cost_usd,
+            subagent_model_id,
+            subagent_route: subagent_route_name,
         };
     }
-    if let Some(frontier) = &inner.frontier_route {
-        return InferenceStatus {
-            model_id: frontier.model_id.clone(),
-            loaded: true,
-            route: "frontier".to_string(),
-            context_used: inner.authoritative_context_used,
-            context_max: context_max_override.unwrap_or(frontier.context_max),
-            cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
-            frontier_cost_usd: inner.frontier_cost_usd,
-        };
-    }
+    // No caveman override — report local sidecar, but subagent may still have a
+    // frontier override.
     let sidecar_status = sidecar::sidecar_status_snapshot(sidecar);
     InferenceStatus {
         model_id: sidecar_status.model_id,
-        loaded: sidecar_status.loaded,
+        loaded: sidecar_status.loaded || subagent_route_name.is_some(),
         route: "local".to_string(),
         context_used: inner.authoritative_context_used,
         context_max: context_max_override.unwrap_or(sidecar_status.context_max),
         cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
         frontier_cost_usd: inner.frontier_cost_usd,
+        subagent_model_id,
+        subagent_route: subagent_route_name,
     }
 }
 
@@ -2597,12 +3170,127 @@ fn emit_token_count_for_inner(
     )
 }
 
-fn current_context_max(sidecar: &LlamaSidecarState, inner: &InferenceInner) -> u32 {
-    if let Some(subscription) = &inner.subscription_route {
-        return subscription.context_max;
+// Accumulate frontier spend from a provider-reported usage block using the
+// pricing recorded in the frontier model cache, then push a token-count update
+// so the UI reflects the new cumulative cost. No-op when usage or pricing is
+// unavailable (the cost meter then stays at its last value).
+fn apply_frontier_cost(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    provider_id: &str,
+    model_id: &str,
+    usage: &FrontierUsage,
+) -> CommandResult<()> {
+    let input = usage.input_tokens.unwrap_or(0);
+    let output = usage.output_tokens.unwrap_or(0);
+    if input == 0 && output == 0 {
+        return Ok(());
     }
-    if let Some(frontier) = &inner.frontier_route {
-        return frontier.context_max;
+    let Some((input_per_million, output_per_million)) =
+        crate::frontier::lookup_model_pricing(paths, provider_id, model_id)
+    else {
+        return Ok(());
+    };
+    let cost = (input as f64 / 1_000_000.0) * input_per_million
+        + (output as f64 / 1_000_000.0) * output_per_million;
+    if cost <= 0.0 {
+        return Ok(());
+    }
+    let context_max = {
+        let mut inner = inference.inner.lock().unwrap();
+        inner.frontier_cost_usd += cost;
+        inner.caveman_route.as_ref().map(|r| r.context_max()).unwrap_or(0)
+    };
+    let inner = inference.inner.lock().unwrap();
+    emit_token_count_for_inner(app, paths, &inner, context_max)
+}
+
+// Authoritative input-token count via the provider's count endpoint
+// (Anthropic /v1/messages/count_tokens, Google :countTokens). Returns None on
+// any failure so the caller can fall back to the local estimate.
+async fn count_frontier_input_tokens(
+    provider_id: &str,
+    model_id: &str,
+    messages: &[Value],
+) -> Option<u32> {
+    let target = format!("CodeDweller_Frontier_{provider_id}");
+    let api_key = crate::secure_keyring::get(&target).ok().flatten()?;
+    if api_key.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::new();
+    match provider_id {
+        "anthropic" => {
+            let (system, rest) = split_system_messages(messages);
+            let mut body = json!({ "model": model_id, "messages": rest });
+            if !system.trim().is_empty() {
+                body["system"] = json!(system);
+            }
+            let response = client
+                .post("https://api.anthropic.com/v1/messages/count_tokens")
+                .header("content-type", "application/json")
+                .header("x-api-key", &api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let value: Value = response.json().await.ok()?;
+            value
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+        }
+        "google" => {
+            let (system, _) = split_system_messages(messages);
+            let contents = messages
+                .iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+                .map(|m| {
+                    let role = match m.get("role").and_then(Value::as_str) {
+                        Some("assistant") => "model",
+                        _ => "user",
+                    };
+                    json!({ "role": role, "parts": [{ "text": message_text_content(m) }] })
+                })
+                .collect::<Vec<_>>();
+            let mut body = json!({ "contents": contents });
+            if !system.trim().is_empty() {
+                body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+            }
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model_id}:countTokens"
+            );
+            let response = client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("x-goog-api-key", &api_key)
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let value: Value = response.json().await.ok()?;
+            value
+                .get("totalTokens")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+        }
+        _ => None,
+    }
+}
+
+fn current_context_max(sidecar: &LlamaSidecarState, inner: &InferenceInner) -> u32 {
+    if let Some(caveman) = &inner.caveman_route {
+        return caveman.context_max();
     }
     sidecar::sidecar_status_snapshot(sidecar).context_max
 }

@@ -146,6 +146,8 @@ import { useAutonomousModeStore, deriveMode, type PermissionMode } from "./store
 import { useModelControlStore } from "./stores/modelControlStore";
 import { useActiveModelStore, useActiveModelPoller } from "./stores/activeModelStore";
 import { useSubscriptionStore } from "./stores/subscriptionStore";
+import { useFrontierStore } from "./stores/frontierStore";
+import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel } from "./ipc/inference";
 import "./App.css";
 
 type ViewId =
@@ -3711,21 +3713,31 @@ function ModelPicker() {
   useActiveModelPoller();
 
   const status = useActiveModelStore((state) => state.status);
-  const activateSubscriptionModel = useActiveModelStore((state) => state.activateSubscriptionModel);
   const refreshActive = useActiveModelStore((state) => state.refresh);
 
   const models = useModelControlStore((state) => state.state?.models) ?? [];
   const refreshModels = useModelControlStore((state) => state.refresh);
   const selectModel = useModelControlStore((state) => state.selectModel);
   const loadSelectedModel = useModelControlStore((state) => state.loadSelectedModel);
+  const updateProfile = useModelControlStore((state) => state.updateProfile);
 
   const subStatus = useSubscriptionStore((state) => state.status);
   const subModels = useSubscriptionStore((state) => state.models);
   const refreshSub = useSubscriptionStore((state) => state.refresh);
   const refreshSubModels = useSubscriptionStore((state) => state.refreshModels);
 
+  const frontierProviders = useFrontierStore((state) => state.providers);
+  const refreshFrontier = useFrontierStore((state) => state.refresh);
+
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // When set, the picker shows the main/sub/both role choice for this local
+  // model before loading it (parity with the Model Control Center).
+  const [roleChoiceFor, setRoleChoiceFor] = useState<string | null>(null);
+  // Frontier role choice: { fmId, kind, providerId?, modelId, contextWindow }
+  const [frontierRoleFor, setFrontierRoleFor] = useState<{
+    fmId: string; kind: "api-key" | "subscription"; providerId: string; modelId: string; contextWindow: number; name: string;
+  } | null>(null);
 
   const favoritesStore = useFavoritesStore();
   const { favorites, toggle: toggleFavorite } = favoritesStore;
@@ -3741,6 +3753,20 @@ function ModelPicker() {
     return af - bf;
   });
   const subscriptionConnected = Boolean(subStatus?.connected);
+
+  // API-key frontier models (connected providers, excluding chatgpt which uses subscription).
+  const apiFrontierModels = frontierProviders.flatMap((p) =>
+    p.connected && p.id !== "chatgpt"
+      ? p.models.map((m) => ({
+          fmId: `frontier:${p.id}:${m.id}`,
+          id: m.id,
+          name: m.name,
+          providerId: p.id,
+          providerLabel: p.label,
+          contextWindow: m.contextWindow,
+        }))
+      : []
+  );
   const loaded = Boolean(status?.loaded);
   const activeId = status?.modelId ?? "";
   const activeRoute = status?.route ?? "local";
@@ -3750,20 +3776,26 @@ function ModelPicker() {
   const toggle = () => {
     const next = !isOpen;
     setIsOpen(next);
+    setRoleChoiceFor(null);
+    setFrontierRoleFor(null);
     if (next) {
       setError(null);
       if (models.length === 0) void refreshModels(false).catch(() => undefined);
       void refreshSub();
       void refreshSubModels();
       void refreshActive();
+      void refreshFrontier();
     }
   };
 
-  const selectLocal = async (id: string) => {
+  const loadLocalWithRole = async (id: string, role: "caveman" | "subagent" | "both") => {
     setBusy(id);
     setError(null);
+    setRoleChoiceFor(null);
     try {
       await selectModel(id);
+      // Persist the chosen role into the profile before launching, same as the MCC.
+      updateProfile({ role });
       await loadSelectedModel();
       await refreshActive();
       setIsOpen(false);
@@ -3774,14 +3806,27 @@ function ModelPicker() {
     }
   };
 
-  const selectSubscription = async (id: string) => {
-    setBusy(`sub:${id}`);
+  const selectSubscription = (id: string, label: string, contextWindow: number) => {
+    setFrontierRoleFor({ fmId: `sub:${id}`, kind: "subscription", providerId: "chatgpt", modelId: id, contextWindow, name: label });
+    setRoleChoiceFor(null);
+  };
+
+  const activateFrontierWithRole = async (role: "caveman" | "subagent" | "both") => {
+    if (!frontierRoleFor) return;
+    const frf = frontierRoleFor;
+    setFrontierRoleFor(null);
+    setBusy(frf.fmId);
     setError(null);
     try {
-      await activateSubscriptionModel(id);
+      if (frf.kind === "subscription") {
+        await inferenceActivateSubscriptionModel(frf.modelId, role);
+      } else {
+        await inferenceActivateFrontierModel(frf.providerId, frf.modelId, frf.contextWindow, role);
+      }
+      await refreshActive();
       setIsOpen(false);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Failed to activate subscription model.");
+      setError(caught instanceof Error ? caught.message : "Failed to activate model.");
     } finally {
       setBusy(null);
     }
@@ -3813,6 +3858,75 @@ function ModelPicker() {
         >
           {error && <div className="px-3 py-2 text-[10.5px] font-semibold text-[var(--status-red)]">{error}</div>}
 
+          {roleChoiceFor && (
+            <div className="p-1.5">
+              <button
+                type="button"
+                onClick={() => setRoleChoiceFor(null)}
+                className="mono mb-1 flex items-center gap-1 px-2 py-1 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+              >
+                ‹ Load for…
+              </button>
+              <div className="mono truncate px-2 pb-2 text-[10.5px] text-[var(--text-secondary)]">
+                {localModels.find((m) => m.id === roleChoiceFor)?.name ?? roleChoiceFor}
+              </div>
+              {[
+                { value: "both" as const, label: "Both", desc: "Main chat + sub-agents share this model." },
+                { value: "caveman" as const, label: "CAVEMAN", desc: "Main chat model only." },
+                { value: "subagent" as const, label: "Sub-agent", desc: "Reserved for spawned sub-agent work." },
+              ].map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void loadLocalWithRole(roleChoiceFor, opt.value)}
+                  className="mb-1 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--text-primary)]">{opt.label}</span>
+                    {busy === roleChoiceFor && <span className="mono text-[9px] text-[var(--text-muted)]">loading…</span>}
+                  </div>
+                  <div className="mono mt-0.5 text-[9.5px] text-[var(--text-muted)]">{opt.desc}</div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {frontierRoleFor && (
+            <div className="p-1.5">
+              <button
+                type="button"
+                onClick={() => setFrontierRoleFor(null)}
+                className="mono mb-1 flex items-center gap-1 px-2 py-1 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+              >
+                ‹ Activate for…
+              </button>
+              <div className="mono truncate px-2 pb-2 text-[10.5px] text-[var(--text-secondary)]">
+                {frontierRoleFor.name}
+              </div>
+              {[
+                { value: "both" as const, label: "Both", desc: "Main chat + sub-agents share this model." },
+                { value: "caveman" as const, label: "CAVEMAN", desc: "Main chat model only." },
+                { value: "subagent" as const, label: "Sub-agent", desc: "Reserved for spawned sub-agent work." },
+              ].map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void activateFrontierWithRole(opt.value)}
+                  className="mb-1 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--text-primary)]">{opt.label}</span>
+                    {busy === frontierRoleFor.fmId && <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>}
+                  </div>
+                  <div className="mono mt-0.5 text-[9.5px] text-[var(--text-muted)]">{opt.desc}</div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {!roleChoiceFor && !frontierRoleFor && (<>
           <div className="mono px-3 pb-1 pt-2 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
             Local Models
           </div>
@@ -3831,7 +3945,7 @@ function ModelPicker() {
                     role="menuitemradio"
                     aria-checked={selected}
                     disabled={Boolean(busy)}
-                    onClick={() => void selectLocal(model.id)}
+                    onClick={() => setRoleChoiceFor(model.id)}
                     className={cn(
                       "flex min-w-0 flex-1 items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
                       selected && "bg-[rgba(255,255,255,0.045)]",
@@ -3881,7 +3995,7 @@ function ModelPicker() {
                         role="menuitemradio"
                         aria-checked={selected}
                         disabled={Boolean(busy)}
-                        onClick={() => void selectSubscription(model.id)}
+                        onClick={() => selectSubscription(model.id, model.label, model.context_window ?? 128000)}
                         className={cn(
                           "flex min-w-0 flex-1 items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
                           selected && "bg-[rgba(255,255,255,0.045)]",
@@ -3912,6 +4026,44 @@ function ModelPicker() {
               )}
             </>
           )}
+          {apiFrontierModels.length > 0 && (
+            <>
+              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--accent-cyan)] opacity-80">
+                Frontier API
+              </div>
+              {apiFrontierModels.map((model) => {
+                const selected = activeRoute === "frontier" && loaded && activeId === model.id;
+                const isBusy = busy === model.fmId;
+                return (
+                  <button
+                    key={model.fmId}
+                    type="button"
+                    data-model-picker-frontier={model.fmId}
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    disabled={Boolean(busy)}
+                    onClick={() => setFrontierRoleFor({ fmId: model.fmId, kind: "api-key", providerId: model.providerId, modelId: model.id, contextWindow: model.contextWindow, name: model.name })}
+                    className={cn(
+                      "mb-0.5 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                      selected && "bg-[rgba(255,255,255,0.045)]",
+                    )}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Sparkles size={13} className="shrink-0" style={{ color: toneVar.cyan }} />
+                      <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.name}</span>
+                      {isBusy ? (
+                        <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
+                      ) : (
+                        selected && <StatusDot tone="cyan" size={6} />
+                      )}
+                    </div>
+                    <div className="mono text-[9.5px] text-[var(--text-muted)]">{model.providerLabel}</div>
+                  </button>
+                );
+              })}
+            </>
+          )}
+          </>)}
         </div>
       )}
     </div>

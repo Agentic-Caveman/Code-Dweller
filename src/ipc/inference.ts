@@ -16,6 +16,7 @@ export const INFERENCE_COMMANDS = {
   rebaseTokenCounter: "inference_rebase_token_counter",
   guardGenerate: "guard_inference_generate",
   activateSubscriptionModel: "inference_activate_subscription_model",
+  activateFrontierModel: "inference_activate_frontier_model",
   clearRoute: "inference_clear_route",
 } as const;
 
@@ -39,11 +40,14 @@ export interface GenerateParams {
 export interface InferenceStatus {
   modelId: string;
   loaded: boolean;
-  route: "local" | "frontier" | string;
+  route: "local" | "frontier" | "subscription" | string;
   contextUsed: number;
   contextMax: number;
   cumulativeInferredTokens: number;
   frontierCostUsd: number;
+  /** Set when a separate sub-agent route is active (different from the caveman route). */
+  subagentModelId?: string | null;
+  subagentRoute?: string | null;
 }
 
 export interface TokenCountPayload {
@@ -136,8 +140,21 @@ export async function inferenceGetStatus(): Promise<InferenceStatus> {
 
 // Activate a connected ChatGPT Subscription model as the active chat route.
 // Pass an empty modelId to use the subscription's default model.
-export async function inferenceActivateSubscriptionModel(modelId: string): Promise<InferenceStatus> {
-  return invoke<InferenceStatus>(INFERENCE_COMMANDS.activateSubscriptionModel, { modelId });
+export async function inferenceActivateSubscriptionModel(
+  modelId: string,
+  role?: "caveman" | "subagent" | "both",
+): Promise<InferenceStatus> {
+  return invoke<InferenceStatus>(INFERENCE_COMMANDS.activateSubscriptionModel, { modelId, role: role ?? "both" });
+}
+
+// Activate a connected API-key frontier provider model as the active chat route.
+export async function inferenceActivateFrontierModel(
+  providerId: string,
+  modelId: string,
+  contextMax: number,
+  role?: "caveman" | "subagent" | "both",
+): Promise<InferenceStatus> {
+  return invoke<InferenceStatus>(INFERENCE_COMMANDS.activateFrontierModel, { providerId, modelId, contextMax, role: role ?? "both" });
 }
 
 // Drop any active frontier/subscription route so inference falls back to the

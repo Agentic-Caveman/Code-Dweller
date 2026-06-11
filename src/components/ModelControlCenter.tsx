@@ -20,8 +20,30 @@ import { useTts } from "../hooks/useTts";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 import { buildVramMeterRows, vramPanelCopy, isComponentizedPlacement } from "./modelVramProjection";
 import { MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, SPEC_TYPE_OPTIONS } from "./modelControlSettings";
+import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inferenceClearRoute, inferenceGetStatus } from "../ipc/inference";
+import type { FrontierPrice } from "../ipc/frontier";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
+type ModelRole = "caveman" | "subagent" | "both";
+
+interface UnifiedFrontierModel {
+  fmId: string;
+  id: string;
+  name: string;
+  providerId: string;
+  providerLabel: string;
+  contextWindow: number;
+  kind: "api-key" | "subscription";
+  pricing?: FrontierPrice;
+}
+
+const DEFAULT_MODEL_ROLE: ModelRole = "both";
+
+const MODEL_ROLE_OPTIONS: Array<{ value: ModelRole; label: string; description: string }> = [
+  { value: "caveman", label: "CAVEMAN", description: "Main chat model with CAVEMAN.md injected as system prompt." },
+  { value: "subagent", label: "Sub-agent", description: "Reserved for spawned sub-agent work." },
+  { value: "both", label: "Both", description: "Main chat and sub-agents share this model." },
+];
 type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
 
 const toneVar: Record<Tone, string> = {
@@ -178,6 +200,7 @@ function LocalModelPanel() {
   const loadSelectedModel = useModelControlStore((store) => store.loadSelectedModel);
   const unloadActiveModel = useModelControlStore((store) => store.unloadActiveModel);
   const selectEmbeddingModel = useModelControlStore((store) => store.selectEmbeddingModel);
+  const refresh = useModelControlStore((store) => store.refresh);
   const generationParams = useChatHistoryStore((store) => store.generationParams);
   const updateGenerationParams = useChatHistoryStore((store) => store.updateGenerationParams);
   const loadGenerationParamsFromDisk = useChatHistoryStore((store) => store.loadGenerationParamsFromDisk);
@@ -185,14 +208,37 @@ function LocalModelPanel() {
   const [loading, setLoading] = useState(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [rolePromptOpen, setRolePromptOpen] = useState(false);
+  const [pendingLoadRole, setPendingLoadRole] = useState<ModelRole>(DEFAULT_MODEL_ROLE);
+  const [loadedModelRole, setLoadedModelRole] = useState<ModelRole>(DEFAULT_MODEL_ROLE);
+  const [selectedFrontierModelId, setSelectedFrontierModelId] = useState<string | null>(null);
+  const [frontierActivating, setFrontierActivating] = useState(false);
+  const [frontierRolePromptModel, setFrontierRolePromptModel] = useState<UnifiedFrontierModel | null>(null);
+  const [frontierPendingRole, setFrontierPendingRole] = useState<ModelRole>(DEFAULT_MODEL_ROLE);
+  const frontierProviders = useFrontierStore((store) => store.providers);
+  const refreshFrontier = useFrontierStore((store) => store.refresh);
+  const { status: subscriptionStatus, models: subscriptionModels } = useSubscription();
+  const reasoningEffort = usePreferencesStore((store) => store.preferences?.chatgptSubscriptionReasoningEffort ?? "medium");
+  const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
 
   const { favorites, toggle: toggleFavorite } = useFavoritesStore();
 
   useEffect(() => {
     void loadGenerationParamsFromDisk();
+    void refreshFrontier();
   // Run once on mount.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Sync loaded role from profile when selected model changes.
+  useEffect(() => {
+    if (profile.role && (profile.role === "caveman" || profile.role === "subagent" || profile.role === "both")) {
+      setLoadedModelRole(profile.role as ModelRole);
+      setPendingLoadRole(profile.role as ModelRole);
+    } else {
+      setPendingLoadRole(DEFAULT_MODEL_ROLE);
+    }
+  }, [profile.role]);
   const models = state?.models ?? [];
   const sortedModels = [...models].sort((a, b) => {
     const af = favorites.has(a.id) ? 0 : 1;
@@ -286,14 +332,23 @@ function LocalModelPanel() {
     : baseVramCopy;
   const projectedVramMb = vramRows.reduce((sum, row) => sum + row.estimatedAdditionalMb, 0);
 
-  const handleLoad = async () => {
+  const handleLoad = () => {
+    setRolePromptOpen(true);
+  };
+
+  const loadWithRole = async (role: ModelRole) => {
+    setRolePromptOpen(false);
+    setPendingLoadRole(role);
     setLoading(true);
     setLoadProgress(1);
     const progressTimer = window.setInterval(() => {
       setLoadProgress((v) => Math.min(v + 3, 95));
     }, 200);
     try {
+      // Persist role into profile before loading so it's saved on disk.
+      updateProfile({ role });
       await loadSelectedModel();
+      setLoadedModelRole(role);
       setLoadProgress(100);
     } catch {
       setLoadProgress(100);
@@ -304,7 +359,191 @@ function LocalModelPanel() {
     }
   };
 
+  // Unified frontier model list: API-key providers (OpenAI/Anthropic/Google/
+  // OpenRouter) plus ChatGPT Subscription models when signed in. The chatgpt
+  // provider card always reports connected:false (it only tracks OAuth config),
+  // so subscription connection state comes from the useSubscription hook —
+  // mirroring how the chat composer surfaces these models.
+  const connectedFrontierModels: UnifiedFrontierModel[] = [
+    ...frontierProviders.flatMap((p) =>
+      p.connected && p.id !== "chatgpt"
+        ? p.models.map((m) => ({
+            fmId: `frontier:${p.id}:${m.id}`,
+            id: m.id,
+            name: m.name,
+            providerId: p.id,
+            providerLabel: p.label,
+            contextWindow: m.contextWindow,
+            kind: "api-key" as const,
+            pricing: m.pricing,
+          }))
+        : []
+    ),
+    ...(subscriptionStatus?.connected
+      ? subscriptionModels.map((m) => ({
+          fmId: `frontier:chatgpt:${m.id}`,
+          id: m.id,
+          name: m.label,
+          providerId: "chatgpt",
+          providerLabel: "ChatGPT Subscription",
+          contextWindow: m.context_window,
+          kind: "subscription" as const,
+          pricing: undefined,
+        }))
+      : []),
+  ];
+  // Track which frontier model is active (set locally on activate, cleared on deactivate).
+  const [activeFrontierFmId, setActiveFrontierFmId] = useState<string | null>(null);
+
+  // Reflect a route that was activated elsewhere (e.g. the chat composer): read
+  // the backend inference status once the model list is available and mark the
+  // matching card active.
+  const activeSyncedRef = useRef(false);
+  useEffect(() => {
+    if (activeSyncedRef.current || connectedFrontierModels.length === 0) return;
+    activeSyncedRef.current = true;
+    void inferenceGetStatus()
+      .then((status) => {
+        if (status.route === "frontier" || status.route === "subscription") {
+          const match = connectedFrontierModels.find((m) => m.id === status.modelId);
+          if (match) setActiveFrontierFmId(match.fmId);
+        }
+      })
+      .catch(() => undefined);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectedFrontierModels.length]);
+
+  const openFrontierRoleDialog = (model: UnifiedFrontierModel) => {
+    setFrontierRolePromptModel(model);
+    setFrontierPendingRole(DEFAULT_MODEL_ROLE);
+  };
+
+  const activateFrontierWithRole = async (model: UnifiedFrontierModel, role: ModelRole) => {
+    setFrontierRolePromptModel(null);
+    setFrontierActivating(true);
+    try {
+      if (model.kind === "subscription") {
+        await inferenceActivateSubscriptionModel(model.id, role);
+      } else {
+        await inferenceActivateFrontierModel(model.providerId, model.id, model.contextWindow || 128000, role);
+      }
+      setActiveFrontierFmId(model.fmId);
+      await refresh(false);
+    } catch {
+      // error surfaced via the store
+    } finally {
+      setFrontierActivating(false);
+    }
+  };
+
+  const handleActivateFrontierModel = (model: UnifiedFrontierModel) => {
+    openFrontierRoleDialog(model);
+  };
+
+  const handleDeactivateFrontierModel = async () => {
+    setFrontierActivating(true);
+    try {
+      await inferenceClearRoute();
+      setActiveFrontierFmId(null);
+      await refresh(false);
+    } catch {
+      // ignore
+    } finally {
+      setFrontierActivating(false);
+    }
+  };
+
   return (
+    <>
+    {frontierRolePromptModel && (
+      <div
+        role="presentation"
+        style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.55)" }}
+        onClick={() => setFrontierRolePromptModel(null)}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="frontier-role-title"
+          style={{ width: 420, maxWidth: "calc(100vw - 32px)" }}
+          className="rounded-[12px] border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div id="frontier-role-title" className="mb-1 text-[15px] font-bold text-[var(--text-primary)]">Activate model for</div>
+          <div className="mono mb-4 text-[11px] text-[var(--text-muted)]">{frontierRolePromptModel.name}</div>
+          <div className="flex flex-col gap-2">
+            {MODEL_ROLE_OPTIONS.map((option) => (
+              <button
+                key={`frontier-role-${option.value}`}
+                type="button"
+                disabled={frontierActivating}
+                onClick={() => void activateFrontierWithRole(frontierRolePromptModel, option.value)}
+                className={`rounded-[8px] border px-4 py-3 text-left transition ${
+                  frontierPendingRole === option.value
+                    ? "border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.1)]"
+                    : "border-[var(--border)] bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">{option.label}</span>
+                  {option.value === DEFAULT_MODEL_ROLE && (
+                    <span className="mono rounded-[4px] bg-[rgba(77,184,200,0.15)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]">Default</span>
+                  )}
+                </div>
+                <div className="mono mt-0.5 text-[10.5px] text-[var(--text-muted)]">{option.description}</div>
+              </button>
+            ))}
+          </div>
+          <div className="mt-4 flex justify-end">
+            <button type="button" onClick={() => setFrontierRolePromptModel(null)} className="mono rounded-[6px] border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)]">Cancel</button>
+          </div>
+        </div>
+      </div>
+    )}
+    {rolePromptOpen && selected && (
+      <div
+        role="presentation"
+        style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.55)" }}
+        onClick={() => setRolePromptOpen(false)}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="model-role-title"
+          style={{ width: 420, maxWidth: "calc(100vw - 32px)" }}
+          className="rounded-[12px] border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div id="model-role-title" className="mb-1 text-[15px] font-bold text-[var(--text-primary)]">Load model for</div>
+          <div className="mono mb-4 text-[11px] text-[var(--text-muted)]">{selected.name}</div>
+          <div className="flex flex-col gap-2">
+            {MODEL_ROLE_OPTIONS.map((option) => (
+              <button
+                key={`role-${option.value}`}
+                type="button"
+                onClick={() => void loadWithRole(option.value)}
+                className={`rounded-[8px] border px-4 py-3 text-left transition ${
+                  pendingLoadRole === option.value
+                    ? "border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.1)]"
+                    : "border-[var(--border)] bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">{option.label}</span>
+                  {option.value === DEFAULT_MODEL_ROLE && (
+                    <span className="mono rounded-[4px] bg-[rgba(77,184,200,0.15)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]">Default</span>
+                  )}
+                </div>
+                <div className="mono mt-0.5 text-[10.5px] text-[var(--text-muted)]">{option.description}</div>
+              </button>
+            ))}
+          </div>
+          <div className="mt-4 flex justify-end">
+            <button type="button" onClick={() => setRolePromptOpen(false)} className="mono rounded-[6px] border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)]">Cancel</button>
+          </div>
+        </div>
+      </div>
+    )}
     <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)] overflow-hidden" data-model-control-local>
       <aside className="min-h-0 p-2">
         <div className="flex h-full flex-col overflow-hidden rounded-[10px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.5)] shadow-[0_18px_44px_rgba(0,0,0,0.28)]">
@@ -333,9 +572,9 @@ function LocalModelPanel() {
                     type="button"
                     data-model-library-row={model.id}
                     data-active={model.id === selected?.id}
-                    onClick={() => void selectModel(model.id)}
+                    onClick={() => { setSelectedFrontierModelId(null); void selectModel(model.id); }}
                     className={`w-full rounded-[8px] border px-3 py-2.5 text-left transition ${
-                      model.id === selected?.id
+                      model.id === selected?.id && !selectedFrontierModelId
                         ? "border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.08)]"
                         : "border-transparent bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
                     }`}
@@ -350,7 +589,11 @@ function LocalModelPanel() {
                     </div>
                     <div className="mono mt-1.5 flex items-center justify-between text-[9.5px] text-[var(--text-muted)]">
                       <span>{formatBytes(model.sizeBytes)}</span>
-                      <span>{formatDate(model.lastModified)}</span>
+                      <span>
+                        {state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/")
+                          ? (MODEL_ROLE_OPTIONS.find((o) => o.value === loadedModelRole)?.label ?? "Both")
+                          : formatDate(model.lastModified)}
+                      </span>
                     </div>
                   </button>
                   <button
@@ -364,11 +607,111 @@ function LocalModelPanel() {
                 </div>
               );
             })}
+            {connectedFrontierModels.length > 0 && (
+              <>
+                <div className="mono mx-1 mb-2 mt-4 text-[9px] font-semibold uppercase tracking-[2px] text-[var(--accent-cyan)] opacity-70">Frontier</div>
+                {connectedFrontierModels.map((model) => {
+                  const isActive = activeFrontierFmId === model.fmId;
+                  const isSelected = selectedFrontierModelId === model.fmId;
+                  return (
+                    <button
+                      key={model.fmId}
+                      type="button"
+                      data-model-library-row={model.fmId}
+                      onClick={() => setSelectedFrontierModelId(model.fmId)}
+                      className={`mb-1.5 w-full rounded-[8px] border px-3 py-2.5 text-left transition ${
+                        isSelected
+                          ? "border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.08)]"
+                          : "border-transparent bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <StatusDot tone={isActive ? "green" : "muted"} pulse={isActive} />
+                        <span className="mono min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--text-primary)]">{model.name}</span>
+                        <Badge tone={model.kind === "subscription" ? "gold" : "cyan"}>{model.kind === "subscription" ? "SUB" : "API"}</Badge>
+                      </div>
+                      <div className="mono mt-1.5 text-[9.5px] text-[var(--text-muted)]">{model.providerLabel}</div>
+                    </button>
+                  );
+                })}
+              </>
+            )}
           </div>
         </div>
       </aside>
       <section className="min-h-0 overflow-auto px-7 py-6">
-        {selected ? (
+        {selectedFrontierModelId && (() => {
+          const model = connectedFrontierModels.find((m) => m.fmId === selectedFrontierModelId);
+          if (!model) return null;
+          const isActive = activeFrontierFmId === model.fmId;
+          const isSub = model.kind === "subscription";
+          return (
+            <div>
+              <div className="mb-5 flex items-center gap-3">
+                <h1 className="m-0 min-w-0 truncate text-[18px] font-bold text-[var(--text-primary)]">{model.name}</h1>
+                <Badge tone={isSub ? "gold" : "cyan"}>{isSub ? "Subscription" : "API"}</Badge>
+                <span className="mono text-[10px] text-[var(--text-muted)]">
+                  {model.providerLabel} · {(model.contextWindow ?? 0).toLocaleString()} ctx
+                </span>
+                <span className="ml-auto" />
+                {isActive && (
+                  <SmallButton tone="amber" onClick={() => void handleDeactivateFrontierModel()} disabled={frontierActivating}>
+                    Deactivate
+                  </SmallButton>
+                )}
+                <SmallButton tone={isSub ? "gold" : "cyan"} filled onClick={() => void handleActivateFrontierModel(model)} disabled={frontierActivating || isActive}>
+                  {frontierActivating ? "Activating…" : isActive ? "Active" : "Activate"}
+                </SmallButton>
+              </div>
+              <div className="mono mb-5 text-[10px] text-[var(--text-secondary)]">{model.id}</div>
+              {isActive && (
+                <div className="inline-flex items-center gap-2 rounded-[6px] bg-[rgba(61,186,110,0.12)] px-3 py-1.5 mb-4">
+                  <StatusDot tone="green" pulse />
+                  <span className="mono text-[10px] font-semibold text-[var(--status-green)]">Active — inference routed to this model</span>
+                </div>
+              )}
+              <PanelCard title="Model Info">
+                <div className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
+                  <span className="mono text-[10px] text-[var(--text-muted)]">Provider</span>
+                  <span className="mono text-[10px] text-[var(--text-secondary)]">{model.providerLabel}</span>
+                  <span className="mono text-[10px] text-[var(--text-muted)]">Access</span>
+                  <span className="mono text-[10px] text-[var(--text-secondary)]">{isSub ? "ChatGPT subscription (OAuth)" : "API key"}</span>
+                  <span className="mono text-[10px] text-[var(--text-muted)]">Context</span>
+                  <span className="mono text-[10px] text-[var(--text-secondary)]">{(model.contextWindow ?? 0).toLocaleString()} tokens</span>
+                  {model.pricing && (
+                    <>
+                      <span className="mono text-[10px] text-[var(--text-muted)]">Input</span>
+                      <span className="mono text-[10px] text-[var(--text-secondary)]">${model.pricing.inputPerMillion.toFixed(2)} / M tokens</span>
+                      <span className="mono text-[10px] text-[var(--text-muted)]">Output</span>
+                      <span className="mono text-[10px] text-[var(--text-secondary)]">${model.pricing.outputPerMillion.toFixed(2)} / M tokens</span>
+                    </>
+                  )}
+                  {isSub && (
+                    <>
+                      <span className="mono text-[10px] text-[var(--text-muted)]">Reasoning</span>
+                      <select
+                        data-subscription-reasoning-effort={reasoningEffort}
+                        aria-label="ChatGPT subscription reasoning effort"
+                        value={reasoningEffort}
+                        onChange={(event) =>
+                          void updatePreferences({
+                            chatgptSubscriptionReasoningEffort: event.currentTarget.value as import("../ipc/boot").ChatGptSubscriptionReasoningEffort,
+                          }).catch(() => undefined)
+                        }
+                        className="h-7 rounded-[6px] border border-[var(--border)] bg-[#16243b] px-2 text-[11px] font-semibold text-[var(--text-primary)] outline-none"
+                      >
+                        {REASONING_EFFORT_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value} className="bg-[#16243b] text-[var(--text-primary)]">{opt.label}</option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+                </div>
+              </PanelCard>
+            </div>
+          );
+        })()}
+        {!selectedFrontierModelId && selected ? (
           <>
             <div className="mb-5 flex items-center gap-3">
               <h1 className="m-0 min-w-0 truncate text-[18px] font-bold text-[var(--text-primary)]">{selected.name}</h1>
@@ -376,6 +719,11 @@ function LocalModelPanel() {
               <span className="mono text-[10px] text-[var(--text-muted)]">
                 {formatBytes(selected.sizeBytes)} · {selected.layerCount} layers · {selected.contextLength.toLocaleString()} ctx
               </span>
+              {selectedModelLoaded && (
+                <span className="mono text-[10px] text-[var(--text-secondary)]">
+                  · {MODEL_ROLE_OPTIONS.find((o) => o.value === loadedModelRole)?.label ?? "Both"}
+                </span>
+              )}
               <span className="ml-auto" />
               <SmallButton tone="amber" onClick={() => void unloadActiveModel()}>
                 Unload
@@ -560,12 +908,15 @@ function LocalModelPanel() {
             </div>
           </>
         ) : (
-          <div className="rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-8 text-[13px] text-[var(--text-secondary)]">
-            No GGUF models found under the configured data root.
-          </div>
+          !selectedFrontierModelId && (
+            <div className="rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-8 text-[13px] text-[var(--text-secondary)]">
+              No GGUF models found under the configured data root.
+            </div>
+          )
         )}
       </section>
     </div>
+    </>
   );
 }
 

@@ -96,6 +96,7 @@ pub fn run() {
             inference::inference_cancel,
             inference::inference_get_status,
             inference::inference_activate_subscription_model,
+            inference::inference_activate_frontier_model,
             inference::inference_clear_route,
             inference::inference_set_context_used,
             inference::inference_rebase_token_counter,
