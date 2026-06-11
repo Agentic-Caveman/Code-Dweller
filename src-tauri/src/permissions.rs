@@ -4,7 +4,7 @@ use crate::{
     paths::CodeDwellerPaths,
     secure_keyring,
     tool_permission_gate::{
-        PendingToolPermissions, RespondOutcome, ToolPermissionDecision,
+        PendingToolPermissions, RespondOutcome, ToolPermissionDecision, ToolPermissionOutcome,
     },
 };
 use chrono::Local;
@@ -169,8 +169,6 @@ pub struct PreApprovalState {
     pub pre_approved: Vec<String>,
 }
 
-
-
 #[derive(Debug, Clone)]
 struct PendingPermission {
     action_type: String,
@@ -287,6 +285,28 @@ impl PermissionBrokerState {
                 &format!("permission store init failed: {error:?}"),
             );
         }
+    }
+
+    pub(crate) fn register_pending(
+        &self,
+        request_id: String,
+        action_type: String,
+        description: String,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending.insert(
+            request_id,
+            PendingPermission {
+                action_type,
+                description,
+                suggestion_shown: false,
+            },
+        );
+    }
+
+    pub(crate) fn clear_pending(&self, request_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending.remove(request_id);
     }
 
     fn initialize_store(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
@@ -651,7 +671,6 @@ impl PermissionBrokerState {
         })
     }
 
-
     fn read_permissions(&self, paths: &CodeDwellerPaths) -> CommandResult<VerifiedPermissions> {
         let verified = self.read_verified_file(paths)?;
         Ok(VerifiedPermissions {
@@ -834,7 +853,6 @@ impl PermissionBrokerState {
         inner.sequence = next;
         Ok(())
     }
-
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -881,11 +899,21 @@ pub fn permission_respond(
     pending_tools: State<'_, PendingToolPermissions>,
     response: PermissionRespondInput,
 ) -> CommandResult<PermissionRespondResult> {
+    let broker_result = if pending_tools.contains(&response.request_id) {
+        Some(broker.respond_permission(&app, paths.inner(), response.clone())?)
+    } else {
+        None
+    };
     // PERM-AWAIT-001: a chat tool call that is paused at the permission boundary
     // registers a pending waiter keyed by the same id used in the prompt event.
     // Resolve that waiter first so the blocked tool call resumes (or is denied)
     // instead of leaving the broker path to no-op on an unknown request id.
-    if let Some(result) = resolve_pending_tool_permission(pending_tools.inner(), &response)? {
+    if let Some(result) =
+        resolve_pending_tool_permission(pending_tools.inner(), &response, broker_result.clone())?
+    {
+        return Ok(result);
+    }
+    if let Some(result) = broker_result {
         return Ok(result);
     }
     broker.respond_permission(&app, paths.inner(), response)
@@ -897,35 +925,61 @@ pub fn permission_respond(
 fn resolve_pending_tool_permission(
     pending_tools: &PendingToolPermissions,
     response: &PermissionRespondInput,
+    broker_result: Option<PermissionRespondResult>,
 ) -> CommandResult<Option<PermissionRespondResult>> {
     if !pending_tools.contains(&response.request_id) {
         return Ok(None);
     }
-    let Some(decision) = ToolPermissionDecision::from_response_decision(decision_str(response.decision))
+    let Some(decision) =
+        ToolPermissionDecision::from_response_decision(decision_str(response.decision))
     else {
         return Ok(None);
     };
     // The resume-capable `permissionResolved` event is emitted by the awaiting
     // tool call once it wakes (so timeout/cancel resolutions are covered by the
     // same path); here we only deliver the decision to the waiter.
-    match pending_tools.respond(&response.request_id, decision) {
-        RespondOutcome::Resolved { tool_call_id: _, decision } => {
-            Ok(Some(PermissionRespondResult {
-                success: true,
-                degraded: false,
-                reason: None,
-                decision: Some(decision.as_str().to_string()),
-            }))
-        }
+    let outcome = ToolPermissionOutcome {
+        decision,
+        context: response.context.clone(),
+        broker_decision: broker_result
+            .as_ref()
+            .and_then(|result| result.decision.clone()),
+        broker_success: broker_result
+            .as_ref()
+            .map(|result| result.success)
+            .unwrap_or(false),
+        broker_degraded: broker_result
+            .as_ref()
+            .map(|result| result.degraded)
+            .unwrap_or(false),
+        broker_reason: broker_result
+            .as_ref()
+            .and_then(|result| result.reason.clone()),
+    };
+    match pending_tools.respond(&response.request_id, outcome) {
+        RespondOutcome::Resolved {
+            tool_call_id: _,
+            outcome,
+        } => Ok(Some(PermissionRespondResult {
+            success: true,
+            degraded: outcome.broker_degraded,
+            reason: outcome.broker_reason.clone(),
+            decision: outcome
+                .broker_decision
+                .clone()
+                .or_else(|| Some(outcome.decision.as_str().to_string())),
+        })),
         // The waiter disappeared between the contains() check and respond()
         // (timeout/cancel raced the user). Report a typed stale response rather
         // than silently accepting it.
-        RespondOutcome::AlreadyResolved | RespondOutcome::Unknown => Ok(Some(PermissionRespondResult {
-            success: false,
-            degraded: false,
-            reason: Some("stale-permission".to_string()),
-            decision: None,
-        })),
+        RespondOutcome::AlreadyResolved | RespondOutcome::Unknown => {
+            Ok(Some(PermissionRespondResult {
+                success: false,
+                degraded: false,
+                reason: Some("stale-permission".to_string()),
+                decision: None,
+            }))
+        }
     }
 }
 
@@ -982,8 +1036,6 @@ pub fn autonomous_set_pre_approval(
     .map_err(|error| CommandError::PermissionFailed(format!("write preapproval: {error}")))?;
     read_preapproval(paths.inner())
 }
-
-
 
 fn read_preapproval(paths: &CodeDwellerPaths) -> CommandResult<PreApprovalState> {
     let file = fs::read_to_string(preapproval_path(paths))
@@ -1185,4 +1237,3 @@ fn permissions_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
 fn preapproval_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths.config.join("autonomous-preapproval.json")
 }
-

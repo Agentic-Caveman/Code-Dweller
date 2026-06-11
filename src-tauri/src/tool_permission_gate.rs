@@ -28,6 +28,31 @@ pub enum ToolPermissionDecision {
     Cancelled,
 }
 
+/// Resolution payload delivered back to the paused tool call after the broker
+/// has applied the selected permission semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPermissionOutcome {
+    pub decision: ToolPermissionDecision,
+    pub context: Option<String>,
+    pub broker_decision: Option<String>,
+    pub broker_success: bool,
+    pub broker_degraded: bool,
+    pub broker_reason: Option<String>,
+}
+
+impl ToolPermissionOutcome {
+    pub fn simple(decision: ToolPermissionDecision) -> Self {
+        Self {
+            decision,
+            context: None,
+            broker_decision: None,
+            broker_success: true,
+            broker_degraded: false,
+            broker_reason: None,
+        }
+    }
+}
+
 impl ToolPermissionDecision {
     /// Whether the pending tool call should resume and execute.
     pub fn is_allow(self) -> bool {
@@ -80,7 +105,7 @@ pub struct PendingToolPermissionMeta {
 
 struct PendingEntry {
     meta: PendingToolPermissionMeta,
-    responder: oneshot::Sender<ToolPermissionDecision>,
+    responder: oneshot::Sender<ToolPermissionOutcome>,
 }
 
 /// Outcome of responding to a permission request from the renderer.
@@ -89,7 +114,7 @@ pub enum RespondOutcome {
     /// The waiter was resolved with the given decision.
     Resolved {
         tool_call_id: String,
-        decision: ToolPermissionDecision,
+        outcome: ToolPermissionOutcome,
     },
     /// No pending request matched the id (stale or already resolved/unknown).
     Unknown,
@@ -110,19 +135,16 @@ impl PendingToolPermissions {
     pub fn register(
         &self,
         meta: PendingToolPermissionMeta,
-    ) -> oneshot::Receiver<ToolPermissionDecision> {
+    ) -> oneshot::Receiver<ToolPermissionOutcome> {
         let (responder, receiver) = oneshot::channel();
         let mut inner = self.inner.lock().unwrap();
-        inner.insert(
-            meta.permission_id.clone(),
-            PendingEntry { meta, responder },
-        );
+        inner.insert(meta.permission_id.clone(), PendingEntry { meta, responder });
         receiver
     }
 
     /// Resolve a pending permission request with a decision. Returns whether a
     /// matching waiter was found and woken.
-    pub fn respond(&self, permission_id: &str, decision: ToolPermissionDecision) -> RespondOutcome {
+    pub fn respond(&self, permission_id: &str, outcome: ToolPermissionOutcome) -> RespondOutcome {
         let entry = {
             let mut inner = self.inner.lock().unwrap();
             inner.remove(permission_id)
@@ -130,10 +152,10 @@ impl PendingToolPermissions {
         match entry {
             Some(entry) => {
                 let tool_call_id = entry.meta.tool_call_id.clone();
-                match entry.responder.send(decision) {
+                match entry.responder.send(outcome.clone()) {
                     Ok(()) => RespondOutcome::Resolved {
                         tool_call_id,
-                        decision,
+                        outcome,
                     },
                     Err(_) => RespondOutcome::AlreadyResolved,
                 }
@@ -157,7 +179,9 @@ impl PendingToolPermissions {
         };
         let count = drained.len();
         for entry in drained {
-            let _ = entry.responder.send(ToolPermissionDecision::Cancelled);
+            let _ = entry.responder.send(ToolPermissionOutcome::simple(
+                ToolPermissionDecision::Cancelled,
+            ));
         }
         count
     }
@@ -188,20 +212,20 @@ impl PendingToolPermissions {
 pub async fn await_decision(
     registry: &PendingToolPermissions,
     permission_id: &str,
-    receiver: oneshot::Receiver<ToolPermissionDecision>,
+    receiver: oneshot::Receiver<ToolPermissionOutcome>,
     timeout: Duration,
-) -> ToolPermissionDecision {
+) -> ToolPermissionOutcome {
     match tokio::time::timeout(timeout, receiver).await {
-        Ok(Ok(decision)) => decision,
+        Ok(Ok(outcome)) => outcome,
         Ok(Err(_)) => {
             // Responder dropped without a value: treat as cancelled.
             registry.remove(permission_id);
-            ToolPermissionDecision::Cancelled
+            ToolPermissionOutcome::simple(ToolPermissionDecision::Cancelled)
         }
         Err(_) => {
             // Prompt abandoned past the timeout window.
             registry.remove(permission_id);
-            ToolPermissionDecision::Timeout
+            ToolPermissionOutcome::simple(ToolPermissionDecision::Timeout)
         }
     }
 }
@@ -212,7 +236,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn meta(permission_id: &str, request_id: Option<&str>, tool_call_id: &str) -> PendingToolPermissionMeta {
+    fn meta(
+        permission_id: &str,
+        request_id: Option<&str>,
+        tool_call_id: &str,
+    ) -> PendingToolPermissionMeta {
         PendingToolPermissionMeta {
             permission_id: permission_id.to_string(),
             request_id: request_id.map(str::to_string),
@@ -232,13 +260,7 @@ mod tests {
 
         let task_registry = registry.clone();
         let handle = tokio::spawn(async move {
-            await_decision(
-                &task_registry,
-                "perm-1",
-                receiver,
-                Duration::from_secs(30),
-            )
-            .await
+            await_decision(&task_registry, "perm-1", receiver, Duration::from_secs(30)).await
         });
 
         // Give the task a chance to start awaiting; it must NOT be finished
@@ -247,17 +269,20 @@ mod tests {
         assert!(!handle.is_finished(), "waiter resolved before respond");
         assert_eq!(registry.pending_count(), 1);
 
-        let outcome = registry.respond("perm-1", ToolPermissionDecision::AllowOnce);
+        let outcome = registry.respond(
+            "perm-1",
+            ToolPermissionOutcome::simple(ToolPermissionDecision::AllowOnce),
+        );
         assert_eq!(
             outcome,
             RespondOutcome::Resolved {
                 tool_call_id: "call-1".to_string(),
-                decision: ToolPermissionDecision::AllowOnce,
+                outcome: ToolPermissionOutcome::simple(ToolPermissionDecision::AllowOnce),
             }
         );
 
-        let decision = handle.await.expect("await task panicked");
-        assert_eq!(decision, ToolPermissionDecision::AllowOnce);
+        let outcome = handle.await.expect("await task panicked");
+        assert_eq!(outcome.decision, ToolPermissionDecision::AllowOnce);
         assert_eq!(registry.pending_count(), 0);
     }
 
@@ -266,16 +291,22 @@ mod tests {
     async fn allow_resolves_with_original_tool_call_id() {
         let registry = PendingToolPermissions::default();
         let receiver = registry.register(meta("perm-2", Some("req-2"), "call-2"));
-        let outcome = registry.respond("perm-2", ToolPermissionDecision::AllowSession);
+        let outcome = registry.respond(
+            "perm-2",
+            ToolPermissionOutcome::simple(ToolPermissionDecision::AllowSession),
+        );
         match outcome {
-            RespondOutcome::Resolved { tool_call_id, decision } => {
+            RespondOutcome::Resolved {
+                tool_call_id,
+                outcome,
+            } => {
                 assert_eq!(tool_call_id, "call-2");
-                assert!(decision.is_allow());
+                assert!(outcome.decision.is_allow());
             }
             other => panic!("expected resolved, got {other:?}"),
         }
-        let decision = receiver.await.expect("responder dropped");
-        assert_eq!(decision, ToolPermissionDecision::AllowSession);
+        let outcome = receiver.await.expect("responder dropped");
+        assert_eq!(outcome.decision, ToolPermissionDecision::AllowSession);
     }
 
     // Requirement 3: deny resolves the same tool call with a deny decision.
@@ -283,15 +314,34 @@ mod tests {
     async fn deny_resolves_with_deny_decision() {
         let registry = PendingToolPermissions::default();
         let receiver = registry.register(meta("perm-3", Some("req-3"), "call-3"));
-        let outcome = registry.respond("perm-3", ToolPermissionDecision::Deny);
+        let outcome = registry.respond(
+            "perm-3",
+            ToolPermissionOutcome {
+                decision: ToolPermissionDecision::Deny,
+                context: Some("nope".to_string()),
+                broker_decision: Some("deny".to_string()),
+                broker_success: true,
+                broker_degraded: false,
+                broker_reason: None,
+            },
+        );
         assert_eq!(
             outcome,
             RespondOutcome::Resolved {
                 tool_call_id: "call-3".to_string(),
-                decision: ToolPermissionDecision::Deny,
+                outcome: ToolPermissionOutcome {
+                    decision: ToolPermissionDecision::Deny,
+                    context: Some("nope".to_string()),
+                    broker_decision: Some("deny".to_string()),
+                    broker_success: true,
+                    broker_degraded: false,
+                    broker_reason: None,
+                },
             }
         );
-        assert!(!receiver.await.expect("responder dropped").is_allow());
+        let outcome = receiver.await.expect("responder dropped");
+        assert!(!outcome.decision.is_allow());
+        assert_eq!(outcome.context.as_deref(), Some("nope"));
     }
 
     // Requirement 4: unknown/stale permission id returns a typed error and does
@@ -300,7 +350,10 @@ mod tests {
     async fn unknown_permission_id_is_reported() {
         let registry = PendingToolPermissions::default();
         let _live = registry.register(meta("perm-live", Some("req-4"), "call-live"));
-        let outcome = registry.respond("perm-missing", ToolPermissionDecision::AllowOnce);
+        let outcome = registry.respond(
+            "perm-missing",
+            ToolPermissionOutcome::simple(ToolPermissionDecision::AllowOnce),
+        );
         assert_eq!(outcome, RespondOutcome::Unknown);
         // The genuine pending request is untouched.
         assert!(registry.contains("perm-live"));
@@ -317,8 +370,14 @@ mod tests {
 
         let resolved = registry.cancel_request("gen-1");
         assert_eq!(resolved, 2);
-        assert_eq!(a.await.expect("dropped"), ToolPermissionDecision::Cancelled);
-        assert_eq!(b.await.expect("dropped"), ToolPermissionDecision::Cancelled);
+        assert_eq!(
+            a.await.expect("dropped").decision,
+            ToolPermissionDecision::Cancelled
+        );
+        assert_eq!(
+            b.await.expect("dropped").decision,
+            ToolPermissionDecision::Cancelled
+        );
         // Other generations are left alone.
         assert!(registry.contains("perm-c"));
         drop(c);
@@ -330,15 +389,15 @@ mod tests {
     async fn timeout_resolves_as_timeout() {
         let registry = PendingToolPermissions::default();
         let receiver = registry.register(meta("perm-timeout", Some("req-6"), "call-timeout"));
-        let decision = await_decision(
+        let outcome = await_decision(
             &registry,
             "perm-timeout",
             receiver,
             Duration::from_millis(20),
         )
         .await;
-        assert_eq!(decision, ToolPermissionDecision::Timeout);
-        assert!(!decision.is_allow());
+        assert_eq!(outcome.decision, ToolPermissionDecision::Timeout);
+        assert!(!outcome.decision.is_allow());
         assert_eq!(registry.pending_count(), 0);
     }
 
@@ -348,14 +407,9 @@ mod tests {
         let receiver = registry.register(meta("perm-drop", Some("req-7"), "call-drop"));
         // Simulate the entry being removed (e.g. forced cleanup) without sending.
         registry.remove("perm-drop");
-        let decision = await_decision(
-            &registry,
-            "perm-drop",
-            receiver,
-            Duration::from_secs(30),
-        )
-        .await;
-        assert_eq!(decision, ToolPermissionDecision::Cancelled);
+        let outcome =
+            await_decision(&registry, "perm-drop", receiver, Duration::from_secs(30)).await;
+        assert_eq!(outcome.decision, ToolPermissionDecision::Cancelled);
     }
 
     #[test]
@@ -376,6 +430,9 @@ mod tests {
             ToolPermissionDecision::from_response_decision("deny"),
             Some(ToolPermissionDecision::Deny)
         );
-        assert_eq!(ToolPermissionDecision::from_response_decision("bogus"), None);
+        assert_eq!(
+            ToolPermissionDecision::from_response_decision("bogus"),
+            None
+        );
     }
 }
