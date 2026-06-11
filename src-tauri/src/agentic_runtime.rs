@@ -406,6 +406,7 @@ pub(crate) async fn run_auxiliary_inference(
     let params = GenerateParams {
         max_tokens: Some(max_tokens),
         temperature: Some(temperature),
+        is_subagent: true,
         ..GenerateParams::default()
     };
     let request_id = format!("{request_prefix}-{}", Uuid::new_v4());
@@ -981,6 +982,7 @@ fn worker_generate_params() -> GenerateParams {
         max_tokens: Some(2048),
         temperature: Some(0.4),
         top_p: Some(0.95),
+        is_subagent: true,
         ..GenerateParams::default()
     }
 }

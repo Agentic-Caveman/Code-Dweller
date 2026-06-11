@@ -747,6 +747,21 @@ fn read_frontier_config(paths: &CodeDwellerPaths) -> PersistedFrontierConfig {
         .unwrap_or_default()
 }
 
+/// (input_per_million, output_per_million) USD pricing for a cached frontier
+/// model, if the provider's model cache recorded verified pricing. Used by the
+/// inference layer to accumulate `frontier_cost_usd`.
+pub(crate) fn lookup_model_pricing(
+    paths: &CodeDwellerPaths,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<(f64, f64)> {
+    let config = read_frontier_config(paths);
+    let models = config.model_cache.get(provider_id)?;
+    let model = models.iter().find(|m| m.id == model_id)?;
+    let pricing = model.pricing.as_ref()?;
+    Some((pricing.input_per_million, pricing.output_per_million))
+}
+
 fn write_frontier_config(
     paths: &CodeDwellerPaths,
     config: &PersistedFrontierConfig,

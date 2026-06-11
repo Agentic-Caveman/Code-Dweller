@@ -592,6 +592,7 @@ pub async fn agentic_plan_request(
     let params = GenerateParams {
         max_tokens: Some(PLANNER_MAX_TOKENS),
         temperature: Some(0.2),
+        is_subagent: true,
         ..GenerateParams::default()
     };
     let outcome = inference::generate_internal(

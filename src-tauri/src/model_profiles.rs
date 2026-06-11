@@ -151,6 +151,7 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         last_tool_probe_at: non_empty(profile.last_tool_probe_at),
         last_tool_probe_model_id: non_empty(profile.last_tool_probe_model_id),
         last_tool_probe_runtime_build: non_empty(profile.last_tool_probe_runtime_build),
+        role: non_empty(profile.role).filter(|r| matches!(r.as_str(), "caveman" | "subagent" | "both")),
     }
 }
 

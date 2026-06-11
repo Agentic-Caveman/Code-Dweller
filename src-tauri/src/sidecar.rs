@@ -105,6 +105,10 @@ struct SidecarInner {
     last_recommended_parallel: u32,
     last_placement: Option<MeasuredPlacement>,
     pending_devices: Vec<PlacementDevice>,
+    // Ring buffer of recent llama-server error/failure stderr lines, used to
+    // surface the real load failure (e.g. "unknown model architecture: ...")
+    // in the UI instead of a bare exit code.
+    recent_error_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -156,6 +160,8 @@ pub struct ModelProfile {
     pub last_tool_probe_model_id: Option<String>,
     #[serde(alias = "last_tool_probe_runtime_build")]
     pub last_tool_probe_runtime_build: Option<String>,
+    /// Which agent(s) this model serves: "caveman" (main chat), "subagent", or "both".
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -617,6 +623,7 @@ async fn load_model_inner(
         inner.last_runtime_binary = resolved.runtime_binary.clone();
         inner.last_recommended_parallel = resolved.recommended_parallel;
         inner.pending_devices = Vec::new();
+        inner.recent_error_lines = Vec::new();
     }
 
     spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, kind);
@@ -1040,11 +1047,13 @@ fn spawn_sidecar_watcher(
                                 SidecarKind::Inference => {
                                     if let Some(s) = app.try_state::<LlamaSidecarState>() {
                                         capture_placement_line(s.inner(), trimmed);
+                                        capture_error_line(s.inner(), trimmed);
                                     }
                                 }
                                 SidecarKind::Embedding => {
                                     if let Some(s) = app.try_state::<EmbeddingSidecarState>() {
                                         capture_placement_line(s.inner().inner(), trimmed);
+                                        capture_error_line(s.inner().inner(), trimmed);
                                     }
                                 }
                             }
@@ -1234,7 +1243,13 @@ fn mark_sidecar_exited(
     inner.port = 0;
     inner.pid = None;
     inner.context_max = 0;
-    inner.last_exit_message = exit_message;
+    // Prefer the real llama-server failure reason over a bare exit code.
+    inner.last_exit_message = if inner.recent_error_lines.is_empty() {
+        exit_message
+    } else {
+        let detail = inner.recent_error_lines.join("; ");
+        format!("{exit_message} — {detail}")
+    };
     Some((was_loaded, expected, model_id))
 }
 
@@ -1700,6 +1715,27 @@ fn recalculate_buffer_size(device: &mut PlacementDevice) {
     let compute = device.compute_buffer_mi_b.unwrap_or(0.0);
     let recurrent = device.recurrent_buffer_mi_b.unwrap_or(0.0);
     device.buffer_size_mi_b = model + context + compute + recurrent;
+}
+
+// Retain llama-server stderr lines that describe a load failure so the load
+// command can report the actual cause. llama.cpp prefixes error lines with
+// " E " (level marker); we also match common failure keywords.
+fn capture_error_line(sidecar: &LlamaSidecarState, line: &str) {
+    let lower = line.to_ascii_lowercase();
+    let is_error = line.contains(" E ")
+        || lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("unknown model architecture")
+        || lower.contains("exiting due to");
+    if !is_error {
+        return;
+    }
+    let mut inner = sidecar.inner.lock().unwrap();
+    inner.recent_error_lines.push(line.to_string());
+    let len = inner.recent_error_lines.len();
+    if len > 16 {
+        inner.recent_error_lines.drain(0..len - 16);
+    }
 }
 
 fn capture_placement_line(sidecar: &LlamaSidecarState, line: &str) {

@@ -737,24 +737,26 @@ async fn search_huggingface_api(
     })?;
     let models = body.as_array().cloned().unwrap_or_default();
     let mut results = Vec::new();
-    for model in models.into_iter().take(8) {
+    // Build each card straight from the search metadata and resolve its GGUF
+    // file list lazily when the user expands it (see model_control_list_gguf_files).
+    // The Electron build does the same, which is why it surfaces ~20 results
+    // immediately; the previous Tauri path fetched every repo's file list up
+    // front (sequential, 10s timeout each) and dropped any that didn't resolve,
+    // capping the list at 8 and hiding most matches.
+    for model in models.into_iter().take(20) {
         let Some(repo) = hf_model_repo(&model) else {
             continue;
         };
         if safe_hf_repo(&repo).is_err() {
             continue;
         }
-        let files = get_huggingface_gguf_files(&client, &repo)
-            .await
-            .unwrap_or_default();
-        let Some(file) = pick_preferred_gguf_file(&files).cloned() else {
-            continue;
-        };
-        let result = hf_result_from_api_model(&repo, &model, &file, hardware);
+        let result = hf_result_from_search_metadata(&repo, &model, hardware);
+        // Size is unknown until the file list loads, so VRAM fit is an estimate
+        // from the repo name; only filter when the user explicitly asked.
         if !fit_vram_only || hardware.total_vram_mb == 0 || result.fits_detected_vram {
             results.push(result);
         }
-        if results.len() >= 8 {
+        if results.len() >= 20 {
             break;
         }
     }
@@ -909,10 +911,9 @@ fn preferred_gguf_score(name: &str) -> u8 {
     }
 }
 
-fn hf_result_from_api_model(
+fn hf_result_from_search_metadata(
     repo: &str,
     model: &Value,
-    file: &HuggingFaceGgufFile,
     hardware: &ModelHardwareSummary,
 ) -> HuggingFaceExplorerResult {
     let provider = repo.split('/').next().unwrap_or("HuggingFace").to_string();
@@ -923,9 +924,8 @@ fn hf_result_from_api_model(
         .trim_end_matches("-GGUF")
         .replace(['-', '_'], " ");
     let family = infer_family(repo);
-    let quantization = infer_quant(&file.name);
-    let size_bytes = file.size_bytes;
-    let required_vram_gb = required_vram_gb(size_bytes, &file.name);
+    // No resolved file yet — estimate VRAM from the repo name's parameter count.
+    let required_vram_gb = required_vram_gb(0, repo);
     let total_vram_gb = (hardware.total_vram_mb as f64) / 1024.0;
     let downloads = model.get("downloads").and_then(Value::as_u64).unwrap_or(0);
     let tags = model
@@ -938,25 +938,22 @@ fn hf_result_from_api_model(
         .collect::<Vec<_>>();
     let lower_repo = repo.to_ascii_lowercase();
     HuggingFaceExplorerResult {
-        id: stable_hf_id(repo, &file.path),
+        id: stable_hf_id(repo, "gguf"),
         name,
         family,
         provider: provider.clone(),
         hf_org: provider,
         hf_repo: repo.to_string(),
-        filename: file.path.clone(),
+        filename: String::new(),
         description: if downloads > 0 {
-            format!(
-                "Live HuggingFace GGUF result · {} downloads · {}",
-                downloads, file.name
-            )
+            format!("Live HuggingFace GGUF result · {downloads} downloads")
         } else {
-            format!("Live HuggingFace GGUF result · {}", file.name)
+            "Live HuggingFace GGUF result".to_string()
         },
-        quantization,
-        size_bytes,
+        quantization: "GGUF".to_string(),
+        size_bytes: 0,
         required_vram_gb,
-        context_window: infer_context_length(&format!("{repo}/{}", file.name)),
+        context_window: infer_context_length(repo),
         vision: tags.iter().any(|tag| tag.contains("vision"))
             || lower_repo.contains("llava")
             || lower_repo.contains("vl"),

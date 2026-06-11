@@ -30,6 +30,7 @@ export interface ModelProfile {
   specDraftNMax?: number;
   specDraftModel?: string | null;
   repairLoad?: boolean;
+  role?: string;
 }
 
 export interface SidecarStatus {
