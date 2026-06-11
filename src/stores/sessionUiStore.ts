@@ -312,8 +312,13 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   },
   panelDockWidth: (panelId) => {
     const panel = get().panels[panelId];
-    if (panelId !== "codeViewport") return PANEL_CONFIG[panelId].width;
-    return clampPanelWidth(panelId, panel.bounds.width || PANEL_CONFIG[panelId].width);
+    if (panelId === "codeViewport") {
+      return clampPanelWidth(panelId, panel.bounds.width || PANEL_CONFIG[panelId].width);
+    }
+    if ((panelId === "agentViewport" || panelId === "taskBoard") && panel.persisted) {
+      return clampPanelWidth(panelId, panel.bounds.width);
+    }
+    return PANEL_CONFIG[panelId].width;
   },
   setPanelAlwaysOnTop: (panelId, alwaysOnTop) =>
     instrumentedSet((state) => ({

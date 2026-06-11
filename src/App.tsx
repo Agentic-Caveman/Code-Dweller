@@ -699,8 +699,8 @@ function PanelChrome({
     panelId === "taskBoard" || panelId === "agentViewport" || panelId === "codeViewport" || panelId === "console"
       ? "absolute bottom-4 top-4 rounded-[18px]"
       : "absolute bottom-6 top-[60px] rounded-[18px]";
-  const startCodeViewportResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (mode !== "docked" || panelId !== "codeViewport") return;
+  const startPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (mode !== "docked") return;
     event.preventDefault();
     event.stopPropagation();
 
@@ -712,7 +712,7 @@ function PanelChrome({
     document.body.style.cursor = "ew-resize";
 
     const onPointerMove = (moveEvent: PointerEvent) => {
-      setPanelWidth("codeViewport", startWidth + (startX - moveEvent.clientX));
+      setPanelWidth(panelId, startWidth + (startX - moveEvent.clientX));
     };
     const onPointerUp = () => {
       document.removeEventListener("pointermove", onPointerMove);
@@ -739,11 +739,11 @@ function PanelChrome({
         mode === "docked" ? dockedInset : "absolute inset-0 rounded-none border-l-0",
       )}
     >
-      {mode === "docked" && panelId === "codeViewport" && (
+      {mode === "docked" && (panelId === "codeViewport" || panelId === "agentViewport" || panelId === "taskBoard") && (
         <div
           aria-hidden
           data-panel-resize-edge="left"
-          onPointerDown={startCodeViewportResize}
+          onPointerDown={startPanelResize}
           className="absolute bottom-0 left-[-4px] top-0 z-10 w-2 cursor-ew-resize bg-transparent"
         />
       )}
@@ -1980,7 +1980,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
 
   return (
     <div data-task-activity-modal className="absolute inset-0 z-[90] flex items-center justify-center bg-[rgba(3,8,14,0.58)] px-4">
-      <div className="w-[min(520px,92vw)] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.96)] p-4 shadow-[0_22px_60px_rgba(0,0,0,0.48)]">
+      <div className="flex max-h-[90%] w-[min(520px,92vw)] flex-col overflow-y-auto rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.96)] p-4 shadow-[0_22px_60px_rgba(0,0,0,0.48)]">
         <div className="mb-3 flex items-center gap-2">
           <StatusDot tone={meta.tone} size={6} />
           <span className="mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--text-secondary)]">{meta.label}</span>
@@ -2000,7 +2000,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
         </div>
         <div
           data-task-review-details
-          className="mt-3 flex max-h-[200px] flex-col gap-2 overflow-auto rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
+          className="mt-3 flex flex-col gap-2 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
         >
           <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Review details</div>
           <ReviewDetailRow label="Completion criteria" value={review.completionCriteria} />
@@ -2063,7 +2063,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <div
             data-observation-list
             data-no-raw-jsonl="true"
-            className="mt-4 flex max-h-[220px] flex-col gap-2 overflow-auto rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
+            className="mt-4 flex flex-col gap-2 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
           >
             <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Observations</div>
             {normalizedObservations.map((entry) => {
@@ -2133,7 +2133,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           {task.stateHistory.length === 0 ? (
             <div className="text-[11px] font-semibold text-[var(--text-secondary)]">No transitions recorded.</div>
           ) : (
-            <div className="flex max-h-[160px] flex-col gap-1.5 overflow-auto">
+            <div className="flex flex-col gap-1.5">
               {task.stateHistory.map((entry) => (
                 <div key={`${entry.at}-${entry.to}`} className="mono text-[10px] text-[var(--text-secondary)]">
                   {entry.from} → <span className="text-[var(--text-primary)]">{entry.to}</span>
@@ -2512,6 +2512,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [copySuccess, setCopySuccess] = useState(false);
   const statusText =
     message.status === "streaming"
       ? "streaming"
@@ -2551,7 +2552,12 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const handleCopy = async () => {
     setActionError(null);
     const copied = await copyMessage(message.id);
-    if (!copied) setActionError("Nothing to copy.");
+    if (!copied) {
+      setActionError("Nothing to copy.");
+    } else {
+      setCopySuccess(true);
+      setTimeout(() => setCopySuccess(false), 1500);
+    }
   };
 
   const handleEditConfirm = async () => {
@@ -2666,9 +2672,9 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-copy-button
             disabled={message.status === "streaming"}
             onClick={() => void handleCopy()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Copy size={12} />
+            {copySuccess ? <Check size={12} className="text-[var(--status-green)]" /> : <Copy size={12} />}
           </button>
           <button
             type="button"
@@ -2676,7 +2682,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-regenerate-button
             disabled={isStreaming || message.noModel}
             onClick={() => void handleRegenerate()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <RefreshCw size={12} />
           </button>
@@ -2690,9 +2696,9 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-copy-button
             disabled={message.status === "streaming"}
             onClick={() => void handleCopy()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Copy size={12} />
+            {copySuccess ? <Check size={12} className="text-[var(--status-green)]" /> : <Copy size={12} />}
           </button>
           <button
             type="button"
@@ -2703,7 +2709,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               setDraft(message.content);
               setEditing(true);
             }}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.48)] text-[var(--text-secondary)] transition hover:border-[rgba(77,184,200,0.34)] hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Pencil size={12} />
           </button>

@@ -42,7 +42,7 @@ const CODE_TABS = [
   { id: "code", label: "Code", icon: Code2 },
   { id: "terminal", label: "Terminal", icon: Terminal },
   { id: "browser", label: "Browser", icon: Eye },
-  { id: "reasoning", label: "Reason", icon: Sparkles },
+  { id: "reasoning", label: "Reasoning", icon: Sparkles },
 ] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
 
 const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {

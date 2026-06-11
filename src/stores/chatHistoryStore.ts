@@ -1167,7 +1167,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
   copyMessage: async (messageId) => {
     const message = get().messages.find((candidate) => candidate.id === messageId);
-    const text = message?.role === "assistant" ? messageText(message) : "";
+    const text = message ? messageText(message) : "";
     if (!text) return false;
     let wrote = false;
     try {
