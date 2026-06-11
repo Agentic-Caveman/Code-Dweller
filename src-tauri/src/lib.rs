@@ -16,6 +16,7 @@ mod data_portability;
 mod embeddings;
 mod execution_stream;
 mod frontier;
+mod generation_config;
 mod gguf;
 mod hints;
 
@@ -166,6 +167,10 @@ pub fn run() {
             tools::read_large_file_range,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
+            model_profiles::migrate_profile_defaults_v1,
+            model_profiles::migrate_profile_defaults_v2,
+            generation_config::load_generation_config,
+            generation_config::save_generation_config,
             sessions::create_session,
             sessions::load_session,
             sessions::save_session,

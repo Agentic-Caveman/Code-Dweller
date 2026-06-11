@@ -142,6 +142,8 @@ pub struct ModelProfile {
     pub spec_type: Option<String>,
     #[serde(alias = "spec_draft_n_max")]
     pub spec_draft_n_max: Option<u32>,
+    #[serde(alias = "spec_draft_model")]
+    pub spec_draft_model: Option<String>,
     #[serde(alias = "repair_load")]
     pub repair_load: Option<bool>,
     #[serde(alias = "tool_transport")]
@@ -280,7 +282,7 @@ pub fn sidecar_get_status(sidecar: State<'_, LlamaSidecarState>) -> SidecarStatu
 /// per-device buffer sizes llama.cpp would allocate for the given profile
 /// without performing a real load, so the Model Control Center can render a
 /// fit verdict before the model is ever loaded. Profiles that fit-print cannot
-/// plan (mmproj / embedding / speculative) are rejected with a clear reason so
+/// plan (mmproj / embedding) are rejected with a clear reason so
 /// the UI can fall back to the metadata-unavailable / repair flow.
 #[tauri::command]
 pub async fn plan_fit_print(
@@ -308,16 +310,6 @@ pub async fn plan_fit_print(
     {
         return Err(CommandError::ModelLoadFailed(
             "Pre-load planning skipped: fit-print does not support embedding placement for this profile.".to_string(),
-        ));
-    }
-    if profile
-        .spec_type
-        .as_deref()
-        .map(|value| value != "disabled")
-        .unwrap_or(false)
-    {
-        return Err(CommandError::ModelLoadFailed(
-            "Pre-load planning skipped: fit-print does not support speculative placement for this profile.".to_string(),
         ));
     }
 
@@ -948,12 +940,20 @@ fn resolve_launch(
     if profile.mlock.unwrap_or(false) {
         args.push("--mlock".to_string());
     }
-    if profile.spec_type.as_deref() == Some("draft-mtp") {
+    let spec_type = profile.spec_type.as_deref().unwrap_or("disabled");
+    if spec_type == "draft-mtp" || spec_type == "draft-simple" {
         args.extend([
             "--spec-type".to_string(),
-            "draft-mtp".to_string(),
+            spec_type.to_string(),
             "--spec-draft-n-max".to_string(),
             profile.spec_draft_n_max.unwrap_or(16).to_string(),
+        ]);
+    }
+    if let Some(draft_model) = profile.spec_draft_model.as_deref().filter(|s| !s.is_empty()) {
+        let draft_path = resolve_model_file(paths, draft_model)?;
+        args.extend([
+            "--spec-draft-model".to_string(),
+            draft_path.to_string_lossy().to_string(),
         ]);
     }
 

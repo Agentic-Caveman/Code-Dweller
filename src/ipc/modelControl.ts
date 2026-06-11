@@ -325,7 +325,7 @@ export function defaultModelProfile(): ModelProfile {
     ubatchSize: 512,
     mmap: true,
     mlock: false,
-    parallel: 2,
+    parallel: 4,
     embeddingMode: false,
     specType: "disabled",
     specDraftNMax: 2,
