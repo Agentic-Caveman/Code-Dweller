@@ -956,12 +956,14 @@ fn resolve_launch(
             profile.spec_draft_n_max.unwrap_or(16).to_string(),
         ]);
     }
-    if let Some(draft_model) = profile.spec_draft_model.as_deref().filter(|s| !s.is_empty()) {
-        let draft_path = resolve_model_file(paths, draft_model)?;
-        args.extend([
-            "--spec-draft-model".to_string(),
-            draft_path.to_string_lossy().to_string(),
-        ]);
+    if spec_type == "draft-mtp" || spec_type == "draft-simple" {
+        if let Some(draft_model) = profile.spec_draft_model.as_deref().filter(|s| !s.is_empty()) {
+            let draft_path = resolve_model_file(paths, draft_model)?;
+            args.extend([
+                "--spec-draft-model".to_string(),
+                draft_path.to_string_lossy().to_string(),
+            ]);
+        }
     }
 
     Ok(ResolvedLaunch {
