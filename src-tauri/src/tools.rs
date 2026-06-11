@@ -6,6 +6,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    permissions::PermissionBrokerState,
     protected_boundary::{classify_action, ClassifiedAction},
     protected_policy::{self, PolicyDecision, PolicyRouting},
     task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
@@ -25,8 +26,8 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Manager, State};
-use uuid::Uuid;
 use tauri_plugin_shell::ShellExt;
+use uuid::Uuid;
 
 const OPEN_PREFIX: &str = "<<<CODE_DWELLER_TOOL_CALLS:";
 const CLOSE_PREFIX: &str = "<<<END_CODE_DWELLER_TOOL_CALLS:";
@@ -402,114 +403,143 @@ pub(crate) async fn execute_call(
                     emit_hard_deny_event(app, paths, &tool_name, &tool_call_id, &classified)?;
                     hard_denied_tool_result_parts(&classified)
                 } else {
-                let explicit_debug_eval_grant = metadata.explicit_permission_granted == Some(true)
-                    && action_type == "action:debug-eval";
-                let gate = autonomous.evaluate_action(
-                    app,
-                    paths,
-                    AutonomousEvaluationInput {
-                        action_type: action_type.clone(),
-                        description: format!("Tool call: {tool_name}"),
-                        target: tool_target(&tool_name, &call.arguments),
-                        mode: metadata.autonomous_mode,
-                        snapshot_available: tool_name.starts_with("write_file")
-                            || tool_name == "knowledge_write",
-                        snapshot_id: metadata
-                            .task_id
-                            .as_ref()
-                            .map(|task| format!("tool-snapshot:{task}")),
-                    },
-                    None,
-                    // The resume-capable prompt is emitted from
-                    // await_tool_permission_decision once the waiter is
-                    // registered, so the gate must not emit its own prompt here.
-                    false,
-                    true,
-                )?;
-                // SEC-POLICY-001B: the autonomous gate decides ordinary,
-                // non-protected actions (normal pre-approval / FAFO). Protected
-                // boundaries and custom path entries ignore that decision and
-                // route through the user's protected-boundary policy instead.
-                let ordinary_decision = if gate.prompt_required {
-                    PolicyDecision::Prompt
-                } else {
-                    PolicyDecision::Allow
-                };
-                let policy_config = protected_policy::read_config(paths);
-                let routing = protected_policy::route_action(
-                    &classified,
-                    &tool_name,
-                    &call.arguments,
-                    gate.mode,
-                    &policy_config,
-                    paths,
-                    ordinary_decision,
-                );
-                match routing.policy_decision {
-                    PolicyDecision::Allow => {
-                        // Ungated/pre-approved: same row transitions pending → running.
-                        emit_tool_call_started(
-                            app, paths, &tool_name, &tool_call_id, &metadata, &target_view,
-                            "running",
-                        )?;
-                        let run =
-                            run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata)
-                                .await;
-                        tool_result_parts_from_run_tool_result(&tool_name, run)
-                    }
-                    // always_deny on a protected boundary: a typed denial that is
-                    // never prompted (distinct from the hard deny, which cannot
-                    // be configured at all).
-                    PolicyDecision::Deny => {
-                        emit_policy_denied_event(app, paths, &tool_name, &tool_call_id, &routing)?;
-                        policy_denied_tool_result_parts(&routing)
-                    }
-                    PolicyDecision::Prompt if explicit_debug_eval_grant => {
-                        // Pre-approved debug-eval grant: same row pending → running.
-                        emit_tool_call_started(
-                            app, paths, &tool_name, &tool_call_id, &metadata, &target_view,
-                            "running",
-                        )?;
-                        let run =
-                            run_tool(app, paths, browser, &tool_name, &call.arguments, &metadata)
-                                .await;
-                        tool_result_parts_from_run_tool_result(&tool_name, run)
-                    }
-                    PolicyDecision::Prompt => {
-                        // PERM-AWAIT-001: pause this exact tool call at the
-                        // permission boundary and only resume once the user
-                        // decides (or we time out / the generation is cancelled).
-                        match await_tool_permission_decision(
-                            app,
-                            paths,
-                            &classified,
-                            gate.reason,
-                            &tool_name,
-                            &tool_call_id,
-                            metadata.request_id.as_deref(),
-                            metadata.task_id.as_deref(),
-                            metadata.host_message_id.as_deref(),
-                            &target_view,
-                            &routing,
-                        )
-                        .await
-                        {
-                            ToolPermissionGate::Allowed => {
-                                let run = run_tool(
-                                    app,
-                                    paths,
-                                    browser,
-                                    &tool_name,
-                                    &call.arguments,
-                                    &metadata,
-                                )
-                                .await;
-                                tool_result_parts_from_run_tool_result(&tool_name, run)
+                    let explicit_debug_eval_grant = metadata.explicit_permission_granted
+                        == Some(true)
+                        && action_type == "action:debug-eval";
+                    let gate = autonomous.evaluate_action(
+                        app,
+                        paths,
+                        AutonomousEvaluationInput {
+                            action_type: action_type.clone(),
+                            description: format!("Tool call: {tool_name}"),
+                            target: tool_target(&tool_name, &call.arguments),
+                            mode: metadata.autonomous_mode,
+                            snapshot_available: tool_name.starts_with("write_file")
+                                || tool_name == "knowledge_write",
+                            snapshot_id: metadata
+                                .task_id
+                                .as_ref()
+                                .map(|task| format!("tool-snapshot:{task}")),
+                        },
+                        None,
+                        // The resume-capable prompt is emitted from
+                        // await_tool_permission_decision once the waiter is
+                        // registered, so the gate must not emit its own prompt here.
+                        false,
+                        true,
+                    )?;
+                    // SEC-POLICY-001B: the autonomous gate decides ordinary,
+                    // non-protected actions (normal pre-approval / FAFO). Protected
+                    // boundaries and custom path entries ignore that decision and
+                    // route through the user's protected-boundary policy instead.
+                    let ordinary_decision = if gate.prompt_required {
+                        PolicyDecision::Prompt
+                    } else {
+                        PolicyDecision::Allow
+                    };
+                    let policy_config = protected_policy::read_config(paths);
+                    let routing = protected_policy::route_action(
+                        &classified,
+                        &tool_name,
+                        &call.arguments,
+                        gate.mode,
+                        &policy_config,
+                        paths,
+                        ordinary_decision,
+                    );
+                    match routing.policy_decision {
+                        PolicyDecision::Allow => {
+                            // Ungated/pre-approved: same row transitions pending → running.
+                            emit_tool_call_started(
+                                app,
+                                paths,
+                                &tool_name,
+                                &tool_call_id,
+                                &metadata,
+                                &target_view,
+                                "running",
+                            )?;
+                            let run = run_tool(
+                                app,
+                                paths,
+                                browser,
+                                &tool_name,
+                                &call.arguments,
+                                &metadata,
+                            )
+                            .await;
+                            tool_result_parts_from_run_tool_result(&tool_name, run)
+                        }
+                        // always_deny on a protected boundary: a typed denial that is
+                        // never prompted (distinct from the hard deny, which cannot
+                        // be configured at all).
+                        PolicyDecision::Deny => {
+                            emit_policy_denied_event(
+                                app,
+                                paths,
+                                &tool_name,
+                                &tool_call_id,
+                                &routing,
+                            )?;
+                            policy_denied_tool_result_parts(&routing)
+                        }
+                        PolicyDecision::Prompt if explicit_debug_eval_grant => {
+                            // Pre-approved debug-eval grant: same row pending → running.
+                            emit_tool_call_started(
+                                app,
+                                paths,
+                                &tool_name,
+                                &tool_call_id,
+                                &metadata,
+                                &target_view,
+                                "running",
+                            )?;
+                            let run = run_tool(
+                                app,
+                                paths,
+                                browser,
+                                &tool_name,
+                                &call.arguments,
+                                &metadata,
+                            )
+                            .await;
+                            tool_result_parts_from_run_tool_result(&tool_name, run)
+                        }
+                        PolicyDecision::Prompt => {
+                            // PERM-AWAIT-001: pause this exact tool call at the
+                            // permission boundary and only resume once the user
+                            // decides (or we time out / the generation is cancelled).
+                            match await_tool_permission_decision(
+                                app,
+                                paths,
+                                &classified,
+                                gate.reason,
+                                &tool_name,
+                                &tool_call_id,
+                                metadata.request_id.as_deref(),
+                                metadata.task_id.as_deref(),
+                                metadata.host_message_id.as_deref(),
+                                &target_view,
+                                &routing,
+                            )
+                            .await
+                            {
+                                ToolPermissionGate::Allowed => {
+                                    let run = run_tool(
+                                        app,
+                                        paths,
+                                        browser,
+                                        &tool_name,
+                                        &call.arguments,
+                                        &metadata,
+                                    )
+                                    .await;
+                                    tool_result_parts_from_run_tool_result(&tool_name, run)
+                                }
+                                ToolPermissionGate::Denied(parts) => parts,
                             }
-                            ToolPermissionGate::Denied(parts) => parts,
                         }
                     }
-                }
                 }
             }
         }
@@ -802,11 +832,25 @@ async fn await_tool_permission_decision(
             ToolPermissionDecision::Deny,
             action_class,
             "Tool permission registry unavailable; the tool call was not approved.",
+            None,
+        ));
+    };
+    let Some(permission_broker) = app.try_state::<PermissionBrokerState>() else {
+        return ToolPermissionGate::Denied(denied_tool_result_parts(
+            ToolPermissionDecision::Deny,
+            action_class,
+            "Permission broker unavailable; the tool call was not approved.",
+            None,
         ));
     };
     let registry = state.inner();
 
     let permission_id = format!("toolperm-{}", Uuid::new_v4());
+    permission_broker.inner().register_pending(
+        permission_id.clone(),
+        action_class.to_string(),
+        format!("Tool call: {tool_name}"),
+    );
     let receiver = registry.register(PendingToolPermissionMeta {
         permission_id: permission_id.clone(),
         request_id: request_id.map(str::to_string),
@@ -868,13 +912,20 @@ async fn await_tool_permission_decision(
         },
     );
 
-    let decision = await_decision(
+    let outcome = await_decision(
         registry,
         &permission_id,
         receiver,
         Duration::from_secs(DEFAULT_TOOL_PERMISSION_TIMEOUT_SECS),
     )
     .await;
+    let decision = outcome.decision;
+    if matches!(
+        decision,
+        ToolPermissionDecision::Timeout | ToolPermissionDecision::Cancelled
+    ) {
+        permission_broker.inner().clear_pending(&permission_id);
+    }
 
     // Resolution event (single source of truth for this tool call): clears the
     // prompt on every terminal decision, including timeout and generation-cancel
@@ -951,6 +1002,7 @@ async fn await_tool_permission_decision(
             decision,
             action_class,
             &denial_reason_message(decision, tool_name),
+            outcome.context.as_deref(),
         ))
     }
 }
@@ -1088,6 +1140,7 @@ fn denied_tool_result_parts(
     decision: ToolPermissionDecision,
     action_class: &str,
     reason: &str,
+    context: Option<&str>,
 ) -> ToolResultParts {
     let permission = match decision {
         ToolPermissionDecision::Timeout => "permission_timeout",
@@ -1101,6 +1154,7 @@ fn denied_tool_result_parts(
             "decision": decision.as_str(),
             "actionClass": action_class,
             "reason": reason,
+            "context": context,
             "instruction": "The user did not approve this action. Do not retry the same tool call unless the user explicitly grants permission.",
         })),
         error: Some(reason.to_string()),
@@ -1428,8 +1482,7 @@ pub(crate) fn collect_tool_calls(
             retry_instruction: "If tool use is still needed, retry using native tool_calls or the corrected nonce envelope only. Do not write prose function calls. Otherwise answer normally without tool metadata.".to_string(),
         };
         diagnostics.rejected_pseudo_call_text_detected = true;
-        diagnostics.rejected_pseudo_call_prefix =
-            Some(expression.chars().take(160).collect());
+        diagnostics.rejected_pseudo_call_prefix = Some(expression.chars().take(160).collect());
         diagnostics.normalized_tool_names = vec![tool_name];
         diagnostics
             .warnings
@@ -1502,7 +1555,9 @@ pub(crate) fn build_tool_transport_instructions(
     )
 }
 
-fn normalize_native(calls: Vec<NativeToolCallInput>) -> Result<Vec<NormalizedToolCall>, ToolFormatError> {
+fn normalize_native(
+    calls: Vec<NativeToolCallInput>,
+) -> Result<Vec<NormalizedToolCall>, ToolFormatError> {
     let mut normalized = Vec::new();
     for (index, call) in calls.into_iter().enumerate() {
         let name = call
@@ -3541,7 +3596,10 @@ mod tests {
             Some("pseudo_tool_call_prose")
         );
         assert_eq!(
-            result.format_error.as_ref().and_then(|e| e.tool_name.as_deref()),
+            result
+                .format_error
+                .as_ref()
+                .and_then(|e| e.tool_name.as_deref()),
             Some("list_directory")
         );
         assert!(result
@@ -3910,8 +3968,14 @@ mod tests {
 
     #[test]
     fn terminal_status_prefers_permission_outcome() {
-        assert_eq!(terminal_tool_status(&parts_with("allowed", true)), "success");
-        assert_eq!(terminal_tool_status(&parts_with("allowed", false)), "failed");
+        assert_eq!(
+            terminal_tool_status(&parts_with("allowed", true)),
+            "success"
+        );
+        assert_eq!(
+            terminal_tool_status(&parts_with("allowed", false)),
+            "failed"
+        );
         assert_eq!(terminal_tool_status(&parts_with("denied", false)), "denied");
         assert_eq!(
             terminal_tool_status(&parts_with("policy-denied", false)),
@@ -3976,14 +4040,11 @@ mod tests {
             host_message_id: Some("assistant-bubble-7".to_string()),
             ..ToolExecutionMetadata::default()
         };
-        let target = build_target_view(
-            "run_command",
-            &{
-                let mut a = BTreeMap::new();
-                a.insert("command".to_string(), json!("where lms"));
-                a
-            },
-        );
+        let target = build_target_view("run_command", &{
+            let mut a = BTreeMap::new();
+            a.insert("command".to_string(), json!("where lms"));
+            a
+        });
         let payload =
             tool_call_started_payload("run_command", "call-1", &metadata, &target, "pending");
         assert_eq!(payload.get("hostMessageId").unwrap(), "assistant-bubble-7");
@@ -4001,14 +4062,11 @@ mod tests {
             host_message_id: Some("assistant-notice-3".to_string()),
             ..ToolExecutionMetadata::default()
         };
-        let target = build_target_view(
-            "read_file",
-            &{
-                let mut a = BTreeMap::new();
-                a.insert("path".to_string(), json!("E:\\src\\main.ts"));
-                a
-            },
-        );
+        let target = build_target_view("read_file", &{
+            let mut a = BTreeMap::new();
+            a.insert("path".to_string(), json!("E:\\src\\main.ts"));
+            a
+        });
         let payload =
             tool_call_started_payload("read_file", "call-2", &metadata, &target, "running");
         assert_eq!(payload.get("hostMessageId").unwrap(), "assistant-notice-3");
