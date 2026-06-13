@@ -549,9 +549,10 @@ mod tests {
         assert!(caveman.contains("## Where to find things"));
         assert!(caveman.contains("The cave:"));
         assert!(caveman.contains("Project source root:"));
-        // Task artifact rule renders projected paths (cave + source root), no token leak.
-        assert!(caveman.contains("write and edit task output files only inside"));
-        assert!(caveman.contains("not loose in the project source root"));
+        // Task artifact rule: three-case form — default to the_cave, explicit
+        // destination uses the permission system, permission-control is hard deny.
+        assert!(caveman.contains("when the user does not specify an output location"));
+        assert!(caveman.contains("Only permission/security-control mutation is an absolute hard deny"));
         assert!(
             !caveman.contains("<<"),
             "unreplaced path token left in CAVEMAN.md"
