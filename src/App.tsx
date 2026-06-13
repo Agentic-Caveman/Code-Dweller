@@ -2355,19 +2355,7 @@ function ActiveCavemanSession() {
   // chat back down.
   useEffect(() => {
     if (prevStreamingRef.current && !isStreaming) {
-      const el = timelineRef.current;
-      let responseReachedBottom = false;
-      if (el) {
-        const nodes = el.querySelectorAll<HTMLElement>("[data-chat-message-id]");
-        const lastNode = nodes[nodes.length - 1] ?? null;
-        if (lastNode) {
-          const overflowPast = lastNode.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom;
-          responseReachedBottom = overflowPast >= 0;
-        }
-      }
-      const anchorHeld = pendingScrollTargetIdRef.current !== null;
-      const shouldSnap =
-        followStreamingBottomRef.current || stickToBottomRef.current || !anchorHeld || responseReachedBottom;
+      const shouldSnap = followStreamingBottomRef.current || stickToBottomRef.current;
       if (shouldSnap) {
         pendingScrollTargetIdRef.current = null;
         followStreamingBottomRef.current = false;

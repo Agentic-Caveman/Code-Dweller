@@ -42,6 +42,7 @@ const TOOL_NAMES: &[&str] = &[
     "read_around_match",
     "write_file",
     "write_file_chunked",
+    "edit_file",
     "run_command",
     "list_directory",
     "search_files",
@@ -415,6 +416,7 @@ pub(crate) async fn execute_call(
                             target: tool_target(&tool_name, &call.arguments),
                             mode: metadata.autonomous_mode,
                             snapshot_available: tool_name.starts_with("write_file")
+                                || tool_name == "edit_file"
                                 || tool_name == "knowledge_write",
                             snapshot_id: metadata
                                 .task_id
@@ -843,6 +845,40 @@ async fn await_tool_permission_decision(
             None,
         ));
     };
+    // If session or standing was already granted for this action type, skip the
+    // prompt entirely — never emit permissionRequested for a pre-cleared action.
+    if let Some(scope) = permission_broker.inner().check_standing(paths, action_class).unwrap_or(None) {
+        use crate::permissions::PermissionStandingScope;
+        let decision = match scope {
+            PermissionStandingScope::Session => "session",
+            PermissionStandingScope::Persistent => "standing",
+        };
+        let permission_id = format!("toolperm-{}", Uuid::new_v4());
+        let _ = emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::PermissionGranted,
+                payload: json!({
+                    "requestId": permission_id,
+                    "permissionId": permission_id,
+                    "actionType": action_class,
+                    "actionClass": action_class,
+                    "decision": decision,
+                    "standing": true,
+                    "prompted": false,
+                    "toolName": tool_name,
+                    "toolCallId": tool_call_id,
+                    "hostRequestId": request_id,
+                    "taskId": task_id,
+                    "hostMessageId": host_message_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            },
+        );
+        return ToolPermissionGate::Allowed;
+    }
+
     let registry = state.inner();
 
     let permission_id = format!("toolperm-{}", Uuid::new_v4());
@@ -1242,6 +1278,7 @@ async fn run_tool(
         "read_around_match" => read_around_match(app, paths, args, metadata),
         "write_file" => write_file(paths, args, false),
         "write_file_chunked" => write_file(paths, args, true),
+        "edit_file" => edit_file(paths, args),
         "list_directory" => list_directory(args),
         "search_files" => search_files(app, paths, args, metadata),
         "search_large_file" => search_large_file_inner(app, paths, args, metadata).await,
@@ -2298,6 +2335,30 @@ fn write_file(
     Ok(json!({ "path": path, "bytesWritten": content.len() }))
 }
 
+fn edit_file(
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    let path = resolve_path(&string_arg(args, "path")?)?;
+    ensure_not_soul_write(paths, &path)?;
+    let old_string = string_arg(args, "old_string")?;
+    let new_string = string_arg(args, "new_string")?;
+    let content = fs::read_to_string(&path).map_err(|e| format!("read file: {e}"))?;
+    let count = content.matches(old_string.as_str()).count();
+    if count == 0 {
+        return Err(format!("edit_file: old_string not found in {}", path.display()));
+    }
+    if count > 1 {
+        return Err(format!(
+            "edit_file: old_string matches {count} times in {} — make it unique",
+            path.display()
+        ));
+    }
+    let updated = content.replacen(old_string.as_str(), new_string.as_str(), 1);
+    fs::write(&path, &updated).map_err(|e| format!("write file: {e}"))?;
+    Ok(json!({ "path": path, "bytesWritten": updated.len() }))
+}
+
 fn list_directory(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let entries = fs::read_dir(&path)
@@ -2950,6 +3011,16 @@ fn tool_definition(name: &str) -> ToolDefinition {
                 ("path", "string"),
                 ("content", "string"),
                 ("mode", "string"),
+            ],
+            "medium",
+            false,
+        ),
+        "edit_file" => (
+            vec!["path", "old_string", "new_string"],
+            vec![
+                ("path", "string"),
+                ("old_string", "string"),
+                ("new_string", "string"),
             ],
             "medium",
             false,

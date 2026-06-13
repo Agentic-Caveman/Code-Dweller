@@ -535,6 +535,7 @@ I am talking to {{userName}}.
 - **read_json** — Read and parse a JSON file. Use dot-notation path queries for manifests, config, package metadata, and structured artifacts.
 - **write_file** — Write UTF-8 text to guarded paths
 - **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
+- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
 - **run_command** — Run shell commands via PowerShell/CMD
 - **list_directory** — List files and folders in a directory
 - **watch_file** — Monitor a file for changes and return new content since last check
