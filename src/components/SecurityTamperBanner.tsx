@@ -4,8 +4,20 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import {
   autonomousAcknowledgeTamper,
   autonomousGetSecurityState,
-  type AutonomousSecurityState,
 } from "../ipc/autonomous";
+import {
+  permissionAcknowledgeTamper,
+  permissionGetState,
+} from "../ipc/permissions";
+
+const PERMISSION_BROKER_SOURCE = "permission-broker";
+
+interface TamperBannerState {
+  tamperActive: boolean;
+  source: string;
+  detail: string;
+  requiresAcknowledgement: boolean;
+}
 
 function isSecurityTamperEvent(event: ExecutionEvent): event is ExecutionEvent & {
   source: string;
@@ -16,16 +28,47 @@ function isSecurityTamperEvent(event: ExecutionEvent): event is ExecutionEvent &
 }
 
 export function SecurityTamperBanner() {
-  const [state, setState] = useState<AutonomousSecurityState | null>(null);
+  const [state, setState] = useState<TamperBannerState | null>(null);
 
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
-    void autonomousGetSecurityState()
-      .then((next) => {
-        if (active) setState(next);
-      })
-      .catch(() => undefined);
+
+    // Seed from both security surfaces on mount so an unresolved incident is
+    // redisplayed after restart (broker integrity is re-detected at init and on
+    // every read). The permission-broker incident takes precedence because its
+    // suspension of autonomous authority is the more severe condition.
+    void (async () => {
+      const [broker, autonomous] = await Promise.allSettled([
+        permissionGetState(),
+        autonomousGetSecurityState(),
+      ]);
+      if (!active) return;
+      if (broker.status === "fulfilled") {
+        const security = broker.value.security;
+        if (security.tamperActive || security.degraded) {
+          setState({
+            tamperActive: true,
+            source: PERMISSION_BROKER_SOURCE,
+            detail:
+              security.degradedReason ??
+              security.reasonCode ??
+              "Permission broker integrity could not be verified.",
+            requiresAcknowledgement: !security.acknowledged,
+          });
+          return;
+        }
+      }
+      if (autonomous.status === "fulfilled" && autonomous.value.tamperActive) {
+        setState({
+          tamperActive: true,
+          source: autonomous.value.source ?? "action-log",
+          detail: autonomous.value.detail ?? "Action-log integrity changed.",
+          requiresAcknowledgement: autonomous.value.requiresAcknowledgement !== false,
+        });
+      }
+    })();
+
     void listenExecutionEvents((event) => {
       if (!isSecurityTamperEvent(event)) return;
       setState({
@@ -45,10 +88,34 @@ export function SecurityTamperBanner() {
 
   if (!state?.tamperActive) return null;
 
+  const isBroker = state.source === PERMISSION_BROKER_SOURCE;
+
   const acknowledge = async () => {
+    if (isBroker) {
+      // Broker acknowledgement records the incident but never clears the
+      // untrusted state — the banner stays, only the call-to-action quiets.
+      const next = await permissionAcknowledgeTamper();
+      setState((current) =>
+        current
+          ? { ...current, requiresAcknowledgement: !(next.acknowledged ?? true) }
+          : current,
+      );
+      return;
+    }
     const next = await autonomousAcknowledgeTamper();
-    setState(next);
+    setState(
+      next.tamperActive
+        ? {
+            tamperActive: true,
+            source: next.source ?? "action-log",
+            detail: next.detail ?? "Action-log integrity changed.",
+            requiresAcknowledgement: next.requiresAcknowledgement !== false,
+          }
+        : null,
+    );
   };
+
+  const title = isBroker ? "Permission Integrity Compromised" : "Security Tamper Detected";
 
   return (
     <div
@@ -61,19 +128,31 @@ export function SecurityTamperBanner() {
         <div className="flex min-w-0 items-center gap-3">
           <AlertTriangle size={18} className="shrink-0 text-[var(--status-red)]" />
           <div className="min-w-0">
-            <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--status-red)]">Security Tamper Detected</div>
-            <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{state.detail ?? "Action-log integrity changed."}</div>
+            <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--status-red)]">{title}</div>
+            <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{state.detail ?? "Integrity changed."}</div>
+            {isBroker ? (
+              <div className="mono text-[10px] text-[var(--text-secondary)]">Autonomous authority is suspended until the broker is repaired and re-verified.</div>
+            ) : null}
           </div>
         </div>
-        <button
-          type="button"
-          data-security-tamper-acknowledge="true"
-          onClick={() => void acknowledge()}
-          className="flex h-9 shrink-0 items-center gap-2 rounded-[8px] border border-[rgba(217,85,85,0.48)] bg-[rgba(217,85,85,0.14)] px-3 text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[rgba(217,85,85,0.2)]"
-        >
-          <ShieldCheck size={14} />
-          Acknowledge
-        </button>
+        {state.requiresAcknowledgement ? (
+          <button
+            type="button"
+            data-security-tamper-acknowledge="true"
+            onClick={() => void acknowledge()}
+            className="flex h-9 shrink-0 items-center gap-2 rounded-[8px] border border-[rgba(217,85,85,0.48)] bg-[rgba(217,85,85,0.14)] px-3 text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[rgba(217,85,85,0.2)]"
+          >
+            <ShieldCheck size={14} />
+            Acknowledge
+          </button>
+        ) : (
+          <span
+            data-security-tamper-acknowledged="true"
+            className="mono shrink-0 text-[10px] uppercase tracking-[1.2px] text-[var(--text-secondary)]"
+          >
+            Acknowledged — unresolved
+          </span>
+        )}
       </div>
     </div>
   );

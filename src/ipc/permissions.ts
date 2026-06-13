@@ -4,7 +4,9 @@ export const PERMISSION_COMMANDS = {
   getState: "permission_get_state",
   request: "permission_request",
   respond: "permission_respond",
-  revokeStanding: "permission_revoke_standing",  getPreApproval: "autonomous_get_pre_approval",
+  revokeStanding: "permission_revoke_standing",
+  acknowledgeTamper: "permission_acknowledge_tamper",
+  getPreApproval: "autonomous_get_pre_approval",
   setPreApproval: "autonomous_set_pre_approval",
   protectedPolicyGetState: "protected_policy_get_state",
   protectedPolicySetBuiltin: "protected_policy_set_builtin",
@@ -45,6 +47,8 @@ export interface PermissionSecurityState {
   degraded: boolean;
   degradedReason?: string | null;
   tamperActive: boolean;
+  reasonCode?: string | null;
+  acknowledged?: boolean;
 }
 
 export interface PermissionStandingEntry {
@@ -159,6 +163,19 @@ export async function permissionRevokeStanding(actionType: string): Promise<Perm
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return { success: true, degraded: false, reason: null, decision: "revoke" };
+  }
+}
+
+// Record that the user acknowledged a permission-broker integrity incident. The
+// broker stays untrusted — this only quiets the banner's call-to-action. There is
+// deliberately no renderer-invocable broker-recovery command (recovery is a
+// security-authority action reserved for a future confirmed security-UI flow).
+export async function permissionAcknowledgeTamper(): Promise<PermissionSecurityState> {
+  try {
+    return await invoke<PermissionSecurityState>(PERMISSION_COMMANDS.acknowledgeTamper);
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    return { mode: "healthy", degraded: false, degradedReason: null, tamperActive: false };
   }
 }
 
