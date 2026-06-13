@@ -9,7 +9,7 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   ToolCall,
   ToolCallStatus,
@@ -171,6 +171,11 @@ function ToolRow({ tool }: { tool: ToolCall }) {
   const status = STATUS_META[tool.status];
   const Icon = status.Icon;
   const [open, setOpen] = useState(() => LIVE_STATUSES.has(tool.status));
+  const userToggledRef = useRef(false);
+  useEffect(() => {
+    if (userToggledRef.current) return;
+    if (!LIVE_STATUSES.has(tool.status)) setOpen(false);
+  }, [tool.status]);
   const targetEntries = toolTargetEntries(tool.target);
   const resultEntries = toolOutputEntries(tool);
   const auditEntries = permissionEntries(tool);
@@ -186,7 +191,7 @@ function ToolRow({ tool }: { tool: ToolCall }) {
     >
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => { userToggledRef.current = true; setOpen((v) => !v); }}
         className="flex min-w-0 w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-[rgba(77,184,200,0.04)]"
       >
         <Chevron size={11} className="shrink-0 text-[var(--text-muted)]" />

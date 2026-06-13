@@ -410,7 +410,7 @@ fn default_soul_manifests() -> Vec<SoulManifest> {
             &[
                 "search_files", "read_around_match", "read_file_range", "search_large_file",
                 "read_large_file_range", "read_file", "read_json", "write_file",
-                "write_file_chunked", "run_command", "list_directory",
+                "write_file_chunked", "edit_file", "run_command", "list_directory",
             ],
             true,
         ),
@@ -436,7 +436,7 @@ fn default_soul_manifests() -> Vec<SoulManifest> {
             &[
                 "search_files", "read_around_match", "read_file_range", "search_large_file",
                 "read_large_file_range", "read_file", "read_json", "write_file",
-                "write_file_chunked", "run_command", "list_directory",
+                "write_file_chunked", "edit_file", "run_command", "list_directory",
             ],
             true,
         ),
@@ -449,7 +449,7 @@ fn default_soul_manifests() -> Vec<SoulManifest> {
             &[
                 "search_files", "search_large_file", "read_around_match", "read_file_range",
                 "read_large_file_range", "read_file", "read_json", "list_directory",
-                "write_file", "write_file_chunked",
+                "write_file", "write_file_chunked", "edit_file",
             ],
             true,
         ),

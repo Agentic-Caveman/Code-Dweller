@@ -392,7 +392,11 @@ impl PermissionBrokerState {
         input: PermissionRequestInput,
     ) -> CommandResult<PermissionRequestOutcome> {
         let request_id = Uuid::new_v4().to_string();
-        if self.check_standing(paths, &input.action_type)? {
+        if let Some(scope) = self.check_standing(paths, &input.action_type)? {
+            let decision = match scope {
+                PermissionStandingScope::Session => "session",
+                PermissionStandingScope::Persistent => "standing",
+            };
             emit_permission_event(
                 app,
                 paths,
@@ -400,14 +404,15 @@ impl PermissionBrokerState {
                 json!({
                     "requestId": request_id,
                     "actionType": input.action_type,
-                    "decision": "allow",
+                    "decision": decision,
                     "standing": true,
+                    "prompted": false,
                 }),
             )?;
             return Ok(PermissionRequestOutcome {
                 request_id,
                 action_type: input.action_type,
-                decision: Some("allow".to_string()),
+                decision: Some(decision.to_string()),
                 prompted: false,
                 standing: true,
             });
@@ -598,20 +603,21 @@ impl PermissionBrokerState {
         }
     }
 
-    fn check_standing(&self, paths: &CodeDwellerPaths, action_type: &str) -> CommandResult<bool> {
+    pub(crate) fn check_standing(&self, paths: &CodeDwellerPaths, action_type: &str) -> CommandResult<Option<PermissionStandingScope>> {
         {
             let inner = self.inner.lock().unwrap();
             if inner.session_standing.contains(action_type) {
-                return Ok(true);
+                return Ok(Some(PermissionStandingScope::Session));
             }
             if inner.mode != BrokerMode::Healthy || inner.tamper_active {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(self
-            .read_permissions(paths)?
-            .standing
-            .contains_key(action_type))
+        if self.read_permissions(paths)?.standing.contains_key(action_type) {
+            Ok(Some(PermissionStandingScope::Persistent))
+        } else {
+            Ok(None)
+        }
     }
 
     fn set_standing(
@@ -856,7 +862,7 @@ impl PermissionBrokerState {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PermissionStandingScope {
+pub(crate) enum PermissionStandingScope {
     Session,
     Persistent,
 }
