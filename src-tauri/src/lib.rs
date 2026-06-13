@@ -150,6 +150,7 @@ pub fn run() {
             permissions::permission_request,
             permissions::permission_respond,
             permissions::permission_revoke_standing,
+            permissions::permission_acknowledge_tamper,
             permissions::autonomous_get_pre_approval,
             permissions::autonomous_set_pre_approval,
             protected_policy::protected_policy_get_state,

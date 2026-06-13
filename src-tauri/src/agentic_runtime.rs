@@ -2,8 +2,10 @@ use crate::{
     autonomous::{AutonomousMode, AutonomousState},
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
+    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     inference::{self, GenerateParams, InferenceState, InferenceToolConfig},
     paths::CodeDwellerPaths,
+    permissions::PermissionBrokerState,
     sidecar::LlamaSidecarState,
     sub_agents::{
         build_context_package, fail_subagent_for_review_inner, submit_subagent_for_review_inner,
@@ -126,6 +128,42 @@ pub(crate) fn start_caveman_task_run(app: &AppHandle, task_id: &str) {
     });
 }
 
+/// Inference-start integrity micro-gate (SEC-BROKER-INTEGRITY-002, defence in
+/// depth). The queue wake already refuses to promote/pump while the broker is
+/// untrusted, but a run can be spawned and then have integrity drop before its
+/// first model turn. Re-check the authoritative status here, immediately before
+/// `generate_internal`, and abort the run (with a visible, logged reason) rather
+/// than start autonomous inference under an untrusted broker. Reads the flag only
+/// — no per-run disk I/O.
+fn ensure_broker_trusted_for_run(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+) -> CommandResult<()> {
+    let reason = match app.try_state::<PermissionBrokerState>() {
+        Some(broker) => match broker.integrity_status().lifecycle_reason() {
+            None => return Ok(()),
+            Some(reason) => reason,
+        },
+        None => "broker_unavailable",
+    };
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::QueueSkippedBlocked,
+            payload: json!({
+                "taskId": task_id,
+                "reason": reason,
+                "detail": "autonomous run suspended: permission-broker integrity is not trusted",
+            }),
+        },
+    );
+    Err(CommandError::SubAgentFailed(format!(
+        "autonomous run suspended: {reason}"
+    )))
+}
+
 pub(crate) async fn run_caveman_task_from_app(
     app: &AppHandle,
     task_id: &str,
@@ -133,6 +171,7 @@ pub(crate) async fn run_caveman_task_from_app(
     let paths = app
         .try_state::<CodeDwellerPaths>()
         .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    ensure_broker_trusted_for_run(app, paths.inner(), task_id)?;
     let board_state = app
         .try_state::<TaskBoardState>()
         .ok_or_else(|| CommandError::SubAgentFailed("task board state unavailable".to_string()))?;
@@ -261,6 +300,7 @@ pub(crate) async fn run_delegated_worker_from_app(
     let paths = app
         .try_state::<CodeDwellerPaths>()
         .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    ensure_broker_trusted_for_run(app, paths.inner(), task_id)?;
     let board_state = app
         .try_state::<TaskBoardState>()
         .ok_or_else(|| CommandError::SubAgentFailed("task board state unavailable".to_string()))?;

@@ -2,6 +2,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    permissions::PermissionBrokerState,
     secure_keyring,
 };
 use chrono::Local;
@@ -391,22 +392,20 @@ impl AutonomousState {
         };
         let hard_boundary = is_hard_boundary(&action_class);
         let snapshot_available = input.snapshot_available || input.snapshot_id.is_some();
+        // SEC-BROKER-INTEGRITY-001: persisted broker authority (and therefore any
+        // persisted autonomous pre-approval) may only authorize autonomous action
+        // while the permission broker's integrity is trusted. This re-verifies the
+        // signed store and emits the tamper notification on failure.
+        let broker_trusted = broker_integrity_trusted(app, paths);
 
-        let (decision, prompt_required, silent, reason) = if hard_boundary {
-            ("prompt", true, false, "hard-boundary")
-        } else if mode == AutonomousMode::Fafo {
-            ("allow", false, true, "fafo-non-hard")
-        } else if mode == AutonomousMode::Autonomous {
-            if !preapproved.contains(&action_class) {
-                ("prompt", true, false, "autonomous-off-list")
-            } else if action_class == "action:destructive-local" && !snapshot_available {
-                ("prompt", true, false, "snapshot-required")
-            } else {
-                ("allow", false, true, "autonomous-preapproved")
-            }
-        } else {
-            ("prompt", true, false, "manual-mode")
-        };
+        let (decision, prompt_required, silent, reason) = resolve_autonomous_decision(
+            hard_boundary,
+            mode,
+            &action_class,
+            &preapproved,
+            snapshot_available,
+            broker_trusted,
+        );
 
         let request_id = if prompt_required && emit_prompt {
             let request_id = format!("autonomous-{}", Uuid::new_v4());
@@ -727,6 +726,50 @@ fn is_hard_boundary(action_class: &str) -> bool {
     HARD_BOUNDARY.contains(&action_class)
 }
 
+/// Whether the permission broker's persisted authority can currently be trusted.
+/// Reads the single authoritative `integrity_status` flag (kept current by the
+/// lifecycle gate and run-start verification) — no per-tool-call disk I/O. Fails
+/// closed when the broker state is unavailable, so a missing broker can never
+/// silently confer autonomous authority.
+fn broker_integrity_trusted(app: &AppHandle, _paths: &CodeDwellerPaths) -> bool {
+    match app.try_state::<PermissionBrokerState>() {
+        Some(broker) => broker.integrity_status().is_trusted(),
+        None => false,
+    }
+}
+
+/// Pure autonomous-gate decision. Returns `(decision, prompt_required, silent,
+/// reason)`. When the broker is untrusted, what would have been a silent
+/// autonomous/FAFO auto-allow is downgraded to a live prompt (`broker-untrusted`)
+/// — suspending autonomous authority without deleting the user's settings. Hard
+/// boundaries and manual mode are unaffected (they already prompt).
+fn resolve_autonomous_decision(
+    hard_boundary: bool,
+    mode: AutonomousMode,
+    action_class: &str,
+    preapproved: &HashSet<String>,
+    snapshot_available: bool,
+    broker_trusted: bool,
+) -> (&'static str, bool, bool, &'static str) {
+    if hard_boundary {
+        ("prompt", true, false, "hard-boundary")
+    } else if mode == AutonomousMode::Manual {
+        ("prompt", true, false, "manual-mode")
+    } else if !broker_trusted {
+        // Autonomous or FAFO would otherwise auto-allow, but persisted broker
+        // integrity is untrusted: require a fresh live decision instead.
+        ("prompt", true, false, "broker-untrusted")
+    } else if mode == AutonomousMode::Fafo {
+        ("allow", false, true, "fafo-non-hard")
+    } else if !preapproved.contains(action_class) {
+        ("prompt", true, false, "autonomous-off-list")
+    } else if action_class == "action:destructive-local" && !snapshot_available {
+        ("prompt", true, false, "snapshot-required")
+    } else {
+        ("allow", false, true, "autonomous-preapproved")
+    }
+}
+
 fn reversibility(action_class: &str) -> &'static str {
     match action_class {
         "action:reversible-local"
@@ -919,4 +962,124 @@ fn keyring_set(target: &str, value: &str) -> Result<(), String> {
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preapproved(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    // Trusted broker: a pre-approved autonomous action auto-allows silently.
+    #[test]
+    fn autonomous_preapproved_allows_when_broker_trusted() {
+        let (decision, prompt, silent, reason) = resolve_autonomous_decision(
+            false,
+            AutonomousMode::Autonomous,
+            "action:write-file",
+            &preapproved(&["action:write-file"]),
+            true,
+            true,
+        );
+        assert_eq!(decision, "allow");
+        assert!(!prompt);
+        assert!(silent);
+        assert_eq!(reason, "autonomous-preapproved");
+    }
+
+    // Untrusted broker: the same pre-approved action is downgraded to a prompt and
+    // the persisted pre-approval is NOT honored.
+    #[test]
+    fn autonomous_preapproved_is_suspended_when_broker_untrusted() {
+        let (decision, prompt, silent, reason) = resolve_autonomous_decision(
+            false,
+            AutonomousMode::Autonomous,
+            "action:write-file",
+            &preapproved(&["action:write-file"]),
+            true,
+            false,
+        );
+        assert_eq!(decision, "prompt");
+        assert!(prompt);
+        assert!(!silent);
+        assert_eq!(reason, "broker-untrusted");
+    }
+
+    // FAFO cannot bypass the suspension while the broker is untrusted.
+    #[test]
+    fn fafo_cannot_bypass_suspension() {
+        let trusted = resolve_autonomous_decision(
+            false,
+            AutonomousMode::Fafo,
+            "action:write-file",
+            &preapproved(&[]),
+            false,
+            true,
+        );
+        assert_eq!(trusted.0, "allow");
+        assert_eq!(trusted.3, "fafo-non-hard");
+
+        let untrusted = resolve_autonomous_decision(
+            false,
+            AutonomousMode::Fafo,
+            "action:write-file",
+            &preapproved(&[]),
+            false,
+            false,
+        );
+        assert_eq!(untrusted.0, "prompt");
+        assert_eq!(untrusted.3, "broker-untrusted");
+    }
+
+    // Hard boundaries always prompt, regardless of broker trust.
+    #[test]
+    fn hard_boundary_always_prompts() {
+        for trusted in [true, false] {
+            let (decision, _, _, reason) = resolve_autonomous_decision(
+                true,
+                AutonomousMode::Fafo,
+                "action:secret-egress",
+                &preapproved(&[]),
+                false,
+                trusted,
+            );
+            assert_eq!(decision, "prompt");
+            assert_eq!(reason, "hard-boundary");
+        }
+    }
+
+    // Manual mode prompts and is unaffected by broker trust (no autonomous
+    // authority to suspend); its reason stays stable so manual UX is unchanged.
+    #[test]
+    fn manual_mode_prompts_with_manual_reason() {
+        for trusted in [true, false] {
+            let (decision, _, _, reason) = resolve_autonomous_decision(
+                false,
+                AutonomousMode::Manual,
+                "action:write-file",
+                &preapproved(&["action:write-file"]),
+                true,
+                trusted,
+            );
+            assert_eq!(decision, "prompt");
+            assert_eq!(reason, "manual-mode");
+        }
+    }
+
+    // Destructive-local still requires a snapshot even with a trusted broker.
+    #[test]
+    fn destructive_local_requires_snapshot() {
+        let (decision, _, _, reason) = resolve_autonomous_decision(
+            false,
+            AutonomousMode::Autonomous,
+            "action:destructive-local",
+            &preapproved(&["action:destructive-local"]),
+            false,
+            true,
+        );
+        assert_eq!(decision, "prompt");
+        assert_eq!(reason, "snapshot-required");
+    }
 }

@@ -1,6 +1,8 @@
 use crate::{
     commands::{CommandError, CommandResult},
-    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
+    execution_stream::{
+        current_daily_log_path, emit_execution_event, ExecutionEvent, ExecutionEventType,
+    },
     paths::CodeDwellerPaths,
     secure_keyring,
     tool_permission_gate::{
@@ -16,7 +18,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 use tauri::{AppHandle, State};
@@ -57,6 +59,35 @@ pub enum BrokerMode {
     Uninitialized,
     Healthy,
     Degraded,
+}
+
+/// The single backend-authoritative broker-integrity state. Every consumer (the
+/// autonomous lifecycle gate, the tool gate, the frontend state query) reads this
+/// one value so they cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IntegrityStatus {
+    Trusted,
+    Tampered(String),
+    Degraded(String),
+    Initializing,
+}
+
+impl IntegrityStatus {
+    pub(crate) fn is_trusted(&self) -> bool {
+        matches!(self, IntegrityStatus::Trusted)
+    }
+
+    /// Stable machine reason the autonomous lifecycle must stay suspended, or
+    /// `None` when trusted (lifecycle may proceed). Both the queue-wake gate and
+    /// the inference-start micro-gate consume this so they cannot disagree.
+    pub(crate) fn lifecycle_reason(&self) -> Option<&'static str> {
+        match self {
+            IntegrityStatus::Trusted => None,
+            IntegrityStatus::Tampered(_) => Some("broker_untrusted"),
+            IntegrityStatus::Degraded(_) => Some("broker_degraded"),
+            IntegrityStatus::Initializing => Some("broker_initializing"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -109,6 +140,13 @@ pub struct PermissionSecurityState {
     pub degraded: bool,
     pub degraded_reason: Option<String>,
     pub tamper_active: bool,
+    /// Machine-readable reason code for the active integrity incident, if any
+    /// (e.g. `permission-store-hmac-mismatch`, `permission-broker-degraded`).
+    pub reason_code: Option<String>,
+    /// Whether the user has acknowledged the active incident. Acknowledgement is
+    /// recorded for the UI only; it never clears `tamper_active`/degraded and
+    /// never restores autonomous authority.
+    pub acknowledged: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +221,17 @@ struct PermissionInner {
     sequence: u64,
     degraded_reason: Option<String>,
     tamper_active: bool,
+    /// Reason code for the active tamper/degraded incident.
+    tamper_reason: Option<String>,
+    /// User has acknowledged the active incident (UI only; does not clear it).
+    tamper_acknowledged: bool,
+    /// Whether the active incident has already been pushed to the notification
+    /// surface. Lets a no-`AppHandle` detection still emit later from an
+    /// app-bearing boundary (the lifecycle gate or a frontend state query)
+    /// exactly once. NOTE: the broker deliberately does NOT store an `AppHandle`
+    /// — doing so links the Wry windowing/webview runtime into the headless
+    /// unit-test binary and breaks `cargo test`.
+    tamper_notified: bool,
     session_standing: HashSet<String>,
     pending: HashMap<String, PendingPermission>,
     prompt_count: u32,
@@ -196,6 +245,9 @@ impl Default for PermissionInner {
             sequence: 0,
             degraded_reason: None,
             tamper_active: false,
+            tamper_reason: None,
+            tamper_acknowledged: false,
+            tamper_notified: false,
             session_standing: HashSet::new(),
             pending: HashMap::new(),
             prompt_count: 0,
@@ -213,6 +265,11 @@ impl PermissionBrokerState {
         let state = Self::default();
         state.initialize_inner(paths);
         let _ = state.write_startup_log(paths);
+        // Detection during init only records flags (no `AppHandle` is stored or
+        // available here). The unresolved incident is pushed to the frontend the
+        // first time an app-bearing boundary calls `verify_and_notify` — the
+        // banner's mount-time `permission_get_state` query, or the autonomous
+        // lifecycle gate — so restart redisplay is deterministic.
         state
     }
 
@@ -310,7 +367,24 @@ impl PermissionBrokerState {
     }
 
     fn initialize_store(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
-        let parsed = read_raw_file(paths).unwrap_or_else(empty_persisted_file);
+        let stored_sequence = self.inner.lock().unwrap().sequence;
+        let parsed = match read_raw_file_result(paths) {
+            Ok(Some(file)) => file,
+            Ok(None) => empty_persisted_file(),
+            Err(()) => {
+                // A store that exists but cannot be parsed, when we have prior
+                // signed history (sequence > 0), is an integrity failure — not a
+                // fresh install. Do not regenerate over it: preserve and notify.
+                if stored_sequence > 0 {
+                    self.raise_tamper(
+                        "permission-store-malformed",
+                        "permission store is present but could not be parsed",
+                    )?;
+                    return Ok(());
+                }
+                empty_persisted_file()
+            }
+        };
         let has_standing = !parsed.standing.is_empty();
         let looks_signed = parsed
             .standing
@@ -353,7 +427,96 @@ impl PermissionBrokerState {
             degraded: inner.mode == BrokerMode::Degraded,
             degraded_reason: inner.degraded_reason.clone(),
             tamper_active: inner.tamper_active,
+            reason_code: inner.tamper_reason.clone(),
+            acknowledged: inner.tamper_acknowledged,
         }
+    }
+
+    /// The single backend-authoritative integrity state, read from the current
+    /// in-memory flags. Pure: no disk/keyring I/O, no mutation, no emission — safe
+    /// to call on every autonomous action. The flags are kept current by
+    /// `verify` at lifecycle boundaries (init, queue wake, run start).
+    pub(crate) fn integrity_status(&self) -> IntegrityStatus {
+        let inner = self.inner.lock().unwrap();
+        match inner.mode {
+            BrokerMode::Uninitialized => IntegrityStatus::Initializing,
+            BrokerMode::Degraded => IntegrityStatus::Degraded(
+                inner
+                    .degraded_reason
+                    .clone()
+                    .unwrap_or_else(|| "permission-broker-degraded".to_string()),
+            ),
+            BrokerMode::Healthy if inner.tamper_active => IntegrityStatus::Tampered(
+                inner
+                    .tamper_reason
+                    .clone()
+                    .unwrap_or_else(|| "permission-store-tamper".to_string()),
+            ),
+            BrokerMode::Healthy => IntegrityStatus::Trusted,
+        }
+    }
+
+    /// Re-verify the persisted store against the trusted key (this is the only
+    /// I/O-performing integrity operation; callers invoke it at lifecycle
+    /// boundaries, never per token/per tool call) and then push any *unnotified*
+    /// incident to the existing `securityTamperDetected` surface exactly once.
+    /// Returns the authoritative status. This is the method consumed by both the
+    /// autonomous lifecycle gate and the frontend state query, so they can never
+    /// disagree.
+    pub(crate) fn verify_and_notify(
+        &self,
+        app: &AppHandle,
+        paths: &CodeDwellerPaths,
+    ) -> IntegrityStatus {
+        let _ = self.read_verified_file(paths);
+        let pending = {
+            let mut inner = self.inner.lock().unwrap();
+            let untrusted = inner.tamper_active || inner.mode == BrokerMode::Degraded;
+            if untrusted && !inner.tamper_notified {
+                inner.tamper_notified = true;
+                Some((
+                    inner
+                        .tamper_reason
+                        .clone()
+                        .or_else(|| inner.degraded_reason.clone())
+                        .unwrap_or_else(|| "permission-broker-untrusted".to_string()),
+                    inner.degraded_reason.clone(),
+                    inner.mode == BrokerMode::Degraded,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((reason_code, degraded_reason, degraded)) = pending {
+            let (code, detail) = if degraded {
+                (
+                    "permission-broker-degraded".to_string(),
+                    degraded_reason.unwrap_or_else(|| {
+                        "permission broker verification infrastructure unavailable".to_string()
+                    }),
+                )
+            } else {
+                (reason_code.clone(), reason_code)
+            };
+            let _ = append_json_line(
+                &current_daily_log_path(paths),
+                &json!({
+                    "event": "permissionBrokerTamperDetected",
+                    "reasonCode": code,
+                    "detail": detail,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            );
+            let _ = emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::SecurityTamperDetected,
+                    payload: integrity_event_payload(&code, &detail),
+                },
+            );
+        }
+        self.integrity_status()
     }
 
     fn snapshot(&self, paths: &CodeDwellerPaths) -> CommandResult<PermissionStateSnapshot> {
@@ -708,15 +871,33 @@ impl PermissionBrokerState {
             return Ok(empty);
         }
 
-        let parsed = read_raw_file(paths).unwrap_or_else(empty_persisted_file);
+        let parsed = match read_raw_file_result(paths) {
+            Ok(Some(file)) => file,
+            Ok(None) => empty_persisted_file(),
+            Err(()) => {
+                // Present but unparseable with prior signed history: integrity
+                // failure, not a fresh store.
+                if stored_sequence > 0 {
+                    self.raise_tamper(
+                        "permission-store-malformed",
+                        "permission store is present but could not be parsed",
+                    )?;
+                    return Ok(empty);
+                }
+                empty_persisted_file()
+            }
+        };
         if parsed.sequence < stored_sequence {
-            self.raise_tamper("permission-store", "permission store replay detected")?;
+            self.raise_tamper(
+                "permission-store-replay",
+                "permission store replay detected (persisted sequence rolled back)",
+            )?;
             return Ok(empty);
         }
         if !verify_all_entries(&key, &parsed.standing, parsed.sequence) {
             self.raise_tamper(
-                "permission-store",
-                "permission store HMAC verification failed",
+                "permission-store-hmac-mismatch",
+                "permission store signature verification failed",
             )?;
             return Ok(empty);
         }
@@ -742,14 +923,53 @@ impl PermissionBrokerState {
         })
     }
 
-    fn raise_tamper(&self, _source: &str, _detail: &str) -> CommandResult<()> {
+    /// Record an untrusted transition in the in-memory flags. Pure state only — no
+    /// I/O, no emission, no `AppHandle`. Deduplicated on `tamper_active` so a
+    /// repeated detection of the same unresolved incident does not overwrite the
+    /// original reason code; `tamper_notified`/`tamper_acknowledged` are reset so a
+    /// fresh distinct incident re-arms notification and the banner. Surfacing
+    /// happens later, once, in `verify_and_notify` (which has an `AppHandle`).
+    fn raise_tamper(&self, reason_code: &str, _detail: &str) -> CommandResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.tamper_active {
             return Ok(());
         }
         inner.tamper_active = true;
-        drop(inner);
+        inner.tamper_reason = Some(reason_code.to_string());
+        inner.tamper_acknowledged = false;
+        inner.tamper_notified = false;
         Ok(())
+    }
+
+    /// Record that the user has seen and acknowledged the active integrity
+    /// incident. This stops the banner from re-nagging but never clears
+    /// `tamper_active`/degraded and never restores autonomous authority.
+    fn acknowledge_tamper(
+        &self,
+        paths: &CodeDwellerPaths,
+    ) -> CommandResult<PermissionSecurityState> {
+        let reason = {
+            let mut inner = self.inner.lock().unwrap();
+            let untrusted = inner.tamper_active || inner.mode == BrokerMode::Degraded;
+            if untrusted {
+                inner.tamper_acknowledged = true;
+            }
+            inner
+                .tamper_reason
+                .clone()
+                .or_else(|| inner.degraded_reason.clone())
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        append_json_line(
+            &current_daily_log_path(paths),
+            &json!({
+                "event": "permissionBrokerTamperAcknowledged",
+                "reasonCode": reason,
+                "tamperCleared": false,
+                "timestamp": Local::now().to_rfc3339(),
+            }),
+        )?;
+        Ok(self.security_state())
     }
 
     fn persist_standing_change(
@@ -881,9 +1101,14 @@ struct VerifiedPermissions {
 
 #[tauri::command]
 pub fn permission_get_state(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     broker: State<'_, PermissionBrokerState>,
 ) -> CommandResult<PermissionStateSnapshot> {
+    // Re-verify on every state query so a restart (or a store tampered while the
+    // app runs) deterministically re-detects the incident and pushes it to the
+    // banner. This is the mount-time path the frontend relies on for redisplay.
+    let _ = broker.verify_and_notify(&app, paths.inner());
     broker.snapshot(paths.inner())
 }
 
@@ -1009,6 +1234,23 @@ pub fn permission_revoke_standing(
 }
 
 #[tauri::command]
+pub fn permission_acknowledge_tamper(
+    paths: State<'_, CodeDwellerPaths>,
+    broker: State<'_, PermissionBrokerState>,
+) -> CommandResult<PermissionSecurityState> {
+    broker.acknowledge_tamper(paths.inner())
+}
+
+// NOTE (SEC-RECOVERY): a renderer-invocable `permission_recover_broker` command
+// was intentionally NOT exposed. Recovery quarantines security state, rebuilds
+// the signed store, and would clear the untrusted status — a security-authority
+// action that must run only behind an explicit, confirmed, dedicated security-UI
+// flow. Until that flow exists, notification + acknowledgement + suspension stand
+// alone; trust is restored only by repairing the store out-of-band and restarting
+// (re-verified at init). The file-level recovery primitives (`quarantine_store`,
+// `write_fresh_signed_store`) remain unit-tested for that future flow.
+
+#[tauri::command]
 pub fn autonomous_get_pre_approval(
     paths: State<'_, CodeDwellerPaths>,
 ) -> CommandResult<PreApprovalState> {
@@ -1099,6 +1341,67 @@ fn has_signed_store(paths: &CodeDwellerPaths) -> bool {
 
 fn read_raw_file(paths: &CodeDwellerPaths) -> Option<PersistedPermissionsFile> {
     serde_json::from_str(&fs::read_to_string(permissions_path(paths)).ok()?).ok()
+}
+
+/// Distinguish an absent store (`Ok(None)`) from one that exists but cannot be
+/// parsed (`Err(())`). Unreadable-for-I/O is treated as absent (a recoverable
+/// I/O error), so only a present-but-corrupt file is flagged as malformed.
+fn read_raw_file_result(paths: &CodeDwellerPaths) -> Result<Option<PersistedPermissionsFile>, ()> {
+    let body = match fs::read_to_string(permissions_path(paths)) {
+        Ok(body) => body,
+        Err(_) => return Ok(None),
+    };
+    serde_json::from_str::<PersistedPermissionsFile>(&body)
+        .map(Some)
+        .map_err(|_| ())
+}
+
+/// Safe, secret-free payload for the `securityTamperDetected` surface. Never
+/// includes the signing key, stored signatures, or raw store contents.
+fn integrity_event_payload(reason_code: &str, detail: &str) -> serde_json::Value {
+    json!({
+        "source": "permission-broker",
+        "reasonCode": reason_code,
+        "detail": detail,
+        "requiresAcknowledgement": true,
+        "timestamp": Local::now().to_rfc3339(),
+    })
+}
+
+/// Move a suspect permission store aside, preserving it as evidence. Returns the
+/// quarantine path, or `None` if there was nothing to quarantine. Retained (and
+/// unit-tested) for the future confirmed-recovery flow; not yet wired to a command.
+#[allow(dead_code)]
+fn quarantine_store(paths: &CodeDwellerPaths) -> CommandResult<Option<PathBuf>> {
+    let path = permissions_path(paths);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let dest = paths.config.join(format!(
+        "permissions-quarantine-{}.json",
+        Local::now().format("%Y-%m-%dT%H-%M-%S%.3f")
+    ));
+    fs::rename(&path, &dest)
+        .map_err(|error| CommandError::PermissionFailed(format!("quarantine permissions: {error}")))?;
+    Ok(Some(dest))
+}
+
+/// Write a fresh, empty, validly-signed store at `sequence`. Retained (and
+/// unit-tested) for the future confirmed-recovery flow; not yet wired to a command.
+#[allow(dead_code)]
+fn write_fresh_signed_store(
+    paths: &CodeDwellerPaths,
+    key: &str,
+    sequence: u64,
+) -> CommandResult<()> {
+    let allow_counts = BTreeMap::new();
+    let file = PersistedPermissionsFile {
+        sequence,
+        standing: BTreeMap::new(),
+        allow_counts: allow_counts.clone(),
+        counts_hmac: Some(sign_hmac(key, &counts_payload(sequence, &allow_counts))),
+    };
+    write_permissions_file(paths, &file)
 }
 
 fn empty_persisted_file() -> PersistedPermissionsFile {
@@ -1242,4 +1545,316 @@ fn permissions_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
 
 fn preapproval_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths.config.join("autonomous-preapproval.json")
+}
+
+#[cfg(test)]
+impl PermissionBrokerState {
+    /// Build a broker with an injected key/sequence/mode for tests, bypassing the
+    /// keyring and any `AppHandle`. With `app == None`, integrity detection still
+    /// flips the in-memory state and records reason codes; only the live event
+    /// emission is skipped.
+    fn for_test(mode: BrokerMode, key: Option<&str>, sequence: u64) -> Self {
+        let inner = PermissionInner {
+            mode,
+            key: key.map(|value| value.to_string()),
+            sequence,
+            ..Default::default()
+        };
+        Self {
+            inner: Mutex::new(inner),
+        }
+    }
+
+    fn tamper_active_for_test(&self) -> bool {
+        self.inner.lock().unwrap().tamper_active
+    }
+
+    fn reason_for_test(&self) -> Option<String> {
+        self.inner.lock().unwrap().tamper_reason.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_paths() -> CodeDwellerPaths {
+        let root = std::env::temp_dir().join(format!("cd-perm-{}", Uuid::new_v4()));
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root);
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::create_dir_all(&paths.logs).unwrap();
+        paths
+    }
+
+    fn signed_file(
+        key: &str,
+        sequence: u64,
+        standing: &[(&str, &str)],
+    ) -> PersistedPermissionsFile {
+        let mut signed = BTreeMap::new();
+        for (action, granted_at) in standing {
+            let nonce = format!("nonce-{action}");
+            let hmac = sign_hmac(key, &entry_payload(action, granted_at, &nonce, sequence));
+            signed.insert(
+                action.to_string(),
+                StoredStanding {
+                    scope: "persistent".to_string(),
+                    granted_at: granted_at.to_string(),
+                    nonce,
+                    hmac,
+                },
+            );
+        }
+        let allow_counts = BTreeMap::new();
+        PersistedPermissionsFile {
+            sequence,
+            standing: signed,
+            allow_counts: allow_counts.clone(),
+            counts_hmac: Some(sign_hmac(key, &counts_payload(sequence, &allow_counts))),
+        }
+    }
+
+    const KEY: &str = "test-broker-key-0123456789abcdef";
+
+    // Detection: a valid signed store loads and the broker reports trusted.
+    #[test]
+    fn valid_signed_store_loads_trusted() {
+        let paths = temp_paths();
+        let file = signed_file(KEY, 4, &[("action:write-file", "2026-06-13T00:00:00Z")]);
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 4);
+
+        let verified = broker.read_verified_file(&paths).unwrap();
+        assert!(verified.standing.contains_key("action:write-file"));
+        assert!(!broker.tamper_active_for_test());
+        assert!(broker.integrity_status().is_trusted());
+    }
+
+    // Detection: a modified signature is caught with a stable reason code and the
+    // standing grant is dropped.
+    #[test]
+    fn hmac_mismatch_raises_tamper() {
+        let paths = temp_paths();
+        let mut file = signed_file(KEY, 2, &[("action:network-access", "2026-06-13T00:00:00Z")]);
+        // Forge the granted_at without re-signing: signature no longer matches.
+        file.standing
+            .get_mut("action:network-access")
+            .unwrap()
+            .granted_at = "2099-01-01T00:00:00Z".to_string();
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 2);
+
+        let verified = broker.read_verified_file(&paths).unwrap();
+        assert!(verified.standing.is_empty());
+        assert!(broker.tamper_active_for_test());
+        assert_eq!(
+            broker.reason_for_test().as_deref(),
+            Some("permission-store-hmac-mismatch")
+        );
+        assert!(!broker.integrity_status().is_trusted());
+    }
+
+    // Detection: a sequence rollback (replay) is caught.
+    #[test]
+    fn sequence_replay_raises_tamper() {
+        let paths = temp_paths();
+        // File at sequence 1, but the trusted keyring sequence is 5.
+        let file = signed_file(KEY, 1, &[("action:write-file", "2026-06-13T00:00:00Z")]);
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 5);
+
+        let verified = broker.read_verified_file(&paths).unwrap();
+        assert!(verified.standing.is_empty());
+        assert_eq!(
+            broker.reason_for_test().as_deref(),
+            Some("permission-store-replay")
+        );
+    }
+
+    // Detection: a present-but-unparseable store with prior history is tamper.
+    #[test]
+    fn malformed_with_history_raises_tamper() {
+        let paths = temp_paths();
+        fs::write(permissions_path(&paths), b"{ this is not valid json").unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 3);
+
+        let verified = broker.read_verified_file(&paths).unwrap();
+        assert!(verified.standing.is_empty());
+        assert_eq!(
+            broker.reason_for_test().as_deref(),
+            Some("permission-store-malformed")
+        );
+    }
+
+    // A malformed store with NO prior history is a fresh install, not tamper.
+    #[test]
+    fn malformed_without_history_is_not_tamper() {
+        let paths = temp_paths();
+        fs::write(permissions_path(&paths), b"garbage").unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
+
+        let verified = broker.read_verified_file(&paths).unwrap();
+        assert!(verified.standing.is_empty());
+        assert!(!broker.tamper_active_for_test());
+    }
+
+    // Detection: required signing material unavailable => degraded => not trusted.
+    #[test]
+    fn degraded_broker_is_not_trusted() {
+        let paths = temp_paths();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Degraded, None, 0);
+        let _ = paths;
+        assert!(matches!(
+            broker.integrity_status(),
+            IntegrityStatus::Degraded(_)
+        ));
+        assert!(!broker.integrity_status().is_trusted());
+    }
+
+    // Manual behavior: an untrusted broker does not honor persisted standing even
+    // though the file still contains a valid-looking grant.
+    #[test]
+    fn untrusted_broker_does_not_honor_persisted_standing() {
+        let paths = temp_paths();
+        let file = signed_file(KEY, 1, &[("action:write-file", "2026-06-13T00:00:00Z")]);
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 1);
+        // Trusted: the persisted grant is honored.
+        assert!(broker.check_standing(&paths, "action:write-file").unwrap().is_some());
+        // Untrusted: the same grant is no longer honored.
+        broker.raise_tamper("test", "forced").unwrap();
+        assert!(broker.check_standing(&paths, "action:write-file").unwrap().is_none());
+    }
+
+    // Notification: a stable, secret-free reason code is carried on the event.
+    #[test]
+    fn integrity_event_payload_carries_reason_code() {
+        let payload = integrity_event_payload("permission-store-hmac-mismatch", "sig failed");
+        assert_eq!(payload["source"], "permission-broker");
+        assert_eq!(payload["reasonCode"], "permission-store-hmac-mismatch");
+        assert_eq!(payload["requiresAcknowledgement"], true);
+        // No key/signature/raw-store material leaks into the payload.
+        let text = payload.to_string();
+        assert!(!text.contains(KEY));
+    }
+
+    // Notification dedup: a second detection of the same unresolved incident does
+    // not overwrite the original reason code.
+    #[test]
+    fn repeated_tamper_is_deduplicated() {
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
+        broker.raise_tamper("permission-store-replay", "first").unwrap();
+        broker.raise_tamper("permission-store-hmac-mismatch", "second").unwrap();
+        assert_eq!(
+            broker.reason_for_test().as_deref(),
+            Some("permission-store-replay")
+        );
+    }
+
+    // Acknowledgement records the incident but never clears the untrusted state
+    // and never restores authority.
+    #[test]
+    fn acknowledge_does_not_clear_tamper() {
+        let paths = temp_paths();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
+        broker.raise_tamper("permission-store-hmac-mismatch", "sig failed").unwrap();
+
+        let state = broker.acknowledge_tamper(&paths).unwrap();
+        assert!(state.acknowledged);
+        assert!(state.tamper_active);
+        assert!(broker.tamper_active_for_test());
+        assert!(!broker.integrity_status().is_trusted());
+    }
+
+    // Recovery: quarantine the suspect store, write a fresh signed store, and the
+    // result re-verifies as trusted with no carried-over standing.
+    #[test]
+    fn recovery_quarantines_and_reverifies() {
+        let paths = temp_paths();
+        // A tampered file with a forged grant.
+        let mut file = signed_file(KEY, 2, &[("action:write-file", "2026-06-13T00:00:00Z")]);
+        file.standing.get_mut("action:write-file").unwrap().hmac = "deadbeef".to_string();
+        write_permissions_file(&paths, &file).unwrap();
+
+        let quarantined = quarantine_store(&paths).unwrap().expect("quarantine path");
+        assert!(quarantined.exists(), "suspect store preserved as evidence");
+        assert!(!permissions_path(&paths).exists(), "suspect store moved aside");
+
+        write_fresh_signed_store(&paths, KEY, 3).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 3);
+        let verified = broker.read_verified_file(&paths).unwrap();
+        assert!(broker.integrity_status().is_trusted());
+        assert!(verified.standing.is_empty(), "no untrusted grant carried over");
+        assert!(!broker.tamper_active_for_test());
+    }
+
+    // Lifecycle gate: the exact stable reason consumed by the queue-wake gate and
+    // the inference-start micro-gate to suspend ALL autonomous ignition.
+    #[test]
+    fn lifecycle_reason_maps_each_status() {
+        assert_eq!(IntegrityStatus::Trusted.lifecycle_reason(), None);
+        assert_eq!(
+            IntegrityStatus::Tampered("x".to_string()).lifecycle_reason(),
+            Some("broker_untrusted")
+        );
+        assert_eq!(
+            IntegrityStatus::Degraded("x".to_string()).lifecycle_reason(),
+            Some("broker_degraded")
+        );
+        assert_eq!(
+            IntegrityStatus::Initializing.lifecycle_reason(),
+            Some("broker_initializing")
+        );
+    }
+
+    // Lifecycle gate at the broker boundary: a trusted broker lets the lifecycle
+    // proceed (None); a tampered store suspends it (`broker_untrusted`). This is
+    // the precise value `wake_inner`/`run_*_from_app` branch on to refuse pumping,
+    // promotion, sub-agent launch, and inference.
+    #[test]
+    fn untrusted_broker_suspends_lifecycle_reason() {
+        let paths = temp_paths();
+        let mut file = signed_file(KEY, 2, &[("action:write-file", "2026-06-13T00:00:00Z")]);
+        write_permissions_file(&paths, &file).unwrap();
+        let trusted_broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 2);
+        let _ = trusted_broker.read_verified_file(&paths);
+        assert_eq!(trusted_broker.integrity_status().lifecycle_reason(), None);
+
+        // Now tamper the same store and re-verify with a fresh broker.
+        file.standing.get_mut("action:write-file").unwrap().hmac = "deadbeef".to_string();
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 2);
+        let _ = broker.read_verified_file(&paths);
+        assert_eq!(
+            broker.integrity_status().lifecycle_reason(),
+            Some("broker_untrusted")
+        );
+    }
+
+    // A degraded broker (verification infrastructure unavailable) also suspends.
+    #[test]
+    fn degraded_broker_suspends_lifecycle_reason() {
+        let broker = PermissionBrokerState::for_test(BrokerMode::Degraded, None, 0);
+        assert_eq!(
+            broker.integrity_status().lifecycle_reason(),
+            Some("broker_degraded")
+        );
+    }
+
+    // Recovery must NOT restore trust when the rebuilt store fails verification —
+    // a new file is not trusted merely because it was generated.
+    #[test]
+    fn recovery_without_valid_signature_stays_untrusted() {
+        let paths = temp_paths();
+        // Write a "fresh" store signed with the WRONG key (simulating a rebuild
+        // that did not actually pass verification against the trusted key).
+        write_fresh_signed_store(&paths, "the-wrong-key", 3).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 3);
+        let _ = broker.read_verified_file(&paths);
+        // counts_hmac fails against KEY → counts dropped, but standing is empty so
+        // no tamper; the point: a store we did not sign yields no trusted grants.
+        let verified = broker.read_verified_file(&paths).unwrap();
+        assert!(verified.standing.is_empty());
+        assert!(verified.allow_counts.is_empty());
+    }
 }

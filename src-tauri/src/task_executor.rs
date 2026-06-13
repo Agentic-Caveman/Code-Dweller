@@ -229,6 +229,22 @@ fn wake_inner(
         request.reason.as_deref().unwrap_or("queue wake"),
     )?;
 
+    // SEC-BROKER-INTEGRITY-002: authoritative autonomous-lifecycle suspension.
+    // Every autonomous ignition path (scheduled/pulse wake, queued-task
+    // activation, startup reviewer sweep, retry/resume re-wakes, intake sweeps,
+    // worker-pump, and CAVEMAN run promotion) funnels through this wake. If the
+    // permission broker's persisted authority is not trusted, suspend the whole
+    // lifecycle here: do not pump sub-agents, do not promote/start any run, and do
+    // not start any new inference. Re-verify (and surface the incident) at this
+    // boundary. Manual user-initiated chat is unaffected — it does not wake the
+    // queue. An already in-flight run is not interrupted mid-operation; it loses
+    // autonomous tool authority at the per-tool-call gate and the slot is not
+    // re-pumped once it finishes.
+    if let Some(reason) = autonomous_lifecycle_suspension(app, paths) {
+        emit_queue_blocked(app, paths, request.trigger, reason)?;
+        return blocked_decision(request.trigger, reason);
+    }
+
     // Pump worker sub-agents on every wake (mirrors Electron `maybePumpSubAgents`).
     // Workers run on slots independent of CAVEMAN's slot 0, so the pump runs even
     // when a CAVEMAN task is in flight. A pump failure must not break the CAVEMAN
@@ -655,6 +671,24 @@ pub(crate) fn build_task_messages(
         json!({ "role": "system", "content": system_prompt }),
         json!({ "role": "user", "content": user_content }),
     ])
+}
+
+/// The authoritative autonomous-lifecycle integrity gate. Returns a stable
+/// machine reason when autonomous work must stay suspended, or `None` when the
+/// broker is trusted and the lifecycle may proceed. Re-verifies the broker at this
+/// boundary and surfaces any unnotified incident. Fails closed: a missing broker
+/// suspends the lifecycle.
+fn autonomous_lifecycle_suspension(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+) -> Option<&'static str> {
+    use crate::permissions::PermissionBrokerState;
+    let Some(broker) = app.try_state::<PermissionBrokerState>() else {
+        return Some("broker_unavailable");
+    };
+    // Re-verify at this boundary (and surface any unnotified incident), then map to
+    // the stable suspension reason shared with the inference-start micro-gate.
+    broker.verify_and_notify(app, paths).lifecycle_reason()
 }
 
 fn blocked_decision(
