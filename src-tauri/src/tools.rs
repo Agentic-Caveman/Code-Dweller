@@ -2295,12 +2295,11 @@ fn read_around_match(
 }
 
 fn write_file(
-    paths: &CodeDwellerPaths,
+    _paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
     chunked: bool,
 ) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
-    ensure_not_soul_write(paths, &path)?;
     let content = string_arg(args, "content")?;
     if chunked && string_arg(args, "mode")? == "append" {
         fs::OpenOptions::new()
@@ -2319,11 +2318,10 @@ fn write_file(
 }
 
 fn edit_file(
-    paths: &CodeDwellerPaths,
+    _paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
 ) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
-    ensure_not_soul_write(paths, &path)?;
     let old_string = string_arg(args, "old_string")?;
     let new_string = string_arg(args, "new_string")?;
     let content = fs::read_to_string(&path).map_err(|e| format!("read file: {e}"))?;
@@ -3434,40 +3432,6 @@ fn resolve_path(raw: &str) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-fn ensure_not_soul_write(paths: &CodeDwellerPaths, path: &Path) -> Result<(), String> {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let resolved_prefix = normalize_path_prefix(&resolved);
-    let blocked_roots = [&paths.boot, &paths.cavemen];
-    if blocked_roots.iter().any(|root| {
-        let root = root.canonicalize().unwrap_or_else(|_| (*root).clone());
-        let root_prefix = normalize_path_prefix(&root);
-        resolved.starts_with(&root)
-            || resolved_prefix == root_prefix
-            || resolved_prefix.starts_with(&format!("{root_prefix}\\"))
-    }) {
-        return Err(
-            "Soul file write blocked: boot/ and cavemen/ are never writable through model tools."
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-fn normalize_path_prefix(path: &Path) -> String {
-    let normalized = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    if let Some(stripped) = normalized.strip_prefix("\\\\?\\unc\\") {
-        return format!("\\\\{stripped}");
-    }
-    normalized
-        .strip_prefix("\\\\?\\")
-        .unwrap_or(&normalized)
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3746,15 +3710,35 @@ mod tests {
         assert!(ensure_active_binding_scope(Some(&board), &forged).is_err());
     }
 
+    // Soul/boot writes are no longer hard-blocked at the filesystem layer. They
+    // are a protected boundary routed through the configured policy (prompt /
+    // allow / read-only / deny) — never a hidden deny that overrides approval.
+    // Only permission/security-control mutation remains an absolute hard deny.
     #[test]
-    fn soul_write_guard_blocks_boot_and_cavemen_roots() {
+    fn soul_write_is_policy_protected_not_fs_blocked() {
         let root = std::env::temp_dir().join(format!("code-dweller-tools-{}", Uuid::new_v4()));
         let paths =
             CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
 
-        assert!(ensure_not_soul_write(&paths, &paths.boot.join("BOOT.md")).is_err());
-        assert!(ensure_not_soul_write(&paths, &paths.cavemen.join("CODING.md")).is_err());
-        assert!(ensure_not_soul_write(&paths, &paths.tasks.join("task.json")).is_ok());
+        for target in [paths.boot.join("BOOT.md"), paths.cavemen.join("CODING.md")] {
+            let mut args = BTreeMap::new();
+            args.insert("path".to_string(), json!(target.to_string_lossy()));
+            let classified = crate::protected_boundary::classify_action("write_file", &args, &paths);
+            assert!(classified.protected_boundary, "{target:?} should be protected");
+            assert!(
+                !classified.hard_deny,
+                "{target:?} must route through policy, not hard deny"
+            );
+        }
+
+        // The permission store is still an absolute hard deny.
+        let mut perm = BTreeMap::new();
+        perm.insert(
+            "path".to_string(),
+            json!(paths.config.join("permissions.json").to_string_lossy()),
+        );
+        let classified = crate::protected_boundary::classify_action("write_file", &perm, &paths);
+        assert!(classified.hard_deny);
     }
 
     #[tokio::test]

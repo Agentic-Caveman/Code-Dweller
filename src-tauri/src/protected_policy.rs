@@ -179,14 +179,18 @@ pub fn is_read_operation(tool_name: &str) -> bool {
 }
 
 /// Apply a resolved policy to an operation, honouring read-only semantics.
-fn decide(policy: ProtectedPolicy, tool_name: &str) -> PolicyDecision {
+///
+/// `is_read` is true when the operation only reads/inspects the target. It comes
+/// either from a read tool name or from the classifier (a protected read reached
+/// through a `run_command` shell wrapper, where the tool name is `run_command`).
+fn decide(policy: ProtectedPolicy, is_read: bool) -> PolicyDecision {
     match policy {
         ProtectedPolicy::AlwaysAllow => PolicyDecision::Allow,
         ProtectedPolicy::AlwaysDeny => PolicyDecision::Deny,
         ProtectedPolicy::Prompt => PolicyDecision::Prompt,
         // Reads pass; any mutation / unknown effect is never silently allowed.
         ProtectedPolicy::ReadOnly => {
-            if is_read_operation(tool_name) {
+            if is_read {
                 PolicyDecision::Allow
             } else {
                 PolicyDecision::Prompt
@@ -301,11 +305,15 @@ pub fn route_action(
         );
     }
 
+    // A read either through a read tool name or signalled by the classifier (a
+    // protected read reached via a `run_command` shell wrapper).
+    let is_read = is_read_operation(tool_name) || classified.is_read;
+
     match resolve_policy(classified, args, config, paths) {
         Some((policy, matched)) => {
             let mut routing = base(
                 Some(policy.as_str().to_string()),
-                decide(policy, tool_name),
+                decide(policy, is_read),
                 Some(matched),
             );
             // A custom entry can mark a normally-ordinary path as a boundary.
@@ -928,6 +936,77 @@ mod tests {
         );
         assert!(routing.protected_boundary);
         assert_eq!(routing.policy_decision, PolicyDecision::Prompt);
+    }
+
+    // --- shell-wrapped protected-boundary policy routing (SEC-CLASSIFY-001B) ---
+
+    fn shell_paths() -> CodeDwellerPaths {
+        let data_root = PathBuf::from("C:\\Users\\fixture\\.codedweller");
+        let source_root = PathBuf::from("C:\\Users\\fixture\\project");
+        CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root)
+    }
+
+    fn route_cmd(command: &str, config: &ProtectedPolicyConfig, mode: AutonomousMode) -> PolicyRouting {
+        let paths = shell_paths();
+        let args = command_args(command);
+        let classified = classify_action("run_command", &args, &paths);
+        route_action(&classified, "run_command", &args, mode, config, &paths, PolicyDecision::Allow)
+    }
+
+    // A shell-wrapped soul/boot mutation routes through the existing soul_boot
+    // built-in policy, not the unknown_command category.
+    #[test]
+    fn shell_soul_mutation_uses_soul_boot_policy() {
+        let cmd =
+            "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md x\"";
+
+        // Default: prompt.
+        let routing = route_cmd(cmd, &ProtectedPolicyConfig::default(), AutonomousMode::Manual);
+        assert_eq!(routing.matched_boundary.as_deref(), Some("builtin:soul_boot"));
+        assert_eq!(routing.policy_decision, PolicyDecision::Prompt);
+
+        // always_deny on soul_boot denies it.
+        let config = config_with_builtin("soul_boot", ProtectedPolicy::AlwaysDeny);
+        let routing = route_cmd(cmd, &config, AutonomousMode::Fafo);
+        assert_eq!(routing.policy_decision, PolicyDecision::Deny);
+        assert_eq!(routing.protected_policy.as_deref(), Some("always_deny"));
+    }
+
+    // A shell-wrapped soul/boot *read* is allowed under read_only, but a
+    // shell-wrapped soul/boot *mutation* still prompts under read_only.
+    #[test]
+    fn shell_soul_read_only_distinguishes_read_from_mutation() {
+        let config = config_with_builtin("soul_boot", ProtectedPolicy::ReadOnly);
+
+        let read = route_cmd(
+            "powershell -Command \"Get-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md\"",
+            &config,
+            AutonomousMode::Manual,
+        );
+        assert_eq!(read.matched_boundary.as_deref(), Some("builtin:soul_boot"));
+        assert_eq!(read.policy_decision, PolicyDecision::Allow, "read under read_only");
+
+        let write = route_cmd(
+            "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md x\"",
+            &config,
+            AutonomousMode::Manual,
+        );
+        assert_eq!(write.policy_decision, PolicyDecision::Prompt, "mutation under read_only");
+    }
+
+    // Permission-control mutation through a shell wrapper is hard-denied and is
+    // never routed through configurable policy, even with always_allow set.
+    #[test]
+    fn shell_permission_control_mutation_hard_denied() {
+        let config = config_with_builtin("app_config", ProtectedPolicy::AlwaysAllow);
+        let routing = route_cmd(
+            "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\config\\permissions.json x\"",
+            &config,
+            AutonomousMode::Fafo,
+        );
+        assert!(routing.hard_deny);
+        assert_eq!(routing.policy_decision, PolicyDecision::Deny);
+        assert_eq!(routing.protected_policy.as_deref(), Some("hard_deny"));
     }
 
     // Persistence round-trips through the on-disk policy file.
