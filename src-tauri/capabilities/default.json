@@ -64,17 +64,6 @@
       ]
     },
     {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        { "name": "cmd", "cmd": "cmd", "args": true },
-        { "name": "cmd.exe", "cmd": "cmd.exe", "args": true },
-        { "name": "powershell", "cmd": "powershell", "args": true },
-        { "name": "powershell.exe", "cmd": "powershell.exe", "args": true },
-        { "name": "pwsh", "cmd": "pwsh", "args": true },
-        { "name": "pwsh.exe", "cmd": "pwsh.exe", "args": true }
-      ]
-    },
-    {
       "identifier": "shell:allow-kill",
       "allow": [
         {

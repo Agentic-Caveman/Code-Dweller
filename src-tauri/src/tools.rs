@@ -26,7 +26,6 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
 const OPEN_PREFIX: &str = "<<<CODE_DWELLER_TOOL_CALLS:";
@@ -1284,7 +1283,7 @@ async fn run_tool(
         "search_large_file" => search_large_file_inner(app, paths, args, metadata).await,
         "read_large_file_range" => read_large_file_range_inner(app, paths, args, metadata).await,
         "read_json" => read_json(args),
-        "run_command" => run_command(app, paths, args).await,
+        "run_command" => run_command(paths, args).await,
         "knowledge_search" => {
             crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
         }
@@ -1817,8 +1816,7 @@ fn validate_call(call: &NormalizedToolCall) -> Result<(), ToolFormatError> {
     Ok(())
 }
 
-async fn run_command<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+async fn run_command(
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
 ) -> Result<Value, String> {
@@ -1827,19 +1825,6 @@ async fn run_command<R: tauri::Runtime>(
     let Some(program) = parts.first().copied() else {
         return Err("empty command".to_string());
     };
-    let allowed = [
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "powershell.exe",
-        "pwsh",
-        "pwsh.exe",
-    ];
-    if !allowed.contains(&program.to_ascii_lowercase().as_str()) {
-        return Err(format!(
-            "Shell command '{program}' is not allowlisted by the Tauri shell policy."
-        ));
-    }
     let args_vec = parts
         .drain(1..)
         .map(ToString::to_string)
@@ -1850,14 +1835,12 @@ async fn run_command<R: tauri::Runtime>(
         .filter(|value| !value.trim().is_empty())
         .map(|value| PathBuf::from(value.trim()))
         .unwrap_or_else(|| paths.source_root.clone());
-    let output = app
-        .shell()
-        .command(program)
-        .args(args_vec)
+    let output = tokio::process::Command::new(program)
+        .args(&args_vec)
         .current_dir(&cwd)
         .output()
         .await
-        .map_err(|error| format!("shell plugin command failed: {error}"))?;
+        .map_err(|error| format!("command failed: {error}"))?;
     Ok(build_run_command_output(
         &command_line,
         program,
