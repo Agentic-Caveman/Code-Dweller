@@ -605,15 +605,17 @@ fn build_where_to_find_things(paths: &BootPromptPaths) -> String {
 - Sessions: `<<SESSIONS_GLOB>>` — system-managed conversation state, not a working directory
 - Snapshots: `<<SNAPSHOTS>>` — system-managed, not agent-browsable. UI only.
 - Config: `<<CONFIG>>` — app settings, system and UI managed
-- Soul manifests: `<<SOULS>>` — worker soul manifests, read-only. write_file is hard-blocked here.
-- Worker prompt files: `<<CAVEMEN>>` — read-only. write_file is hard-blocked here.
-- This soul file: `<<BOOT>>` — read-only. write_file is hard-blocked here.
+- Soul manifests: `<<SOULS>>` — worker soul manifests (soul/boot protected boundary; see the soul/boot rule below).
+- Worker prompt files: `<<CAVEMEN>>` — worker prompt files (soul/boot protected boundary; see the soul/boot rule below).
+- This soul file: `<<BOOT>>` — your own soul file (soul/boot protected boundary; see the soul/boot rule below).
 - Project source root: `<<SOURCE_ROOT>>` — default root for reading and searching Code Dweller source code during code diagnostics.
 - The cave: `<<THE_CAVE>>` — writable artifact workspace for generated task files, scratch files, test outputs, reports, and deliverables.
 
+Soul/boot rule: Soul/boot mutations require the configured protected-boundary authorization. The agent must submit the tool call and allow the permission system to prompt, allow, read-only reject, or deny it. Only permission/security-control mutation is an absolute hard deny.
+
 Code diagnostics rule: for source code questions, search and read the project source root unless the user explicitly asks to inspect artifacts in the cave.
 
-Task artifact rule: write and edit task output files only inside `<<THE_CAVE>>`. Do not write them anywhere else — not loose in the project source root (`<<SOURCE_ROOT>>`), not in legacy or app-data cave paths, and not in other app-data folders.
+Task artifact rule: when the user does not specify an output location, place generated task artifacts and deliverables in `<<THE_CAVE>>`. When the user explicitly specifies a destination, use that destination and submit the write through the normal permission and protected-boundary system. Do not refuse solely because the destination is outside the_cave. Only permission/security-control mutation is an absolute hard deny.
 "#;
     template
         .replace("<<SKILLS>>", &trail(&paths.skills))

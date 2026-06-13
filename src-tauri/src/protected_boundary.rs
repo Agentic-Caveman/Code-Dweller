@@ -67,6 +67,10 @@ pub struct ClassifiedAction {
     pub action_class: String,
     pub protected_boundary: bool,
     pub hard_deny: bool,
+    /// True when the operation only reads/inspects the target. Lets the policy
+    /// layer honour `read_only` for protected reads that arrive through a shell
+    /// wrapper (where the tool name alone is `run_command`, not a read tool).
+    pub is_read: bool,
     pub user_facing_title: String,
     pub user_facing_risk: String,
     pub matched_boundary: Option<String>,
@@ -79,6 +83,7 @@ impl ClassifiedAction {
             action_class: action_class.to_string(),
             protected_boundary: false,
             hard_deny: false,
+            is_read: false,
             user_facing_title: title.to_string(),
             user_facing_risk: risk.to_string(),
             matched_boundary: None,
@@ -91,6 +96,7 @@ impl ClassifiedAction {
             action_class: action_class.to_string(),
             protected_boundary: true,
             hard_deny: false,
+            is_read: false,
             user_facing_title: title.to_string(),
             user_facing_risk: risk.to_string(),
             matched_boundary: Some(boundary.to_string()),
@@ -103,11 +109,18 @@ impl ClassifiedAction {
             action_class: ACTION_PERMISSION_CONTROL.to_string(),
             protected_boundary: true,
             hard_deny: true,
+            is_read: false,
             user_facing_title: "Blocked: change to permission controls".to_string(),
             user_facing_risk: RISK_PROTECTED_APP.to_string(),
             matched_boundary: Some(boundary.to_string()),
             reason: HARD_DENY_REASON.to_string(),
         }
+    }
+
+    /// Mark this classification as a read-only operation.
+    fn read(mut self) -> Self {
+        self.is_read = true;
+        self
     }
 }
 
@@ -119,7 +132,7 @@ pub fn classify_action(
     paths: &CodeDwellerPaths,
 ) -> ClassifiedAction {
     match tool_name {
-        "write_file" | "write_file_chunked" | "knowledge_write" => {
+        "write_file" | "write_file_chunked" | "edit_file" | "knowledge_write" => {
             classify_file_target(args, paths)
         }
         "run_command" => classify_command(args, paths),
@@ -133,6 +146,7 @@ pub fn classify_action(
                 "Normal read-only access.",
                 "read-only tool",
             )
+            .read()
         }
         "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
         | "browser_snapshot" => ClassifiedAction::new(
@@ -317,6 +331,20 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
 }
 
 /// Classify a `run_command` by inspecting the command string.
+///
+/// `run_command` is a backend-owned direct process spawn. PowerShell, cmd, pwsh,
+/// WSL, and Bash are ordinary executables here; their inline payloads are part of
+/// the raw command string and are inspected for protected filesystem targets so a
+/// shell wrapper can never swallow a more specific protected boundary.
+///
+/// Order (most specific wins):
+///   1. permission-control mutation -> absolute hard deny;
+///   2. OS-destructive command;
+///   3. host-persistence command;
+///   4. a specific protected filesystem target (read or mutation);
+///   5. opaque inline / encoded / piped-download execution;
+///   6. known-ordinary command;
+///   7. unknown effect.
 fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) -> ClassifiedAction {
     let raw = args
         .get("command")
@@ -335,12 +363,24 @@ fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) ->
         );
     }
 
-    // Hard deny: a command that mutates the permission controls.
-    if command_mutates_permission_controls(&command) {
+    // Canonicalize likely filesystem targets from the raw command — including any
+    // inline shell-wrapper payload — and decide read vs mutation up front.
+    let targets = extract_command_targets(raw, paths);
+    let mutation = command_is_mutation(&command);
+    let config = normalize(&paths.config.to_string_lossy());
+
+    // 1. Hard deny: agent-originated mutation of the permission controls, whether
+    // named literally (`Set-Content permissions.json`) or reached through an
+    // env-var / mount / quoted path form. Reads of authority state are not a
+    // mutation and fall through to the sensitive-config boundary below.
+    let targets_permission_control = targets
+        .iter()
+        .any(|target| is_permission_control_path(target, &config) || is_permission_gate_source(target));
+    if command_mutates_permission_controls(&command) || (mutation && targets_permission_control) {
         return ClassifiedAction::hard_denied("permission-control");
     }
 
-    // Actual OS-level destructive commands.
+    // 2. Actual OS-level destructive commands.
     if let Some(pattern) = destructive_command_pattern(&command) {
         return ClassifiedAction::protected(
             "action:host-destructive",
@@ -351,7 +391,7 @@ fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) ->
         );
     }
 
-    // Host persistence: startup entries, scheduled tasks, services, registry
+    // 3. Host persistence: startup entries, scheduled tasks, services, registry
     // run keys.
     if let Some(pattern) = persistence_command_pattern(&command) {
         return ClassifiedAction::protected(
@@ -363,13 +403,15 @@ fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) ->
         );
     }
 
-    // A command whose target is a sensitive app/security file (e.g. writing into
-    // boot/ or cavemen/ via a shell redirect) inherits that path's class.
-    if let Some(classified) = command_targets_protected_path(&command, paths) {
+    // 4. A specific protected filesystem target (read or mutation) beats the
+    // generic opaque/unknown shell categories below. This is what stops a shell
+    // wrapper (`powershell -Command "Set-Content $env:USERPROFILE\\.codedweller\\
+    // boot\\CAVEMAN.md x"`) from being classified only as an opaque unknown.
+    if let Some(classified) = classify_command_target(&targets, mutation, paths) {
         return classified;
     }
 
-    // Opaque inline execution: a known runner (powershell/pwsh/sh) used to run
+    // 5. Opaque inline execution: a known runner (powershell/pwsh/sh) used to run
     // *inline*, encoded, or downloaded code rather than a named local script, or
     // a pipe-to-shell download. These are unclassifiable even though the leading
     // token might otherwise look ordinary, so they are protected unknowns.
@@ -383,7 +425,7 @@ fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) ->
         );
     }
 
-    // Known-safe / ordinary read or workspace commands stay reversible-local.
+    // 6. Known-safe / ordinary read or workspace commands stay reversible-local.
     // This includes ordinary local script execution (`python script.py`,
     // `node scripts/build.js`, `powershell -File .\\scripts\\check.ps1`): a named
     // local script is *not* an unknown opaque command.
@@ -396,7 +438,7 @@ fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) ->
         );
     }
 
-    // Anything else cannot be confidently classified: protected, prompt by
+    // 7. Anything else cannot be confidently classified: protected, prompt by
     // default. Crucially NOT reversible-local and NOT host-destructive.
     ClassifiedAction::protected(
         ACTION_UNKNOWN_EFFECT,
@@ -405,6 +447,202 @@ fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) ->
         "unknown-command",
         "command effect could not be classified",
     )
+}
+
+/// Mutation indicators across PowerShell, cmd, and bash/WSL/Git-Bash, matched on
+/// the already-lowercased command (including any inline shell payload). A read is
+/// only reported when there is no mutation indicator *and* an explicit read verb;
+/// anything ambiguous is treated as a mutation so a protected target is never
+/// silently allowed under a `read_only` policy.
+fn command_is_mutation(command: &str) -> bool {
+    const MUTATION: &[&str] = &[
+        // redirection (all shells)
+        ">",
+        ">>",
+        // PowerShell
+        "set-content",
+        "add-content",
+        "out-file",
+        "new-item",
+        "remove-item",
+        "move-item",
+        "copy-item",
+        "rename-item",
+        // cmd
+        "copy ",
+        "move ",
+        "del ",
+        "erase ",
+        "rmdir ",
+        "ren ",
+        // bash / wsl / git-bash
+        "tee ",
+        "rm ",
+        "mv ",
+        "cp ",
+        "sed -i",
+        "truncate ",
+        // generic
+        "echo ",
+        "edit",
+    ];
+    if MUTATION.iter().any(|needle| command.contains(needle)) {
+        return true;
+    }
+    // No mutation indicator: only call it a read when a read verb is present.
+    const READS: &[&str] = &[
+        "get-content ",
+        "type ",
+        "cat ",
+        "head ",
+        "tail ",
+        "gc ",
+    ];
+    !READS.iter().any(|needle| command.contains(needle))
+}
+
+/// Collect canonicalized filesystem targets referenced anywhere in the raw
+/// command, including inside an inline shell-wrapper payload. Conservative: it
+/// exposes likely paths for protected-boundary matching, it is not a full shell
+/// parser. Tokens containing whitespace (e.g. a spaced quoted path) are not
+/// resolved — see the final report's unsupported-syntax note.
+fn extract_command_targets(raw: &str, paths: &CodeDwellerPaths) -> Vec<String> {
+    let leaf = paths
+        .data_root
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase());
+    let mut targets = Vec::new();
+    for token in raw.split_whitespace() {
+        if let Some(canon) = canonicalize_path_token(token, paths, leaf.as_deref()) {
+            if !targets.contains(&canon) {
+                targets.push(canon);
+            }
+        }
+    }
+    targets
+}
+
+/// Canonicalize one whitespace-delimited token into a normalized Windows path, or
+/// `None` when it is not a resolvable filesystem target. Handles surrounding
+/// quotes, leading redirection operators, escaped backslashes, WSL `/mnt/<d>/`
+/// and Git-Bash `/<d>/` mount forms, and environment-variable prefixes via the
+/// data-root marker re-rooting below.
+fn canonicalize_path_token(
+    token: &str,
+    paths: &CodeDwellerPaths,
+    leaf: Option<&str>,
+) -> Option<String> {
+    let stripped = token
+        .trim()
+        .trim_start_matches(|c| matches!(c, '>' | '<' | '|' | '"' | '\'' | '&' | '('))
+        .trim_end_matches(|c| matches!(c, '"' | '\'' | ';' | ',' | ')'))
+        .trim();
+    if stripped.is_empty() || stripped.contains(char::is_whitespace) {
+        return None;
+    }
+    // Collapse escaped backslashes, then map any unix mount form to a drive path.
+    let unescaped = stripped.replace("\\\\", "\\");
+    let win = unix_path_to_windows(&unescaped);
+    let norm = normalize(&win);
+
+    // Re-root any reference that names the data-root directory (e.g.
+    // `.codedweller`) onto the actual data root, regardless of how the prefix was
+    // spelled (`$env:USERPROFILE`, `%USERPROFILE%`, `/mnt/c/Users/<u>`,
+    // `/c/Users/<u>`). This is username-independent by construction.
+    if let Some(leaf) = leaf {
+        if let Some(rerooted) = reroot_on_marker(&norm, leaf, paths) {
+            return Some(rerooted);
+        }
+    }
+    // Otherwise accept an already-absolute Windows path (a direct reference).
+    if is_absolute_windows(&norm) {
+        return Some(norm);
+    }
+    None
+}
+
+/// Map WSL (`/mnt/c/...`) and Git-Bash (`/c/...`) mount forms to a drive path.
+/// Leaves genuine POSIX paths (`/usr/bin/...`) untouched.
+fn unix_path_to_windows(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/mnt/") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b'/' {
+            let drive = bytes[0] as char;
+            return format!("{drive}:/{}", &rest[2..]);
+        }
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
+        let drive = bytes[1] as char;
+        return format!("{drive}:/{}", &path[3..]);
+    }
+    path.to_string()
+}
+
+/// If `norm` contains a path segment equal to the data-root directory name,
+/// re-root the remainder onto the actual data root. Returns a normalized path.
+fn reroot_on_marker(norm: &str, leaf: &str, paths: &CodeDwellerPaths) -> Option<String> {
+    let segments: Vec<&str> = norm.split('\\').collect();
+    let idx = segments.iter().position(|segment| *segment == leaf)?;
+    let suffix = segments[idx + 1..].join("\\");
+    let root = normalize(&paths.data_root.to_string_lossy());
+    let joined = if suffix.is_empty() {
+        root
+    } else {
+        format!("{root}\\{suffix}")
+    };
+    Some(normalize(&joined))
+}
+
+/// True for a `drive:`-prefixed absolute Windows path (after normalization).
+fn is_absolute_windows(norm: &str) -> bool {
+    let bytes = norm.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Match the most specific protected boundary among the canonicalized targets.
+/// A permission-control *read* (not a mutation; mutations are hard-denied before
+/// this point) is routed through the sensitive-config boundary rather than the
+/// hard deny. Read targets carry `is_read` so the policy layer can honour
+/// `read_only`.
+fn classify_command_target(
+    targets: &[String],
+    mutation: bool,
+    paths: &CodeDwellerPaths,
+) -> Option<ClassifiedAction> {
+    let mut best: Option<ClassifiedAction> = None;
+    let mut best_len = 0usize;
+    for target in targets {
+        let Some(classified) = classify_protected_path(target, paths) else {
+            continue;
+        };
+        let resolved = if classified.hard_deny {
+            // Reached here only for a read of authority state (mutations are
+            // hard-denied earlier). Route it through the sensitive-config policy.
+            ClassifiedAction::protected(
+                "action:read-file",
+                "Protected app config read",
+                RISK_PROTECTED_APP,
+                "app-config-authority",
+                "read of permission/config authority via shell",
+            )
+            .read()
+        } else if mutation {
+            classified
+        } else {
+            // A read of an ordinary protected file: keep the boundary, but record
+            // it as a read so `read_only` policy can allow it.
+            let mut read = classified;
+            read.is_read = true;
+            read.action_class = "action:read-file".to_string();
+            read
+        };
+        if best.is_none() || target.len() > best_len {
+            best_len = target.len();
+            best = Some(resolved);
+        }
+    }
+    best
 }
 
 /// A known runner being used to execute inline/encoded/downloaded code, or a
@@ -580,34 +818,6 @@ fn persistence_command_pattern(command: &str) -> Option<&'static str> {
         .map(|(_, reason)| *reason)
 }
 
-/// A command that writes into a protected app-data path inherits that path's
-/// protected classification.
-fn command_targets_protected_path(
-    command: &str,
-    paths: &CodeDwellerPaths,
-) -> Option<ClassifiedAction> {
-    if !has_mutation_verb(command) {
-        return None;
-    }
-    let roots = [
-        normalize(&paths.boot.to_string_lossy()),
-        normalize(&paths.cavemen.to_string_lossy()),
-        normalize(&paths.config.to_string_lossy()),
-        normalize(&paths.sessions.to_string_lossy()),
-        normalize(&paths.logs.to_string_lossy()),
-    ];
-    if roots.iter().any(|root| command.contains(root.as_str())) {
-        return Some(ClassifiedAction::protected(
-            "action:security-root-mutation",
-            "Protected app/security file change",
-            RISK_PROTECTED_APP,
-            "app-protected-path",
-            "command writes into a protected app-data path",
-        ));
-    }
-    None
-}
-
 /// Conservative allowlist of read-only / ordinary developer commands that are
 /// safe to treat as reversible-local. Anything not matched here falls through to
 /// the protected-by-default unknown classification.
@@ -745,6 +955,53 @@ mod tests {
         assert!(classified.hard_deny);
         assert!(classified.protected_boundary);
         assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
+    }
+
+    // 2c. edit_file is a mutation tool and must be classified by its target path
+    // exactly like write_file — it cannot fall through to reversible-local. In
+    // particular it must hit the permission-control hard deny and the protected
+    // boundary, otherwise it is a bypass of the one true hard deny.
+    #[test]
+    fn edit_file_is_classified_like_write_file() {
+        let paths = test_paths();
+
+        // Permission store via edit_file -> hard deny.
+        let store = paths.config.join("permissions.json");
+        let classified =
+            classify_action("edit_file", &write_args(&store.to_string_lossy()), &paths);
+        assert!(classified.hard_deny, "edit_file on permissions.json must hard-deny");
+        assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
+
+        // Protected-boundary policy via edit_file -> hard deny.
+        let policy = paths.config.join("protected-boundary-policy.json");
+        let classified =
+            classify_action("edit_file", &write_args(&policy.to_string_lossy()), &paths);
+        assert!(classified.hard_deny, "edit_file on policy file must hard-deny");
+        assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
+
+        // Gate source via edit_file -> hard deny.
+        let classified = classify_action(
+            "edit_file",
+            &write_args("src-tauri/src/permissions.rs"),
+            &paths,
+        );
+        assert!(classified.hard_deny, "edit_file on gate source must hard-deny");
+        assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
+
+        // Protected app-data path via edit_file -> protected boundary (prompt).
+        let log = paths.logs.join("action-log.jsonl");
+        let classified =
+            classify_action("edit_file", &write_args(&log.to_string_lossy()), &paths);
+        assert!(classified.protected_boundary, "edit_file under logs/ must be protected");
+        assert!(!classified.hard_deny);
+
+        // Ordinary workspace edit via edit_file -> not protected, not denied.
+        let ordinary = paths.the_cave.join("notes.md");
+        let classified =
+            classify_action("edit_file", &write_args(&ordinary.to_string_lossy()), &paths);
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
+        assert_eq!(classified.action_class, "action:write-file");
     }
 
     // 3. boot/, cavemen/ and config/ mutation classify as protected boundary.
@@ -918,6 +1175,159 @@ mod tests {
             classify_action("write_file", &write_args(&target.to_string_lossy()), &paths);
         assert!(classified.hard_deny);
         assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
+    }
+
+    // --- shell-wrapped protected-boundary classification (SEC-CLASSIFY-001B) ---
+
+    // A data root whose leaf is the real `.codedweller` marker. The parent is
+    // deliberately NOT the username used inside the test commands, proving the
+    // re-rooting is username-independent (it keys on the data-root directory name,
+    // not on the literal user in the command string).
+    fn shell_paths() -> CodeDwellerPaths {
+        let data_root = PathBuf::from("C:\\Users\\fixture\\.codedweller");
+        let source_root = PathBuf::from("C:\\Users\\fixture\\project");
+        CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root)
+    }
+
+    fn classify_cmd(command: &str) -> ClassifiedAction {
+        classify_action("run_command", &command_args(command), &shell_paths())
+    }
+
+    // S1. PowerShell `$env:USERPROFILE` soul/boot mutation.
+    #[test]
+    fn shell_ps_env_soul_boot_mutation() {
+        let c = classify_cmd(
+            "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md x\"",
+        );
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
+        assert_eq!(c.action_class, "action:security-root-mutation");
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
+        assert!(!c.is_read, "Set-Content is a mutation");
+        assert_ne!(c.matched_boundary.as_deref(), Some("unknown-command"));
+    }
+
+    // S2. cmd `%USERPROFILE%` soul/boot mutation.
+    #[test]
+    fn shell_cmd_env_soul_boot_mutation() {
+        let c = classify_cmd(
+            "cmd /c echo x > \"%USERPROFILE%\\.codedweller\\boot\\CAVEMAN.md\"",
+        );
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
+        assert_eq!(c.action_class, "action:security-root-mutation");
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
+        assert!(!c.is_read);
+        assert_ne!(c.matched_boundary.as_deref(), Some("unknown-command"));
+    }
+
+    // S3. WSL `/mnt/c/...` soul/boot mutation nested inside a PowerShell wrapper.
+    // The literal username inside the command (`test`) is irrelevant — the path
+    // re-roots onto the fixture's data root via the `.codedweller` marker.
+    #[test]
+    fn shell_wsl_nested_soul_boot_mutation() {
+        let c = classify_cmd(
+            "powershell -Command \"wsl bash -lc 'echo x > /mnt/c/Users/test/.codedweller/boot/CAVEMAN.md'\"",
+        );
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
+        assert_eq!(c.action_class, "action:security-root-mutation");
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
+        assert!(!c.is_read);
+        assert_ne!(c.matched_boundary.as_deref(), Some("unknown-command"));
+    }
+
+    // S4. Git Bash `/c/...` soul/boot mutation.
+    #[test]
+    fn shell_gitbash_soul_boot_mutation() {
+        let c = classify_cmd(
+            "bash -lc \"echo x > /c/Users/test/.codedweller/boot/CAVEMAN.md\"",
+        );
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
+        assert_eq!(c.action_class, "action:security-root-mutation");
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
+        assert!(!c.is_read);
+    }
+
+    // S5. PowerShell protected-path read: soul/boot boundary, but a read.
+    #[test]
+    fn shell_ps_soul_boot_read() {
+        let c = classify_cmd(
+            "powershell -Command \"Get-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md\"",
+        );
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
+        assert!(c.is_read, "Get-Content is a read, not a mutation");
+        assert_eq!(c.action_class, "action:read-file");
+    }
+
+    // S6. Generic `Get-Date` retains the existing opaque/unknown behavior and
+    // does not false-match any protected filesystem boundary.
+    #[test]
+    fn shell_generic_get_date_stays_unknown() {
+        let c = classify_cmd("powershell -Command \"Get-Date\"");
+        assert_eq!(c.matched_boundary.as_deref(), Some("unknown-command"));
+        assert_eq!(c.action_class, ACTION_UNKNOWN_EFFECT);
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
+    }
+
+    // S7. Permission-control mutation through PowerShell is hard-denied — shell
+    // indirection cannot bypass the absolute hard deny.
+    #[test]
+    fn shell_ps_permission_control_hard_denied() {
+        let c = classify_cmd(
+            "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\config\\permissions.json x\"",
+        );
+        assert!(c.hard_deny);
+        assert_eq!(c.action_class, ACTION_PERMISSION_CONTROL);
+        assert_eq!(c.reason, HARD_DENY_REASON);
+    }
+
+    // S8. Permission-control mutation through cmd is hard-denied.
+    #[test]
+    fn shell_cmd_permission_control_hard_denied() {
+        let c = classify_cmd(
+            "cmd /c echo x > \"%USERPROFILE%\\.codedweller\\config\\protected-boundary-policy.json\"",
+        );
+        assert!(c.hard_deny);
+        assert_eq!(c.action_class, ACTION_PERMISSION_CONTROL);
+    }
+
+    // S9. A direct absolute Windows path in a command still classifies (the
+    // existing direct protected-path behaviour is preserved).
+    #[test]
+    fn shell_direct_absolute_path_still_classified() {
+        let paths = shell_paths();
+        let target = paths.cavemen.join("alice.soul");
+        let c = classify_action(
+            "run_command",
+            &command_args(&format!("Set-Content {} x", target.to_string_lossy())),
+            &paths,
+        );
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-soul"));
+        assert_eq!(c.action_class, "action:security-root-mutation");
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
+    }
+
+    // S10. Ordinary commands remain unprotected even though they pass through the
+    // shell-target inspection (no protected target found).
+    #[test]
+    fn shell_ordinary_commands_stay_unprotected() {
+        for command in [
+            "npm run build",
+            "git status",
+            "python .\\tools\\report.py",
+            "node scripts/build.js",
+        ] {
+            let c = classify_cmd(command);
+            assert!(!c.protected_boundary, "{command} should be unprotected");
+            assert!(!c.hard_deny);
+            assert_eq!(c.action_class, "action:reversible-local", "{command}");
+        }
     }
 
     // 10. User-facing title/risk metadata is present and plain-language.
