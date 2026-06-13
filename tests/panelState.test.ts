@@ -313,3 +313,16 @@ describe("panel control wiring", () => {
     expect(chip).toContain("onClick");
   });
 });
+
+
+describe("detached panel dock routing", () => {
+  test("dock requests broadcast to the main listener instead of targeting a magic label", () => {
+    const source = readFileSync(new URL("../src/panels/panelController.ts", import.meta.url), "utf8");
+
+    expect(source).toContain('import { listen, emit, type UnlistenFn } from "@tauri-apps/api/event";');
+    expect(source).toContain("await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId });");
+    expect(source).toContain("await getCurrentWebviewWindow().close();");
+    expect(source).toContain('console.warn("[panel] dock request emit failed"');
+    expect(source).not.toContain('emitTo("main"');
+  });
+});
