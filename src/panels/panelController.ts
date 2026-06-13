@@ -1,4 +1,4 @@
-import { listen, emitTo, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, emit, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { load, type Store } from "@tauri-apps/plugin-store";
 import { panelGetRuntimePaths, type PanelRuntimePaths } from "../ipc/commands";
@@ -153,7 +153,12 @@ export async function detachPanel(panelId: PanelId, taskId?: string): Promise<bo
 }
 
 export async function requestDockFromDetached(panelId: PanelId): Promise<void> {
-  await emitTo("main", PANEL_DOCK_REQUESTED_EVENT, { panelId });
+  try {
+    await emit(PANEL_DOCK_REQUESTED_EVENT, { panelId });
+  } catch (error) {
+    console.warn("[panel] dock request emit failed", { panelId, error });
+    throw error;
+  }
   await getCurrentWebviewWindow().close();
 }
 

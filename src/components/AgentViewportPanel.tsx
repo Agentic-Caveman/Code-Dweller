@@ -21,7 +21,7 @@ import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBo
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
 import { useCodeModeStore } from "../stores/codeModeStore";
 import { diffScopeLabel, type DiffScope } from "../lib/workspaceTreeModel";
-import type { PendingDiff, WorkspaceGitDiff } from "../ipc/codeMode";
+import { codeModeGetWorkspaceRoot, type PendingDiff, type WorkspaceGitDiff } from "../ipc/codeMode";
 import { buildLiveDiffRenderState } from "../lib/liveDiffModel";
 import type { GitDiffLine, GitDiffLineType } from "../lib/gitDiffModel";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
@@ -68,6 +68,50 @@ const STATUS_META: Record<TaskStatus, { label: string; icon: LucideIcon; color: 
 };
 
 const LIVE_STATUSES = new Set<TaskStatus>(["queued", "active", "delegated", "needs_planning_review"]);
+
+let codeViewportHydrationInFlightRoot: string | null | undefined;
+let codeViewportLastHydratedRoot: string | null | undefined;
+
+function useCodeViewportWorkspaceHydration(enabled: boolean) {
+  const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
+  const workspaceTree = useCodeModeStore((state) => state.tree);
+  const loadWorkspace = useCodeModeStore((state) => state.loadWorkspace);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const rootState = await codeModeGetWorkspaceRoot();
+        if (cancelled) return;
+
+        const resolvedRoot = rootState.root ?? null;
+        const current = useCodeModeStore.getState();
+        if (resolvedRoot) {
+          if (current.workspaceRoot === resolvedRoot && (current.tree || current.loading)) return;
+          if (codeViewportHydrationInFlightRoot === resolvedRoot) return;
+          if (codeViewportLastHydratedRoot === resolvedRoot && workspaceRoot === resolvedRoot && workspaceTree) return;
+        } else if (!current.workspaceRoot && !current.tree) {
+          return;
+        }
+
+        codeViewportHydrationInFlightRoot = resolvedRoot;
+        await loadWorkspace(resolvedRoot);
+        if (!cancelled) codeViewportLastHydratedRoot = resolvedRoot;
+      } catch (error) {
+        console.warn("[code-viewport] workspace hydration failed", error);
+      } finally {
+        codeViewportHydrationInFlightRoot = undefined;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, loadWorkspace, workspaceRoot, workspaceTree]);
+}
+
 
 function taskKey(task: TaskBoardTask) {
   return task.taskId || task.id;
@@ -190,7 +234,10 @@ export function AgentViewportPanel({
   const gitDiffLoading = useCodeModeStore((state) => state.gitDiffLoading);
   const gitDiffError = useCodeModeStore((state) => state.gitDiffError);
   const loadGitDiff = useCodeModeStore((state) => state.loadGitDiff);
+  const codeWorkspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const tabs = isCodeViewport ? CODE_TABS : BASE_TABS;
+
+  useCodeViewportWorkspaceHydration(isCodeViewport);
 
   const selectedTask = useMemo(
     () => tasks.find((task) => taskKey(task) === selectedTaskId) ?? null,
@@ -235,9 +282,9 @@ export function AgentViewportPanel({
   }, [activeTab, codePendingDiffs.length, isCodeViewport]);
 
   useEffect(() => {
-    if (!isCodeViewport) return;
+    if (!isCodeViewport || !codeWorkspaceRoot) return;
     void loadGitDiff(diffScope);
-  }, [diffScope, isCodeViewport, loadGitDiff]);
+  }, [codeWorkspaceRoot, diffScope, isCodeViewport, loadGitDiff]);
 
   useEffect(() => {
     let disposed = false;
