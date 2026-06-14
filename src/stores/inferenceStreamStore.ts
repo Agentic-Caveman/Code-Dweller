@@ -39,6 +39,10 @@ interface StreamOptions {
   // tool timeline renders inside. Forwarded to inference_generate so every
   // tool/permission event the backend emits carries it.
   hostMessageId?: string;
+  // F3: the chat session this run belongs to. Forwarded so the backend can match
+  // an exactly-approved Tier-3 plaintext grant for this request; when absent,
+  // secrets are always vaulted before the model sees them.
+  sessionId?: string;
 }
 
 interface InferenceStreamStore {
@@ -156,7 +160,13 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
     run.subscribedBeforeCommand = run.subscribedAt <= run.commandStartedAt;
 
     try {
-      const done = await inferenceGenerate(messages, params, requestId, options.hostMessageId);
+      const done = await inferenceGenerate(
+        messages,
+        params,
+        requestId,
+        options.hostMessageId,
+        options.sessionId,
+      );
       if (!run.done) {
         run.done = done;
         run.doneAt = Date.now();

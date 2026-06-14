@@ -366,6 +366,10 @@ pub(crate) async fn execute_call(
     board_state: Option<&TaskBoardState>,
     request: ToolExecuteRequest,
 ) -> CommandResult<ToolExecutionResult> {
+    use tauri::Manager;
+    // F3 Tier 2: the vault used to redact secrets out of tool output at source.
+    let vault = app.state::<std::sync::Arc<crate::secret_vault::SecretVault>>();
+    let vault: &crate::secret_vault::SecretVault = &vault;
     let timestamp = Local::now().to_rfc3339();
     let call = request.call;
     let tool_name = call.name.clone();
@@ -388,9 +392,9 @@ pub(crate) async fn execute_call(
     let parts = match validate_call(&call) {
         Ok(()) => {
             if let Err(error) = ensure_scoped_tool_allowed(&call, &metadata) {
-                tool_result_parts_from_run_tool_result(&tool_name, Err(error))
+                tool_result_parts_from_run_tool_result(&tool_name, Err(error), vault)
             } else if let Err(error) = ensure_active_binding_scope(board_state, &metadata) {
-                tool_result_parts_from_run_tool_result(&tool_name, Err(error))
+                tool_result_parts_from_run_tool_result(&tool_name, Err(error), vault)
             } else {
                 // SEC-CLASSIFY-001A: classify the precise protected-boundary
                 // meaning of this call before consulting the autonomous gate.
@@ -469,7 +473,7 @@ pub(crate) async fn execute_call(
                                 &metadata,
                             )
                             .await;
-                            tool_result_parts_from_run_tool_result(&tool_name, run)
+                            tool_result_parts_from_run_tool_result(&tool_name, run, vault)
                         }
                         // always_deny on a protected boundary: a typed denial that is
                         // never prompted (distinct from the hard deny, which cannot
@@ -504,7 +508,7 @@ pub(crate) async fn execute_call(
                                 &metadata,
                             )
                             .await;
-                            tool_result_parts_from_run_tool_result(&tool_name, run)
+                            tool_result_parts_from_run_tool_result(&tool_name, run, vault)
                         }
                         PolicyDecision::Prompt => {
                             // PERM-AWAIT-001: pause this exact tool call at the
@@ -535,7 +539,7 @@ pub(crate) async fn execute_call(
                                         &metadata,
                                     )
                                     .await;
-                                    tool_result_parts_from_run_tool_result(&tool_name, run)
+                                    tool_result_parts_from_run_tool_result(&tool_name, run, vault)
                                 }
                                 ToolPermissionGate::Denied(parts) => parts,
                             }
@@ -544,7 +548,7 @@ pub(crate) async fn execute_call(
                 }
             }
         }
-        Err(error) => tool_result_parts_from_run_tool_result(&tool_name, Err(error.message)),
+        Err(error) => tool_result_parts_from_run_tool_result(&tool_name, Err(error.message), vault),
     };
 
     if let Some(task_id) = &metadata.task_id {
@@ -1205,12 +1209,26 @@ fn denied_tool_result_parts(
 fn tool_result_parts_from_run_tool_result(
     tool_name: &str,
     result: Result<Value, String>,
+    vault: &crate::secret_vault::SecretVault,
 ) -> ToolResultParts {
     match result {
         Ok(output_val) => {
-            let output = sanitize_tool_output(output_val);
+            // Order matters: run the legacy display redaction (keyword/PEM) FIRST,
+            // then F3-vault. The vault introduces opaque `{{secret:ref-...}}`
+            // handles; if the keyword redactor ran afterwards it would treat the
+            // `secret:` inside a handle as a key:value and mangle it. Vaulting last
+            // means the handle is the final form and is never re-processed. This is
+            // the F3 Tier-2 source boundary: every downstream sink (renderer events,
+            // execution stream, action log, task observations, session persistence,
+            // compact input, model-facing messages) reads this vaulted output.
+            let mut output = sanitize_tool_output(output_val);
+            if crate::secret_sanitizer::commit_json_value(&mut output, vault).is_err() {
+                crate::secret_sanitizer::redact_detected_json_value(&mut output);
+            }
             if tool_name == "run_command" {
                 if let Some(classification) = classify_command_failure(&output) {
+                    // `classification` fields are extracted from the already
+                    // display-redacted + vaulted `output`, so they are safe as-is.
                     let error = classification
                         .stderr
                         .clone()
@@ -1220,8 +1238,7 @@ fn tool_result_parts_from_run_tool_result(
                                 Some(code) => format!("Command failed with exit code {code}."),
                                 None => "Command failed without an exit code.".to_string(),
                             })
-                        })
-                        .map(|message| sanitize_tool_error(&message));
+                        });
                     return ToolResultParts {
                         ok: false,
                         output: Some(output),
@@ -1230,9 +1247,7 @@ fn tool_result_parts_from_run_tool_result(
                         error_kind: Some(classification.error_kind),
                         failed_executable: classification.failed_executable,
                         exit_code: classification.exit_code,
-                        stderr: classification
-                            .stderr
-                            .map(|stderr| sanitize_tool_error(&stderr)),
+                        stderr: classification.stderr,
                         recoverable: Some(classification.recoverable),
                     };
                 }
@@ -1249,17 +1264,25 @@ fn tool_result_parts_from_run_tool_result(
                 recoverable: None,
             }
         }
-        Err(error_msg) => ToolResultParts {
-            ok: false,
-            output: None,
-            error: Some(sanitize_tool_error(&error_msg)),
-            permission: "blocked".to_string(),
-            error_kind: None,
-            failed_executable: None,
-            exit_code: None,
-            stderr: None,
-            recoverable: None,
-        },
+        Err(error_msg) => {
+            // Tool error text can echo a secret (e.g. a failing command line).
+            // Display-redact first, then vault, so any introduced handle stays intact.
+            let display = sanitize_tool_error(&error_msg);
+            let safe = crate::secret_sanitizer::commit(&display, vault)
+                .map(|outcome| outcome.text)
+                .unwrap_or_else(|_| crate::secret_sanitizer::redact_detected(&display));
+            ToolResultParts {
+                ok: false,
+                output: None,
+                error: Some(safe),
+                permission: "blocked".to_string(),
+                error_kind: None,
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: None,
+            }
+        }
     }
 }
 
@@ -1271,6 +1294,16 @@ async fn run_tool(
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
+    // F3 Tier-2 write-back: rehydrate known secret handles to their raw values at
+    // the authorized write boundary so the model can edit around a handle and the
+    // real value is restored to disk. Unknown/malformed handles are left verbatim.
+    let rehydrated_write_args;
+    let args = if matches!(tool_name, "write_file" | "write_file_chunked" | "edit_file") {
+        rehydrated_write_args = rehydrate_write_args(app, args);
+        &rehydrated_write_args
+    } else {
+        args
+    };
     match tool_name {
         "read_file" => read_file(app, paths, args, metadata),
         "read_file_range" => read_file_range(app, paths, args, metadata),
@@ -1283,7 +1316,7 @@ async fn run_tool(
         "search_large_file" => search_large_file_inner(app, paths, args, metadata).await,
         "read_large_file_range" => read_large_file_range_inner(app, paths, args, metadata).await,
         "read_json" => read_json(args),
-        "run_command" => run_command(paths, args).await,
+        "run_command" => run_command(app, paths, args).await,
         "knowledge_search" => {
             crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
         }
@@ -1816,10 +1849,42 @@ fn validate_call(call: &NormalizedToolCall) -> Result<(), ToolFormatError> {
     Ok(())
 }
 
+/// Rehydrate any `{{secret:ref-...}}` handles in write-tool arguments back to
+/// their raw values, so a Tier-2 write-back restores the real secret to disk.
+/// Only handles created by this vault resolve; unknown/malformed ones are left
+/// verbatim, and the resolved value is never returned to the renderer or model.
+fn rehydrate_write_args(
+    app: &AppHandle,
+    args: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    use tauri::Manager;
+    let vault = app.state::<std::sync::Arc<crate::secret_vault::SecretVault>>();
+    let vault: &crate::secret_vault::SecretVault = &vault;
+    let mut out = args.clone();
+    for value in out.values_mut() {
+        rehydrate_json(value, vault);
+    }
+    out
+}
+
+fn rehydrate_json(value: &mut Value, vault: &crate::secret_vault::SecretVault) {
+    match value {
+        Value::String(text) => {
+            let (rehydrated, _) = vault.rehydrate(text);
+            *text = rehydrated;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| rehydrate_json(item, vault)),
+        Value::Object(map) => map.values_mut().for_each(|item| rehydrate_json(item, vault)),
+        _ => {}
+    }
+}
+
 async fn run_command(
+    app: &AppHandle,
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
 ) -> Result<Value, String> {
+    use tauri::Manager;
     let command_line = string_arg(args, "command")?;
     let mut parts = command_line.split_whitespace().collect::<Vec<_>>();
     let Some(program) = parts.first().copied() else {
@@ -1835,9 +1900,17 @@ async fn run_command(
         .filter(|value| !value.trim().is_empty())
         .map(|value| PathBuf::from(value.trim()))
         .unwrap_or_else(|| paths.source_root.clone());
+    // F3/18e: route this ordinary agent/tool subprocess's network traffic through
+    // the loopback egress checkpoint. The parent environment is inherited as-is;
+    // only the proxy vars are added (empty until the proxy has bound a port).
+    let proxy_env = app
+        .state::<crate::secret_egress::EgressProxyState>()
+        .shared
+        .proxy_env();
     let output = tokio::process::Command::new(program)
         .args(&args_vec)
         .current_dir(&cwd)
+        .envs(proxy_env)
         .output()
         .await
         .map_err(|error| format!("command failed: {error}"))?;
@@ -3441,6 +3514,78 @@ mod tests {
     };
     use uuid::Uuid;
 
+    #[test]
+    fn run_command_stdout_secret_is_vaulted_before_sinks() {
+        // F3 Tier 2: a secret in command stdout must become an opaque handle at the
+        // source boundary, before the output reaches any event/log/observation/
+        // session/compact/model sink. The handle must survive the display redactor.
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let output = json!({
+            "stdout": "export AKIAIOSFODNN7EXAMPLE",
+            "stderr": "",
+            "exitCode": 0,
+            "status": 0,
+            "command": "printenv",
+            "runtime": "test",
+        });
+        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output), &vault);
+        let serialized = serde_json::to_string(&parts.output).unwrap();
+        assert!(
+            !serialized.contains("AKIAIOSFODNN7EXAMPLE"),
+            "raw secret leaked to tool output: {serialized}"
+        );
+        assert!(
+            serialized.contains("{{secret:ref-"),
+            "secret was not vaulted to a handle: {serialized}"
+        );
+    }
+
+    #[test]
+    fn tool_output_vault_failure_does_not_leak_raw_secret() {
+        let vault = crate::secret_vault::SecretVault::with_store_for_test(
+            Box::new(crate::secret_vault::FailingStore),
+            None,
+        );
+        let raw_secret = "AKIAIOSFODNN7EXAMPLE";
+        let output = json!({
+            "stdout": format!("export {raw_secret}"),
+            "stderr": "",
+            "exitCode": 0,
+            "status": 0,
+            "command": "printenv",
+            "runtime": "test",
+        });
+        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output), &vault);
+        let serialized = format!("{:?}", parts);
+        assert!(
+            !serialized.contains(raw_secret),
+            "raw secret leaked after vault failure: {serialized}"
+        );
+        assert!(
+            serialized.contains("SecretVaultFailed") || serialized.contains("[REDACTED"),
+            "vault failure should fail closed or redact: {serialized}"
+        );
+    }
+
+    #[test]
+    fn tool_error_vault_failure_does_not_leak_raw_secret() {
+        let vault = crate::secret_vault::SecretVault::with_store_for_test(
+            Box::new(crate::secret_vault::FailingStore),
+            None,
+        );
+        let raw_secret = "AKIAIOSFODNN7EXAMPLE";
+        let parts = tool_result_parts_from_run_tool_result(
+            "run_command",
+            Err(format!("command failed with {raw_secret}")),
+            &vault,
+        );
+        let serialized = format!("{:?}", parts);
+        assert!(
+            !serialized.contains(raw_secret),
+            "raw secret leaked after error vault failure: {serialized}"
+        );
+    }
+
     fn collect_input(content: String, policy: ToolTransportPolicy) -> CollectToolCallsInput {
         CollectToolCallsInput {
             native_tool_calls: Vec::new(),
@@ -3862,7 +4007,8 @@ mod tests {
             .unwrap_or_default()
             .contains("definitely_not_a_real_command_12345"));
 
-        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output.clone()));
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output.clone()), &vault);
         assert!(!parts.ok);
         assert_eq!(parts.permission, "allowed");
         assert_eq!(
@@ -3897,7 +4043,8 @@ mod tests {
             "command": "powershell.exe -NoProfile -Command cargo test"
         });
 
-        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output));
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output), &vault);
 
         assert!(!parts.ok);
         assert_eq!(parts.permission, "allowed");

@@ -89,6 +89,7 @@ import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
+import { SessionSecurityBanner } from "./components/SessionSecurityBanner";
 import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
 import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
@@ -216,6 +217,7 @@ function App() {
       <AccessibilityRuntime />
       <ErrorNotification />
       <SecurityTamperBanner />
+      <SessionSecurityBanner />
       <PermissionPrompt />
       <HintEngine />
       <HelpTooltipLayer />

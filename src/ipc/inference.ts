@@ -41,6 +41,7 @@ export interface InferenceStatus {
   modelId: string;
   loaded: boolean;
   route: "local" | "frontier" | "subscription" | string;
+  providerId?: string | null;
   contextUsed: number;
   contextMax: number;
   cumulativeInferredTokens: number;
@@ -118,15 +119,19 @@ export async function inferenceGenerate(
   params: GenerateParams,
   requestId: string,
   hostMessageId?: string,
+  sessionId?: string,
 ): Promise<InferenceDonePayload> {
   // hostMessageId is the backend-owned correlation for the assistant chat
   // bubble this run's tool timeline renders inside; forwarded so every
   // tool/permission event the backend emits carries it.
+  // sessionId binds an F3 Tier-3 plaintext grant to this exact request; when
+  // absent, the backend always vaults secrets before the model sees them.
   return invoke<InferenceDonePayload>(INFERENCE_COMMANDS.generate, {
     messages,
     params,
     requestId,
     hostMessageId,
+    sessionId,
   });
 }
 

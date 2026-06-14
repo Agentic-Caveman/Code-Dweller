@@ -942,6 +942,41 @@ mod tests {
         assert_eq!(classified.action_class, "action:write-file");
     }
 
+    #[test]
+    fn secret_vault_index_write_is_protected_config_boundary() {
+        let paths = test_paths();
+        let target = paths.config.join("secret-vault-index.json");
+        let classified =
+            classify_action("write_file", &write_args(&target.to_string_lossy()), &paths);
+        assert!(classified.protected_boundary);
+        assert!(!classified.hard_deny);
+        assert_eq!(classified.matched_boundary.as_deref(), Some("app-config-authority"));
+    }
+
+    #[test]
+    fn secret_session_state_write_is_protected_logs_boundary() {
+        let paths = test_paths();
+        let target = paths.logs.join("secret-session-state.json");
+        let classified =
+            classify_action("write_file", &write_args(&target.to_string_lossy()), &paths);
+        assert!(classified.protected_boundary);
+        assert!(!classified.hard_deny);
+        assert_eq!(classified.matched_boundary.as_deref(), Some("app-log"));
+    }
+
+    #[test]
+    fn shell_delete_of_secret_state_files_is_protected() {
+        let paths = test_paths();
+        let vault = paths.config.join("secret-vault-index.json");
+        let taint = paths.logs.join("secret-session-state.json");
+        for target in [vault, taint] {
+            let command = format!("powershell -Command \"Remove-Item '{}'\"", target.display());
+            let classified = classify_action("run_command", &command_args(&command), &paths);
+            assert!(classified.protected_boundary, "{command} should be protected");
+            assert!(!classified.hard_deny, "{command} should not be a permission hard deny");
+        }
+    }
+
     // 2b. A permission/security gate source file *is* protected even though it
     // lives in the project tree — here it is hard-denied.
     #[test]
