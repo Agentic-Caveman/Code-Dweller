@@ -10,7 +10,14 @@ import {
   inferenceRebaseTokenCounter,
   type ChatMessage,
   type GenerateParams,
+  type InferenceStatus,
   type InferenceTokenPayload } from "../ipc/inference";
+import {
+  secretConfirmPlaintextGrant,
+  secretDetectText,
+  secretRequestPlaintextGrant,
+  type SecretDestinationKind,
+} from "../ipc/secrets";
 import {
   readCavemanPrompt,
   type CavemanPrompt } from "../ipc/chat";
@@ -71,6 +78,71 @@ export interface SmartPasteRagState {
   chunks?: SmartPasteRagChunk[];
   fallbackReason?: SmartPasteRagFallbackReason;
   error?: string;
+}
+
+function secretDestinationForStatus(status: InferenceStatus): {
+  destinationKind: SecretDestinationKind;
+  provider?: string | null;
+} {
+  if (status.route === "subscription") {
+    return { destinationKind: "subscription", provider: status.providerId ?? "chatgpt" };
+  }
+  if (status.route === "frontier") {
+    return { destinationKind: "frontier", provider: status.providerId ?? null };
+  }
+  return { destinationKind: "local", provider: null };
+}
+
+async function confirmPlaintextSecretIfRequested(input: {
+  content: string;
+  sessionId?: string | null;
+  requestId: string;
+  status: InferenceStatus;
+}): Promise<void> {
+  const scan = await secretDetectText(input.content);
+  if (!scan.hadSecrets) {
+    return;
+  }
+  const sessionId = input.sessionId;
+  if (!sessionId) {
+    throw new Error("Cannot approve plaintext secret exposure without an active session.");
+  }
+  const destination = secretDestinationForStatus(input.status);
+  const requirements = await secretRequestPlaintextGrant({
+    sessionId,
+    requestId: input.requestId,
+    secretCount: scan.count,
+    destinationKind: destination.destinationKind,
+    provider: destination.provider,
+  });
+  const firstConfirmed = window.confirm(requirements.firstWarning);
+  if (!firstConfirmed) {
+    await secretConfirmPlaintextGrant({
+      sessionId,
+      requestId: input.requestId,
+      step: 1,
+      confirmed: false,
+    });
+    return;
+  }
+  const firstState = await secretConfirmPlaintextGrant({
+    sessionId,
+    requestId: input.requestId,
+    step: 1,
+    confirmed: true,
+  });
+  if (firstState.requiresSecondConfirmation) {
+    const secondConfirmed = window.confirm(
+      requirements.secondWarning ??
+        `This raw secret will be sent to ${requirements.provider ?? "the provider"} over HTTPS and processed on that provider's infrastructure. It will leave your machine.`,
+    );
+    await secretConfirmPlaintextGrant({
+      sessionId,
+      requestId: input.requestId,
+      step: 2,
+      confirmed: secondConfirmed,
+    });
+  }
 }
 
 export interface SmartPasteAttachment {
@@ -1009,6 +1081,12 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
     const cavemanPrompt = await readCavemanPrompt();
     const requestId = createInferenceRequestId("chat");
+    await confirmPlaintextSecretIfRequested({
+      content: userContent,
+      sessionId: get().sessionId,
+      requestId,
+      status,
+    });
     const assistantMessage: ChatTimelineMessage = {
       id: createChatMessageId("assistant"),
       role: "assistant",
@@ -1080,7 +1158,9 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           // Backend-owned host correlation: the assistant bubble this run's tool
           // timeline renders inside. Supplied here so chat tool/permission events
           // carry a non-null hostMessageId.
-          hostMessageId: assistantMessage.id });
+          hostMessageId: assistantMessage.id,
+          // F3: bind any approved Tier-3 plaintext grant to this session+request.
+          sessionId: get().sessionId ?? undefined });
       flushTimelineRun(requestId);
       const stopped = run.done?.finishReason === "abort";
       const streaming = useStreamingMessageStore.getState();

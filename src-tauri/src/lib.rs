@@ -33,6 +33,10 @@ mod protected_policy;
 mod pulse;
 mod reviewer_lane;
 mod runtime_lanes;
+mod secret_egress;
+mod secret_sanitizer;
+mod secret_session;
+mod secret_vault;
 mod secure_keyring;
 mod sessions;
 mod sidecar;
@@ -162,6 +166,12 @@ pub fn run() {
             autonomous::autonomous_read_action_log,
             autonomous::autonomous_get_security_state,
             autonomous::autonomous_acknowledge_tamper,
+            secret_session::secret_detect_text,
+            secret_session::secret_session_get_state,
+            secret_session::secret_request_plaintext_grant,
+            secret_session::secret_confirm_plaintext_grant,
+            secret_session::secret_revault_handle,
+            secret_session::secret_discard_handle,
             tools::tools_registry_list,
             tools::tools_collect_calls,
             tools::tools_execute_call,
@@ -264,6 +274,23 @@ pub fn run() {
             app.manage(permission_broker);
             let autonomous_state = autonomous::AutonomousState::initialize(app.handle(), &paths);
             app.manage(autonomous_state);
+            // F3 secret handling: keyring-backed vault, loopback egress checkpoint,
+            // and backend-owned tainted-session state. The vault is shared (Arc) so
+            // the detached egress proxy task and the typed commands reference the
+            // same store.
+            let secret_vault = std::sync::Arc::new(secret_vault::SecretVault::new(
+                paths.config.join("secret-vault-index.json"),
+            ));
+            let egress_state = secret_egress::EgressProxyState::default();
+            let egress_shared = egress_state.shared.clone();
+            secret_egress::start(secret_vault.clone(), egress_shared.clone());
+            let secret_session_state = secret_session::SecretSessionState::new(
+                paths.logs.join("secret-session-state.json"),
+                egress_shared,
+            );
+            app.manage(secret_vault);
+            app.manage(egress_state);
+            app.manage(secret_session_state);
             app.manage(paths);
             let review_wake_handle = app.handle().clone();
             app.listen(execution_stream::EXECUTION_EVENT_NAME, move |event| {

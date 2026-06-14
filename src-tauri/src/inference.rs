@@ -62,6 +62,12 @@ impl ActiveRoute {
             Self::Subscription(_) => "subscription",
         }
     }
+    fn provider_id(&self) -> Option<&str> {
+        match self {
+            Self::Frontier(f) => Some(f.provider_id.as_str()),
+            Self::Subscription(_) => Some("chatgpt"),
+        }
+    }
     fn context_max(&self) -> u32 {
         match self {
             Self::Frontier(f) => f.context_max,
@@ -301,6 +307,7 @@ pub struct InferenceStatus {
     pub model_id: String,
     pub loaded: bool,
     pub route: String,
+    pub provider_id: Option<String>,
     pub context_used: u32,
     pub context_max: u32,
     pub cumulative_inferred_tokens: u32,
@@ -375,6 +382,10 @@ pub async fn inference_generate(
     // timeline renders inside. Optional for backward compatibility; when absent,
     // tool/permission events still correlate via request_id.
     host_message_id: Option<String>,
+    // F3: the chat session this request belongs to. Optional — when absent (or for
+    // internal/agentic calls) no Tier-3 plaintext grant can apply and secrets are
+    // always vaulted before the model sees them.
+    session_id: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
     let _guard = sidecar::acquire_lifecycle_lock(sidecar.inner()).await;
     generate_inner(
@@ -388,6 +399,7 @@ pub async fn inference_generate(
         params,
         request_id,
         host_message_id,
+        session_id,
     )
     .await
 }
@@ -656,6 +668,7 @@ async fn generate_inner(
     params: GenerateParams,
     request_id: String,
     host_message_id: Option<String>,
+    session_id: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
     let mut tool_config = normal_chat_tool_config();
     if host_message_id.is_some() {
@@ -676,6 +689,7 @@ async fn generate_inner(
         messages,
         params,
         request_id,
+        session_id,
     )
     .await?
     .done)
@@ -709,6 +723,9 @@ pub(crate) async fn generate_internal(
         messages,
         params,
         request_id,
+        // Internal/agentic generations are never user-chat sends; no Tier-3
+        // plaintext grant can apply, so secrets are always vaulted.
+        None,
     )
     .await
 }
@@ -772,6 +789,62 @@ async fn probe_tool_transport_for_profile(
     })
 }
 
+/// Map a resolved generation route onto an F3 destination for grant matching.
+/// Provider ids are lowercased so they compare with the renderer-supplied value.
+fn destination_for_route(route: &GenerationRoute) -> crate::secret_session::Destination {
+    use crate::secret_session::Destination;
+    if matches!(route, GenerationRoute::Subscription { .. }) {
+        Destination::Subscription("chatgpt".to_string())
+    } else if let Some(provider) = route.frontier_provider() {
+        Destination::Frontier(provider.to_ascii_lowercase())
+    } else {
+        Destination::Local
+    }
+}
+
+fn rehydrate_value(value: &mut Value, vault: &crate::secret_vault::SecretVault) {
+    match value {
+        Value::String(text) => {
+            let (rehydrated, _) = vault.rehydrate(text);
+            *text = rehydrated;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| rehydrate_value(item, vault)),
+        Value::Object(map) => map.values_mut().for_each(|item| rehydrate_value(item, vault)),
+        _ => {}
+    }
+}
+
+/// Apply the F3 secret policy to the model-facing message array. Default: vault
+/// every detected secret so the model only ever sees handles (Tier 1). Exception:
+/// when an exactly-approved Tier-3 plaintext grant covers this request, rehydrate
+/// the approved handles so the model sees the raw value for this request only.
+fn apply_secret_policy(
+    app: &AppHandle,
+    mut messages: Vec<Value>,
+    route: &GenerationRoute,
+    session_id: Option<&str>,
+    request_id: &str,
+) -> CommandResult<Vec<Value>> {
+    let vault = app.state::<Arc<crate::secret_vault::SecretVault>>();
+    let vault: &crate::secret_vault::SecretVault = &vault;
+    let session_state = app.state::<crate::secret_session::SecretSessionState>();
+    let destination = destination_for_route(route);
+    let authorized = session_id
+        .map(|session| session_state.is_plaintext_authorized(session, request_id, &destination))
+        .unwrap_or(false);
+    if authorized {
+        for message in messages.iter_mut() {
+            rehydrate_value(message, vault);
+        }
+    } else {
+        for message in messages.iter_mut() {
+            crate::secret_sanitizer::commit_json_value(message, vault)
+                .map_err(CommandError::SecretVaultFailed)?;
+        }
+    }
+    Ok(messages)
+}
+
 async fn generate_inner_with_options(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -785,6 +858,7 @@ async fn generate_inner_with_options(
     messages: Vec<Value>,
     params: GenerateParams,
     request_id: String,
+    session_id: Option<String>,
 ) -> CommandResult<InternalInferenceOutcome> {
     if request_id.trim().is_empty() {
         return Err(CommandError::InferenceFailed(
@@ -792,6 +866,10 @@ async fn generate_inner_with_options(
         ));
     }
     let route = resolve_route(sidecar, inference, params.is_subagent)?;
+    // F3 model-facing gate: by default every secret is vaulted before the model
+    // sees it (Tier 1). Only an exactly-approved Tier-3 plaintext grant for this
+    // (session, request, destination) reveals the raw value, for this request only.
+    let messages = apply_secret_policy(app, messages, &route, session_id.as_deref(), &request_id)?;
     // Anthropic/Google expose authoritative count endpoints; use them for the
     // pre-generation context meter, falling back to the estimate on any failure.
     // OpenAI/OpenRouter/local have no count endpoint, so the estimate stands.
@@ -3098,6 +3176,7 @@ fn inference_status_with_context_max(
             model_id: caveman.model_id().to_string(),
             loaded: true,
             route: caveman.route_name().to_string(),
+            provider_id: caveman.provider_id().map(str::to_string),
             context_used: inner.authoritative_context_used,
             context_max: context_max_override.unwrap_or(caveman.context_max()),
             cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
@@ -3113,6 +3192,7 @@ fn inference_status_with_context_max(
         model_id: sidecar_status.model_id,
         loaded: sidecar_status.loaded || subagent_route_name.is_some(),
         route: "local".to_string(),
+        provider_id: None,
         context_used: inner.authoritative_context_used,
         context_max: context_max_override.unwrap_or(sidecar_status.context_max),
         cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
@@ -3534,7 +3614,10 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ConsoleFailed(message)
         | CommandError::MessagingFailed(message)
         | CommandError::DataPortabilityFailed(message)
-        | CommandError::PreferencesFailed(message) => message.clone(),
+        | CommandError::PreferencesFailed(message)
+        | CommandError::SecretVaultFailed(message)
+        | CommandError::SecretSessionFailed(message)
+        | CommandError::SecretEgressBlocked(message) => message.clone(),
     }
 }
 

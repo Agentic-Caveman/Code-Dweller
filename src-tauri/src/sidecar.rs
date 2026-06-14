@@ -2161,7 +2161,10 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::ConsoleFailed(message)
         | CommandError::MessagingFailed(message)
         | CommandError::DataPortabilityFailed(message)
-        | CommandError::PreferencesFailed(message) => message.clone(),
+        | CommandError::PreferencesFailed(message)
+        | CommandError::SecretVaultFailed(message)
+        | CommandError::SecretSessionFailed(message)
+        | CommandError::SecretEgressBlocked(message) => message.clone(),
     }
 }
 

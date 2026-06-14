@@ -32,6 +32,13 @@ pub fn sanitize_content(text: &str) -> String {
             continue;
         }
 
+        // Never mangle an already-vaulted F3 secret handle: it carries no raw
+        // value, and the keyword pass below would otherwise treat the `secret:`
+        // inside `{{secret:ref-...}}` as a key:value and corrupt the handle.
+        if line.contains("{{secret:") {
+            lines.push(line.to_string());
+            continue;
+        }
         let line_lower = line.to_ascii_lowercase();
         let mut sanitized_line = line.to_string();
 

@@ -565,8 +565,27 @@ fn run_compact_inner(
     paths: &CodeDwellerPaths,
     request: CompactRunRequest,
 ) -> CommandResult<CompactRunResult> {
+    use tauri::Manager;
     fs::create_dir_all(&paths.config)
         .map_err(|error| CommandError::CompactFailed(format!("create config dir: {error}")))?;
+    // F3: vault any secret-bearing spans in the compact input BEFORE any compact
+    // artifact (state, tail, memory, compact.md, continuation payload) is derived,
+    // so plaintext secrets never survive into a checkpoint or the next context.
+    let vault = app.state::<std::sync::Arc<crate::secret_vault::SecretVault>>();
+    let vault: &crate::secret_vault::SecretVault = &vault;
+    let session_state = app.state::<crate::secret_session::SecretSessionState>();
+    let mut request = request;
+    for message in request.messages.iter_mut() {
+        match crate::secret_sanitizer::commit(&message.content, vault) {
+            Ok(outcome) if outcome.had_secrets => {
+                message.content = outcome.text;
+            }
+            Err(_) => {
+                message.content = crate::secret_sanitizer::redact_detected(&message.content);
+            }
+            _ => {}
+        }
+    }
     let created_at = now();
     let input_tokens = estimate_messages(&request.messages).max(request.context_before);
     let budget = output_budget(input_tokens, request.context_max);
@@ -716,6 +735,19 @@ fn run_compact_inner(
         }
         None => false,
     };
+
+    // F3 taint lifecycle: a tainted session's taint clears ONLY after a successful
+    // compact whose replacement context provably holds no vaulted-secret raw value.
+    // The artifacts above are derived from vaulted input, so the proof holds; a
+    // failed compact returns earlier and never reaches here (taint preserved).
+    if session_state.is_tainted(&request.session_id) {
+        let proof = format!(
+            "{content}\n{}\n{}",
+            serde_json::to_string(&state).unwrap_or_default(),
+            serde_json::to_string(&tail).unwrap_or_default(),
+        );
+        session_state.clear_taint_if_proven(&request.session_id, &proof, vault);
+    }
 
     emit_execution_event(
         app,

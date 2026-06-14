@@ -207,7 +207,10 @@ pub struct AutoPurgeSessionTrashResult {
 
 
 #[tauri::command]
-pub fn create_session(paths: State<'_, CodeDwellerPaths>) -> CommandResult<SessionData> {
+pub fn create_session(
+    paths: State<'_, CodeDwellerPaths>,
+    session_state: State<'_, crate::secret_session::SecretSessionState>,
+) -> CommandResult<SessionData> {
     let now = Local::now().to_rfc3339();
     let session = SessionData {
         session_id: generate_session_id(),
@@ -222,14 +225,20 @@ pub fn create_session(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Sessi
         workspace_root: None,
     };
     write_session_atomic(&paths, &session)?;
+    // A freshly created session starts untainted and becomes the active session
+    // (F3 `/new` lifecycle): clears taint for the new id and resets egress mode.
+    session_state.note_new_session(&session.session_id);
     Ok(session)
 }
 
 #[tauri::command]
 pub fn save_session(
     paths: State<'_, CodeDwellerPaths>,
+    vault: State<'_, std::sync::Arc<crate::secret_vault::SecretVault>>,
+    session_state: State<'_, crate::secret_session::SecretSessionState>,
     session: SessionSaveInput,
 ) -> CommandResult<SessionData> {
+    let vault: &crate::secret_vault::SecretVault = &vault;
     let path = session_path(&paths, &session.session_id)?;
     let created_at = if path.is_file() {
         read_session_file(&path)
@@ -243,8 +252,12 @@ pub fn save_session(
     // through the same validating path, but in-process callers (and future
     // runtime assembly) may not, so re-validate and quarantine before writing.
     quarantine_invalid_message_timelines(&mut messages);
+    // F3 commit-vault: durable session files must never contain raw secrets,
+    // regardless of what the renderer sent.
+    sanitize_persisted_messages(&mut messages, vault)?;
+    let session_id = session.session_id;
     let data = SessionData {
-        session_id: session.session_id,
+        session_id: session_id.clone(),
         created_at,
         updated_at: Local::now().to_rfc3339(),
         messages,
@@ -256,16 +269,30 @@ pub fn save_session(
         workspace_root: normalize_workspace_root(session.workspace_root),
     };
     write_session_atomic(&paths, &data)?;
+    session_state.note_active_session(&session_id);
     Ok(data)
 }
 
 #[tauri::command]
 pub fn load_session(
     paths: State<'_, CodeDwellerPaths>,
+    vault: State<'_, std::sync::Arc<crate::secret_vault::SecretVault>>,
+    session_state: State<'_, crate::secret_session::SecretSessionState>,
     session_id: String,
 ) -> CommandResult<SessionData> {
+    let vault: &crate::secret_vault::SecretVault = &vault;
     let path = session_path(&paths, &session_id)?;
-    read_session_file(&path)
+    let mut data = read_session_file(&path)?;
+    // F3 legacy rescan: pre-F3 sessions are not trusted just because they predate
+    // the fix. Sanitize discovered raw secrets and rewrite atomically on first
+    // touch so legacy content can never enter model context raw.
+    let changed = sanitize_persisted_messages(&mut data.messages, vault)?;
+    if changed {
+        write_session_atomic(&paths, &data)?;
+    }
+    // Restore the per-session taint/egress state for the selected session.
+    session_state.note_active_session(&session_id);
+    Ok(data)
 }
 
 #[tauri::command]
@@ -540,6 +567,49 @@ fn read_session_file(path: &Path) -> CommandResult<SessionData> {
         CommandError::SessionFailed(format!("parse {}: {error}", path.display()))
     })?;
     Ok(normalize_session_data(data))
+}
+
+/// F3 commit-vault: replace every secret-bearing span in a message list
+/// (content, reasoning, previous response, attachments) with an opaque handle so
+/// a session file can never hold a raw secret value. Returns whether anything was
+/// rewritten. Fail-closed — a vault error aborts the write rather than persisting
+/// raw.
+fn sanitize_persisted_messages(
+    messages: &mut [PersistedMessage],
+    vault: &crate::secret_vault::SecretVault,
+) -> CommandResult<bool> {
+    let mut changed = false;
+    for message in messages.iter_mut() {
+        changed |= sanitize_string_field(&mut message.content, vault)?;
+        if let Some(reasoning) = message.reasoning_content.as_mut() {
+            changed |= sanitize_string_field(reasoning, vault)?;
+        }
+        if let Some(previous) = message.previous_response.as_mut() {
+            changed |= sanitize_string_field(previous, vault)?;
+        }
+        if let Some(attachments) = message.attachments.as_mut() {
+            let vaulted = crate::secret_sanitizer::commit_json_value(attachments, vault)
+                .map_err(CommandError::SecretVaultFailed)?;
+            if !vaulted.is_empty() {
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn sanitize_string_field(
+    value: &mut String,
+    vault: &crate::secret_vault::SecretVault,
+) -> CommandResult<bool> {
+    let outcome =
+        crate::secret_sanitizer::commit(value, vault).map_err(CommandError::SecretVaultFailed)?;
+    if outcome.had_secrets {
+        *value = outcome.text;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 fn write_session_atomic(paths: &CodeDwellerPaths, session: &SessionData) -> CommandResult<()> {
@@ -976,6 +1046,45 @@ mod timeline_persistence_tests {
 
     fn parse_message(value: serde_json::Value) -> PersistedMessage {
         serde_json::from_value(value).expect("message must deserialize")
+    }
+
+    #[test]
+    fn user_secret_is_absent_from_persisted_session_json() {
+        // F3 durable-write invariant: a sent user secret (in content or an
+        // attachment) must be replaced by an opaque handle before serialization,
+        // regardless of what the renderer sent.
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let mut messages = vec![parse_message(json!({
+            "id": "m1",
+            "role": "user",
+            "content": "deploy with AKIAIOSFODNN7EXAMPLE then continue",
+            "attachments": [{ "text": "stripe sk_live_abcdef0123456789ABCD here" }],
+        }))];
+        let changed = sanitize_persisted_messages(&mut messages, &vault).unwrap();
+        assert!(changed);
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(
+            !serialized.contains("AKIAIOSFODNN7EXAMPLE"),
+            "raw user secret persisted to session JSON: {serialized}"
+        );
+        assert!(
+            !serialized.contains("sk_live_abcdef0123456789ABCD"),
+            "raw attachment secret persisted to session JSON"
+        );
+        assert!(serialized.contains("{{secret:ref-"));
+    }
+
+    #[test]
+    fn ordinary_message_is_not_altered_by_sanitizer() {
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let mut messages = vec![parse_message(json!({
+            "id": "m2",
+            "role": "user",
+            "content": "Please refactor the build script for clarity.",
+        }))];
+        let changed = sanitize_persisted_messages(&mut messages, &vault).unwrap();
+        assert!(!changed);
+        assert_eq!(messages[0].content, "Please refactor the build script for clarity.");
     }
 
     #[test]
