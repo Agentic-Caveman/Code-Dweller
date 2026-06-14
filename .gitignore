@@ -12,9 +12,10 @@ dist
 dist-ssr
 *.local
 
-# Editor directories and files
-.vscode/*
-!.vscode/extensions.json
+# Tool and editor directories
+/.claude/
+/.serena/
+/.vscode/
 .idea
 .DS_Store
 *.suo
