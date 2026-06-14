@@ -19,7 +19,21 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
-const CHAIN_HEAD_TARGET: &str = "CodeDweller_ActionLogChainHead";
+/// Legacy, pre-v2 global chain-head target. It was a single credential shared by
+/// every Code Dweller data root under the same Windows user, which let one root's
+/// chain head overwrite another's (the historical Electron/Tauri root collision).
+/// It is retained read-only for one-time migration and is NEVER written, renamed,
+/// or deleted — a historical build may still depend on it.
+const CHAIN_HEAD_TARGET_LEGACY: &str = "CodeDweller_ActionLogChainHead";
+/// Prefix for the data-root-scoped chain-head target (`..._v2_<root-id>`), where
+/// `root-id` is a SHA-256 hex of the normalized data root. Scoping the anchor per
+/// root removes the cross-root collision and makes a mismatch against an existing
+/// scoped anchor authoritative.
+const CHAIN_HEAD_PREFIX: &str = "CodeDweller_ActionLogChainHead_v2_";
+/// Prefix for the data-root-scoped, durable action-log incident record. Holds the
+/// single authoritative recovery/acknowledgement state plus preserved evidence of
+/// the previous anchor; survives restart independently of current chain validity.
+const INCIDENT_PREFIX: &str = "CodeDweller_ActionLogIncident_v2_";
 const GENESIS: &str = "GENESIS";
 
 const PRE_APPROVABLE: &[&str] = &[
@@ -127,7 +141,6 @@ pub struct ActionLogEntryView {
     pub cancelled: Option<bool>,
 }
 
-
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct PreApprovalFile {
@@ -155,6 +168,80 @@ struct ValidationState {
     head: String,
     entry_count: u64,
     valid: bool,
+}
+
+/// Crash-consistency stages for genuine tamper recovery. The incident record is
+/// persisted before each destructive step, so a process that dies mid-recovery
+/// resumes from the last durably recorded stage rather than starting over (which
+/// could create a duplicate quarantine or lose the previous anchor).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum IncidentStage {
+    /// Incident recorded; the suspect active log has not yet been quarantined.
+    Detected,
+    /// Suspect log renamed to its quarantine name; fresh chain not yet created.
+    Quarantined,
+    /// Fresh active chain created (recovery-genesis written); scoped head not yet
+    /// committed to the fresh head.
+    FreshChain,
+    /// Scoped head now points at the fresh chain; incident not yet finalized.
+    HeadCommitted,
+    /// Recovery complete. The incident remains unresolved until acknowledged.
+    Recovered,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum IncidentStatus {
+    /// Recovery has run (or is running) but the user has not acknowledged it.
+    Unresolved,
+    /// The user acknowledged the incident on the fresh chain. Evidence is kept.
+    Acknowledged,
+}
+
+/// The single authoritative, durable action-log incident record. Stored under the
+/// root-scoped [`INCIDENT_PREFIX`] keyring target: its presence is the unresolved
+/// banner's source of truth (it survives restart even though the fresh chain
+/// validates), and it preserves the previous anchor evidence. No signing secrets,
+/// credentials, or raw log contents are ever placed here.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionLogIncident {
+    incident_id: String,
+    detected_at: String,
+    root_id: String,
+    reason_code: String,
+    /// `true` when the suspect chain was internally invalid; `false` when it was
+    /// internally valid but disagreed with its root-scoped anchor.
+    internally_invalid: bool,
+    old_head: String,
+    old_entry_count: u64,
+    old_target: String,
+    quarantine_file: String,
+    quarantine_hash: Option<String>,
+    stage: IncidentStage,
+    status: IncidentStatus,
+}
+
+/// Abstraction over the credential store backing the chain head and incident
+/// records. Production uses [`SystemKeyStore`] (the OS Credential Manager via
+/// `secure_keyring`); tests inject an in-memory store so they never read, write,
+/// or delete the user's real Credential Manager records.
+pub(crate) trait ChainKeyStore: std::fmt::Debug + Send + Sync {
+    fn get(&self, target: &str) -> Result<Option<String>, String>;
+    fn set(&self, target: &str, value: &str) -> Result<(), String>;
+}
+
+#[derive(Debug)]
+struct SystemKeyStore;
+
+impl ChainKeyStore for SystemKeyStore {
+    fn get(&self, target: &str) -> Result<Option<String>, String> {
+        secure_keyring::get(target)
+    }
+    fn set(&self, target: &str, value: &str) -> Result<(), String> {
+        secure_keyring::set(target, value)
+    }
 }
 
 #[derive(Debug)]
@@ -187,20 +274,39 @@ impl Default for AutonomousInner {
 #[derive(Debug)]
 pub struct AutonomousState {
     inner: Mutex<AutonomousInner>,
+    keystore: Box<dyn ChainKeyStore>,
+    /// Data-root-scoped chain-head credential target.
+    head_target: String,
+    /// Data-root-scoped durable incident credential target.
+    incident_target: String,
+    /// SHA-256 hex identity of the active data root (recorded in incidents).
+    root_id: String,
 }
 
 impl AutonomousState {
     pub fn initialize(app: &AppHandle, paths: &CodeDwellerPaths) -> Self {
-        let state = Self {
-            inner: Mutex::new(AutonomousInner::default()),
-        };
-        if let Err(error) = state.initialize_chain(app, paths) {
+        let state = Self::new(paths, Box::new(SystemKeyStore));
+        if let Err(error) = state.initialize_chain(Some(app), paths) {
             state.set_tamper_state(
                 "action-log",
                 &format!("Action-log chain initialization failed: {error:?}"),
             );
         }
         state
+    }
+
+    /// Construct the state with an explicit keystore. Shared by production
+    /// (`SystemKeyStore`) and tests (an in-memory store). Derives the root-scoped
+    /// targets from the active data root; performs no I/O.
+    fn new(paths: &CodeDwellerPaths, keystore: Box<dyn ChainKeyStore>) -> Self {
+        let root_id = data_root_id(paths);
+        Self {
+            inner: Mutex::new(AutonomousInner::default()),
+            keystore,
+            head_target: format!("{CHAIN_HEAD_PREFIX}{root_id}"),
+            incident_target: format!("{INCIDENT_PREFIX}{root_id}"),
+            root_id,
+        }
     }
 
     fn snapshot(&self) -> AutonomousStateSnapshot {
@@ -222,64 +328,197 @@ impl AutonomousState {
         }
     }
 
-    fn initialize_chain(&self, app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
+    // -- chain-head / incident persistence (keystore-backed) ----------------
+
+    fn read_chain_head(&self, target: &str) -> Result<Option<ChainHeadState>, String> {
+        let Some(raw) = self.keystore.get(target)? else {
+            return Ok(None);
+        };
+        serde_json::from_str::<ChainHeadState>(&raw)
+            .map(Some)
+            .map_err(|error| format!("parse action-log chain head: {error}"))
+    }
+
+    fn write_chain_head(&self, target: &str, state: &ChainHeadState) -> Result<(), String> {
+        let body = serde_json::to_string(state).map_err(|error| error.to_string())?;
+        self.keystore.set(target, &body)
+    }
+
+    fn read_incident(&self) -> Result<Option<ActionLogIncident>, String> {
+        let Some(raw) = self.keystore.get(&self.incident_target)? else {
+            return Ok(None);
+        };
+        serde_json::from_str::<ActionLogIncident>(&raw)
+            .map(Some)
+            .map_err(|error| format!("parse action-log incident: {error}"))
+    }
+
+    fn persist_incident(&self, incident: &ActionLogIncident) -> CommandResult<()> {
+        let body = serde_json::to_string(incident)
+            .map_err(|error| CommandError::AutonomousFailed(error.to_string()))?;
+        self.keystore
+            .set(&self.incident_target, &body)
+            .map_err(|error| {
+                CommandError::AutonomousFailed(format!("record action-log incident: {error}"))
+            })
+    }
+
+    // -- initialization / detection -----------------------------------------
+
+    fn initialize_chain(&self, app: Option<&AppHandle>, paths: &CodeDwellerPaths) -> CommandResult<()> {
         fs::create_dir_all(&paths.logs)
             .map_err(|error| CommandError::AutonomousFailed(format!("create logs dir: {error}")))?;
-        let log_path = action_log_path(paths);
-        let committed = read_chain_head().map_err(|error| {
+
+        // 1) A durable incident takes precedence over chain re-detection. An
+        //    unresolved one is resumed to completion (idempotently) and re-raises
+        //    the banner WITHOUT a second quarantine; an acknowledged one falls
+        //    through to ordinary validation of the fresh chain.
+        let incident = self.read_incident().map_err(|error| {
+            CommandError::AutonomousFailed(format!("read action-log incident: {error}"))
+        })?;
+        if let Some(incident) = incident {
+            if incident.status == IncidentStatus::Unresolved {
+                return self.drive_recovery(app, paths, incident);
+            }
+        }
+
+        // 2) Normal scoped-anchor validation (and legacy migration when absent).
+        let lines = read_chained_lines(&action_log_path(paths))?;
+        let scoped = self.read_chain_head(&self.head_target).map_err(|error| {
             CommandError::AutonomousFailed(format!("read action-log chain head: {error}"))
         })?;
-        let lines = read_chained_lines(&log_path)?;
 
-        match committed {
-            Some(committed) => {
-                let validation = validate_lines_against_head(&lines, Some(&committed));
+        match scoped {
+            Some(scoped) => {
+                let validation = validate_lines_against_head(&lines, Some(&scoped));
                 if validation.valid {
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.head = committed.head.clone();
-                    inner.entry_count = committed.entry_count;
-                    drop(inner);
-                    self.recover_uncommitted_trailing(app, paths, &lines, &committed)?;
-                    return Ok(());
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.head = scoped.head.clone();
+                        inner.entry_count = scoped.entry_count;
+                    }
+                    self.recover_uncommitted_trailing(app, paths, &lines, &scoped)
+                } else {
+                    // An authoritative scoped anchor exists and the log does not
+                    // reproduce it: genuine tamper (case A internally invalid, or
+                    // case B internally valid but externally mismatched).
+                    let internal = validate_lines_against_head(&lines, None);
+                    let internally_invalid = !internal.valid;
+                    let reason = if internally_invalid {
+                        "action-log-internally-invalid"
+                    } else {
+                        "action-log-external-mismatch"
+                    };
+                    self.begin_recovery(app, paths, &scoped, reason, internally_invalid)
                 }
-                self.raise_tamper(
-                    None,
-                    "action-log",
-                    "Action-log committed head could not be reproduced from the file.",
-                )?;
-                Ok(())
             }
-            None if lines.is_empty() => write_chain_head(&ChainHeadState {
-                head: GENESIS.to_string(),
-                offset: 0,
-                entry_count: 0,
-            })
-            .map_err(|error| {
-                CommandError::AutonomousFailed(format!("initialize action-log chain head: {error}"))
-            }),
-            None => {
-                let validation = validate_lines_against_head(&lines, None);
-                let head = validation.head;
-                let entry_count = validation.entry_count;
-                write_chain_head(&ChainHeadState {
-                    head: head.clone(),
-                    offset: entry_count,
-                    entry_count,
-                })
-                .map_err(|error| {
-                    CommandError::AutonomousFailed(format!("adopt action-log chain head: {error}"))
-                })?;
+            None => self.migrate_or_initialize(app, paths, &lines),
+        }
+    }
+
+    /// No root-scoped anchor exists yet. Distinguish a genuinely broken chain
+    /// (case A) from the migration window (cases 1–3). A mismatch against the
+    /// shared legacy key is NOT treated as malicious tampering because that key
+    /// was shared across roots.
+    fn migrate_or_initialize(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+        lines: &[ChainedLine],
+    ) -> CommandResult<()> {
+        let internal = validate_lines_against_head(lines, None);
+
+        // Internally invalid log with no scoped anchor -> genuine tamper recovery.
+        if !internal.valid {
+            let anchor = ChainHeadState {
+                head: internal.head.clone(),
+                offset: internal.entry_count,
+                entry_count: internal.entry_count,
+            };
+            return self.begin_recovery(
+                app,
+                paths,
+                &anchor,
+                "action-log-internally-invalid",
+                true,
+            );
+        }
+
+        // Internally valid (possibly empty). Consider one-time legacy migration.
+        let legacy = self.read_chain_head(CHAIN_HEAD_TARGET_LEGACY).ok().flatten();
+        let legacy_matches = legacy
+            .as_ref()
+            .map(|legacy| validate_lines_against_head(lines, Some(legacy)).valid)
+            .unwrap_or(false);
+
+        if legacy_matches {
+            // Case 1: the legacy anchor belongs to this root's valid log. Copy the
+            // verified state to the scoped key; the legacy key is left untouched.
+            let legacy = legacy.expect("legacy_matches implies Some");
+            {
                 let mut inner = self.inner.lock().unwrap();
-                inner.head = head;
-                inner.entry_count = entry_count;
+                inner.head = legacy.head.clone();
+                inner.entry_count = legacy.entry_count;
+            }
+            self.write_chain_head(&self.head_target, &legacy)
+                .map_err(|error| {
+                    CommandError::AutonomousFailed(format!("migrate action-log chain head: {error}"))
+                })?;
+            // Preserve crash-consistency for any valid trailing entries.
+            self.recover_uncommitted_trailing(app, paths, lines, &legacy)?;
+            self.record_migration_event(
+                app,
+                paths,
+                "security:action-log:legacy-migration",
+                "Migrated verified action-log anchor to a data-root-scoped credential.",
+            )
+        } else {
+            // Case 2 (legacy present but mismatched, internally valid) or Case 3
+            // (no legacy). Establish a scoped anchor from the current valid chain.
+            let legacy_present = legacy.is_some();
+            let anchor = ChainHeadState {
+                head: internal.head.clone(),
+                offset: internal.entry_count,
+                entry_count: internal.entry_count,
+            };
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.head = internal.head.clone();
+                inner.entry_count = internal.entry_count;
+            }
+            self.write_chain_head(&self.head_target, &anchor)
+                .map_err(|error| {
+                    CommandError::AutonomousFailed(format!(
+                        "establish action-log chain head: {error}"
+                    ))
+                })?;
+            if lines.is_empty() {
+                // Case 3, empty: ordinary first-run initialization. No banner.
                 Ok(())
+            } else {
+                let (action_type, detail) = if legacy_present {
+                    (
+                        "security:action-log:legacy-collision",
+                        "Legacy global anchor did not match this data root; established a \
+                         root-scoped anchor from the current valid chain. No tampering is claimed.",
+                    )
+                } else {
+                    (
+                        "security:action-log:scoped-bootstrap",
+                        "Established a root-scoped action-log anchor from the existing valid chain.",
+                    )
+                };
+                self.record_migration_event(app, paths, action_type, detail)
             }
         }
     }
 
+    /// Existing crash-consistency path (case C): a valid committed prefix with
+    /// valid trailing uncommitted entries. The trailing entries are quarantined
+    /// and the active log is rewritten to the committed prefix. Not tampering.
     fn recover_uncommitted_trailing(
         &self,
-        app: &AppHandle,
+        app: Option<&AppHandle>,
         paths: &CodeDwellerPaths,
         lines: &[ChainedLine],
         committed: &ChainHeadState,
@@ -300,7 +539,7 @@ impl AutonomousState {
             inner.head = committed.head.clone();
             inner.entry_count = committed.entry_count;
         }
-        self.append_action_log(
+        self.append_internal(
             app,
             paths,
             "security:action-log:crash-recovery",
@@ -316,6 +555,244 @@ impl AutonomousState {
             AutonomousMode::Manual,
             false,
             "security:action-log:crash-recovery",
+            None,
+        )
+    }
+
+    // -- genuine tamper recovery state machine ------------------------------
+
+    /// Open a fresh genuine-tamper incident. The incident is recorded durably
+    /// BEFORE any destructive filesystem action (so the planned quarantine name
+    /// and previous anchor survive a crash), then driven to completion.
+    fn begin_recovery(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+        old_anchor: &ChainHeadState,
+        reason_code: &str,
+        internally_invalid: bool,
+    ) -> CommandResult<()> {
+        let incident_id = Uuid::new_v4().to_string();
+        let quarantine_file = format!(
+            "action-log-quarantine-{}-{}.jsonl",
+            Local::now().format("%Y-%m-%dT%H-%M-%S%.3f"),
+            &incident_id[..8]
+        );
+        let incident = ActionLogIncident {
+            incident_id,
+            detected_at: Local::now().to_rfc3339(),
+            root_id: self.root_id.clone(),
+            reason_code: reason_code.to_string(),
+            internally_invalid,
+            old_head: old_anchor.head.clone(),
+            old_entry_count: old_anchor.entry_count,
+            old_target: self.head_target.clone(),
+            quarantine_file,
+            quarantine_hash: None,
+            stage: IncidentStage::Detected,
+            status: IncidentStatus::Unresolved,
+        };
+        self.persist_incident(&incident)?;
+        self.drive_recovery(app, paths, incident)
+    }
+
+    /// Idempotent recovery state machine. Advances the incident through each stage,
+    /// persisting after every step so an interrupted run resumes from the last
+    /// durable stage. Never deletes evidence, never overwrites an existing
+    /// quarantine, never appends to the suspect chain, and finishes by raising the
+    /// unresolved banner.
+    fn drive_recovery(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+        mut incident: ActionLogIncident,
+    ) -> CommandResult<()> {
+        loop {
+            match incident.stage {
+                IncidentStage::Detected => {
+                    self.quarantine_active_log(paths, &mut incident)?;
+                    incident.stage = IncidentStage::Quarantined;
+                    self.persist_incident(&incident)?;
+                }
+                IncidentStage::Quarantined => {
+                    self.establish_fresh_chain(paths, &incident)?;
+                    incident.stage = IncidentStage::FreshChain;
+                    self.persist_incident(&incident)?;
+                }
+                IncidentStage::FreshChain => {
+                    let (head, count) = {
+                        let inner = self.inner.lock().unwrap();
+                        (inner.head.clone(), inner.entry_count)
+                    };
+                    self.write_chain_head(
+                        &self.head_target,
+                        &ChainHeadState {
+                            head,
+                            offset: count,
+                            entry_count: count,
+                        },
+                    )
+                    .map_err(|error| {
+                        CommandError::AutonomousFailed(format!(
+                            "commit fresh action-log chain head: {error}"
+                        ))
+                    })?;
+                    incident.stage = IncidentStage::HeadCommitted;
+                    self.persist_incident(&incident)?;
+                }
+                IncidentStage::HeadCommitted => {
+                    incident.stage = IncidentStage::Recovered;
+                    self.persist_incident(&incident)?;
+                }
+                IncidentStage::Recovered => break,
+            }
+        }
+        // When resuming after a crash the in-memory head may still be GENESIS;
+        // make sure it reflects the fresh chain so post-acknowledgement appends
+        // continue the fresh chain rather than re-deriving from GENESIS.
+        self.sync_head_from_fresh_chain(paths)?;
+        let detail = format!(
+            "Action-log integrity incident {} ({}). Suspect log quarantined to {}.",
+            incident.incident_id, incident.reason_code, incident.quarantine_file
+        );
+        self.raise_tamper(app, paths, "action-log", &detail)
+    }
+
+    /// Rename the suspect active log to its (pre-planned) quarantine name. Atomic
+    /// where supported, preserves bytes exactly, and refuses to overwrite existing
+    /// evidence. Idempotent: a prior interrupted attempt that already renamed the
+    /// file is detected and treated as done.
+    fn quarantine_active_log(
+        &self,
+        paths: &CodeDwellerPaths,
+        incident: &mut ActionLogIncident,
+    ) -> CommandResult<()> {
+        let active = action_log_path(paths);
+        let quarantine = paths.logs.join(&incident.quarantine_file);
+        let active_exists = active.exists();
+        let quarantine_exists = quarantine.exists();
+
+        if quarantine_exists {
+            if active_exists {
+                // Both present: a fresh active log reappeared next to preserved
+                // evidence. Do not touch either; surface for inspection rather
+                // than risk overwriting the quarantine.
+                return Err(CommandError::AutonomousFailed(format!(
+                    "quarantine target {} already exists alongside an active log; \
+                     refusing to overwrite evidence",
+                    incident.quarantine_file
+                )));
+            }
+            // Already quarantined by a prior attempt; nothing to move.
+        } else if active_exists {
+            fs::rename(&active, &quarantine).map_err(|error| {
+                CommandError::AutonomousFailed(format!("quarantine action log: {error}"))
+            })?;
+        }
+        // else: no active log to quarantine (e.g. it was deleted). Nothing to move.
+
+        // Best-effort evidence hash of the quarantined bytes (no secrets).
+        if incident.quarantine_hash.is_none() && quarantine.exists() {
+            if let Ok(bytes) = fs::read(&quarantine) {
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                incident.quarantine_hash = Some(hex_encode(&hasher.finalize()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Create the fresh active chain (or adopt an already-written one for this
+    /// incident on resume). Writes a single recovery-genesis entry chained from
+    /// `GENESIS` and sets the in-memory head/count to the fresh chain.
+    fn establish_fresh_chain(
+        &self,
+        paths: &CodeDwellerPaths,
+        incident: &ActionLogIncident,
+    ) -> CommandResult<()> {
+        let path = action_log_path(paths);
+        let existing = read_chained_lines(&path)?;
+        if let Some(first) = existing.first() {
+            let is_recovery_genesis = first.entry.get("incidentId").and_then(Value::as_str)
+                == Some(incident.incident_id.as_str())
+                && first.entry.get("actionType").and_then(Value::as_str)
+                    == Some("security:action-log:recovery-genesis");
+            let internal = validate_lines_against_head(&existing, None);
+            if is_recovery_genesis && internal.valid {
+                let mut inner = self.inner.lock().unwrap();
+                inner.head = internal.head;
+                inner.entry_count = internal.entry_count;
+                return Ok(());
+            }
+            // An active log exists that is NOT this incident's fresh chain. After a
+            // successful quarantine the active log should be absent; refuse to
+            // overwrite whatever is here rather than risk destroying evidence.
+            return Err(CommandError::AutonomousFailed(
+                "unexpected active action-log during recovery; refusing to overwrite".to_string(),
+            ));
+        }
+
+        let entry = json!({
+            "id": Uuid::new_v4().to_string(),
+            "timestamp": Local::now().to_rfc3339(),
+            "reversibility": "none",
+            "actionType": "security:action-log:recovery-genesis",
+            "description": format!(
+                "Action-log recovery genesis after integrity incident {} ({}).",
+                incident.incident_id, incident.reason_code
+            ),
+            "target": "action-log.jsonl",
+            "mode": AutonomousMode::Manual.as_str(),
+            "cancelled": false,
+            "incidentId": incident.incident_id,
+            "previousHead": incident.old_head,
+            "previousEntryCount": incident.old_entry_count,
+            "quarantineFile": incident.quarantine_file,
+        });
+        let mut inner = self.inner.lock().unwrap();
+        let prev_hash = GENESIS.to_string();
+        let hash = hash_entry(&prev_hash, &canonical_entry(&entry)?);
+        let line = ChainedLine {
+            prev_hash,
+            hash: hash.clone(),
+            entry,
+        };
+        append_chained_line(&path, &line)?;
+        inner.head = hash;
+        inner.entry_count = 1;
+        Ok(())
+    }
+
+    /// Re-derive the in-memory head/count from the current active log validated
+    /// against the scoped anchor. Used after resuming recovery in a fresh process.
+    fn sync_head_from_fresh_chain(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
+        let lines = read_chained_lines(&action_log_path(paths))?;
+        let scoped = self.read_chain_head(&self.head_target).ok().flatten();
+        let validation = validate_lines_against_head(&lines, scoped.as_ref());
+        if validation.valid {
+            let mut inner = self.inner.lock().unwrap();
+            inner.head = validation.head;
+            inner.entry_count = validation.entry_count;
+        }
+        Ok(())
+    }
+
+    fn record_migration_event(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+        action_type: &str,
+        detail: &str,
+    ) -> CommandResult<()> {
+        self.append_internal(
+            app,
+            paths,
+            action_type,
+            detail,
+            "action-log.jsonl",
+            AutonomousMode::Manual,
+            false,
+            action_type,
             None,
         )
     }
@@ -458,6 +935,8 @@ impl AutonomousState {
         })
     }
 
+    /// Ordinary action-log append. Blocked while a tamper incident is active so
+    /// ordinary actions never write to a suspect (or frozen fresh) chain.
     fn append_action_log(
         &self,
         app: &AppHandle,
@@ -476,6 +955,36 @@ impl AutonomousState {
                 return Ok(());
             }
         }
+        self.append_internal(
+            Some(app),
+            paths,
+            action_type,
+            description,
+            target,
+            mode,
+            cancelled,
+            action_class,
+            snapshot_id,
+        )
+    }
+
+    /// Internal append used for both ordinary entries (via [`append_action_log`])
+    /// and security entries (migration, recovery, acknowledgement). Does NOT honor
+    /// the tamper gate, so security entries can be written to the fresh chain even
+    /// while the banner is up; always targets the scoped chain head.
+    #[allow(clippy::too_many_arguments)]
+    fn append_internal(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+        action_type: &str,
+        description: &str,
+        target: &str,
+        mode: AutonomousMode,
+        cancelled: bool,
+        action_class: &str,
+        snapshot_id: Option<&str>,
+    ) -> CommandResult<()> {
         let entry = json!({
             "id": Uuid::new_v4().to_string(),
             "timestamp": Local::now().to_rfc3339(),
@@ -502,40 +1011,47 @@ impl AutonomousState {
             inner.entry_count = next_count;
             (prev_hash, hash, next_count)
         };
-        write_chain_head(&ChainHeadState {
-            head: hash.clone(),
-            offset: next_count,
-            entry_count: next_count,
-        })
+        self.write_chain_head(
+            &self.head_target,
+            &ChainHeadState {
+                head: hash.clone(),
+                offset: next_count,
+                entry_count: next_count,
+            },
+        )
         .map_err(|error| {
             CommandError::AutonomousFailed(format!("persist action-log chain head: {error}"))
         })?;
-        emit_execution_event(
-            app,
-            paths,
-            &ExecutionEvent {
-                event_type: ExecutionEventType::AutonomousActionLogged,
-                payload: json!({
-                    "actionType": action_type,
-                    "actionClass": action_class,
-                    "mode": mode.as_str(),
-                    "cancelled": cancelled,
-                    "prevHash": prev_hash,
-                    "hash": hash,
-                    "entryCount": next_count,
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            },
-        )
+        if let Some(app) = app {
+            emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::AutonomousActionLogged,
+                    payload: json!({
+                        "actionType": action_type,
+                        "actionClass": action_class,
+                        "mode": mode.as_str(),
+                        "cancelled": cancelled,
+                        "prevHash": prev_hash,
+                        "hash": hash,
+                        "entryCount": next_count,
+                        "timestamp": Local::now().to_rfc3339(),
+                    }),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn read_entries(&self, paths: &CodeDwellerPaths) -> CommandResult<Vec<ActionLogEntryView>> {
         let lines = read_chained_lines(&action_log_path(paths))?;
-        let committed = read_chain_head().ok().flatten();
+        let committed = self.read_chain_head(&self.head_target).ok().flatten();
         let validation = validate_lines_against_head(&lines, committed.as_ref());
         if !validation.valid {
             self.raise_tamper(
                 None,
+                paths,
                 "action-log",
                 "Action-log chain validation failed on read.",
             )?;
@@ -560,18 +1076,16 @@ impl AutonomousState {
     fn raise_tamper(
         &self,
         app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
         source: &str,
         detail: &str,
     ) -> CommandResult<()> {
         let should_emit = self.set_tamper_state(source, detail);
         if should_emit {
             if let Some(app) = app {
-                let paths = app.try_state::<CodeDwellerPaths>().ok_or_else(|| {
-                    CommandError::AutonomousFailed("paths state unavailable".to_string())
-                })?;
                 emit_execution_event(
                     app,
-                    paths.inner(),
+                    paths,
                     &ExecutionEvent {
                         event_type: ExecutionEventType::SecurityTamperDetected,
                         payload: json!({
@@ -596,29 +1110,132 @@ impl AutonomousState {
         first
     }
 
+    fn clear_tamper_state(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.tamper_active = false;
+        inner.tamper_source = None;
+        inner.tamper_detail = None;
+    }
+
     fn acknowledge_tamper(
         &self,
         app: &AppHandle,
         paths: &CodeDwellerPaths,
     ) -> CommandResult<AutonomousSecurityState> {
+        self.acknowledge_tamper_core(Some(app), paths)
+    }
+
+    /// Acknowledge an action-log integrity incident. This records that the user
+    /// has SEEN the incident; it never trusts the suspect chain. Acknowledgement
+    /// is only finalized after recovery is complete and the fresh chain verifies,
+    /// and it appends a durable acknowledgement entry to the FRESH chain. On any
+    /// failure the incident stays unresolved and the banner remains.
+    fn acknowledge_tamper_core(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+    ) -> CommandResult<AutonomousSecurityState> {
+        let incident = self.read_incident().map_err(|error| {
+            CommandError::AutonomousFailed(format!("read action-log incident: {error}"))
+        })?;
+        let Some(mut incident) = incident else {
+            // No durable incident: acknowledging is a safe no-op. Clear any stale
+            // in-memory banner (e.g. an init-failure flag) without claiming a
+            // recovery that never happened.
+            self.clear_tamper_state();
+            return Ok(self.security_state());
+        };
+
+        if incident.status == IncidentStatus::Acknowledged {
+            // Idempotent: already acknowledged. Just ensure the banner is down.
+            self.clear_tamper_state();
+            return Ok(self.security_state());
+        }
+
+        // Recovery must be complete before acknowledgement. Resume it if a crash
+        // left it partial; if it still cannot finish, do not acknowledge.
+        if incident.stage != IncidentStage::Recovered {
+            self.drive_recovery(app, paths, incident.clone())?;
+            incident = self
+                .read_incident()
+                .map_err(|error| {
+                    CommandError::AutonomousFailed(format!("read action-log incident: {error}"))
+                })?
+                .ok_or_else(|| {
+                    CommandError::AutonomousFailed(
+                        "action-log incident vanished during recovery".to_string(),
+                    )
+                })?;
+            if incident.stage != IncidentStage::Recovered {
+                return Err(CommandError::AutonomousFailed(
+                    "action-log recovery incomplete; not acknowledging".to_string(),
+                ));
+            }
+        }
+
+        // The fresh chain and its scoped anchor must verify before we acknowledge.
+        let lines = read_chained_lines(&action_log_path(paths))?;
+        let scoped = self.read_chain_head(&self.head_target).map_err(|error| {
+            CommandError::AutonomousFailed(format!("read action-log chain head: {error}"))
+        })?;
+        let validation = validate_lines_against_head(&lines, scoped.as_ref());
+        if scoped.is_none() || !validation.valid {
+            return Err(CommandError::AutonomousFailed(
+                "fresh action-log chain failed verification; not acknowledging".to_string(),
+            ));
+        }
+
+        // Confirm the quarantine evidence; note its loss explicitly but do not
+        // fabricate a recovery — acknowledgement still proceeds on the fresh chain.
+        let quarantine_present = paths.logs.join(&incident.quarantine_file).exists();
+        let loss_note = if quarantine_present {
+            ""
+        } else {
+            " Quarantine evidence missing."
+        };
+
+        // Append the durable acknowledgement to the FRESH chain (never the suspect
+        // chain). Sync the in-memory head to the committed prefix first.
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.tamper_active = false;
-            inner.tamper_source = None;
-            inner.tamper_detail = None;
+            inner.head = validation.head.clone();
+            inner.entry_count = validation.entry_count;
         }
-        emit_execution_event(
+        self.append_internal(
             app,
             paths,
-            &ExecutionEvent {
-                event_type: ExecutionEventType::SecurityRecovery,
-                payload: json!({
-                    "source": "action-log",
-                    "detail": "Action-log tamper warning acknowledged by user.",
-                    "timestamp": Local::now().to_rfc3339(),
-                }),
-            },
+            "security:action-log:incident-acknowledged",
+            &format!(
+                "User acknowledged action-log integrity incident {} ({}).{}",
+                incident.incident_id, incident.reason_code, loss_note
+            ),
+            "action-log.jsonl",
+            AutonomousMode::Manual,
+            false,
+            "security:action-log:incident-acknowledged",
+            None,
         )?;
+
+        // Only now mark the incident acknowledged and lower the banner.
+        incident.status = IncidentStatus::Acknowledged;
+        self.persist_incident(&incident)?;
+        self.clear_tamper_state();
+
+        if let Some(app) = app {
+            emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::SecurityRecovery,
+                    payload: json!({
+                        "source": "action-log",
+                        "detail": "Action-log integrity incident acknowledged by user.",
+                        "incidentId": incident.incident_id,
+                        "timestamp": Local::now().to_rfc3339(),
+                    }),
+                },
+            )?;
+        }
         Ok(self.security_state())
     }
 }
@@ -674,7 +1291,6 @@ pub fn autonomous_acknowledge_tamper(
     state.acknowledge_tamper(&app, paths.inner())
 }
 
-
 fn read_preapproval(paths: &CodeDwellerPaths) -> CommandResult<HashSet<String>> {
     let file = fs::read_to_string(preapproval_path(paths))
         .ok()
@@ -694,6 +1310,34 @@ fn preapproval_path(paths: &CodeDwellerPaths) -> PathBuf {
 
 fn action_log_path(paths: &CodeDwellerPaths) -> PathBuf {
     paths.logs.join("action-log.jsonl")
+}
+
+/// SHA-256 hex identity of the active data root. Deterministic, stable across
+/// restart, identical for equivalent spellings of the same path (slash form,
+/// trailing separators, drive-letter case), distinct for distinct roots, and
+/// non-revealing of the raw filesystem path. Derived from the authoritative
+/// resolved `CodeDwellerPaths::data_root` — never the cwd, source repo, exe
+/// location, branch, or build name.
+fn data_root_id(paths: &CodeDwellerPaths) -> String {
+    let normalized = normalized_root_identity(&paths.data_root);
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    hex_encode(&hasher.finalize())
+}
+
+/// Lexical canonical form of a data root for identity hashing. Purely lexical
+/// (no filesystem access) so the identity is deterministic even for roots that do
+/// not yet exist: unify slash direction, drop trailing separators, and (on
+/// Windows, whose paths are case-insensitive) lowercase.
+fn normalized_root_identity(root: &Path) -> String {
+    let mut value = root.to_string_lossy().replace('/', "\\");
+    while value.ends_with('\\') {
+        value.pop();
+    }
+    if cfg!(windows) {
+        value = value.to_ascii_lowercase();
+    }
+    value
 }
 
 fn canonical_action_class(action_type: &str) -> String {
@@ -934,32 +1578,6 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-
-
-fn read_chain_head() -> Result<Option<ChainHeadState>, String> {
-    let Some(raw) = keyring_get(CHAIN_HEAD_TARGET)? else {
-        return Ok(None);
-    };
-    serde_json::from_str::<ChainHeadState>(&raw)
-        .map(Some)
-        .map_err(|error| format!("parse action-log chain head: {error}"))
-}
-
-fn write_chain_head(state: &ChainHeadState) -> Result<(), String> {
-    keyring_set(
-        CHAIN_HEAD_TARGET,
-        &serde_json::to_string(state).map_err(|error| error.to_string())?,
-    )
-}
-
-fn keyring_get(target: &str) -> Result<Option<String>, String> {
-    secure_keyring::get(target)
-}
-
-fn keyring_set(target: &str, value: &str) -> Result<(), String> {
-    secure_keyring::set(target, value)
-}
-
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -967,6 +1585,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn preapproved(items: &[&str]) -> HashSet<String> {
         items.iter().map(|item| item.to_string()).collect()
@@ -1081,5 +1701,907 @@ mod tests {
         );
         assert_eq!(decision, "prompt");
         assert_eq!(reason, "snapshot-required");
+    }
+
+    // -- action-log chain isolation & recovery -----------------------------
+
+    /// In-memory keystore so tests never touch the real Credential Manager.
+    /// Cloneable (shared map) so a "restart" can be simulated by constructing a
+    /// new [`AutonomousState`] over the same store and paths.
+    #[derive(Debug, Clone, Default)]
+    struct MemoryKeyStore {
+        map: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    impl ChainKeyStore for MemoryKeyStore {
+        fn get(&self, target: &str) -> Result<Option<String>, String> {
+            secure_keyring::validate_target(target)?;
+            Ok(self.map.lock().unwrap().get(target).cloned())
+        }
+        fn set(&self, target: &str, value: &str) -> Result<(), String> {
+            secure_keyring::validate_target(target)?;
+            self.map
+                .lock()
+                .unwrap()
+                .insert(target.to_string(), value.to_string());
+            Ok(())
+        }
+    }
+
+    impl MemoryKeyStore {
+        fn raw_get(&self, target: &str) -> Option<String> {
+            self.map.lock().unwrap().get(target).cloned()
+        }
+        fn raw_set(&self, target: &str, value: &str) {
+            self.map
+                .lock()
+                .unwrap()
+                .insert(target.to_string(), value.to_string());
+        }
+        fn raw_remove(&self, target: &str) {
+            self.map.lock().unwrap().remove(target);
+        }
+    }
+
+    #[cfg(test)]
+    impl AutonomousState {
+        fn with_store(paths: &CodeDwellerPaths, store: MemoryKeyStore) -> Self {
+            Self::new(paths, Box::new(store))
+        }
+        fn init_for_test(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
+            self.initialize_chain(None, paths)
+        }
+        fn append_for_test(&self, paths: &CodeDwellerPaths, action_type: &str) -> CommandResult<()> {
+            self.append_internal(
+                None,
+                paths,
+                action_type,
+                "test entry",
+                action_type,
+                AutonomousMode::Manual,
+                false,
+                action_type,
+                None,
+            )
+        }
+        fn tamper_active_for_test(&self) -> bool {
+            self.inner.lock().unwrap().tamper_active
+        }
+        fn entry_count_for_test(&self) -> u64 {
+            self.inner.lock().unwrap().entry_count
+        }
+        fn scoped_head_for_test(&self) -> Option<ChainHeadState> {
+            self.read_chain_head(&self.head_target).ok().flatten()
+        }
+        fn incident_for_test(&self) -> Option<ActionLogIncident> {
+            self.read_incident().ok().flatten()
+        }
+    }
+
+    fn temp_paths(label: &str) -> CodeDwellerPaths {
+        let root = std::env::temp_dir().join(format!("cd-autolog-{label}-{}", Uuid::new_v4()));
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root);
+        fs::create_dir_all(&paths.logs).unwrap();
+        fs::create_dir_all(&paths.config).unwrap();
+        paths
+    }
+
+    fn paths_for_root(root: PathBuf) -> CodeDwellerPaths {
+        CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root)
+    }
+
+    fn quarantine_files(paths: &CodeDwellerPaths) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&paths.logs)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with("action-log-quarantine-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn active_line_count(paths: &CodeDwellerPaths) -> usize {
+        read_chained_lines(&action_log_path(paths)).unwrap().len()
+    }
+
+    fn scoped_target_for(paths: &CodeDwellerPaths) -> String {
+        format!("{CHAIN_HEAD_PREFIX}{}", data_root_id(paths))
+    }
+
+    // ---- Root isolation --------------------------------------------------
+
+    #[test]
+    fn distinct_roots_derive_distinct_targets() {
+        let a = paths_for_root(PathBuf::from(r"C:\Users\test\.codedweller"));
+        let b = paths_for_root(PathBuf::from(r"E:\.codedweller"));
+        assert_ne!(data_root_id(&a), data_root_id(&b));
+        assert_ne!(scoped_target_for(&a), scoped_target_for(&b));
+        // Targets must be valid keyring names.
+        secure_keyring::validate_target(&scoped_target_for(&a)).unwrap();
+        secure_keyring::validate_target(&scoped_target_for(&b)).unwrap();
+    }
+
+    #[test]
+    fn equivalent_spellings_derive_the_same_target() {
+        let base = data_root_id(&paths_for_root(PathBuf::from(r"C:\Users\test\.codedweller")));
+        // Forward slashes.
+        assert_eq!(
+            base,
+            data_root_id(&paths_for_root(PathBuf::from(r"C:/Users/test/.codedweller")))
+        );
+        // Trailing separator.
+        assert_eq!(
+            base,
+            data_root_id(&paths_for_root(PathBuf::from(r"C:\Users\test\.codedweller\")))
+        );
+        // Drive-letter / path case (Windows is case-insensitive).
+        if cfg!(windows) {
+            assert_eq!(
+                base,
+                data_root_id(&paths_for_root(PathBuf::from(r"c:\users\test\.codedweller")))
+            );
+        }
+    }
+
+    // The scoped target is a hashed opaque identifier — it must not contain the
+    // raw filesystem path so Credential Manager entries are not path-readable.
+    #[test]
+    fn raw_path_not_in_scoped_target() {
+        let raw = r"C:\Users\test\.codedweller";
+        let paths = paths_for_root(PathBuf::from(raw));
+        let target = scoped_target_for(&paths);
+        let raw_lower = raw.to_ascii_lowercase().replace('\\', "/");
+        assert!(
+            !target.contains(raw) && !target.to_ascii_lowercase().contains(&raw_lower),
+            "scoped target must not expose the raw filesystem path"
+        );
+        secure_keyring::validate_target(&target).unwrap();
+    }
+
+    #[test]
+    fn writing_one_root_does_not_alter_another_roots_anchor() {
+        let store = MemoryKeyStore::default();
+        let a = temp_paths("iso-a");
+        let b = temp_paths("iso-b");
+
+        let state_a = AutonomousState::with_store(&a, store.clone());
+        state_a.append_for_test(&a, "tool:write_file").unwrap();
+        let anchor_a = store.raw_get(&scoped_target_for(&a)).unwrap();
+
+        // A second root sharing the same credential store writes its own anchor.
+        let state_b = AutonomousState::with_store(&b, store.clone());
+        state_b.init_for_test(&b).unwrap();
+        state_b.append_for_test(&b, "tool:write_file").unwrap();
+
+        // Root A's anchor is untouched and A still validates on restart.
+        assert_eq!(store.raw_get(&scoped_target_for(&a)).as_deref(), Some(anchor_a.as_str()));
+        let restart_a = AutonomousState::with_store(&a, store.clone());
+        restart_a.init_for_test(&a).unwrap();
+        assert!(!restart_a.tamper_active_for_test());
+    }
+
+    #[test]
+    fn restart_validates_against_own_scoped_state() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("restart");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        state.append_for_test(&paths, "tool:read_file").unwrap();
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(!restart.tamper_active_for_test());
+        assert!(restart.incident_for_test().is_none());
+    }
+
+    // When both a scoped target and a legacy target exist, the scoped target wins.
+    // The legacy target must never be consulted for authorization and must be
+    // left unchanged.
+    #[test]
+    fn scoped_target_takes_precedence_over_legacy_when_both_present() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("scoped-over-legacy");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        state.append_for_test(&paths, "tool:read_file").unwrap();
+        let scoped_anchor = store.raw_get(&scoped_target_for(&paths)).unwrap();
+
+        // Install a foreign value as the legacy global target.
+        let foreign = serde_json::to_string(&ChainHeadState {
+            head: "d".repeat(64),
+            offset: 99,
+            entry_count: 99,
+        })
+        .unwrap();
+        store.raw_set(CHAIN_HEAD_TARGET_LEGACY, &foreign);
+
+        // Restart: scoped wins; no tamper, no incident, legacy unchanged.
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(!restart.tamper_active_for_test(), "scoped target must win over legacy");
+        assert!(restart.incident_for_test().is_none());
+        assert_eq!(store.raw_get(CHAIN_HEAD_TARGET_LEGACY).as_deref(), Some(foreign.as_str()));
+        assert_eq!(
+            store.raw_get(&scoped_target_for(&paths)).as_deref(),
+            Some(scoped_anchor.as_str()),
+        );
+    }
+
+    // ---- Legacy migration ------------------------------------------------
+
+    /// Build a valid chain + scoped anchor, then relocate the scoped anchor into
+    /// the legacy global key and remove the scoped key — reproducing a pre-v2
+    /// install whose only anchor is the shared legacy credential.
+    fn seed_legacy_from_scoped(store: &MemoryKeyStore, paths: &CodeDwellerPaths, entries: usize) {
+        let state = AutonomousState::with_store(paths, store.clone());
+        for index in 0..entries {
+            state
+                .append_for_test(paths, &format!("tool:write_file-{index}"))
+                .unwrap();
+        }
+        let scoped = scoped_target_for(paths);
+        let anchor = store.raw_get(&scoped).unwrap();
+        store.raw_set(CHAIN_HEAD_TARGET_LEGACY, &anchor);
+        store.raw_remove(&scoped);
+    }
+
+    #[test]
+    fn legacy_match_migrates_to_scoped_key_and_leaves_legacy_unchanged() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("legacy-match");
+        seed_legacy_from_scoped(&store, &paths, 2);
+        let legacy_before = store.raw_get(CHAIN_HEAD_TARGET_LEGACY).unwrap();
+
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.init_for_test(&paths).unwrap();
+
+        // Scoped key now established; no tamper; legacy untouched.
+        assert!(store.raw_get(&scoped_target_for(&paths)).is_some());
+        assert!(!state.tamper_active_for_test());
+        assert!(state.incident_for_test().is_none());
+        assert_eq!(
+            store.raw_get(CHAIN_HEAD_TARGET_LEGACY).as_deref(),
+            Some(legacy_before.as_str())
+        );
+        // A durable migration entry was appended.
+        let last = read_chained_lines(&action_log_path(&paths)).unwrap();
+        assert_eq!(
+            last.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            Some("security:action-log:legacy-migration")
+        );
+    }
+
+    #[test]
+    fn legacy_mismatch_with_valid_log_is_collision_not_tamper() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("legacy-collision");
+        // Build a valid scoped chain, then move scoped aside and install a
+        // DIFFERENT (foreign root) legacy anchor.
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        state.append_for_test(&paths, "tool:read_file").unwrap();
+        store.raw_remove(&scoped_target_for(&paths));
+        let foreign = serde_json::to_string(&ChainHeadState {
+            head: "deadbeefdeadbeef".to_string(),
+            offset: 99,
+            entry_count: 99,
+        })
+        .unwrap();
+        store.raw_set(CHAIN_HEAD_TARGET_LEGACY, &foreign);
+
+        let fresh = AutonomousState::with_store(&paths, store.clone());
+        fresh.init_for_test(&paths).unwrap();
+
+        // No tamper banner, no incident; scoped anchor established from the valid
+        // chain; legacy left as-is.
+        assert!(!fresh.tamper_active_for_test());
+        assert!(fresh.incident_for_test().is_none());
+        assert!(store.raw_get(&scoped_target_for(&paths)).is_some());
+        assert_eq!(store.raw_get(CHAIN_HEAD_TARGET_LEGACY).as_deref(), Some(foreign.as_str()));
+        let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
+        assert_eq!(
+            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            Some("security:action-log:legacy-collision")
+        );
+    }
+
+    #[test]
+    fn after_scoped_exists_mismatch_is_genuine_tamper() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("scoped-then-tamper");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        state.append_for_test(&paths, "tool:read_file").unwrap();
+
+        // Corrupt the active log (forge a description) without re-signing.
+        corrupt_first_entry(&paths);
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(restart.tamper_active_for_test());
+        let incident = restart.incident_for_test().unwrap();
+        assert_eq!(incident.reason_code, "action-log-internally-invalid");
+        assert_eq!(quarantine_files(&paths).len(), 1);
+    }
+
+    #[test]
+    fn no_legacy_empty_log_initializes_clean() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("empty-init");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.init_for_test(&paths).unwrap();
+        let scoped = state.scoped_head_for_test().unwrap();
+        assert_eq!(scoped.head, GENESIS);
+        assert_eq!(scoped.entry_count, 0);
+        assert!(!state.tamper_active_for_test());
+        assert!(state.incident_for_test().is_none());
+    }
+
+    #[test]
+    fn no_legacy_valid_nonempty_log_bootstraps_scoped_anchor() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("bootstrap");
+        // Hand-write a valid 1-entry chain with NO anchor at all.
+        write_valid_chain(&paths, 1);
+
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.init_for_test(&paths).unwrap();
+        assert!(!state.tamper_active_for_test());
+        assert!(state.incident_for_test().is_none());
+        assert!(state.scoped_head_for_test().is_some());
+        let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
+        assert_eq!(
+            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            Some("security:action-log:scoped-bootstrap")
+        );
+    }
+
+    #[test]
+    fn no_legacy_internally_invalid_log_recovers() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("invalid-noanchor");
+        write_valid_chain(&paths, 2);
+        corrupt_first_entry(&paths);
+
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.init_for_test(&paths).unwrap();
+        assert!(state.tamper_active_for_test());
+        let incident = state.incident_for_test().unwrap();
+        assert!(incident.internally_invalid);
+        assert_eq!(quarantine_files(&paths).len(), 1);
+    }
+
+    // ---- Genuine mismatch recovery ---------------------------------------
+
+    #[test]
+    fn external_mismatch_quarantines_and_preserves_bytes() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("ext-mismatch");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        state.append_for_test(&paths, "tool:read_file").unwrap();
+
+        let original_bytes = fs::read(action_log_path(&paths)).unwrap();
+        let scoped = state.scoped_head_for_test().unwrap();
+        // Forge the scoped head to a different head at the same count: the chain is
+        // internally valid but cannot reproduce the (authoritative) anchor.
+        store.raw_set(
+            &scoped_target_for(&paths),
+            &serde_json::to_string(&ChainHeadState {
+                head: "0".repeat(64),
+                offset: scoped.entry_count,
+                entry_count: scoped.entry_count,
+            })
+            .unwrap(),
+        );
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+
+        let incident = restart.incident_for_test().unwrap();
+        assert_eq!(incident.reason_code, "action-log-external-mismatch");
+        assert!(!incident.internally_invalid);
+        // Previous head/count evidence preserved.
+        assert_eq!(incident.old_head, "0".repeat(64));
+        assert_eq!(incident.old_entry_count, scoped.entry_count);
+        // Quarantine bytes are exactly the original active log.
+        let quarantine = quarantine_files(&paths);
+        assert_eq!(quarantine.len(), 1);
+        let q_bytes = fs::read(paths.logs.join(&quarantine[0])).unwrap();
+        assert_eq!(q_bytes, original_bytes);
+        // Fresh active chain begins at GENESIS with a recovery genesis.
+        let fresh = read_chained_lines(&action_log_path(&paths)).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].prev_hash, GENESIS);
+        assert_eq!(
+            fresh[0].entry.get("actionType").and_then(Value::as_str),
+            Some("security:action-log:recovery-genesis")
+        );
+        // Fresh head validates against the freshly committed scoped anchor.
+        let new_scoped = restart.scoped_head_for_test().unwrap();
+        assert!(validate_lines_against_head(&fresh, Some(&new_scoped)).valid);
+    }
+
+    #[test]
+    fn two_incidents_produce_two_distinct_quarantines() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("two-incidents");
+        // Incident 1.
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+        let r1 = AutonomousState::with_store(&paths, store.clone());
+        r1.init_for_test(&paths).unwrap();
+        r1.acknowledge_tamper_core(None, &paths).unwrap();
+        assert_eq!(quarantine_files(&paths).len(), 1);
+
+        // Incident 2 on the now-acknowledged fresh chain.
+        corrupt_first_entry(&paths);
+        let r2 = AutonomousState::with_store(&paths, store.clone());
+        r2.init_for_test(&paths).unwrap();
+        assert!(r2.tamper_active_for_test());
+        assert_eq!(quarantine_files(&paths).len(), 2);
+    }
+
+    // ---- Durable incident ------------------------------------------------
+
+    #[test]
+    fn unresolved_incident_survives_restart_without_requarantine() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("durable");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+        let r1 = AutonomousState::with_store(&paths, store.clone());
+        r1.init_for_test(&paths).unwrap();
+        let incident_id = r1.incident_for_test().unwrap().incident_id;
+        assert_eq!(quarantine_files(&paths).len(), 1);
+        let active_after_recovery = active_line_count(&paths);
+
+        // Restart before acknowledgement: same incident, banner remains, NO new
+        // quarantine, fresh chain unchanged.
+        let r2 = AutonomousState::with_store(&paths, store.clone());
+        r2.init_for_test(&paths).unwrap();
+        assert!(r2.tamper_active_for_test());
+        assert_eq!(r2.incident_for_test().unwrap().incident_id, incident_id);
+        assert_eq!(quarantine_files(&paths).len(), 1);
+        assert_eq!(active_line_count(&paths), active_after_recovery);
+    }
+
+    // ---- Acknowledgement -------------------------------------------------
+
+    #[test]
+    fn acknowledge_writes_durable_event_and_updates_scoped_head() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("ack");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+        let r1 = AutonomousState::with_store(&paths, store.clone());
+        r1.init_for_test(&paths).unwrap();
+
+        let quarantine_before = quarantine_files(&paths);
+        let q_bytes_before = fs::read(paths.logs.join(&quarantine_before[0])).unwrap();
+
+        let result = r1.acknowledge_tamper_core(None, &paths).unwrap();
+        assert!(!result.tamper_active);
+        assert!(!r1.tamper_active_for_test());
+
+        // Durable acknowledgement appended to the FRESH chain (genesis + ack = 2).
+        let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            Some("security:action-log:incident-acknowledged")
+        );
+        // Scoped head advanced to the ack entry and validates.
+        let scoped = r1.scoped_head_for_test().unwrap();
+        assert_eq!(scoped.entry_count, 2);
+        assert!(validate_lines_against_head(&lines, Some(&scoped)).valid);
+        // Incident marked acknowledged; quarantine untouched.
+        assert_eq!(r1.incident_for_test().unwrap().status, IncidentStatus::Acknowledged);
+        assert_eq!(quarantine_files(&paths), quarantine_before);
+        assert_eq!(
+            fs::read(paths.logs.join(&quarantine_before[0])).unwrap(),
+            q_bytes_before
+        );
+    }
+
+    #[test]
+    fn failed_acknowledge_leaves_incident_unresolved() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("ack-fail");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+        let r1 = AutonomousState::with_store(&paths, store.clone());
+        r1.init_for_test(&paths).unwrap();
+
+        // Corrupt the FRESH chain so acknowledgement's verification fails.
+        corrupt_first_entry(&paths);
+        let err = r1.acknowledge_tamper_core(None, &paths);
+        assert!(err.is_err());
+        assert!(r1.tamper_active_for_test());
+        assert_eq!(
+            r1.incident_for_test().unwrap().status,
+            IncidentStatus::Unresolved
+        );
+    }
+
+    #[test]
+    fn repeated_acknowledge_is_safe() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("ack-twice");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+        let r1 = AutonomousState::with_store(&paths, store.clone());
+        r1.init_for_test(&paths).unwrap();
+        r1.acknowledge_tamper_core(None, &paths).unwrap();
+        let after_first = active_line_count(&paths);
+        // Second acknowledgement is a no-op: no extra entry, banner stays down.
+        r1.acknowledge_tamper_core(None, &paths).unwrap();
+        assert_eq!(active_line_count(&paths), after_first);
+        assert!(!r1.tamper_active_for_test());
+    }
+
+    #[test]
+    fn acknowledge_without_incident_is_safe() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("ack-none");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.init_for_test(&paths).unwrap();
+        let result = state.acknowledge_tamper_core(None, &paths).unwrap();
+        assert!(!result.tamper_active);
+        assert!(state.incident_for_test().is_none());
+    }
+
+    #[test]
+    fn acknowledged_incident_does_not_reraise_banner_on_restart() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("ack-restart");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+        let r1 = AutonomousState::with_store(&paths, store.clone());
+        r1.init_for_test(&paths).unwrap();
+        r1.acknowledge_tamper_core(None, &paths).unwrap();
+
+        let r2 = AutonomousState::with_store(&paths, store.clone());
+        r2.init_for_test(&paths).unwrap();
+        assert!(!r2.tamper_active_for_test());
+        // The acknowledged incident record remains as evidence.
+        assert_eq!(
+            r2.incident_for_test().unwrap().status,
+            IncidentStatus::Acknowledged
+        );
+        assert_eq!(quarantine_files(&paths).len(), 1);
+    }
+
+    // ---- Crash consistency (resume from each stage) ----------------------
+
+    /// Arrange an interrupted incident at `stage` with the filesystem in the
+    /// matching partial state, then resume via init and assert convergence.
+    fn run_crash_resume(stage: IncidentStage, arrange: impl Fn(&AutonomousState, &CodeDwellerPaths, &mut ActionLogIncident)) {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("crash");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        let scoped = state.scoped_head_for_test().unwrap();
+
+        let mut incident = ActionLogIncident {
+            incident_id: Uuid::new_v4().to_string(),
+            detected_at: Local::now().to_rfc3339(),
+            root_id: data_root_id(&paths),
+            reason_code: "action-log-external-mismatch".to_string(),
+            internally_invalid: false,
+            old_head: scoped.head.clone(),
+            old_entry_count: scoped.entry_count,
+            old_target: scoped_target_for(&paths),
+            quarantine_file: format!("action-log-quarantine-crashtest-{}.jsonl", Uuid::new_v4()),
+            quarantine_hash: None,
+            stage,
+            status: IncidentStatus::Unresolved,
+        };
+        arrange(&state, &paths, &mut incident);
+        state.persist_incident(&incident).unwrap();
+
+        // Resume.
+        let resumed = AutonomousState::with_store(&paths, store.clone());
+        resumed.init_for_test(&paths).unwrap();
+
+        // Convergence invariants.
+        assert!(resumed.tamper_active_for_test(), "banner must be raised");
+        let final_incident = resumed.incident_for_test().unwrap();
+        assert_eq!(final_incident.stage, IncidentStage::Recovered);
+        assert_eq!(final_incident.status, IncidentStatus::Unresolved);
+        // Exactly one quarantine, fresh chain is a single recovery genesis.
+        assert_eq!(quarantine_files(&paths).len(), 1, "no duplicate quarantine");
+        let fresh = read_chained_lines(&action_log_path(&paths)).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(
+            fresh[0].entry.get("actionType").and_then(Value::as_str),
+            Some("security:action-log:recovery-genesis")
+        );
+        let new_scoped = resumed.scoped_head_for_test().unwrap();
+        assert!(validate_lines_against_head(&fresh, Some(&new_scoped)).valid);
+
+        // Idempotent: a second resume changes nothing.
+        let resumed2 = AutonomousState::with_store(&paths, store.clone());
+        resumed2.init_for_test(&paths).unwrap();
+        assert_eq!(quarantine_files(&paths).len(), 1);
+        assert_eq!(active_line_count(&paths), 1);
+    }
+
+    #[test]
+    fn crash_resume_before_rename() {
+        // stage=Detected, active log still present (rename not yet done).
+        run_crash_resume(IncidentStage::Detected, |_state, _paths, _incident| {});
+    }
+
+    #[test]
+    fn crash_resume_after_rename_before_stage_write() {
+        // stage=Detected, but the rename already happened (active gone, quarantine
+        // present). Resume must treat quarantine as done, not duplicate it.
+        run_crash_resume(IncidentStage::Detected, |_state, paths, incident| {
+            fs::rename(
+                action_log_path(paths),
+                paths.logs.join(&incident.quarantine_file),
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn crash_resume_after_quarantine_before_fresh_log() {
+        // stage=Quarantined, active log absent (fresh log not yet created).
+        run_crash_resume(IncidentStage::Quarantined, |_state, paths, incident| {
+            fs::rename(
+                action_log_path(paths),
+                paths.logs.join(&incident.quarantine_file),
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn crash_resume_after_fresh_log_before_head_commit() {
+        // stage=Quarantined, fresh log already written (idempotent adopt path).
+        run_crash_resume(IncidentStage::Quarantined, |state, paths, incident| {
+            fs::rename(
+                action_log_path(paths),
+                paths.logs.join(&incident.quarantine_file),
+            )
+            .unwrap();
+            state.establish_fresh_chain(paths, incident).unwrap();
+        });
+    }
+
+    #[test]
+    fn crash_resume_after_head_commit_before_finalize() {
+        // stage=HeadCommitted, fresh chain + scoped head already in place.
+        run_crash_resume(IncidentStage::HeadCommitted, |state, paths, incident| {
+            fs::rename(
+                action_log_path(paths),
+                paths.logs.join(&incident.quarantine_file),
+            )
+            .unwrap();
+            state.establish_fresh_chain(paths, incident).unwrap();
+            let (head, count) = {
+                let inner = state.inner.lock().unwrap();
+                (inner.head.clone(), inner.entry_count)
+            };
+            state
+                .write_chain_head(
+                    &state.head_target,
+                    &ChainHeadState { head, offset: count, entry_count: count },
+                )
+                .unwrap();
+        });
+    }
+
+    // ---- Existing behavior preserved -------------------------------------
+
+    #[test]
+    fn valid_trailing_entries_use_crash_recovery_not_tamper() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("trailing");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        // 3 committed entries; capture the count-3 head.
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        state.append_for_test(&paths, "tool:read_file").unwrap();
+        state.append_for_test(&paths, "tool:network_access").unwrap();
+        let head3 = state.scoped_head_for_test().unwrap();
+        // Two more (uncommitted) trailing entries, then roll the anchor back.
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        state.append_for_test(&paths, "tool:read_file").unwrap();
+        store.raw_set(
+            &scoped_target_for(&paths),
+            &serde_json::to_string(&head3).unwrap(),
+        );
+
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        // Crash-recovery path: not tamper, no incident.
+        assert!(!restart.tamper_active_for_test());
+        assert!(restart.incident_for_test().is_none());
+        // Trailing entries quarantined; active rewritten to prefix + a recovery note.
+        assert_eq!(quarantine_files(&paths).len(), 1);
+        let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
+        assert_eq!(
+            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            Some("security:action-log:crash-recovery")
+        );
+    }
+
+    #[test]
+    fn normal_append_and_restart_validates() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("normal");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        for index in 0..3 {
+            state
+                .append_for_test(&paths, &format!("tool:write_file-{index}"))
+                .unwrap();
+        }
+        assert_eq!(state.entry_count_for_test(), 3);
+        let restart = AutonomousState::with_store(&paths, store.clone());
+        restart.init_for_test(&paths).unwrap();
+        assert!(!restart.tamper_active_for_test());
+        assert_eq!(restart.entry_count_for_test(), 3);
+    }
+
+    // ---- Failure paths ---------------------------------------------------
+
+    /// A keystore that succeeds on all reads and on writes to any target except
+    /// one, which always fails. Used to test that a CM commit failure at the
+    /// `FreshChain` stage leaves the incident durable and tamper active.
+    #[derive(Debug, Clone)]
+    struct FailOnSetKeyStore {
+        inner: MemoryKeyStore,
+        fail_target: String,
+    }
+
+    impl ChainKeyStore for FailOnSetKeyStore {
+        fn get(&self, target: &str) -> Result<Option<String>, String> {
+            self.inner.get(target)
+        }
+        fn set(&self, target: &str, value: &str) -> Result<(), String> {
+            if target == self.fail_target.as_str() {
+                return Err(format!("injected CM failure for target {target}"));
+            }
+            self.inner.set(target, value)
+        }
+    }
+
+    #[cfg(test)]
+    impl AutonomousState {
+        fn with_failing_head_store(
+            paths: &CodeDwellerPaths,
+            inner: MemoryKeyStore,
+        ) -> Self {
+            let root_id = data_root_id(paths);
+            let head_target = format!("{CHAIN_HEAD_PREFIX}{root_id}");
+            Self::new(paths, Box::new(FailOnSetKeyStore { inner, fail_target: head_target }))
+        }
+    }
+
+    // When the Credential Manager head-commit write fails at the FreshChain
+    // stage, `initialize_chain` must return an error (tamper set by the caller
+    // in production via `initialize`). The incident record remains at stage
+    // FreshChain, the quarantine evidence is preserved, and the prior
+    // (corrupt) anchor is never overwritten with the new head.
+    #[test]
+    fn credential_manager_commit_failure_leaves_evidence_intact() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("cm-fail");
+
+        // Build a valid chain, then corrupt it so recovery is triggered.
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        let old_anchor = store.raw_get(&scoped_target_for(&paths)).unwrap();
+        corrupt_first_entry(&paths);
+
+        // Re-init with a store that blocks writes to the head target.
+        let failing = AutonomousState::with_failing_head_store(&paths, store.clone());
+        let err = failing.init_for_test(&paths);
+
+        // The error must propagate (fail-closed).
+        assert!(err.is_err(), "CM commit failure must surface as an error");
+
+        // The incident record was persisted (INCIDENT_PREFIX target is writable)
+        // and is at stage FreshChain, not yet HeadCommitted.
+        let incident = failing.incident_for_test().expect("incident must be durable");
+        assert_eq!(incident.stage, IncidentStage::FreshChain,
+            "incident must not advance past the failed stage");
+        assert_eq!(incident.status, IncidentStatus::Unresolved);
+
+        // The quarantine evidence exists and the original anchor is untouched.
+        assert_eq!(quarantine_files(&paths).len(), 1);
+        assert_eq!(
+            store.raw_get(&scoped_target_for(&paths)).as_deref(),
+            Some(old_anchor.as_str()),
+            "prior anchor must not be overwritten on CM commit failure",
+        );
+    }
+
+    // When the quarantine already exists alongside a fresh active log (the
+    // "both present" edge case), `quarantine_active_log` must refuse to
+    // overwrite evidence and return an error. The incident stays Unresolved.
+    #[test]
+    fn quarantine_collision_does_not_overwrite_evidence() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("q-collision");
+        let state = AutonomousState::with_store(&paths, store.clone());
+        state.append_for_test(&paths, "tool:write_file").unwrap();
+        corrupt_first_entry(&paths);
+
+        // First init: quarantine created, fresh chain established, head committed.
+        let r1 = AutonomousState::with_store(&paths, store.clone());
+        r1.init_for_test(&paths).unwrap();
+        let incident = r1.incident_for_test().unwrap();
+        let quarantine_name = incident.quarantine_file.clone();
+        let q_bytes = fs::read(paths.logs.join(&quarantine_name)).unwrap();
+
+        // Simulate a new active log appearing alongside the existing quarantine
+        // (e.g. a concurrent process wrote a new log while we were mid-recovery).
+        fs::write(action_log_path(&paths), b"unexpected-active-log\n").unwrap();
+
+        // drive_recovery called from AutonomousState init would hit the collision.
+        // Use acknowledge_tamper_core (which calls drive_recovery to finish) as the
+        // proxy surface: it must return an error.
+        let collision_err = r1.acknowledge_tamper_core(None, &paths);
+        assert!(collision_err.is_err(), "collision must surface as an error");
+
+        // Quarantine bytes must be untouched.
+        assert_eq!(
+            fs::read(paths.logs.join(&quarantine_name)).unwrap(),
+            q_bytes,
+            "quarantine evidence must not be overwritten",
+        );
+    }
+
+    // ---- test helpers ----------------------------------------------------
+
+    /// Write a valid N-entry chain to the active log with no anchor of any kind.
+    fn write_valid_chain(paths: &CodeDwellerPaths, count: usize) {
+        let mut head = GENESIS.to_string();
+        let mut lines = Vec::new();
+        for index in 0..count {
+            let entry = json!({
+                "id": Uuid::new_v4().to_string(),
+                "timestamp": Local::now().to_rfc3339(),
+                "reversibility": "snapshot",
+                "actionType": format!("tool:write_file-{index}"),
+                "description": "seed",
+                "target": "t",
+                "mode": "manual",
+                "cancelled": false,
+            });
+            let hash = hash_entry(&head, &canonical_entry(&entry).unwrap());
+            lines.push(ChainedLine {
+                prev_hash: head.clone(),
+                hash: hash.clone(),
+                entry,
+            });
+            head = hash;
+        }
+        write_chained_lines(&action_log_path(paths), &lines).unwrap();
+    }
+
+    /// Forge the first entry's description in place without re-signing, breaking
+    /// the internal hash chain (simulates after-the-fact tampering).
+    fn corrupt_first_entry(paths: &CodeDwellerPaths) {
+        let path = action_log_path(paths);
+        let mut lines = read_chained_lines(&path).unwrap();
+        assert!(!lines.is_empty());
+        if let Some(object) = lines[0].entry.as_object_mut() {
+            object.insert(
+                "description".to_string(),
+                Value::from(format!("forged-{}", Uuid::new_v4())),
+            );
+        }
+        write_chained_lines(&path, &lines).unwrap();
     }
 }
