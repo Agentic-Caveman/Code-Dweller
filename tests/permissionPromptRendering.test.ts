@@ -80,6 +80,22 @@ describe("PermissionPrompt rich backend fields", () => {
     ]);
   });
 
+  test("origin provenance is shown in the prompt audit details when present", () => {
+    // SEC-ORIGIN-001: the person approving must be able to see whether a user
+    // gesture or an agent path requested the protected action.
+    const view = buildPermissionPromptView({ ...richRequest, origin: "agent-subprocess" });
+    const originDetail = view.auditDetails.find((entry) => entry.label === "origin");
+    expect(originDetail?.value).toBe("agent-subprocess");
+
+    const markup = renderToStaticMarkup(
+      createElement(PermissionPromptCard, {
+        activeRequest: { ...richRequest, origin: "agent-subprocess" },
+        respondToPermission: async () => undefined,
+      }),
+    );
+    expect(markup).toContain("agent-subprocess");
+  });
+
   test("allowed and denied decisions still route to the existing permission decisions", () => {
     expect(permissionAllowDecision("allow")).toBe("allow");
     expect(permissionAllowDecision("session")).toBe("session");

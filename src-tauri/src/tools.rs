@@ -8,7 +8,7 @@ use crate::{
     paths::CodeDwellerPaths,
     permissions::PermissionBrokerState,
     protected_boundary::{classify_action, ClassifiedAction},
-    protected_policy::{self, PolicyDecision, PolicyRouting},
+    protected_policy::{self, ActionOrigin, PolicyDecision, PolicyRouting},
     task_board::{held_binding, normalize_agent, task_bound, TaskBoardState},
     tool_permission_gate::{
         await_decision, PendingToolPermissionMeta, PendingToolPermissions, ToolPermissionDecision,
@@ -216,6 +216,13 @@ pub struct ToolExecutionMetadata {
     pub autonomous_mode: Option<AutonomousMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_permission_granted: Option<bool>,
+    /// SEC-ORIGIN-001: the provenance of this call. This is a TRUSTED, backend-only
+    /// channel: it is `skip_deserializing`, so a wire/IPC payload (renderer or model)
+    /// can never set it — only trusted backend construction can. When absent the
+    /// backend derives an agent origin from the mode (see [`ActionOrigin::resolve`]),
+    /// so a user origin cannot be forged by untrusted input.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub origin: Option<ActionOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +242,7 @@ impl Default for ToolExecutionMetadata {
             host_message_id: None,
             autonomous_mode: None,
             explicit_permission_granted: None,
+            origin: None,
             agent_id: None,
             binding_id: None,
             allowed_tools: None,
@@ -317,6 +325,13 @@ pub async fn tools_execute_call(
     browser: State<'_, BrowserControllerState>,
     request: ToolExecuteRequest,
 ) -> CommandResult<ToolExecutionResult> {
+    // SEC-ORIGIN-001: we deliberately do NOT stamp `UserUi` here. A Tauri command cannot
+    // prove a direct user gesture — any of the capability's webviews can `invoke` this
+    // programmatically (timers, events, an agent-driving loop) with no user interaction,
+    // and Tauri does not propagate the webview's user-activation to the command. With
+    // `origin` skip_deserializing the request carries no origin, so it resolves to an
+    // agent origin: the fail-safe when provenance is unprovable. A trusted `UserUi` source
+    // requires a real user-activation channel that does not exist yet (later-phase work).
     execute_call(
         &app,
         paths.inner(),
@@ -375,6 +390,11 @@ pub(crate) async fn execute_call(
     let tool_name = call.name.clone();
     let tool_call_id = call.id.clone();
     let metadata = request.metadata.unwrap_or_default();
+    // SEC-ORIGIN-001: resolve the provenance of this call once, up front, so every
+    // permission/action record below can prove whether it came from a user gesture
+    // or an agent path. One derivation (`metadata_origin`) is reused everywhere.
+    let origin = metadata_origin(&metadata);
+    let origin_label = origin.as_str();
     // Sanitized, redacted, truncated view of the inputs. This is the ONLY input
     // representation any event forwards to the frontend; raw `call.arguments`
     // never leaves the backend.
@@ -404,12 +424,30 @@ pub(crate) async fn execute_call(
                     // One true hard deny: agent-originated mutation of the
                     // permission controls. Not configurable, never reaches the
                     // gate; returns a typed denial distinct from a prompt.
-                    emit_hard_deny_event(app, paths, &tool_name, &tool_call_id, &classified)?;
+                    emit_hard_deny_event(
+                        app,
+                        paths,
+                        &tool_name,
+                        &tool_call_id,
+                        &classified,
+                        origin_label,
+                    )?;
                     hard_denied_tool_result_parts(&classified)
                 } else {
-                    let explicit_debug_eval_grant = metadata.explicit_permission_granted
-                        == Some(true)
-                        && action_type == "action:debug-eval";
+                    // SEC: a prompted debug-eval may skip the prompt ONLY when the
+                    // TRUSTED backend permission store already holds a standing/session
+                    // grant for it. The renderer-supplied `explicit_permission_granted`
+                    // flag is never consulted — a wire flag is not proof of a user grant.
+                    let debug_eval_pre_approved = debug_eval_preapproved(
+                        &action_type,
+                        if action_type == "action:debug-eval" {
+                            app.try_state::<PermissionBrokerState>().and_then(|broker| {
+                                broker.check_standing(paths, &action_type).ok().flatten()
+                            })
+                        } else {
+                            None
+                        },
+                    );
                     let gate = autonomous.evaluate_action(
                         app,
                         paths,
@@ -448,6 +486,7 @@ pub(crate) async fn execute_call(
                         &tool_name,
                         &call.arguments,
                         gate.mode,
+                        origin,
                         &policy_config,
                         paths,
                         ordinary_decision,
@@ -488,7 +527,7 @@ pub(crate) async fn execute_call(
                             )?;
                             policy_denied_tool_result_parts(&routing)
                         }
-                        PolicyDecision::Prompt if explicit_debug_eval_grant => {
+                        PolicyDecision::Prompt if debug_eval_pre_approved => {
                             // Pre-approved debug-eval grant: same row pending → running.
                             emit_tool_call_started(
                                 app,
@@ -583,6 +622,9 @@ pub(crate) async fn execute_call(
                 "toolName": tool_name,
                 "toolCallId": tool_call_id,
                 "ok": parts.ok,
+                // SEC-ORIGIN-001: the provenance of this action so the audit/UI can
+                // tell a user gesture from an agent path on the terminal record.
+                "origin": origin_label,
                 // Authoritative terminal lifecycle status for the keyed row. A
                 // denial/timeout is surfaced as denied/cancelled even though
                 // `ok` is false, so the frontend never has to derive precedence.
@@ -696,12 +738,44 @@ fn tool_call_started_payload(
         "toolCallId": tool_call_id,
         "toolName": tool_name,
         "status": status,
+        // SEC-ORIGIN-001: provenance derived from the same inputs the routing layer
+        // uses, so the lifecycle row carries origin from the first event onward.
+        "origin": metadata_origin(metadata).as_str(),
         "requestId": metadata.request_id,
         "taskId": metadata.task_id,
         "hostMessageId": metadata.host_message_id,
         "targetView": target_view_json(target_view),
         "timestamp": Local::now().to_rfc3339(),
     })
+}
+
+/// SEC-ORIGIN-001: resolve the provenance of a call from its metadata alone. This
+/// is the single derivation used by both the lifecycle payload and `execute_call`
+/// (which passes the resolved gate mode); there is no second origin system.
+///
+/// Forgery hardening: a user origin can be established ONLY through `metadata.origin`,
+/// which is `skip_deserializing` and thus settable only by trusted backend code — a
+/// wire payload cannot declare it. `explicit_permission_granted` arrives over IPC and
+/// is not proof of a fresh user grant (the backend permission store is the source of
+/// truth), so it must never mint a user origin; we pass `false` here. A genuine broker
+/// approval is represented by a backend-set `origin: Some(UserApprovedBroker)`.
+fn metadata_origin(metadata: &ToolExecutionMetadata) -> ActionOrigin {
+    ActionOrigin::resolve(
+        metadata.origin,
+        metadata.autonomous_mode.unwrap_or(AutonomousMode::Manual),
+        false,
+    )
+}
+
+/// A prompted `action:debug-eval` may run without a fresh user prompt ONLY when the
+/// trusted backend permission store already holds a standing/session grant for it. The
+/// renderer-supplied `explicit_permission_granted` flag is intentionally NOT an input —
+/// a wire flag is not proof of a user grant and must never authorize this bypass.
+fn debug_eval_preapproved(
+    action_type: &str,
+    trusted_standing: Option<crate::permissions::PermissionStandingScope>,
+) -> bool {
+    action_type == "action:debug-eval" && trusted_standing.is_some()
 }
 
 /// Authoritative terminal lifecycle status for the keyed row, derived from the
@@ -867,6 +941,7 @@ async fn await_tool_permission_decision(
                     "permissionId": permission_id,
                     "actionType": action_class,
                     "actionClass": action_class,
+                    "origin": routing.origin,
                     "decision": decision,
                     "standing": true,
                     "prompted": false,
@@ -915,6 +990,9 @@ async fn await_tool_permission_decision(
                 "permissionId": permission_id,
                 "actionType": action_class,
                 "actionClass": action_class,
+                // SEC-ORIGIN-001: provenance carried on the prompt itself so the
+                // permission UI/audit can show who requested this protected action.
+                "origin": routing.origin,
                 "description": format!("Tool call: {tool_name}"),
                 "toolName": tool_name,
                 "toolCallId": tool_call_id,
@@ -979,6 +1057,7 @@ async fn await_tool_permission_decision(
                 "permissionId": permission_id,
                 "toolCallId": tool_call_id,
                 "actionClass": action_class,
+                "origin": routing.origin,
                 "decision": decision.as_str(),
                 "allowed": decision.is_allow(),
                 "source": "tool",
@@ -1025,6 +1104,7 @@ async fn await_tool_permission_decision(
                 "toolCallId": tool_call_id,
                 "toolName": tool_name,
                 "actionClass": action_class,
+                "origin": routing.origin,
                 "decision": decision.as_str(),
                 "timestamp": Local::now().to_rfc3339(),
                 "hostRequestId": request_id,
@@ -1128,21 +1208,34 @@ fn emit_policy_denied_event(
         paths,
         &ExecutionEvent {
             event_type: ExecutionEventType::ToolExecutionDenied,
-            payload: json!({
-                "toolName": tool_name,
-                "toolCallId": tool_call_id,
-                "decision": "deny",
-                "hardDeny": false,
-                "protectedBoundary": routing.protected_boundary,
-                "protectedPolicy": routing.protected_policy,
-                "policyDecision": routing.policy_decision,
-                "mode": routing.mode,
-                "actionClass": routing.action_class,
-                "matchedBoundary": routing.matched_boundary,
-                "timestamp": Local::now().to_rfc3339(),
-            }),
+            payload: policy_denied_event_payload(tool_name, tool_call_id, routing),
         },
     )
+}
+
+/// Pure payload builder for the policy-denied audit event so the origin contract
+/// (SEC-ORIGIN-001) is unit-testable without an AppHandle.
+fn policy_denied_event_payload(
+    tool_name: &str,
+    tool_call_id: &str,
+    routing: &PolicyRouting,
+) -> Value {
+    json!({
+        "toolName": tool_name,
+        "toolCallId": tool_call_id,
+        "decision": "deny",
+        "hardDeny": false,
+        // SEC-ORIGIN-001: provenance on the denial record so an agent-originated
+        // and a user-originated denial are distinguishable in the audit trail.
+        "origin": routing.origin,
+        "protectedBoundary": routing.protected_boundary,
+        "protectedPolicy": routing.protected_policy,
+        "policyDecision": routing.policy_decision,
+        "mode": routing.mode,
+        "actionClass": routing.action_class,
+        "matchedBoundary": routing.matched_boundary,
+        "timestamp": Local::now().to_rfc3339(),
+    })
 }
 
 /// Emit a typed audit event for a hard-denied tool call so the action log /
@@ -1153,6 +1246,7 @@ fn emit_hard_deny_event(
     tool_name: &str,
     tool_call_id: &str,
     classified: &ClassifiedAction,
+    origin: &str,
 ) -> CommandResult<()> {
     emit_execution_event(
         app,
@@ -1164,6 +1258,9 @@ fn emit_hard_deny_event(
                 "toolCallId": tool_call_id,
                 "decision": "hard-deny",
                 "hardDeny": true,
+                // SEC-ORIGIN-001: provenance even on the absolute hard deny, so the
+                // audit shows which path attempted the permission-control mutation.
+                "origin": origin,
                 "actionClass": classified.action_class,
                 "matchedBoundary": classified.matched_boundary,
                 "reason": classified.reason,
@@ -4257,6 +4354,202 @@ mod tests {
         assert_eq!(payload.get("hostMessageId").unwrap(), "assistant-notice-3");
         assert_eq!(payload.get("taskId").unwrap(), "task-20260609");
         assert_eq!(payload.get("status").unwrap(), "running");
+    }
+
+    // SEC-ORIGIN-001: the emitted lifecycle record carries the provenance derived
+    // from the call metadata (single derivation, shared with execute_call).
+    #[test]
+    fn tool_call_started_payload_carries_origin() {
+        let target = build_target_view("read_file", &{
+            let mut a = BTreeMap::new();
+            a.insert("path".to_string(), json!("notes.txt"));
+            a
+        });
+
+        // Agent path: autonomous mode resolves to autonomous-preapproved.
+        let agent = ToolExecutionMetadata {
+            autonomous_mode: Some(AutonomousMode::Autonomous),
+            ..ToolExecutionMetadata::default()
+        };
+        let payload = tool_call_started_payload("read_file", "call-a", &agent, &target, "pending");
+        assert_eq!(payload.get("origin").unwrap(), "autonomous-preapproved");
+
+        // A caller-declared direct user UI action is carried verbatim.
+        let user = ToolExecutionMetadata {
+            origin: Some(ActionOrigin::UserUi),
+            ..ToolExecutionMetadata::default()
+        };
+        let payload = tool_call_started_payload("read_file", "call-b", &user, &target, "pending");
+        assert_eq!(payload.get("origin").unwrap(), "user-ui");
+
+        // Fail safe: unknown provenance is agent-subprocess, never a user gesture.
+        let payload = tool_call_started_payload(
+            "read_file",
+            "call-c",
+            &ToolExecutionMetadata::default(),
+            &target,
+            "pending",
+        );
+        assert_eq!(payload.get("origin").unwrap(), "agent-subprocess");
+    }
+
+    // SEC-ORIGIN-001: the policy-denied audit record carries the requesting origin
+    // so an agent-originated denial is distinguishable from a user one.
+    #[test]
+    fn policy_denied_event_payload_carries_origin() {
+        let root = std::env::temp_dir().join(format!("cd-origin-{}", Uuid::new_v4()));
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        let mut args = BTreeMap::new();
+        args.insert(
+            "command".to_string(),
+            json!("schtasks /create /tn cd /tr c:\\evil.exe /sc onlogon"),
+        );
+        let classified = crate::protected_boundary::classify_action("run_command", &args, &paths);
+        let mut config = protected_policy::ProtectedPolicyConfig::default();
+        config.builtins.insert(
+            "host_persistence".to_string(),
+            protected_policy::ProtectedPolicy::AlwaysDeny,
+        );
+        let routing = protected_policy::route_action(
+            &classified,
+            "run_command",
+            &args,
+            AutonomousMode::Autonomous,
+            ActionOrigin::AgentSubprocess,
+            &config,
+            &paths,
+            PolicyDecision::Allow,
+        );
+        assert_eq!(routing.policy_decision, PolicyDecision::Deny);
+        let payload = policy_denied_event_payload("run_command", "call-1", &routing);
+        assert_eq!(payload.get("origin").unwrap(), "agent-subprocess");
+        assert_eq!(payload.get("decision").unwrap(), "deny");
+    }
+
+    // SEC-ORIGIN-001 (forgery): a wire/IPC payload to `tools_execute_call` cannot
+    // declare a trusted user origin. `origin` is `skip_deserializing`, so a renderer-
+    // or model-supplied `"origin": "user-ui"` is dropped at deserialization and the
+    // call resolves to an agent origin.
+    #[test]
+    fn wire_supplied_origin_cannot_forge_user_origin() {
+        for forged in ["user-ui", "user-approved-broker"] {
+            let request: ToolExecuteRequest = serde_json::from_value(json!({
+                "call": {
+                    "id": "call-forge",
+                    "name": "run_command",
+                    "arguments": {},
+                    "source": "native",
+                },
+                "metadata": { "origin": forged },
+            }))
+            .expect("request with a forged origin still deserializes");
+            let metadata = request.metadata.expect("metadata present");
+            // The forged field never lands on the struct...
+            assert_eq!(metadata.origin, None, "wire origin {forged:?} must be dropped");
+            // ...and the derived provenance is an agent origin, not the forged user one.
+            let derived = metadata_origin(&metadata);
+            assert!(
+                derived.is_agent_originated(),
+                "wire origin {forged:?} forged a user provenance: {derived:?}"
+            );
+        }
+    }
+
+    // SEC-ORIGIN-001 (forgery): the IPC-supplied `explicit_permission_granted` flag is
+    // not proof of a user grant and must never mint `UserApprovedBroker`.
+    #[test]
+    fn wire_explicit_grant_cannot_forge_user_approved_broker() {
+        let request: ToolExecuteRequest = serde_json::from_value(json!({
+            "call": {
+                "id": "call-grant",
+                "name": "run_command",
+                "arguments": {},
+                "source": "native",
+            },
+            "metadata": { "explicitPermissionGranted": true },
+        }))
+        .expect("request deserializes");
+        let metadata = request.metadata.expect("metadata present");
+        assert_eq!(metadata.explicit_permission_granted, Some(true));
+        let derived = metadata_origin(&metadata);
+        assert!(
+            derived.is_agent_originated(),
+            "a wire explicit-grant flag forged a user provenance: {derived:?}"
+        );
+    }
+
+    // SEC-ORIGIN-001: the legitimate trusted path is preserved — backend Rust
+    // construction (not the wire) can still establish both user-origin categories.
+    #[test]
+    fn backend_constructed_origin_still_produces_user_origin() {
+        for declared in [ActionOrigin::UserUi, ActionOrigin::UserApprovedBroker] {
+            let metadata = ToolExecutionMetadata {
+                origin: Some(declared),
+                ..ToolExecutionMetadata::default()
+            };
+            assert_eq!(metadata_origin(&metadata), declared);
+            assert!(metadata_origin(&metadata).is_user_originated());
+        }
+    }
+
+    // SEC-ORIGIN-001: `tools_execute_call` cannot prove a user gesture (any capability
+    // webview can invoke it programmatically), so it does not stamp UserUi. An arbitrary
+    // renderer invocation — even one that claims a user origin on the wire — resolves to
+    // an agent origin: the fail-safe when provenance is unprovable.
+    #[test]
+    fn renderer_invocation_does_not_mint_user_ui() {
+        let request: ToolExecuteRequest = serde_json::from_value(json!({
+            "call": { "id": "c", "name": "run_command", "arguments": {}, "source": "native" },
+            "metadata": { "origin": "user-ui", "explicitPermissionGranted": true },
+        }))
+        .expect("request deserializes");
+        let metadata = request.metadata.expect("metadata");
+        assert_eq!(metadata.origin, None, "wire origin must be dropped");
+        assert!(
+            metadata_origin(&metadata).is_agent_originated(),
+            "an unprovable renderer invocation must fail safe to an agent origin"
+        );
+    }
+
+    // SEC-ORIGIN-001: an agent/tool action cannot obtain `UserUi`. The agent loop builds
+    // metadata in the backend (origin: None) and uses the internal `execute_call`, never
+    // `tools_execute_call`; and a wire-forged "user-ui" origin is dropped.
+    #[test]
+    fn agent_path_cannot_obtain_user_ui() {
+        for mode in [
+            AutonomousMode::Manual,
+            AutonomousMode::Autonomous,
+            AutonomousMode::Fafo,
+        ] {
+            let agent = ToolExecutionMetadata {
+                autonomous_mode: Some(mode),
+                ..ToolExecutionMetadata::default()
+            };
+            assert!(metadata_origin(&agent).is_agent_originated());
+            assert_ne!(metadata_origin(&agent), ActionOrigin::UserUi);
+        }
+        let forged: ToolExecuteRequest = serde_json::from_value(json!({
+            "call": { "id": "c", "name": "run_command", "arguments": {}, "source": "native" },
+            "metadata": { "origin": "user-ui" },
+        }))
+        .expect("request deserializes");
+        assert_eq!(forged.metadata.expect("metadata").origin, None);
+    }
+
+    // SEC: the debug-eval prompt bypass is governed by TRUSTED backend standing only.
+    // The decision function takes no metadata, so a renderer-supplied
+    // `explicit_permission_granted: true` (which is not a trusted standing grant) can
+    // never authorize the bypass.
+    #[test]
+    fn debug_eval_bypass_requires_trusted_standing_not_renderer_flag() {
+        use crate::permissions::PermissionStandingScope::{Persistent, Session};
+        // No trusted standing → never pre-approved (a forged renderer flag has no input).
+        assert!(!debug_eval_preapproved("action:debug-eval", None));
+        // Only a real recorded grant (session or persisted) pre-approves it.
+        assert!(debug_eval_preapproved("action:debug-eval", Some(Session)));
+        assert!(debug_eval_preapproved("action:debug-eval", Some(Persistent)));
+        // The bypass is scoped to debug-eval and nothing else.
+        assert!(!debug_eval_preapproved("action:write-file", Some(Session)));
     }
 
     #[test]

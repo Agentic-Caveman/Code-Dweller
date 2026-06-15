@@ -1499,6 +1499,8 @@ pub(crate) async fn run_reviewer_for_task_from_app(
             host_message_id: task.host_message_id.clone(),
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
+            // SEC-ORIGIN-001: agent reviewer path; origin is derived (autonomous).
+            origin: None,
             agent_id: Some(REVIEWER_SOUL.to_string()),
             binding_id: None,
             allowed_tools: Some(allowed_tools.clone()),
