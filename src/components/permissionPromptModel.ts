@@ -84,6 +84,9 @@ export function buildPermissionPromptView(
       detail("toolCallId", request.toolCallId),
       detail("actionClass", actionClass),
       detail("actionType", request.actionType),
+      // SEC-ORIGIN-001: surface provenance (user gesture vs agent path) so the
+      // person approving can see who requested the protected action.
+      detail("origin", request.origin),
       detail("requestId", request.requestId),
     ].filter((entry): entry is PermissionPromptDetail => entry !== null),
     missingFields,

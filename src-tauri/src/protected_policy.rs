@@ -33,6 +33,87 @@ use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 use tauri::State;
 
+/// SEC-ORIGIN-001: the provenance of a tool call — *who* initiated or authorized
+/// it. The classifier (`protected_boundary.rs`) decides *what* an action means;
+/// this decides *who* asked for it. The two are deliberately separate: a soul
+/// file write is the same protected boundary whether a person or the agent asked
+/// for it, but the same boundary must be routed and audited differently by
+/// origin. This is the single origin system for the backend; do not add another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionOrigin {
+    /// Direct user UI action: a fresh human gesture in the app initiated this.
+    UserUi,
+    /// User-approved typed broker action: the user explicitly approved this exact
+    /// action through the permission broker.
+    UserApprovedBroker,
+    /// Agent/tool subprocess action: a model-driven call running under per-action
+    /// approval (manual mode), with no fresh user gesture.
+    AgentSubprocess,
+    /// Autonomous/pre-approved agent action: an agent path running under
+    /// autonomous or standing pre-approval, with no fresh user gesture.
+    AutonomousPreapproved,
+}
+
+impl Default for ActionOrigin {
+    /// Fail safe: when provenance is unknown, treat the action as agent-driven
+    /// (the more restricted persistence path) — never as a user gesture.
+    fn default() -> Self {
+        Self::AgentSubprocess
+    }
+}
+
+impl ActionOrigin {
+    /// Stable audit string. Matches the `kebab-case` serde representation so the
+    /// value is identical whether it is serialized or emitted in an event.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserUi => "user-ui",
+            Self::UserApprovedBroker => "user-approved-broker",
+            Self::AgentSubprocess => "agent-subprocess",
+            Self::AutonomousPreapproved => "autonomous-preapproved",
+        }
+    }
+
+    /// True when a fresh human gesture authorized this action: a direct UI action
+    /// or an explicit broker approval.
+    pub fn is_user_originated(self) -> bool {
+        matches!(self, Self::UserUi | Self::UserApprovedBroker)
+    }
+
+    /// True when an agent path (model-driven, autonomous, or standing
+    /// pre-approval) initiated this action without a fresh user gesture.
+    pub fn is_agent_originated(self) -> bool {
+        !self.is_user_originated()
+    }
+
+    /// Resolve the effective origin from an optional caller-declared origin, the
+    /// resolved autonomous mode, and whether the user explicitly granted this
+    /// specific call. A caller-declared origin always wins (the caller knows the
+    /// entry channel); otherwise an explicit user grant is a broker approval, and
+    /// the agent path is split by mode for finer audit granularity. Both agent
+    /// variants are `is_agent_originated`, so the persistence routing decision is
+    /// stable regardless of which one this picks.
+    pub fn resolve(
+        declared: Option<ActionOrigin>,
+        mode: AutonomousMode,
+        explicit_user_grant: bool,
+    ) -> ActionOrigin {
+        if let Some(origin) = declared {
+            return origin;
+        }
+        if explicit_user_grant {
+            return ActionOrigin::UserApprovedBroker;
+        }
+        match mode {
+            AutonomousMode::Autonomous | AutonomousMode::Fafo => {
+                ActionOrigin::AutonomousPreapproved
+            }
+            AutonomousMode::Manual => ActionOrigin::AgentSubprocess,
+        }
+    }
+}
+
 /// The four configurable policy states. `Prompt` is the default everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +234,10 @@ pub struct PolicyRouting {
     pub action_class: String,
     pub protected_boundary: bool,
     pub hard_deny: bool,
+    /// SEC-ORIGIN-001: the provenance of the request (`ActionOrigin::as_str`).
+    /// Carried on every emitted permission/action record so a user gesture and an
+    /// agent path are always distinguishable in logs/audit.
+    pub origin: String,
     /// One of `prompt`/`always_allow`/`read_only`/`always_deny`/`hard_deny`, or
     /// `None` for ordinary non-protected actions governed by the normal gate.
     pub protected_policy: Option<String>,
@@ -278,6 +363,7 @@ pub fn route_action(
     tool_name: &str,
     args: &BTreeMap<String, Value>,
     mode: AutonomousMode,
+    origin: ActionOrigin,
     config: &ProtectedPolicyConfig,
     paths: &CodeDwellerPaths,
     ordinary_decision: PolicyDecision,
@@ -288,6 +374,7 @@ pub fn route_action(
         action_class: classified.action_class.clone(),
         protected_boundary: classified.protected_boundary,
         hard_deny: classified.hard_deny,
+        origin: origin.as_str().to_string(),
         protected_policy,
         policy_decision,
         mode: mode.as_str().to_string(),
@@ -311,11 +398,20 @@ pub fn route_action(
 
     match resolve_policy(classified, args, config, paths) {
         Some((policy, matched)) => {
-            let mut routing = base(
-                Some(policy.as_str().to_string()),
-                decide(policy, is_read),
-                Some(matched),
-            );
+            let mut decision = decide(policy, is_read);
+            // SEC-ORIGIN-001: agent-originated host persistence must not be
+            // silently allowed by a standing `host_persistence` policy. Routing it
+            // to review keeps the agent path and the user path from collapsing
+            // into the same allow. User-originated persistence still follows the
+            // configured policy. This is scoped to the built-in host_persistence
+            // category only; the typed persistence broker is a later phase.
+            if matched == "builtin:host_persistence"
+                && origin.is_agent_originated()
+                && decision == PolicyDecision::Allow
+            {
+                decision = PolicyDecision::Prompt;
+            }
+            let mut routing = base(Some(policy.as_str().to_string()), decision, Some(matched));
             // A custom entry can mark a normally-ordinary path as a boundary.
             routing.protected_boundary = true;
             routing
@@ -489,9 +585,21 @@ mod tests {
     }
 
     /// Route a write to a soul/boot path (a built-in protected boundary).
+    /// Existing routing tests are origin-agnostic, so they default to an
+    /// agent-originated request (the historical, more-restricted behaviour).
     fn route_soul_write(
         config: &ProtectedPolicyConfig,
         mode: AutonomousMode,
+    ) -> PolicyRouting {
+        route_soul_write_as(config, mode, ActionOrigin::AgentSubprocess)
+    }
+
+    /// Origin-parametrized variant of [`route_soul_write`] for the SEC-ORIGIN-001
+    /// tests that assert the routing record carries the requesting origin.
+    fn route_soul_write_as(
+        config: &ProtectedPolicyConfig,
+        mode: AutonomousMode,
+        origin: ActionOrigin,
     ) -> PolicyRouting {
         let paths = test_paths();
         let target = paths.cavemen.join("alice.soul");
@@ -502,6 +610,7 @@ mod tests {
             "write_file",
             &args,
             mode,
+            origin,
             config,
             &paths,
             PolicyDecision::Allow,
@@ -570,6 +679,7 @@ mod tests {
                 tool,
                 &args,
                 AutonomousMode::Manual,
+                ActionOrigin::AgentSubprocess,
                 &config,
                 &paths,
                 PolicyDecision::Prompt,
@@ -603,6 +713,7 @@ mod tests {
             "write_file",
             &args,
             AutonomousMode::Manual,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -627,6 +738,7 @@ mod tests {
             "write_file",
             &args,
             AutonomousMode::Fafo,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -650,6 +762,7 @@ mod tests {
             "write_file",
             &args,
             AutonomousMode::Autonomous,
+            ActionOrigin::AgentSubprocess,
             &ProtectedPolicyConfig::default(),
             &paths,
             PolicyDecision::Allow, // gate pre-approved this ordinary action
@@ -682,6 +795,7 @@ mod tests {
             "write_file",
             &args,
             AutonomousMode::Fafo,
+            ActionOrigin::AgentSubprocess,
             &ProtectedPolicyConfig::default(),
             &paths,
             PolicyDecision::Allow, // FAFO pre-allows ordinary actions
@@ -735,6 +849,7 @@ mod tests {
             "write_file",
             &args,
             AutonomousMode::Manual,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -765,6 +880,7 @@ mod tests {
             "write_file",
             &exact,
             AutonomousMode::Manual,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -784,6 +900,7 @@ mod tests {
             "write_file",
             &sibling,
             AutonomousMode::Manual,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -822,6 +939,7 @@ mod tests {
             "write_file",
             &args,
             AutonomousMode::Manual,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -853,6 +971,7 @@ mod tests {
             "write_file",
             &args,
             AutonomousMode::Fafo,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -875,6 +994,7 @@ mod tests {
             "run_command",
             &args,
             AutonomousMode::Fafo,
+            ActionOrigin::AgentSubprocess,
             &ProtectedPolicyConfig::default(),
             &paths,
             PolicyDecision::Allow, // FAFO would allow ordinary, but this is protected
@@ -888,6 +1008,7 @@ mod tests {
             "run_command",
             &args,
             AutonomousMode::Fafo,
+            ActionOrigin::AgentSubprocess,
             &config,
             &paths,
             PolicyDecision::Allow,
@@ -909,6 +1030,7 @@ mod tests {
             "run_command",
             &args,
             AutonomousMode::Autonomous,
+            ActionOrigin::AgentSubprocess,
             &ProtectedPolicyConfig::default(),
             &paths,
             PolicyDecision::Allow, // ordinary, governed by the normal gate
@@ -930,6 +1052,7 @@ mod tests {
             "run_command",
             &protected_cmd,
             AutonomousMode::Autonomous,
+            ActionOrigin::AgentSubprocess,
             &ProtectedPolicyConfig::default(),
             &paths,
             PolicyDecision::Allow,
@@ -947,10 +1070,30 @@ mod tests {
     }
 
     fn route_cmd(command: &str, config: &ProtectedPolicyConfig, mode: AutonomousMode) -> PolicyRouting {
+        route_cmd_as(command, config, mode, ActionOrigin::AgentSubprocess)
+    }
+
+    /// Origin-parametrized variant of [`route_cmd`] for the SEC-ORIGIN-001 tests
+    /// that assert host-persistence routing diverges by origin.
+    fn route_cmd_as(
+        command: &str,
+        config: &ProtectedPolicyConfig,
+        mode: AutonomousMode,
+        origin: ActionOrigin,
+    ) -> PolicyRouting {
         let paths = shell_paths();
         let args = command_args(command);
         let classified = classify_action("run_command", &args, &paths);
-        route_action(&classified, "run_command", &args, mode, config, &paths, PolicyDecision::Allow)
+        route_action(
+            &classified,
+            "run_command",
+            &args,
+            mode,
+            origin,
+            config,
+            &paths,
+            PolicyDecision::Allow,
+        )
     }
 
     // A shell-wrapped soul/boot mutation routes through the existing soul_boot
@@ -1007,6 +1150,156 @@ mod tests {
         assert!(routing.hard_deny);
         assert_eq!(routing.policy_decision, PolicyDecision::Deny);
         assert_eq!(routing.protected_policy.as_deref(), Some("hard_deny"));
+    }
+
+    // --- SEC-ORIGIN-001: origin proof ------------------------------------------
+
+    /// Route a host-persistence command (`schtasks /create ...`) under a given
+    /// policy/mode/origin. Used by the persistence-collapse tests.
+    fn route_persistence_as(
+        config: &ProtectedPolicyConfig,
+        mode: AutonomousMode,
+        origin: ActionOrigin,
+    ) -> PolicyRouting {
+        route_cmd_as(
+            "schtasks /create /tn cd /tr c:\\evil.exe /sc onlogon",
+            config,
+            mode,
+            origin,
+        )
+    }
+
+    // The four documented origin categories map to the correct user/agent split
+    // and stable audit strings via the single derivation function.
+    #[test]
+    fn origin_resolution_and_user_agent_split() {
+        assert_eq!(ActionOrigin::UserUi.as_str(), "user-ui");
+        assert_eq!(ActionOrigin::UserApprovedBroker.as_str(), "user-approved-broker");
+        assert_eq!(ActionOrigin::AgentSubprocess.as_str(), "agent-subprocess");
+        assert_eq!(
+            ActionOrigin::AutonomousPreapproved.as_str(),
+            "autonomous-preapproved"
+        );
+
+        assert!(ActionOrigin::UserUi.is_user_originated());
+        assert!(ActionOrigin::UserApprovedBroker.is_user_originated());
+        assert!(ActionOrigin::AgentSubprocess.is_agent_originated());
+        assert!(ActionOrigin::AutonomousPreapproved.is_agent_originated());
+
+        // A caller-declared origin always wins.
+        assert_eq!(
+            ActionOrigin::resolve(Some(ActionOrigin::UserUi), AutonomousMode::Autonomous, false),
+            ActionOrigin::UserUi
+        );
+        // An explicit per-call user grant is a broker approval.
+        assert_eq!(
+            ActionOrigin::resolve(None, AutonomousMode::Manual, true),
+            ActionOrigin::UserApprovedBroker
+        );
+        // Otherwise the agent path splits by mode.
+        assert_eq!(
+            ActionOrigin::resolve(None, AutonomousMode::Manual, false),
+            ActionOrigin::AgentSubprocess
+        );
+        assert_eq!(
+            ActionOrigin::resolve(None, AutonomousMode::Autonomous, false),
+            ActionOrigin::AutonomousPreapproved
+        );
+        assert_eq!(
+            ActionOrigin::resolve(None, AutonomousMode::Fafo, false),
+            ActionOrigin::AutonomousPreapproved
+        );
+        // Fail safe: the default origin is agent-originated, never a user gesture.
+        assert!(ActionOrigin::default().is_agent_originated());
+    }
+
+    // Acceptance 1 / 3: each documented origin category can reach a protected
+    // classification, and the routing record carries the correct origin string so
+    // it is visible in the emitted audit record.
+    #[test]
+    fn each_origin_category_reaches_protected_with_its_origin() {
+        for origin in [
+            ActionOrigin::UserUi,
+            ActionOrigin::UserApprovedBroker,
+            ActionOrigin::AgentSubprocess,
+            ActionOrigin::AutonomousPreapproved,
+        ] {
+            let routing =
+                route_soul_write_as(&ProtectedPolicyConfig::default(), AutonomousMode::Manual, origin);
+            assert!(
+                routing.protected_boundary,
+                "{} should reach a protected boundary",
+                origin.as_str()
+            );
+            assert_eq!(
+                routing.origin,
+                origin.as_str(),
+                "routing record must carry the requesting origin"
+            );
+        }
+    }
+
+    // Acceptance 2: agent-originated and user-originated host persistence do not
+    // collapse into the same policy path. With `host_persistence: always_allow`,
+    // a user gesture follows the policy (Allow) but an agent path is routed to
+    // review (Prompt) instead of being silently allowed.
+    #[test]
+    fn host_persistence_does_not_collapse_user_and_agent_origin() {
+        let config = config_with_builtin("host_persistence", ProtectedPolicy::AlwaysAllow);
+
+        for user in [ActionOrigin::UserUi, ActionOrigin::UserApprovedBroker] {
+            let routing = route_persistence_as(&config, AutonomousMode::Manual, user);
+            assert_eq!(
+                routing.matched_boundary.as_deref(),
+                Some("builtin:host_persistence")
+            );
+            assert_eq!(
+                routing.policy_decision,
+                PolicyDecision::Allow,
+                "user-originated persistence follows the configured always_allow ({})",
+                user.as_str()
+            );
+            assert_eq!(routing.origin, user.as_str());
+        }
+
+        for agent in [
+            ActionOrigin::AgentSubprocess,
+            ActionOrigin::AutonomousPreapproved,
+        ] {
+            let routing = route_persistence_as(&config, AutonomousMode::Autonomous, agent);
+            assert_eq!(
+                routing.policy_decision,
+                PolicyDecision::Prompt,
+                "agent-originated persistence must route to review, not silent allow ({})",
+                agent.as_str()
+            );
+            assert_ne!(
+                routing.policy_decision,
+                PolicyDecision::Allow,
+                "agent persistence must never collapse into the user allow path"
+            );
+            assert_eq!(routing.origin, agent.as_str());
+        }
+    }
+
+    // The divergence is scoped: agent host persistence under a default (prompt)
+    // policy still prompts, and a user always_deny still denies — origin only
+    // prevents the silent-allow collapse, it does not invent new denials.
+    #[test]
+    fn host_persistence_origin_divergence_is_scoped_to_silent_allow() {
+        // Default policy: both origins prompt (no collapse, nothing to diverge).
+        let default = ProtectedPolicyConfig::default();
+        let user = route_persistence_as(&default, AutonomousMode::Manual, ActionOrigin::UserUi);
+        let agent =
+            route_persistence_as(&default, AutonomousMode::Manual, ActionOrigin::AgentSubprocess);
+        assert_eq!(user.policy_decision, PolicyDecision::Prompt);
+        assert_eq!(agent.policy_decision, PolicyDecision::Prompt);
+
+        // always_deny: agent origin is still denied, not upgraded to prompt.
+        let deny = config_with_builtin("host_persistence", ProtectedPolicy::AlwaysDeny);
+        let agent_deny =
+            route_persistence_as(&deny, AutonomousMode::Autonomous, ActionOrigin::AgentSubprocess);
+        assert_eq!(agent_deny.policy_decision, PolicyDecision::Deny);
     }
 
     // Persistence round-trips through the on-disk policy file.

@@ -226,6 +226,8 @@ pub(crate) async fn run_caveman_task_from_app(
             host_message_id: task.host_message_id.clone(),
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
+            // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
+            origin: None,
             agent_id: Some("CAVEMAN".to_string()),
             binding_id: Some(worker_binding_id("CAVEMAN", task_id)),
             allowed_tools: None,
@@ -335,6 +337,8 @@ pub(crate) async fn run_delegated_worker_from_app(
             host_message_id: task.host_message_id.clone(),
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
+            // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
+            origin: None,
             agent_id: Some(agent_id.clone()),
             binding_id: Some(binding_id),
             allowed_tools: Some(context.scoped_tools.clone()),
@@ -852,6 +856,8 @@ pub(crate) async fn run_final_synthesis_from_app(
             host_message_id: parent.host_message_id.clone(),
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
+            // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
+            origin: None,
             agent_id: Some("CAVEMAN".to_string()),
             binding_id: None,
             allowed_tools: Some(Vec::new()),

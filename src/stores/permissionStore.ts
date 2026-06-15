@@ -16,6 +16,10 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   requestId: string;
   permissionId?: string;
   actionClass?: string;
+  // SEC-ORIGIN-001: provenance of the request — a user gesture vs an agent path
+  // (e.g. "user-ui", "user-approved-broker", "agent-subprocess",
+  // "autonomous-preapproved"). Carried on the prompt for display/audit.
+  origin?: string;
   toolName?: string;
   toolCallId?: string;
   userFacingTitle?: string;
