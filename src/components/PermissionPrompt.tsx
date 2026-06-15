@@ -131,6 +131,7 @@ export function PermissionPromptCard({
         <PermissionDetailList title="target" entries={view.targetDetails} />
         <PermissionDetailList title="audit" entries={view.auditDetails} />
 
+        {!activeRequest.persistenceReview && (
         <div className="mb-4 grid grid-cols-3 gap-2" data-permission-scope="true">
           {(["allow", "session", "standing"] as const).map((option) => (
             <button
@@ -150,6 +151,7 @@ export function PermissionPromptCard({
             </button>
           ))}
         </div>
+        )}
 
         <textarea
           value={context}

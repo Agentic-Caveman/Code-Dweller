@@ -441,6 +441,14 @@ pub fn read_config(paths: &CodeDwellerPaths) -> ProtectedPolicyConfig {
     config
 }
 
+/// SEC-PERSIST-001: the configured `host_persistence` policy. The typed
+/// persistence broker (`host_persistence.rs`) reads it through this accessor so it
+/// applies the same user-configured policy the protected-boundary layer would,
+/// without duplicating the built-in key or the default (`prompt`).
+pub fn host_persistence_policy(paths: &CodeDwellerPaths) -> ProtectedPolicy {
+    read_config(paths).builtin("host_persistence")
+}
+
 fn write_config(paths: &CodeDwellerPaths, config: &ProtectedPolicyConfig) -> CommandResult<()> {
     let path = policy_path(paths);
     if let Some(parent) = path.parent() {

@@ -5,6 +5,7 @@ use crate::{
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
+    host_persistence::{self, BrokerDisposition, HostPersistenceState, RawPersistenceOutcome},
     paths::CodeDwellerPaths,
     permissions::PermissionBrokerState,
     protected_boundary::{classify_action, ClassifiedAction},
@@ -433,6 +434,24 @@ pub(crate) async fn execute_call(
                         origin_label,
                     )?;
                     hard_denied_tool_result_parts(&classified)
+                } else if tool_name == "run_command"
+                    && host_persistence::is_host_persistence(&classified)
+                {
+                    // SEC-PERSIST-001 (Phase 4): a raw shell command that classifies
+                    // as host persistence is taken off the ordinary shell path
+                    // entirely. It is converted to a typed broker review (when safe
+                    // and unambiguous) or blocked — never executed as a side effect
+                    // of ordinary shell approval. Approved execution happens later
+                    // through the broker-owned executor, not run_command.
+                    intercept_host_persistence_command(
+                        app,
+                        paths,
+                        &call.arguments,
+                        origin,
+                        &tool_name,
+                        &tool_call_id,
+                        &metadata,
+                    )
                 } else {
                     // SEC: a prompted debug-eval may skip the prompt ONLY when the
                     // TRUSTED backend permission store already holds a standing/session
@@ -783,7 +802,8 @@ fn debug_eval_preapproved(
 /// failure) and then the ok flag.
 fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
     match parts.permission.as_str() {
-        "denied" | "policy-denied" | "hard-denied" => "denied",
+        "denied" | "policy-denied" | "hard-denied" | "persistence-review"
+        | "persistence-blocked" | "persistence-denied" => "denied",
         "permission_timeout" | "permission_cancelled" => "cancelled",
         _ => {
             if parts.ok {
@@ -1268,6 +1288,194 @@ fn emit_hard_deny_event(
             }),
         },
     )
+}
+
+/// SEC-PERSIST-001 (Phase 4): intercept a raw `run_command` that the classifier
+/// flagged as host persistence. The raw command never executes here; it is
+/// converted to a typed persistence-broker review (when safe and unambiguous) or
+/// blocked with a message that directs the model to the typed broker. The actual
+/// persistence runs only later, through the broker-owned executor, once a user
+/// approves the review — never as a side effect of ordinary shell approval.
+fn intercept_host_persistence_command(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    origin: ActionOrigin,
+    tool_name: &str,
+    tool_call_id: &str,
+    metadata: &ToolExecutionMetadata,
+) -> ToolResultParts {
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let policy = protected_policy::host_persistence_policy(paths);
+
+    let emit_requested = |request_id: &str,
+                          req: &host_persistence::PersistenceRequest,
+                          disposition: BrokerDisposition,
+                          reason: &str| {
+        let mut payload =
+            host_persistence::requested_event_payload(request_id, req, origin, disposition, reason);
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("toolName".to_string(), json!(tool_name));
+            object.insert("toolCallId".to_string(), json!(tool_call_id));
+            object.insert("source".to_string(), json!("run_command"));
+            object.insert("hostRequestId".to_string(), json!(metadata.request_id));
+            object.insert("taskId".to_string(), json!(metadata.task_id));
+            object.insert("hostMessageId".to_string(), json!(metadata.host_message_id));
+        }
+        let _ = emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::PersistenceRequested,
+                payload,
+            },
+        );
+    };
+
+    match host_persistence::convert_raw_command(command) {
+        RawPersistenceOutcome::Convert(req) => {
+            let disposition = host_persistence::decide(origin, policy);
+            // A raw shell attempt is never auto-executed: an `always_deny` policy
+            // denies it; anything else routes to explicit review.
+            if disposition == BrokerDisposition::Denied {
+                let request_id = format!("persist-{}", Uuid::new_v4());
+                emit_requested(
+                    &request_id,
+                    &req,
+                    BrokerDisposition::Denied,
+                    "Raw persistence denied by the configured host_persistence policy.",
+                );
+                persistence_denied_tool_result_parts(&req)
+            } else {
+                let request_id = format!("persist-{}", Uuid::new_v4());
+                if let Some(state) = app.try_state::<HostPersistenceState>() {
+                    state
+                        .inner()
+                        .register(request_id.clone(), req.clone(), origin);
+                }
+                emit_requested(
+                    &request_id,
+                    &req,
+                    BrokerDisposition::PendingUserReview,
+                    "Raw persistence converted to a typed broker review; awaiting user approval.",
+                );
+                persistence_review_tool_result_parts(&req, &request_id)
+            }
+        }
+        RawPersistenceOutcome::Block(reason) => {
+            let request_id = format!("persist-{}", Uuid::new_v4());
+            // Carry the unconverted attempt as a blocked record (kind unknown).
+            let mut payload = json!({
+                "requestId": request_id,
+                "persistenceType": "unclassified",
+                "origin": origin.as_str(),
+                "decision": "blocked",
+                "disposition": "blocked",
+                "target": command,
+                "reason": reason,
+                "toolName": tool_name,
+                "toolCallId": tool_call_id,
+                "source": "run_command",
+                "hostRequestId": metadata.request_id,
+                "taskId": metadata.task_id,
+                "hostMessageId": metadata.host_message_id,
+                "timestamp": Local::now().to_rfc3339(),
+            });
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("hardDeny".to_string(), json!(false));
+            }
+            let _ = emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::PersistenceRequested,
+                    payload,
+                },
+            );
+            persistence_blocked_tool_result_parts(&reason)
+        }
+    }
+}
+
+/// Typed result for a raw persistence command that was converted to a broker
+/// review. The raw command did not execute; the model is told it is awaiting user
+/// approval and must not retry the raw form.
+fn persistence_review_tool_result_parts(
+    req: &host_persistence::PersistenceRequest,
+    request_id: &str,
+) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "persistence-review",
+            "decision": "pending_user_review",
+            "persistenceType": req.kind.as_str(),
+            "requestId": request_id,
+            "reason": "Host persistence is routed through the typed persistence broker and is awaiting user review.",
+            "instruction": "This persistence request was captured for user review by the typed persistence broker. Do not retry it as a raw shell command; it will execute only if the user approves it.",
+        })),
+        error: Some(
+            "Raw host-persistence command routed to the typed persistence broker for user review."
+                .to_string(),
+        ),
+        permission: "persistence-review".to_string(),
+        error_kind: Some("persistence-review".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+    }
+}
+
+/// Typed result for a raw persistence command that could not be safely typed and
+/// was blocked. The raw command did not execute.
+fn persistence_blocked_tool_result_parts(reason: &str) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "persistence-blocked",
+            "decision": "blocked",
+            "reason": reason,
+            "instruction": host_persistence::RAW_BLOCK_INSTRUCTION,
+        })),
+        error: Some(format!(
+            "Raw host-persistence command blocked: {reason}. {}",
+            host_persistence::RAW_BLOCK_INSTRUCTION
+        )),
+        permission: "persistence-blocked".to_string(),
+        error_kind: Some("persistence-blocked".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+    }
+}
+
+/// Typed result for a raw persistence command denied by an `always_deny`
+/// host_persistence policy. The raw command did not execute.
+fn persistence_denied_tool_result_parts(
+    req: &host_persistence::PersistenceRequest,
+) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "persistence-denied",
+            "decision": "deny",
+            "persistenceType": req.kind.as_str(),
+            "reason": "Host persistence is set to always deny by the configured policy.",
+            "instruction": "Do not retry. The user has set host persistence to always deny.",
+        })),
+        error: Some("Denied by host_persistence policy (always deny).".to_string()),
+        permission: "persistence-denied".to_string(),
+        error_kind: Some("persistence-denied".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+    }
 }
 
 /// Build the typed tool result returned to the model when a call is not
@@ -4290,6 +4498,48 @@ mod tests {
             Some("bash")
         );
         assert_eq!(run_command_runtime("read_file", &args), None);
+    }
+
+    // SEC-PERSIST-001 (Phase 4): the interception guard fires for a raw shell
+    // persistence command, and the results it produces are all non-executing
+    // terminal denials — never an "allowed"/executing result. This is the tools.rs
+    // half of "raw persistence does not execute through ordinary shell approval"
+    // (the classifier/convert half lives in host_persistence.rs).
+    #[test]
+    fn raw_persistence_intercept_is_non_executing() {
+        let root = std::env::temp_dir().join(format!("cd-persist-{}", Uuid::new_v4()));
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        let mut args = BTreeMap::new();
+        args.insert(
+            "command".to_string(),
+            json!("schtasks /create /tn cd /tr c:\\app\\cd.exe /sc onlogon /f"),
+        );
+        let classified = classify_action("run_command", &args, &paths);
+        // The execute_call guard: run_command + host-persistence → interception.
+        assert!(host_persistence::is_host_persistence(&classified));
+
+        let req = host_persistence::PersistenceRequest {
+            kind: host_persistence::PersistenceKind::ScheduledTask,
+            name: "cd".to_string(),
+            command: "c:\\app\\cd.exe".to_string(),
+            trigger: Some("onlogon".to_string()),
+            location: None,
+            justification: "raw".to_string(),
+        };
+        for parts in [
+            persistence_review_tool_result_parts(&req, "persist-1"),
+            persistence_blocked_tool_result_parts("ambiguous"),
+            persistence_denied_tool_result_parts(&req),
+        ] {
+            assert!(!parts.ok, "intercepted persistence must not report success");
+            assert_ne!(parts.permission, "allowed");
+            assert_eq!(
+                terminal_tool_status(&parts),
+                "denied",
+                "intercepted persistence must terminate as denied, not executed"
+            );
+        }
     }
 
     #[test]
