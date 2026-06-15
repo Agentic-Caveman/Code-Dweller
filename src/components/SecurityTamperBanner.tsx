@@ -12,11 +12,30 @@ import {
 
 const PERMISSION_BROKER_SOURCE = "permission-broker";
 
-interface TamperBannerState {
+export interface TamperBannerState {
   tamperActive: boolean;
   source: string;
   detail: string;
   requiresAcknowledgement: boolean;
+}
+
+export function brokerTamperBannerStateFromSecurity(security: {
+  degraded: boolean;
+  degradedReason?: string | null;
+  tamperActive: boolean;
+  reasonCode?: string | null;
+  acknowledged?: boolean;
+}): TamperBannerState | null {
+  if (!security.tamperActive && !security.degraded) return null;
+  return {
+    tamperActive: true,
+    source: PERMISSION_BROKER_SOURCE,
+    detail:
+      security.degradedReason ??
+      security.reasonCode ??
+      "Permission broker integrity could not be verified.",
+    requiresAcknowledgement: !security.acknowledged,
+  };
 }
 
 function isSecurityTamperEvent(event: ExecutionEvent): event is ExecutionEvent & {
@@ -45,17 +64,9 @@ export function SecurityTamperBanner() {
       ]);
       if (!active) return;
       if (broker.status === "fulfilled") {
-        const security = broker.value.security;
-        if (security.tamperActive || security.degraded) {
-          setState({
-            tamperActive: true,
-            source: PERMISSION_BROKER_SOURCE,
-            detail:
-              security.degradedReason ??
-              security.reasonCode ??
-              "Permission broker integrity could not be verified.",
-            requiresAcknowledgement: !security.acknowledged,
-          });
+        const brokerState = brokerTamperBannerStateFromSecurity(broker.value.security);
+        if (brokerState) {
+          setState(brokerState);
           return;
         }
       }
@@ -92,14 +103,8 @@ export function SecurityTamperBanner() {
 
   const acknowledge = async () => {
     if (isBroker) {
-      // Broker acknowledgement records the incident but never clears the
-      // untrusted state — the banner stays, only the call-to-action quiets.
       const next = await permissionAcknowledgeTamper();
-      setState((current) =>
-        current
-          ? { ...current, requiresAcknowledgement: !(next.acknowledged ?? true) }
-          : current,
-      );
+      setState(brokerTamperBannerStateFromSecurity(next));
       return;
     }
     const next = await autonomousAcknowledgeTamper();
@@ -131,7 +136,7 @@ export function SecurityTamperBanner() {
             <div className="mono text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--status-red)]">{title}</div>
             <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{state.detail ?? "Integrity changed."}</div>
             {isBroker ? (
-              <div className="mono text-[10px] text-[var(--text-secondary)]">Autonomous authority is suspended until the broker is repaired and re-verified.</div>
+              <div className="mono text-[10px] text-[var(--text-secondary)]">Autonomous authority is suspended until broker recovery is verified and acknowledged.</div>
             ) : null}
           </div>
         </div>

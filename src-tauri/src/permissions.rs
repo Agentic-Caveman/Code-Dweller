@@ -376,7 +376,8 @@ impl PermissionBrokerState {
                 // signed history (sequence > 0), is an integrity failure — not a
                 // fresh install. Do not regenerate over it: preserve and notify.
                 if stored_sequence > 0 {
-                    self.raise_tamper(
+                    self.recover_from_tamper(
+                        paths,
                         "permission-store-malformed",
                         "permission store is present but could not be parsed",
                     )?;
@@ -766,7 +767,11 @@ impl PermissionBrokerState {
         }
     }
 
-    pub(crate) fn check_standing(&self, paths: &CodeDwellerPaths, action_type: &str) -> CommandResult<Option<PermissionStandingScope>> {
+    pub(crate) fn check_standing(
+        &self,
+        paths: &CodeDwellerPaths,
+        action_type: &str,
+    ) -> CommandResult<Option<PermissionStandingScope>> {
         {
             let inner = self.inner.lock().unwrap();
             if inner.session_standing.contains(action_type) {
@@ -776,7 +781,11 @@ impl PermissionBrokerState {
                 return Ok(None);
             }
         }
-        if self.read_permissions(paths)?.standing.contains_key(action_type) {
+        if self
+            .read_permissions(paths)?
+            .standing
+            .contains_key(action_type)
+        {
             Ok(Some(PermissionStandingScope::Persistent))
         } else {
             Ok(None)
@@ -878,7 +887,8 @@ impl PermissionBrokerState {
                 // Present but unparseable with prior signed history: integrity
                 // failure, not a fresh store.
                 if stored_sequence > 0 {
-                    self.raise_tamper(
+                    self.recover_from_tamper(
+                        paths,
                         "permission-store-malformed",
                         "permission store is present but could not be parsed",
                     )?;
@@ -888,14 +898,16 @@ impl PermissionBrokerState {
             }
         };
         if parsed.sequence < stored_sequence {
-            self.raise_tamper(
+            self.recover_from_tamper(
+                paths,
                 "permission-store-replay",
                 "permission store replay detected (persisted sequence rolled back)",
             )?;
             return Ok(empty);
         }
         if !verify_all_entries(&key, &parsed.standing, parsed.sequence) {
-            self.raise_tamper(
+            self.recover_from_tamper(
+                paths,
                 "permission-store-hmac-mismatch",
                 "permission store signature verification failed",
             )?;
@@ -929,6 +941,7 @@ impl PermissionBrokerState {
     /// original reason code; `tamper_notified`/`tamper_acknowledged` are reset so a
     /// fresh distinct incident re-arms notification and the banner. Surfacing
     /// happens later, once, in `verify_and_notify` (which has an `AppHandle`).
+    #[cfg(test)]
     fn raise_tamper(&self, reason_code: &str, _detail: &str) -> CommandResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.tamper_active {
@@ -941,6 +954,76 @@ impl PermissionBrokerState {
         Ok(())
     }
 
+    fn recover_from_tamper(
+        &self,
+        paths: &CodeDwellerPaths,
+        reason_code: &str,
+        detail: &str,
+    ) -> CommandResult<()> {
+        let (key, next_sequence) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.tamper_active {
+                return Ok(());
+            }
+            inner.session_standing.clear();
+            let Some(key) = inner.key.clone() else {
+                enter_degraded(
+                    &mut inner,
+                    &format!("permission store recovery failed after {reason_code}: broker key unavailable"),
+                );
+                inner.tamper_active = true;
+                inner.tamper_reason = Some("permission-store-recovery-failed".to_string());
+                inner.tamper_acknowledged = false;
+                inner.tamper_notified = false;
+                return Ok(());
+            };
+            (key, inner.sequence + 1)
+        };
+
+        let recovery_result = (|| -> CommandResult<()> {
+            let _ = quarantine_store(paths)?;
+            write_fresh_signed_store(paths, &key, next_sequence)?;
+            verify_fresh_signed_store(paths, &key, next_sequence)?;
+            self.commit_sequence(next_sequence)?;
+            Ok(())
+        })();
+
+        let mut inner = self.inner.lock().unwrap();
+        inner.session_standing.clear();
+        match recovery_result {
+            Ok(()) => {
+                inner.mode = BrokerMode::Healthy;
+                inner.degraded_reason = None;
+                inner.sequence = next_sequence;
+                inner.tamper_active = true;
+                inner.tamper_reason = Some(reason_code.to_string());
+                inner.tamper_acknowledged = false;
+                inner.tamper_notified = false;
+            }
+            Err(error) => {
+                inner.mode = BrokerMode::Degraded;
+                inner.degraded_reason = Some(format!(
+                    "permission store recovery failed after {reason_code}: {error:?}"
+                ));
+                inner.tamper_active = true;
+                inner.tamper_reason = Some("permission-store-recovery-failed".to_string());
+                inner.tamper_acknowledged = false;
+                inner.tamper_notified = false;
+                let _ = append_json_line(
+                    &current_daily_log_path(paths),
+                    &json!({
+                        "event": "permissionBrokerRecoveryFailed",
+                        "reasonCode": reason_code,
+                        "detail": detail,
+                        "error": format!("{error:?}"),
+                        "timestamp": Local::now().to_rfc3339(),
+                    }),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Record that the user has seen and acknowledged the active integrity
     /// incident. This stops the banner from re-nagging but never clears
     /// `tamper_active`/degraded and never restores autonomous authority.
@@ -948,12 +1031,68 @@ impl PermissionBrokerState {
         &self,
         paths: &CodeDwellerPaths,
     ) -> CommandResult<PermissionSecurityState> {
-        let reason = {
+        let (reason, tamper_cleared) = {
+            let verify_target = {
+                let inner = self.inner.lock().unwrap();
+                if inner.tamper_active && inner.mode == BrokerMode::Healthy {
+                    inner.key.clone().map(|key| (key, inner.sequence))
+                } else {
+                    None
+                }
+            };
+            let verified_clean_store = match verify_target {
+                Some((key, sequence)) => match verify_fresh_signed_store(paths, &key, sequence) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.mode = BrokerMode::Degraded;
+                        inner.degraded_reason =
+                            Some(format!("permission store recovery failed: {error:?}"));
+                        inner.tamper_active = true;
+                        inner.tamper_reason = Some("permission-store-recovery-failed".to_string());
+                        inner.tamper_acknowledged = false;
+                        inner.tamper_notified = false;
+                        false
+                    }
+                },
+                None => false,
+            };
             let mut inner = self.inner.lock().unwrap();
             let untrusted = inner.tamper_active || inner.mode == BrokerMode::Degraded;
-            if untrusted {
+            let mut cleared = false;
+            if verified_clean_store && inner.tamper_active && inner.mode == BrokerMode::Healthy {
+                inner.tamper_active = false;
+                inner.tamper_reason = None;
+                inner.tamper_acknowledged = true;
+                inner.tamper_notified = false;
+                inner.degraded_reason = None;
+                cleared = true;
+            } else if untrusted && inner.mode != BrokerMode::Degraded {
                 inner.tamper_acknowledged = true;
             }
+            (
+                inner
+                    .tamper_reason
+                    .clone()
+                    .or_else(|| inner.degraded_reason.clone())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                cleared,
+            )
+        };
+        if tamper_cleared {
+            append_json_line(
+                &current_daily_log_path(paths),
+                &json!({
+                    "event": "permissionBrokerTamperAcknowledged",
+                    "reasonCode": reason,
+                    "tamperCleared": true,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )?;
+            return Ok(self.security_state());
+        }
+        let reason = {
+            let inner = self.inner.lock().unwrap();
             inner
                 .tamper_reason
                 .clone()
@@ -965,7 +1104,7 @@ impl PermissionBrokerState {
             &json!({
                 "event": "permissionBrokerTamperAcknowledged",
                 "reasonCode": reason,
-                "tamperCleared": false,
+                "tamperCleared": tamper_cleared,
                 "timestamp": Local::now().to_rfc3339(),
             }),
         )?;
@@ -1381,8 +1520,9 @@ fn quarantine_store(paths: &CodeDwellerPaths) -> CommandResult<Option<PathBuf>> 
         "permissions-quarantine-{}.json",
         Local::now().format("%Y-%m-%dT%H-%M-%S%.3f")
     ));
-    fs::rename(&path, &dest)
-        .map_err(|error| CommandError::PermissionFailed(format!("quarantine permissions: {error}")))?;
+    fs::rename(&path, &dest).map_err(|error| {
+        CommandError::PermissionFailed(format!("quarantine permissions: {error}"))
+    })?;
     Ok(Some(dest))
 }
 
@@ -1402,6 +1542,50 @@ fn write_fresh_signed_store(
         counts_hmac: Some(sign_hmac(key, &counts_payload(sequence, &allow_counts))),
     };
     write_permissions_file(paths, &file)
+}
+
+fn verify_fresh_signed_store(
+    paths: &CodeDwellerPaths,
+    key: &str,
+    sequence: u64,
+) -> CommandResult<()> {
+    let parsed = read_raw_file_result(paths)
+        .map_err(|()| {
+            CommandError::PermissionFailed(
+                "verify replacement store: malformed permissions store".to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            CommandError::PermissionFailed(
+                "verify replacement store: missing permissions store".to_string(),
+            )
+        })?;
+    if parsed.sequence != sequence {
+        return Err(CommandError::PermissionFailed(format!(
+            "verify replacement store: expected sequence {sequence}, found {}",
+            parsed.sequence
+        )));
+    }
+    if !parsed.standing.is_empty() {
+        return Err(CommandError::PermissionFailed(
+            "verify replacement store: standing grants were not cleared".to_string(),
+        ));
+    }
+    let counts_hmac = parsed.counts_hmac.as_deref().ok_or_else(|| {
+        CommandError::PermissionFailed(
+            "verify replacement store: missing counts signature".to_string(),
+        )
+    })?;
+    if !verify_hmac(
+        key,
+        &counts_payload(parsed.sequence, &parsed.allow_counts),
+        counts_hmac,
+    ) {
+        return Err(CommandError::PermissionFailed(
+            "verify replacement store: counts signature mismatch".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn empty_persisted_file() -> PersistedPermissionsFile {
@@ -1630,10 +1814,10 @@ mod tests {
         assert!(broker.integrity_status().is_trusted());
     }
 
-    // Detection: a modified signature is caught with a stable reason code and the
-    // standing grant is dropped.
+    // Detection: a modified signature is caught, the compromised standing grant
+    // is removed, and the store is replaced with a valid empty signed store.
     #[test]
-    fn hmac_mismatch_raises_tamper() {
+    fn hmac_mismatch_replaces_store_with_empty_trusted_store() {
         let paths = temp_paths();
         let mut file = signed_file(KEY, 2, &[("action:network-access", "2026-06-13T00:00:00Z")]);
         // Forge the granted_at without re-signing: signature no longer matches.
@@ -1652,6 +1836,23 @@ mod tests {
             Some("permission-store-hmac-mismatch")
         );
         assert!(!broker.integrity_status().is_trusted());
+
+        let replacement = read_raw_file_result(&paths)
+            .unwrap()
+            .expect("replacement store");
+        assert!(
+            replacement.standing.is_empty(),
+            "old standing grants are removed"
+        );
+        assert_eq!(replacement.sequence, 3);
+        assert!(
+            verify_hmac(
+                KEY,
+                &counts_payload(replacement.sequence, &replacement.allow_counts),
+                replacement.counts_hmac.as_deref().expect("counts hmac"),
+            ),
+            "replacement store verifies against the trusted broker key",
+        );
     }
 
     // Detection: a sequence rollback (replay) is caught.
@@ -1720,10 +1921,16 @@ mod tests {
         write_permissions_file(&paths, &file).unwrap();
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 1);
         // Trusted: the persisted grant is honored.
-        assert!(broker.check_standing(&paths, "action:write-file").unwrap().is_some());
+        assert!(broker
+            .check_standing(&paths, "action:write-file")
+            .unwrap()
+            .is_some());
         // Untrusted: the same grant is no longer honored.
         broker.raise_tamper("test", "forced").unwrap();
-        assert!(broker.check_standing(&paths, "action:write-file").unwrap().is_none());
+        assert!(broker
+            .check_standing(&paths, "action:write-file")
+            .unwrap()
+            .is_none());
     }
 
     // Notification: a stable, secret-free reason code is carried on the event.
@@ -1743,27 +1950,40 @@ mod tests {
     #[test]
     fn repeated_tamper_is_deduplicated() {
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
-        broker.raise_tamper("permission-store-replay", "first").unwrap();
-        broker.raise_tamper("permission-store-hmac-mismatch", "second").unwrap();
+        broker
+            .raise_tamper("permission-store-replay", "first")
+            .unwrap();
+        broker
+            .raise_tamper("permission-store-hmac-mismatch", "second")
+            .unwrap();
         assert_eq!(
             broker.reason_for_test().as_deref(),
             Some("permission-store-replay")
         );
     }
 
-    // Acknowledgement records the incident but never clears the untrusted state
-    // and never restores authority.
+    // Acknowledgement after a successful automatic reset clears the incident and
+    // restores broker health. It does not restore any old standing grant.
     #[test]
-    fn acknowledge_does_not_clear_tamper() {
+    fn acknowledge_after_reset_restores_broker_health() {
         let paths = temp_paths();
-        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
-        broker.raise_tamper("permission-store-hmac-mismatch", "sig failed").unwrap();
+        let mut file = signed_file(KEY, 2, &[("action:network-access", "2026-06-13T00:00:00Z")]);
+        file.standing.get_mut("action:network-access").unwrap().hmac = "deadbeef".to_string();
+        write_permissions_file(&paths, &file).unwrap();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 2);
+        let _ = broker.read_verified_file(&paths).unwrap();
 
         let state = broker.acknowledge_tamper(&paths).unwrap();
         assert!(state.acknowledged);
-        assert!(state.tamper_active);
-        assert!(broker.tamper_active_for_test());
-        assert!(!broker.integrity_status().is_trusted());
+        assert!(!state.tamper_active);
+        assert!(!state.degraded);
+        assert!(broker.integrity_status().is_trusted());
+        assert!(matches!(
+            broker
+                .check_standing(&paths, "action:network-access")
+                .unwrap(),
+            None
+        ));
     }
 
     // Recovery: quarantine the suspect store, write a fresh signed store, and the
@@ -1778,13 +1998,19 @@ mod tests {
 
         let quarantined = quarantine_store(&paths).unwrap().expect("quarantine path");
         assert!(quarantined.exists(), "suspect store preserved as evidence");
-        assert!(!permissions_path(&paths).exists(), "suspect store moved aside");
+        assert!(
+            !permissions_path(&paths).exists(),
+            "suspect store moved aside"
+        );
 
         write_fresh_signed_store(&paths, KEY, 3).unwrap();
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 3);
         let verified = broker.read_verified_file(&paths).unwrap();
         assert!(broker.integrity_status().is_trusted());
-        assert!(verified.standing.is_empty(), "no untrusted grant carried over");
+        assert!(
+            verified.standing.is_empty(),
+            "no untrusted grant carried over"
+        );
         assert!(!broker.tamper_active_for_test());
     }
 
@@ -1841,20 +2067,21 @@ mod tests {
         );
     }
 
-    // Recovery must NOT restore trust when the rebuilt store fails verification —
-    // a new file is not trusted merely because it was generated.
+    // Recovery must NOT restore trust when the rebuilt store fails verification,
+    // and acknowledgement cannot pretend recovery succeeded.
     #[test]
-    fn recovery_without_valid_signature_stays_untrusted() {
+    fn acknowledgement_cannot_restore_health_after_failed_recovery() {
         let paths = temp_paths();
-        // Write a "fresh" store signed with the WRONG key (simulating a rebuild
-        // that did not actually pass verification against the trusted key).
         write_fresh_signed_store(&paths, "the-wrong-key", 3).unwrap();
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 3);
-        let _ = broker.read_verified_file(&paths);
-        // counts_hmac fails against KEY → counts dropped, but standing is empty so
-        // no tamper; the point: a store we did not sign yields no trusted grants.
-        let verified = broker.read_verified_file(&paths).unwrap();
-        assert!(verified.standing.is_empty());
-        assert!(verified.allow_counts.is_empty());
+        broker
+            .raise_tamper("permission-store-recovery-failed", "verification failed")
+            .unwrap();
+
+        let state = broker.acknowledge_tamper(&paths).unwrap();
+        assert!(!state.acknowledged);
+        assert!(state.degraded);
+        assert!(state.tamper_active);
+        assert!(!broker.integrity_status().is_trusted());
     }
 }
