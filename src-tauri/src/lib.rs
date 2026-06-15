@@ -19,6 +19,7 @@ mod frontier;
 mod generation_config;
 mod gguf;
 mod hints;
+mod host_persistence;
 
 mod inference;
 mod knowledge;
@@ -71,6 +72,7 @@ pub fn run() {
         .manage(task_executor::TaskExecutorState::default())
         .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
+        .manage(host_persistence::HostPersistenceState::default())
         .manage(tool_permission_gate::PendingToolPermissions::default())
         .manage(tts::TtsRuntimeState::default())
         .manage(messaging::MessagingRuntimeState::default())
@@ -160,6 +162,9 @@ pub fn run() {
             protected_policy::protected_policy_get_state,
             protected_policy::protected_policy_set_builtin,
             protected_policy::protected_policy_set_custom_entries,
+            host_persistence::host_persistence_request,
+            host_persistence::host_persistence_list_pending,
+            host_persistence::host_persistence_resolve,
             autonomous::autonomous_get_state,
             autonomous::autonomous_set_state,
             autonomous::autonomous_evaluate_action,

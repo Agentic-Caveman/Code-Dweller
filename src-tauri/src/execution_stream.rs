@@ -205,6 +205,8 @@ pub enum ExecutionEventType {
     PermissionStandingSet,
     #[serde(rename = "persistenceRequested")]
     PersistenceRequested,
+    #[serde(rename = "persistenceResolved")]
+    PersistenceResolved,
     #[serde(rename = "phaseComplete")]
     PhaseComplete,
     #[serde(rename = "phasePopulated")]

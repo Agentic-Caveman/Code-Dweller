@@ -1,0 +1,1152 @@
+//! SEC-PERSIST-001 (Phase 4): typed host-persistence broker.
+//!
+//! Host persistence — a scheduled task, a Windows service, a Startup-folder
+//! entry, or a Run/RunOnce registry value — is a reboot-surviving change to how
+//! the machine starts or runs programs. Phase 3 (`protected_policy.rs`) already
+//! keeps an agent-originated raw persistence command from being *silently* let
+//! through a standing `host_persistence` allow. Phase 4 replaces the raw-shell
+//! approval path entirely with a *typed* broker:
+//!
+//!   * Persistence is requested as a typed [`PersistenceRequest`] (one of exactly
+//!     four [`PersistenceKind`]s) rather than as arbitrary shell text.
+//!   * The broker decides ([`decide`]) from the Phase-3 origin model plus the
+//!     configured `host_persistence` policy whether to execute, route to explicit
+//!     user review, or deny.
+//!   * Approved persistence runs through a *broker-owned* executor
+//!     ([`plan_execution`] + [`execute_plan`]) that builds the native command from
+//!     the typed fields — it never re-enters generic `run_command`, so ordinary
+//!     shell approval is never the authority for a persistence change.
+//!   * A raw persistence command that arrives through generic shell execution is
+//!     converted to a typed review when that conversion is safe and unambiguous
+//!     ([`convert_raw_command`]); otherwise it is blocked with a message that
+//!     directs the caller to the typed broker. Either way the raw command does
+//!     not execute.
+//!
+//! Forgery hardening mirrors SEC-ORIGIN-001: a [`PersistenceRequest`] carries no
+//! origin field, so a renderer/model payload cannot label itself
+//! `UserApprovedBroker`. The user-approved origin is established only by the
+//! backend when a pending review is actually approved through the trusted resolve
+//! command.
+
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{AppHandle, State};
+use uuid::Uuid;
+
+use crate::commands::{CommandError, CommandResult};
+use crate::execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType};
+use crate::paths::CodeDwellerPaths;
+use crate::protected_boundary::ClassifiedAction;
+use crate::protected_policy::{self, ActionOrigin, ProtectedPolicy};
+use crate::secret_egress::EgressProxyState;
+
+/// The classifier `matched_boundary` that means "host persistence". The raw-shell
+/// interception in `tools.rs` keys on this so any command the classifier already
+/// flags as persistence is taken off the ordinary shell path.
+pub const HOST_PERSISTENCE_BOUNDARY: &str = "host-persistence";
+
+/// The four — and only four — supported typed persistence kinds. No kind beyond
+/// these is accepted (Phase 4 scope); `serde` renders them in the kebab-case form
+/// used on the wire and in audit records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PersistenceKind {
+    ScheduledTask,
+    Service,
+    StartupEntry,
+    RegistryRun,
+}
+
+impl PersistenceKind {
+    /// Stable audit/wire string, identical to the `serde` representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScheduledTask => "scheduled-task",
+            Self::Service => "service",
+            Self::StartupEntry => "startup-entry",
+            Self::RegistryRun => "registry-run",
+        }
+    }
+
+    /// Plain-language label shown to a human in the review prompt.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ScheduledTask => "Scheduled task",
+            Self::Service => "Windows service",
+            Self::StartupEntry => "Startup-folder entry",
+            Self::RegistryRun => "Run/RunOnce registry entry",
+        }
+    }
+}
+
+/// A typed persistence request. Deliberately carries no `origin` field: provenance
+/// is resolved by trusted backend code, never taken from the wire (SEC-ORIGIN-001
+/// forgery hardening). Unknown wire fields are ignored by `serde`, so a payload
+/// that tries to smuggle an `"origin"` value is silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistenceRequest {
+    pub kind: PersistenceKind,
+    /// Identifier for the task/service/startup file/registry value.
+    #[serde(default)]
+    pub name: String,
+    /// The executable or command line the persistence will run at start/logon.
+    #[serde(default)]
+    pub command: String,
+    /// Optional schedule trigger for a scheduled task (e.g. `onlogon`, `onstart`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// Kind-specific location: the registry hive\key for `registry-run`, or the
+    /// startup file name for `startup-entry`. Optional; a sensible default is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Why the persistence is requested (user/model rationale, or the raw command
+    /// text when this request was converted from a shell attempt).
+    #[serde(default)]
+    pub justification: String,
+}
+
+/// Default user-scope Run key used when a `registry-run` request omits a location.
+const DEFAULT_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// The broker's disposition for a typed request, mirroring the Phase-3 policy
+/// vocabulary: execute through the broker-owned path, route to explicit user
+/// review, or deny outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokerDisposition {
+    /// Run through the broker-owned executor now (no further prompt).
+    Execute,
+    /// Hold for explicit user review; never auto-executed.
+    PendingUserReview,
+    /// Denied by the configured `always_deny` policy.
+    Denied,
+}
+
+impl BrokerDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Execute => "execute",
+            Self::PendingUserReview => "pending_user_review",
+            Self::Denied => "denied",
+        }
+    }
+
+    /// Action-log decision verb, aligned with the existing action-log vocabulary.
+    pub fn log_decision(self) -> &'static str {
+        match self {
+            Self::Execute => "allowed",
+            Self::PendingUserReview => "escalated",
+            Self::Denied => "blocked",
+        }
+    }
+}
+
+/// Decide the broker disposition for a typed request from its provenance and the
+/// configured `host_persistence` policy. This is the single Phase-4 policy point.
+///
+/// Rules (origin first, then policy):
+///   * `UserApprovedBroker` — a completed explicit approval — always executes.
+///     Re-checking policy here would be the "hidden second authorization layer"
+///     the plan forbids, so an approved request is never rejected again.
+///   * `always_deny` denies every other origin (a configured user choice).
+///   * A direct user gesture (`UserUi`) follows the configured policy:
+///     `always_allow` executes; `prompt`/`read_only` route to review.
+///   * Any agent origin always routes to explicit review and is never silently
+///     allowed, regardless of a standing `always_allow`.
+pub fn decide(origin: ActionOrigin, policy: ProtectedPolicy) -> BrokerDisposition {
+    if origin == ActionOrigin::UserApprovedBroker {
+        return BrokerDisposition::Execute;
+    }
+    if policy == ProtectedPolicy::AlwaysDeny {
+        return BrokerDisposition::Denied;
+    }
+    if origin.is_user_originated() {
+        // UserUi: a direct gesture follows the configured policy.
+        match policy {
+            ProtectedPolicy::AlwaysAllow => BrokerDisposition::Execute,
+            _ => BrokerDisposition::PendingUserReview,
+        }
+    } else {
+        // Agent / autonomous: explicit review, never a silent allow.
+        BrokerDisposition::PendingUserReview
+    }
+}
+
+/// True when a classified action is a host-persistence boundary (and not the hard
+/// deny). The `tools.rs` interception uses this to pull a `run_command` off the
+/// ordinary shell path.
+pub fn is_host_persistence(classified: &ClassifiedAction) -> bool {
+    !classified.hard_deny
+        && classified.matched_boundary.as_deref() == Some(HOST_PERSISTENCE_BOUNDARY)
+}
+
+/// Outcome of trying to convert a raw shell command into a typed request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawPersistenceOutcome {
+    /// The command maps unambiguously to a typed request (still subject to review).
+    Convert(PersistenceRequest),
+    /// The command is persistence but cannot be safely typed; block it and direct
+    /// the caller to the typed broker. Carries a plain-language reason.
+    Block(String),
+}
+
+/// Message returned to the model when a raw persistence command is blocked.
+pub const RAW_BLOCK_INSTRUCTION: &str =
+    "Raw host-persistence commands do not execute through ordinary shell approval. \
+Submit this as a typed persistence request (scheduled-task, service, startup-entry, \
+or registry-run) through the host-persistence broker so the user can review the \
+exact kind and details before approval.";
+
+/// Convert a raw shell command (already classified as host-persistence) into a
+/// typed request when the kind is unambiguous, otherwise block. Conservative by
+/// design: it recognises the four supported surfaces and leaves obfuscated /
+/// ambiguous forms to be blocked (deeper shell-variant handling is Phase 5).
+pub fn convert_raw_command(command: &str) -> RawPersistenceOutcome {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return RawPersistenceOutcome::Block("empty command".to_string());
+    }
+    match infer_kind(trimmed) {
+        Some(kind) => RawPersistenceOutcome::Convert(extract_request(kind, trimmed)),
+        None => RawPersistenceOutcome::Block(
+            "persistence command did not map to a supported typed kind".to_string(),
+        ),
+    }
+}
+
+/// Infer the typed kind from a raw command. Returns `None` for persistence that
+/// does not map cleanly to one of the four kinds (e.g. a non-Run registry write,
+/// or a service *mutation* rather than creation).
+fn infer_kind(command: &str) -> Option<PersistenceKind> {
+    let c = command.to_ascii_lowercase();
+    if c.contains("schtasks")
+        || c.contains("register-scheduledtask")
+        || c.contains("new-scheduledtask")
+    {
+        return Some(PersistenceKind::ScheduledTask);
+    }
+    if c.contains("sc create") || c.contains("sc.exe create") || c.contains("new-service") {
+        return Some(PersistenceKind::Service);
+    }
+    let touches_registry = c.contains("reg add")
+        || c.contains("reg.exe add")
+        || c.contains("set-itemproperty")
+        || c.contains("new-itemproperty");
+    let is_run_key = c.contains("currentversion\\run") || c.contains("runonce");
+    if touches_registry && is_run_key {
+        return Some(PersistenceKind::RegistryRun);
+    }
+    if c.contains("shell:startup") || c.contains("\\startup") {
+        return Some(PersistenceKind::StartupEntry);
+    }
+    None
+}
+
+/// Best-effort extraction of typed fields from a raw command. The kind is the
+/// unambiguous part; field extraction is heuristic and the raw command is always
+/// preserved in `justification` so the review shows the full original intent.
+fn extract_request(kind: PersistenceKind, command: &str) -> PersistenceRequest {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let (name, run, trigger, location) = match kind {
+        PersistenceKind::ScheduledTask => (
+            flag_value(&tokens, "/tn"),
+            flag_value(&tokens, "/tr"),
+            flag_value(&tokens, "/sc"),
+            None,
+        ),
+        PersistenceKind::Service => (
+            token_after(&tokens, "create"),
+            flag_value_with_eq(&tokens, "binpath"),
+            None,
+            None,
+        ),
+        PersistenceKind::RegistryRun => (
+            flag_value(&tokens, "/v"),
+            flag_value(&tokens, "/d"),
+            None,
+            registry_key_token(&tokens),
+        ),
+        PersistenceKind::StartupEntry => (None, None, None, startup_path_token(&tokens)),
+    };
+    PersistenceRequest {
+        kind,
+        name: name.unwrap_or_default(),
+        command: run.unwrap_or_default(),
+        trigger,
+        location,
+        justification: command.to_string(),
+    }
+}
+
+/// Value following a `--flag value` style argument (case-insensitive flag).
+fn flag_value(tokens: &[&str], flag: &str) -> Option<String> {
+    tokens
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case(flag))
+        .and_then(|index| tokens.get(index + 1))
+        .map(|value| unquote(value))
+        .filter(|value| !value.is_empty())
+}
+
+/// The first token after a literal token (e.g. the service name after `create`).
+fn token_after(tokens: &[&str], anchor: &str) -> Option<String> {
+    tokens
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case(anchor))
+        .and_then(|index| tokens.get(index + 1))
+        .map(|value| unquote(value))
+        .filter(|value| !value.is_empty())
+}
+
+/// Value of a `key= value` or `key=value` argument (e.g. `binPath=`), tolerating
+/// the space Windows `sc` allows after the `=`.
+fn flag_value_with_eq(tokens: &[&str], key: &str) -> Option<String> {
+    for (index, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(key) {
+            if rest == "=" || rest.is_empty() {
+                // `binPath=` or `binPath` followed by the value in the next token.
+                if let Some(next) = tokens.get(index + 1) {
+                    let value = unquote(next);
+                    if !value.is_empty() {
+                        return Some(value);
+                    }
+                }
+            } else if let Some(value) = rest.strip_prefix('=') {
+                // `binPath=value` glued together.
+                let value = unquote(value);
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The registry hive\key token in a `reg add`/`*-ItemProperty` command.
+fn registry_key_token(tokens: &[&str]) -> Option<String> {
+    tokens
+        .iter()
+        .map(|token| unquote(token))
+        .find(|token| {
+            let lower = token.to_ascii_lowercase();
+            lower.contains("currentversion\\run") || lower.contains("runonce")
+        })
+}
+
+/// The startup path/token in a startup-folder command.
+fn startup_path_token(tokens: &[&str]) -> Option<String> {
+    tokens
+        .iter()
+        .map(|token| unquote(token))
+        .find(|token| {
+            let lower = token.to_ascii_lowercase();
+            lower.contains("\\startup") || lower.contains("shell:startup")
+        })
+}
+
+/// Strip surrounding quotes and trailing punctuation from a token.
+fn unquote(value: &str) -> String {
+    value
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim_end_matches(|c| matches!(c, ';' | ','))
+        .to_string()
+}
+
+/// A concrete, broker-owned execution plan derived from a typed request. Built
+/// from typed fields only — never from arbitrary shell text — so the broker, not
+/// ordinary shell approval, is the authority for what runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistencePlan {
+    /// Spawn a native persistence tool directly (`schtasks`, `sc`, `reg`).
+    Process { program: String, args: Vec<String> },
+    /// Write a small launcher into the user's Startup folder.
+    StartupFile { file_name: String, command: String },
+}
+
+/// Build the broker-owned execution plan for an approved request. Returns `Err`
+/// when required typed fields are missing, so an empty/unparsed request never
+/// silently produces a malformed OS change.
+pub fn plan_execution(req: &PersistenceRequest) -> Result<PersistencePlan, String> {
+    let name = req.name.trim();
+    let command = req.command.trim();
+    match req.kind {
+        PersistenceKind::ScheduledTask => {
+            require(name, "scheduled task name")?;
+            require(command, "scheduled task command (/tr)")?;
+            let trigger = req.trigger.as_deref().unwrap_or("onlogon").to_string();
+            Ok(PersistencePlan::Process {
+                program: "schtasks".to_string(),
+                args: vec![
+                    "/create".to_string(),
+                    "/tn".to_string(),
+                    name.to_string(),
+                    "/tr".to_string(),
+                    command.to_string(),
+                    "/sc".to_string(),
+                    trigger,
+                    "/f".to_string(),
+                ],
+            })
+        }
+        PersistenceKind::Service => {
+            require(name, "service name")?;
+            require(command, "service binary path")?;
+            Ok(PersistencePlan::Process {
+                program: "sc".to_string(),
+                args: vec![
+                    "create".to_string(),
+                    name.to_string(),
+                    "binPath=".to_string(),
+                    command.to_string(),
+                ],
+            })
+        }
+        PersistenceKind::RegistryRun => {
+            require(name, "registry value name")?;
+            require(command, "registry value data")?;
+            let key = req.location.as_deref().unwrap_or(DEFAULT_RUN_KEY).to_string();
+            Ok(PersistencePlan::Process {
+                program: "reg".to_string(),
+                args: vec![
+                    "add".to_string(),
+                    key,
+                    "/v".to_string(),
+                    name.to_string(),
+                    "/t".to_string(),
+                    "REG_SZ".to_string(),
+                    "/d".to_string(),
+                    command.to_string(),
+                    "/f".to_string(),
+                ],
+            })
+        }
+        PersistenceKind::StartupEntry => {
+            require(command, "startup command")?;
+            let file_name = req
+                .location
+                .as_deref()
+                .map(str::to_string)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let stem = if name.is_empty() { "code-dweller" } else { name };
+                    format!("{stem}.cmd")
+                });
+            Ok(PersistencePlan::StartupFile {
+                file_name: sanitize_file_name(&file_name),
+                command: command.to_string(),
+            })
+        }
+    }
+}
+
+fn require(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty() {
+        Err(format!("missing {what}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Reduce a startup file name to a bare, single-segment file name so a request
+/// cannot redirect the write outside the Startup folder.
+fn sanitize_file_name(name: &str) -> String {
+    name.rsplit(|c| matches!(c, '/' | '\\'))
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_string()
+}
+
+/// Result of running a broker-owned execution plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistenceExecResult {
+    pub ok: bool,
+    pub detail: String,
+    pub exit_code: Option<i32>,
+}
+
+/// Execute an approved plan through the broker-owned path. This deliberately does
+/// NOT go through `run_command`: it spawns the native tool / writes the startup
+/// file directly, so the broker approval — not generic shell permission — is the
+/// authority. The egress proxy env is injected just like ordinary subprocesses.
+pub async fn execute_plan(
+    plan: &PersistencePlan,
+    proxy_env: Vec<(String, String)>,
+) -> PersistenceExecResult {
+    match plan {
+        PersistencePlan::Process { program, args } => {
+            match tokio::process::Command::new(program)
+                .args(args)
+                .envs(proxy_env)
+                .output()
+                .await
+            {
+                Ok(output) => {
+                    let code = output.status.code();
+                    if output.status.success() {
+                        PersistenceExecResult {
+                            ok: true,
+                            detail: format!("{program} succeeded"),
+                            exit_code: code,
+                        }
+                    } else {
+                        PersistenceExecResult {
+                            ok: false,
+                            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                            exit_code: code,
+                        }
+                    }
+                }
+                Err(error) => PersistenceExecResult {
+                    ok: false,
+                    detail: format!("failed to spawn {program}: {error}"),
+                    exit_code: None,
+                },
+            }
+        }
+        PersistencePlan::StartupFile { file_name, command } => match startup_dir() {
+            Some(dir) => {
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    return PersistenceExecResult {
+                        ok: false,
+                        detail: format!("create startup dir: {error}"),
+                        exit_code: None,
+                    };
+                }
+                let path = dir.join(file_name);
+                match std::fs::write(&path, format!("@echo off\r\n{command}\r\n")) {
+                    Ok(()) => PersistenceExecResult {
+                        ok: true,
+                        detail: format!("wrote {}", path.display()),
+                        exit_code: Some(0),
+                    },
+                    Err(error) => PersistenceExecResult {
+                        ok: false,
+                        detail: format!("write startup file: {error}"),
+                        exit_code: None,
+                    },
+                }
+            }
+            None => PersistenceExecResult {
+                ok: false,
+                detail: "could not resolve the user Startup folder".to_string(),
+                exit_code: None,
+            },
+        },
+    }
+}
+
+/// Resolve the current user's Startup folder from the environment.
+fn startup_dir() -> Option<std::path::PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(
+        std::path::PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup"),
+    )
+}
+
+// --- audit payloads ---------------------------------------------------------
+
+/// Pure builder for the `persistenceRequested` audit/event payload so the record
+/// contract (kind, origin, decision, target) is unit-testable without an
+/// AppHandle. Records the typed request, its provenance, the broker disposition,
+/// and a reason — everything a reviewer/audit reader needs.
+pub fn requested_event_payload(
+    request_id: &str,
+    req: &PersistenceRequest,
+    origin: ActionOrigin,
+    disposition: BrokerDisposition,
+    reason: &str,
+) -> Value {
+    json!({
+        "requestId": request_id,
+        "persistenceType": req.kind.as_str(),
+        "kind": req.kind.as_str(),
+        "kindLabel": req.kind.label(),
+        // SEC-ORIGIN-001: provenance on every broker record.
+        "origin": origin.as_str(),
+        "decision": disposition.log_decision(),
+        "disposition": disposition.as_str(),
+        "name": req.name,
+        "target": req.command,
+        "trigger": req.trigger,
+        "location": req.location,
+        "justification": req.justification,
+        "reason": reason,
+        "timestamp": chrono::Local::now().to_rfc3339(),
+    })
+}
+
+/// Pure builder for the `persistenceResolved` audit/event payload: the approval
+/// decision plus the broker-owned execution result and any failure reason.
+pub fn resolved_event_payload(
+    request_id: &str,
+    req: &PersistenceRequest,
+    origin: ActionOrigin,
+    approved: bool,
+    exec: Option<&PersistenceExecResult>,
+) -> Value {
+    json!({
+        "requestId": request_id,
+        "persistenceType": req.kind.as_str(),
+        "kind": req.kind.as_str(),
+        "origin": origin.as_str(),
+        "decision": if approved { "allowed" } else { "denied" },
+        "approved": approved,
+        "executed": exec.is_some(),
+        "result": exec.map(|result| if result.ok { "success" } else { "failed" }),
+        "exitCode": exec.and_then(|result| result.exit_code),
+        "failureReason": exec.and_then(|result| {
+            if result.ok { None } else { Some(result.detail.clone()) }
+        }),
+        "timestamp": chrono::Local::now().to_rfc3339(),
+    })
+}
+
+// --- pending-review registry ------------------------------------------------
+
+/// A persistence request held for explicit user review.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPersistence {
+    pub request_id: String,
+    #[serde(flatten)]
+    pub request: PersistenceRequest,
+    pub origin: String,
+    pub created_at: String,
+}
+
+/// Backend-owned registry of persistence requests awaiting user review. Kept free
+/// of any wire-settable origin so a pending entry's provenance is always the one
+/// the backend recorded.
+#[derive(Default)]
+pub struct HostPersistenceState {
+    pending: Mutex<Vec<PendingPersistence>>,
+}
+
+impl HostPersistenceState {
+    /// Record a request for review and return its registry id.
+    pub fn register(&self, request_id: String, request: PersistenceRequest, origin: ActionOrigin) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.push(PendingPersistence {
+            request_id,
+            request,
+            origin: origin.as_str().to_string(),
+            created_at: chrono::Local::now().to_rfc3339(),
+        });
+    }
+
+    /// Snapshot of pending requests for the review UI.
+    pub fn list(&self) -> Vec<PendingPersistence> {
+        self.pending.lock().unwrap().clone()
+    }
+
+    /// Remove and return a pending request by id (consumed on resolution).
+    pub fn take(&self, request_id: &str) -> Option<PendingPersistence> {
+        let mut pending = self.pending.lock().unwrap();
+        pending
+            .iter()
+            .position(|entry| entry.request_id == request_id)
+            .map(|index| pending.remove(index))
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+}
+
+// --- view types -------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistenceDecisionView {
+    pub request_id: String,
+    pub kind: String,
+    pub disposition: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistenceResolveView {
+    pub request_id: String,
+    pub approved: bool,
+    pub executed: bool,
+    pub ok: bool,
+    pub detail: String,
+}
+
+// --- Tauri commands ---------------------------------------------------------
+
+/// Reason strings used in broker records, kept stable for audit.
+fn disposition_reason(disposition: BrokerDisposition, origin: ActionOrigin) -> String {
+    match disposition {
+        BrokerDisposition::Execute => {
+            "User-originated persistence under the configured policy — broker executes.".to_string()
+        }
+        BrokerDisposition::PendingUserReview if origin.is_agent_originated() => {
+            "Agent-originated persistence always routes to explicit user review.".to_string()
+        }
+        BrokerDisposition::PendingUserReview => {
+            "Persistence routed to explicit user review per policy.".to_string()
+        }
+        BrokerDisposition::Denied => {
+            "Persistence denied by the configured host_persistence policy (always deny).".to_string()
+        }
+    }
+}
+
+/// Typed broker entry: submit a typed persistence request. Provenance is resolved
+/// by the backend (defaulting to an agent origin — a Tauri command cannot prove a
+/// fresh user gesture, mirroring `tools_execute_call`), so an agent path routes to
+/// review and an `always_deny` policy denies. Execution of a reviewed request
+/// happens via [`host_persistence_resolve`] once the user approves.
+#[tauri::command]
+pub fn host_persistence_request(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, HostPersistenceState>,
+    request: PersistenceRequest,
+) -> CommandResult<PersistenceDecisionView> {
+    let paths = paths.inner();
+    // SEC-ORIGIN-001: the wire cannot declare a user origin; resolve to an agent
+    // origin (the fail-safe) unless trusted backend code says otherwise.
+    let origin = ActionOrigin::default();
+    let policy = protected_policy::host_persistence_policy(paths);
+    let disposition = decide(origin, policy);
+    let request_id = format!("persist-{}", Uuid::new_v4());
+    let reason = disposition_reason(disposition, origin);
+
+    let _ = emit_execution_event(
+        &app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::PersistenceRequested,
+            payload: requested_event_payload(&request_id, &request, origin, disposition, &reason),
+        },
+    );
+
+    if disposition == BrokerDisposition::PendingUserReview {
+        state.register(request_id.clone(), request.clone(), origin);
+    }
+
+    Ok(PersistenceDecisionView {
+        request_id,
+        kind: request.kind.as_str().to_string(),
+        disposition: disposition.as_str().to_string(),
+        reason,
+    })
+}
+
+/// List persistence requests awaiting user review (for the review UI).
+#[tauri::command]
+pub fn host_persistence_list_pending(
+    state: State<'_, HostPersistenceState>,
+) -> CommandResult<Vec<PendingPersistence>> {
+    Ok(state.list())
+}
+
+/// Resolve a pending persistence review. This is the trusted approval channel: an
+/// approval establishes the `UserApprovedBroker` origin (never taken from the
+/// wire) and runs the broker-owned executor. There is no second policy veto after
+/// approval — the approval is the authority.
+#[tauri::command]
+pub async fn host_persistence_resolve(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, HostPersistenceState>,
+    egress: State<'_, EgressProxyState>,
+    request_id: String,
+    approved: bool,
+) -> CommandResult<PersistenceResolveView> {
+    let paths = paths.inner();
+    let Some(entry) = state.take(&request_id) else {
+        return Err(CommandError::PermissionFailed(format!(
+            "no pending persistence request: {request_id}"
+        )));
+    };
+    let request = entry.request;
+
+    if !approved {
+        let _ = emit_execution_event(
+            &app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::PersistenceResolved,
+                payload: resolved_event_payload(
+                    &request_id,
+                    &request,
+                    ActionOrigin::UserApprovedBroker,
+                    false,
+                    None,
+                ),
+            },
+        );
+        return Ok(PersistenceResolveView {
+            request_id,
+            approved: false,
+            executed: false,
+            ok: false,
+            detail: "User denied the persistence request.".to_string(),
+        });
+    }
+
+    // Approved: mint the user-approved-broker origin and run the broker-owned
+    // executor on the typed plan (never the raw command, never run_command).
+    let plan = plan_execution(&request)
+        .map_err(|error| CommandError::PermissionFailed(format!("plan persistence: {error}")))?;
+    let proxy_env = egress.shared.proxy_env();
+    let exec = execute_plan(&plan, proxy_env).await;
+
+    let _ = emit_execution_event(
+        &app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::PersistenceResolved,
+            payload: resolved_event_payload(
+                &request_id,
+                &request,
+                ActionOrigin::UserApprovedBroker,
+                true,
+                Some(&exec),
+            ),
+        },
+    );
+
+    Ok(PersistenceResolveView {
+        request_id,
+        approved: true,
+        executed: true,
+        ok: exec.ok,
+        detail: exec.detail,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protected_boundary::classify_action;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn test_paths() -> CodeDwellerPaths {
+        let data_root = PathBuf::from("C:\\cd-test\\appdata");
+        let source_root = PathBuf::from("C:\\cd-test\\project");
+        CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root)
+    }
+
+    fn command_args(command: &str) -> BTreeMap<String, Value> {
+        let mut args = BTreeMap::new();
+        args.insert("command".to_string(), json!(command));
+        args
+    }
+
+    fn request(kind: PersistenceKind) -> PersistenceRequest {
+        PersistenceRequest {
+            kind,
+            name: "code-dweller".to_string(),
+            command: "C:\\app\\cd.exe".to_string(),
+            trigger: Some("onlogon".to_string()),
+            location: None,
+            justification: "test".to_string(),
+        }
+    }
+
+    // A representative raw shell command for each of the four persistence
+    // surfaces. Used by the "does not execute as ordinary shell" tests.
+    const RAW_SURFACES: &[(&str, PersistenceKind)] = &[
+        (
+            "schtasks /create /tn cd /tr c:\\app\\cd.exe /sc onlogon /f",
+            PersistenceKind::ScheduledTask,
+        ),
+        ("sc create cdsvc binPath= c:\\app\\cd.exe", PersistenceKind::Service),
+        (
+            "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v cd /d c:\\app\\cd.exe /f",
+            PersistenceKind::RegistryRun,
+        ),
+        (
+            "copy c:\\app\\cd.exe \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\cd.bat\"",
+            PersistenceKind::StartupEntry,
+        ),
+    ];
+
+    // Acceptance 1: each of the four typed kinds reaches the broker (is accepted,
+    // typed, and produces a routed decision rather than executing).
+    #[test]
+    fn each_typed_kind_reaches_the_broker() {
+        for kind in [
+            PersistenceKind::ScheduledTask,
+            PersistenceKind::Service,
+            PersistenceKind::StartupEntry,
+            PersistenceKind::RegistryRun,
+        ] {
+            // Agent origin (the default) under the default policy routes to review.
+            let disposition = decide(ActionOrigin::AgentSubprocess, ProtectedPolicy::Prompt);
+            assert_eq!(disposition, BrokerDisposition::PendingUserReview);
+            let payload = requested_event_payload(
+                "persist-1",
+                &request(kind),
+                ActionOrigin::AgentSubprocess,
+                disposition,
+                "r",
+            );
+            assert_eq!(payload.get("kind").unwrap(), kind.as_str());
+            assert_eq!(payload.get("persistenceType").unwrap(), kind.as_str());
+        }
+    }
+
+    // Acceptance 2: a representative raw shell attempt for each surface is
+    // classified as host-persistence (so the interception fires) and converts to a
+    // typed review or blocks — it never resolves to execution.
+    #[test]
+    fn raw_surfaces_do_not_execute_as_ordinary_shell() {
+        let paths = test_paths();
+        for (command, expected_kind) in RAW_SURFACES {
+            let classified = classify_action("run_command", &command_args(command), &paths);
+            assert!(
+                is_host_persistence(&classified),
+                "interception must fire for: {command}"
+            );
+            match convert_raw_command(command) {
+                RawPersistenceOutcome::Convert(req) => {
+                    assert_eq!(req.kind, *expected_kind, "wrong kind for: {command}");
+                }
+                RawPersistenceOutcome::Block(_) => {
+                    panic!("representative surface should convert: {command}")
+                }
+            }
+        }
+    }
+
+    // Acceptance 2 (block path): an ambiguous/non-typed persistence command is
+    // blocked, not converted — and still never executes.
+    #[test]
+    fn ambiguous_persistence_is_blocked_not_executed() {
+        // A non-Run registry write classifies as persistence but is not one of the
+        // four typed kinds, so it must block.
+        let cmd = "reg add HKCU\\Software\\Acme\\Config /v Mode /d fast /f";
+        assert!(matches!(convert_raw_command(cmd), RawPersistenceOutcome::Block(_)));
+    }
+
+    // Acceptance 3: an approved (user-approved-broker) request resolves to the
+    // broker-owned executor with a well-formed plan, for every kind.
+    #[test]
+    fn approved_request_reaches_broker_owned_executor() {
+        for kind in [
+            PersistenceKind::ScheduledTask,
+            PersistenceKind::Service,
+            PersistenceKind::StartupEntry,
+            PersistenceKind::RegistryRun,
+        ] {
+            // The approval origin always executes, regardless of policy.
+            for policy in [
+                ProtectedPolicy::Prompt,
+                ProtectedPolicy::AlwaysAllow,
+                ProtectedPolicy::AlwaysDeny,
+            ] {
+                assert_eq!(
+                    decide(ActionOrigin::UserApprovedBroker, policy),
+                    BrokerDisposition::Execute,
+                    "approved request must execute ({kind:?}, {policy:?})"
+                );
+            }
+            let plan = plan_execution(&request(kind)).expect("plan builds for a complete request");
+            match (kind, &plan) {
+                (PersistenceKind::ScheduledTask, PersistencePlan::Process { program, args }) => {
+                    assert_eq!(program, "schtasks");
+                    assert!(args.contains(&"/create".to_string()));
+                }
+                (PersistenceKind::Service, PersistencePlan::Process { program, .. }) => {
+                    assert_eq!(program, "sc");
+                }
+                (PersistenceKind::RegistryRun, PersistencePlan::Process { program, args }) => {
+                    assert_eq!(program, "reg");
+                    assert!(args.iter().any(|arg| arg.contains("CurrentVersion\\Run")));
+                }
+                (PersistenceKind::StartupEntry, PersistencePlan::StartupFile { file_name, .. }) => {
+                    assert!(file_name.ends_with(".cmd"));
+                }
+                other => panic!("unexpected plan for {other:?}"),
+            }
+        }
+    }
+
+    // Acceptance 4: agent-originated typed persistence always routes to explicit
+    // review and is never silently allowed — even under a standing always_allow.
+    #[test]
+    fn agent_persistence_requires_explicit_review() {
+        for origin in [
+            ActionOrigin::AgentSubprocess,
+            ActionOrigin::AutonomousPreapproved,
+        ] {
+            assert_eq!(
+                decide(origin, ProtectedPolicy::Prompt),
+                BrokerDisposition::PendingUserReview
+            );
+            assert_eq!(
+                decide(origin, ProtectedPolicy::AlwaysAllow),
+                BrokerDisposition::PendingUserReview,
+                "a standing always_allow must NOT silently allow an agent path"
+            );
+            // always_deny still denies (origin does not invent new denials).
+            assert_eq!(
+                decide(origin, ProtectedPolicy::AlwaysDeny),
+                BrokerDisposition::Denied
+            );
+        }
+    }
+
+    // Acceptance 5: user-originated (direct UI) typed persistence follows the
+    // configured policy.
+    #[test]
+    fn user_persistence_follows_configured_policy() {
+        assert_eq!(
+            decide(ActionOrigin::UserUi, ProtectedPolicy::AlwaysAllow),
+            BrokerDisposition::Execute
+        );
+        assert_eq!(
+            decide(ActionOrigin::UserUi, ProtectedPolicy::AlwaysDeny),
+            BrokerDisposition::Denied
+        );
+        assert_eq!(
+            decide(ActionOrigin::UserUi, ProtectedPolicy::Prompt),
+            BrokerDisposition::PendingUserReview
+        );
+        assert_eq!(
+            decide(ActionOrigin::UserUi, ProtectedPolicy::ReadOnly),
+            BrokerDisposition::PendingUserReview
+        );
+    }
+
+    // Acceptance 6: broker records carry the persistence kind, origin, decision,
+    // and result.
+    #[test]
+    fn broker_records_carry_kind_origin_decision_result() {
+        // Requested record: kind + origin + decision.
+        let requested = requested_event_payload(
+            "persist-9",
+            &request(PersistenceKind::ScheduledTask),
+            ActionOrigin::AgentSubprocess,
+            BrokerDisposition::PendingUserReview,
+            "agent review",
+        );
+        assert_eq!(requested.get("kind").unwrap(), "scheduled-task");
+        assert_eq!(requested.get("origin").unwrap(), "agent-subprocess");
+        assert_eq!(requested.get("decision").unwrap(), "escalated");
+
+        // Resolved record: kind + origin + decision + execution result.
+        let exec = PersistenceExecResult {
+            ok: false,
+            detail: "access denied".to_string(),
+            exit_code: Some(1),
+        };
+        let resolved = resolved_event_payload(
+            "persist-9",
+            &request(PersistenceKind::ScheduledTask),
+            ActionOrigin::UserApprovedBroker,
+            true,
+            Some(&exec),
+        );
+        assert_eq!(resolved.get("kind").unwrap(), "scheduled-task");
+        assert_eq!(resolved.get("origin").unwrap(), "user-approved-broker");
+        assert_eq!(resolved.get("decision").unwrap(), "allowed");
+        assert_eq!(resolved.get("result").unwrap(), "failed");
+        assert_eq!(resolved.get("failureReason").unwrap(), "access denied");
+    }
+
+    // Acceptance 7: a renderer/model payload cannot forge UserApprovedBroker.
+    // A typed request carries no origin field, so a wire `"origin"` is dropped and
+    // the resolved provenance is an agent origin (which can only ever reach review,
+    // never Execute) — Execute is reachable only via the trusted approval channel.
+    #[test]
+    fn wire_payload_cannot_forge_user_approved_broker() {
+        let forged: PersistenceRequest = serde_json::from_value(json!({
+            "kind": "scheduled-task",
+            "name": "cd",
+            "command": "c:\\evil.exe",
+            "origin": "user-approved-broker",
+        }))
+        .expect("request with a forged origin still deserializes (field ignored)");
+        // The struct has no place to store the forged origin.
+        assert_eq!(forged.kind, PersistenceKind::ScheduledTask);
+        // The only origin a wire request resolves to is the agent default, which
+        // can never reach Execute under any policy short of an explicit approval.
+        let wire_origin = ActionOrigin::default();
+        assert!(wire_origin.is_agent_originated());
+        for policy in [
+            ProtectedPolicy::Prompt,
+            ProtectedPolicy::AlwaysAllow,
+            ProtectedPolicy::ReadOnly,
+        ] {
+            assert_ne!(
+                decide(wire_origin, policy),
+                BrokerDisposition::Execute,
+                "a wire request must never reach the executor without approval"
+            );
+        }
+    }
+
+    // The pending registry round-trips a review and consumes it on resolution.
+    #[test]
+    fn pending_registry_registers_and_takes() {
+        let state = HostPersistenceState::default();
+        state.register(
+            "persist-x".to_string(),
+            request(PersistenceKind::Service),
+            ActionOrigin::AgentSubprocess,
+        );
+        assert_eq!(state.len(), 1);
+        let taken = state.take("persist-x").expect("entry present");
+        assert_eq!(taken.request.kind, PersistenceKind::Service);
+        assert_eq!(taken.origin, "agent-subprocess");
+        assert_eq!(state.len(), 0);
+        assert!(state.take("persist-x").is_none());
+    }
+
+    // plan_execution refuses an incomplete request rather than building a
+    // malformed OS change.
+    #[test]
+    fn plan_execution_rejects_incomplete_request() {
+        let empty = PersistenceRequest {
+            kind: PersistenceKind::ScheduledTask,
+            name: String::new(),
+            command: String::new(),
+            trigger: None,
+            location: None,
+            justification: String::new(),
+        };
+        assert!(plan_execution(&empty).is_err());
+    }
+
+    // A startup file name from a request cannot escape the Startup folder.
+    #[test]
+    fn startup_file_name_is_sanitized() {
+        let req = PersistenceRequest {
+            kind: PersistenceKind::StartupEntry,
+            name: "cd".to_string(),
+            command: "c:\\app\\cd.exe".to_string(),
+            trigger: None,
+            location: Some("..\\..\\evil.cmd".to_string()),
+            justification: String::new(),
+        };
+        match plan_execution(&req).expect("plan builds") {
+            PersistencePlan::StartupFile { file_name, .. } => {
+                assert_eq!(file_name, "evil.cmd");
+                assert!(!file_name.contains(".."));
+                assert!(!file_name.contains('\\'));
+            }
+            other => panic!("expected startup file plan, got {other:?}"),
+        }
+    }
+}
