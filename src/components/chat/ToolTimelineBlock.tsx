@@ -9,7 +9,7 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type {
   ToolCall,
   ToolCallStatus,
@@ -217,16 +217,41 @@ function ToolRow({ tool }: { tool: ToolCall }) {
   );
 }
 
-function ToolGroup({ item }: { item: { id: string; title: string; tools: ToolCall[] } }) {
+// Remembers an explicit user expand/collapse per timeline group id. Kept at
+// module scope so the choice survives the remount that finalizing a streaming
+// message triggers — local `useState` there was what made a group flash back to
+// its old state at turn end. Absence of an entry means "follow the auto state".
+const groupOpenState = new Map<string, boolean>();
+
+function ToolGroup({
+  item,
+  isLast,
+  streaming,
+}: {
+  item: { id: string; title: string; tools: ToolCall[] };
+  isLast: boolean;
+  streaming: boolean;
+}) {
   const tools = uniqueTools(item.tools);
   const isLive = tools.some((t) => LIVE_STATUSES.has(t.status));
-  const [open, setOpen] = useState(() => tools.some((t) => LIVE_STATUSES.has(t.status)));
-  const userToggledRef = useRef(false);
+  // Auto state: a group is expanded only while it is the *active* step — it still
+  // has live work, or it is the latest step of a turn that is still streaming.
+  // It collapses to its title once the turn ends (image 2) or a later step
+  // supersedes it. Staying open through the streaming tail (rather than the bare
+  // terminal transition) is what stops a fast command from vanishing the instant
+  // you press Allow. Because this is derived from props, it cannot flicker across
+  // the finalize remount the way the old local `useState` did.
+  const auto = isLive || (streaming && isLast);
+  // A user click overrides the auto state; the choice is remembered at module
+  // scope so it survives remounts.
+  const [override, setOverride] = useState<boolean | undefined>(() => groupOpenState.get(item.id));
+  const open = override ?? auto;
 
-  useEffect(() => {
-    if (userToggledRef.current) return;
-    if (!isLive) setOpen(false);
-  }, [isLive]);
+  const toggle = () => {
+    const next = !open;
+    groupOpenState.set(item.id, next);
+    setOverride(next);
+  };
 
   const Chevron = open ? ChevronDown : ChevronRight;
 
@@ -234,7 +259,7 @@ function ToolGroup({ item }: { item: { id: string; title: string; tools: ToolCal
     <div data-tool-timeline-group="true" className="flex min-w-0 flex-col">
       <button
         type="button"
-        onClick={() => { userToggledRef.current = true; setOpen((v) => !v); }}
+        onClick={toggle}
         className="mono inline-flex items-center gap-1.5 self-start text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
       >
         <Chevron size={10} className="shrink-0" />
@@ -251,12 +276,14 @@ function ToolGroup({ item }: { item: { id: string; title: string; tools: ToolCal
   );
 }
 
-export function ToolTimelineBlock({ timeline }: { timeline?: ToolTimeline }) {
+export function ToolTimelineBlock({ timeline, streaming = false }: { timeline?: ToolTimeline; streaming?: boolean }) {
   if (!timeline || timeline.items.length === 0) return null;
+
+  const lastIndex = timeline.items.length - 1;
 
   return (
     <div data-tool-timeline-block="true" className="mb-3 flex min-w-0 flex-col gap-2">
-      {timeline.items.map((item) => {
+      {timeline.items.map((item, index) => {
         if (item.kind === "progress") {
           return (
             <div
@@ -269,7 +296,7 @@ export function ToolTimelineBlock({ timeline }: { timeline?: ToolTimeline }) {
           );
         }
 
-        return <ToolGroup key={item.id} item={item} />;
+        return <ToolGroup key={item.id} item={item} isLast={index === lastIndex} streaming={streaming} />;
       })}
     </div>
   );

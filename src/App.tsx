@@ -2663,7 +2663,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           <span className="whitespace-pre-wrap">{liveContent}</span>
         ) : (
           <>
-            <ToolTimelineBlock timeline={message.toolTimeline} />
+            <ToolTimelineBlock timeline={message.toolTimeline} streaming={message.status === "streaming"} />
             <ChatMarkdown content={liveContent} />
           </>
         )}
