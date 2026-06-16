@@ -734,6 +734,8 @@ fn command_mutates_permission_controls(command: &str) -> bool {
             "tool_permission_gate.rs",
             "protected_boundary.rs",
             "protected_policy.rs",
+            "codedweller_permissionbrokerkey",
+            "codedweller_permissionstoresequence",
         ];
         if !sources.iter().any(|name| command.contains(name)) {
             return false;
@@ -750,6 +752,7 @@ fn has_mutation_verb(command: &str) -> bool {
         "remove-item",
         "rm ",
         "del ",
+        "delete",
         "erase ",
         "copy-item",
         "copy ",
@@ -760,6 +763,7 @@ fn has_mutation_verb(command: &str) -> bool {
         ">>",
         "tee",
         "edit",
+        "cmdkey",
     ];
     VERBS.iter().any(|verb| command.contains(verb))
 }
@@ -1354,6 +1358,18 @@ mod tests {
         );
         assert!(c.hard_deny);
         assert_eq!(c.action_class, ACTION_PERMISSION_CONTROL);
+    }
+
+    // S8b. Keyring permission control mutation is hard-denied.
+    #[test]
+    fn shell_keyring_permission_control_hard_denied() {
+        let c = classify_cmd("cmdkey /delete:CodeDweller_PermissionBrokerKey");
+        assert!(c.hard_deny);
+        assert_eq!(c.action_class, ACTION_PERMISSION_CONTROL);
+
+        let c2 = classify_cmd("powershell -Command \"cmdkey /delete:CodeDweller_PermissionStoreSequence\"");
+        assert!(c2.hard_deny);
+        assert_eq!(c2.action_class, ACTION_PERMISSION_CONTROL);
     }
 
     // S9. A direct absolute Windows path in a command still classifies (the
