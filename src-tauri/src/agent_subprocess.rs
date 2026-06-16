@@ -258,7 +258,7 @@ mod windows {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-            ERROR_SUCCESS, HLOCAL, LocalFree, LUID,
+            ERROR_SUCCESS, HLOCAL, LocalFree,
         },
         Security::{
             Authorization::{
@@ -269,7 +269,7 @@ mod windows {
             CreateWellKnownSid, WinBuiltinAdministratorsSid, WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid,
             LookupPrivilegeValueW, GetTokenInformation, TokenUser, TokenGroups, TokenDefaultDacl, TokenIntegrityLevel,
             CreateRestrictedToken, SetTokenInformation,
-            SID_AND_ATTRIBUTES, TOKEN_MANDATORY_LABEL, LUID_AND_ATTRIBUTES, TOKEN_PRIVILEGES_ATTRIBUTES,
+            SID_AND_ATTRIBUTES, TOKEN_MANDATORY_LABEL, LUID_AND_ATTRIBUTES,
             ACL, DACL_SECURITY_INFORMATION,
             AllocateAndInitializeSid, FreeSid, GetLengthSid,
             PSID, SECURITY_ATTRIBUTES, SECURITY_MANDATORY_LABEL_AUTHORITY, SID_IDENTIFIER_AUTHORITY,
