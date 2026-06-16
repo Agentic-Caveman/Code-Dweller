@@ -220,7 +220,7 @@ function ToolRow({ tool }: { tool: ToolCall }) {
 function ToolGroup({ item }: { item: { id: string; title: string; tools: ToolCall[] } }) {
   const tools = uniqueTools(item.tools);
   const isLive = tools.some((t) => LIVE_STATUSES.has(t.status));
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(() => tools.some((t) => LIVE_STATUSES.has(t.status)));
   const userToggledRef = useRef(false);
 
   useEffect(() => {

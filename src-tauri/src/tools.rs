@@ -1,7 +1,7 @@
 use crate::{
     agentic_evidence::{sanitize_content, sanitize_json_value},
     agentic_types::{ToolCoverageResult, ToolSkip},
-    autonomous::{AutonomousEvaluationInput, AutonomousMode, AutonomousState},
+    autonomous::{broker_integrity_trusted, AutonomousEvaluationInput, AutonomousMode, AutonomousState},
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
@@ -512,26 +512,63 @@ pub(crate) async fn execute_call(
                     );
                     match routing.policy_decision {
                         PolicyDecision::Allow => {
-                            // Ungated/pre-approved: same row transitions pending → running.
-                            emit_tool_call_started(
-                                app,
-                                paths,
-                                &tool_name,
-                                &tool_call_id,
-                                &metadata,
-                                &target_view,
-                                "running",
-                            )?;
-                            let run = run_tool(
-                                app,
-                                paths,
-                                browser,
-                                &tool_name,
-                                &call.arguments,
-                                &metadata,
-                            )
-                            .await;
-                            tool_result_parts_from_run_tool_result(&tool_name, run, vault)
+                            // SEC-BROKER-INTEGRITY-001: auto-allows — whether from the
+                            // pre-approval gate or the boundary policy overlay — are
+                            // autonomous authority. Downgrade to a live prompt when the
+                            // broker is untrusted so the tamper suspension covers every
+                            // auto-allow path, not only the pre-approval gate.
+                            if !broker_integrity_trusted(app, paths) {
+                                match await_tool_permission_decision(
+                                    app,
+                                    paths,
+                                    &classified,
+                                    "broker-untrusted",
+                                    &tool_name,
+                                    &tool_call_id,
+                                    metadata.request_id.as_deref(),
+                                    metadata.task_id.as_deref(),
+                                    metadata.host_message_id.as_deref(),
+                                    &target_view,
+                                    &routing,
+                                )
+                                .await
+                                {
+                                    ToolPermissionGate::Allowed => {
+                                        let run = run_tool(
+                                            app,
+                                            paths,
+                                            browser,
+                                            &tool_name,
+                                            &call.arguments,
+                                            &metadata,
+                                        )
+                                        .await;
+                                        tool_result_parts_from_run_tool_result(&tool_name, run, vault)
+                                    }
+                                    ToolPermissionGate::Denied(parts) => parts,
+                                }
+                            } else {
+                                // Ungated/pre-approved: same row transitions pending → running.
+                                emit_tool_call_started(
+                                    app,
+                                    paths,
+                                    &tool_name,
+                                    &tool_call_id,
+                                    &metadata,
+                                    &target_view,
+                                    "running",
+                                )?;
+                                let run = run_tool(
+                                    app,
+                                    paths,
+                                    browser,
+                                    &tool_name,
+                                    &call.arguments,
+                                    &metadata,
+                                )
+                                .await;
+                                tool_result_parts_from_run_tool_result(&tool_name, run, vault)
+                            }
                         }
                         // always_deny on a protected boundary: a typed denial that is
                         // never prompted (distinct from the hard deny, which cannot

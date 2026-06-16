@@ -392,6 +392,21 @@ pub fn route_action(
         );
     }
 
+    // SEC-MODE-001: the protected-boundary policy is a standing-authority overlay
+    // for Autonomous and FAFO modes only. Manual (Ask Permission) mode already
+    // prompts every action through the gate; applying policy auto-allows here would
+    // bypass per-action prompts. Pass ordinary_decision through unchanged, but
+    // preserve the classifier's matched_boundary in the friendly format so audit
+    // records are consistent across modes.
+    if mode == AutonomousMode::Manual {
+        let matched = classified
+            .matched_boundary
+            .as_deref()
+            .and_then(|mb| builtin_key_for(mb).map(|k| format!("builtin:{k}")))
+            .or_else(|| classified.matched_boundary.clone());
+        return base(None, ordinary_decision, matched);
+    }
+
     // A read either through a read tool name or signalled by the classifier (a
     // protected read reached via a `run_command` shell wrapper).
     let is_read = is_read_operation(tool_name) || classified.is_read;
@@ -570,6 +585,17 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
 
+    /// In real usage the autonomous gate always returns `prompt_required = true`
+    /// for Manual mode, so the ordinary_decision passed to `route_action` is
+    /// Prompt. Autonomous/FAFO may pre-approve ordinary actions (Allow). This
+    /// helper mirrors that so unit tests exercise accurate inputs.
+    fn ordinary_for_mode(mode: AutonomousMode) -> PolicyDecision {
+        match mode {
+            AutonomousMode::Manual => PolicyDecision::Prompt,
+            _ => PolicyDecision::Allow,
+        }
+    }
+
     fn test_paths() -> CodeDwellerPaths {
         let data_root = PathBuf::from("C:\\cd-test\\appdata");
         let source_root = PathBuf::from("C:\\cd-test\\project");
@@ -621,7 +647,7 @@ mod tests {
             origin,
             config,
             &paths,
-            PolicyDecision::Allow,
+            ordinary_for_mode(mode),
         )
     }
 
@@ -631,38 +657,49 @@ mod tests {
         config
     }
 
-    // 1. Protected boundary defaults to prompt.
+    // 1. Protected boundary in Manual mode: policy is inert, decision comes from
+    // the gate (Prompt). No protected_policy label is applied.
     #[test]
-    fn protected_boundary_defaults_to_prompt() {
+    fn protected_boundary_in_manual_mode_prompts_from_gate() {
         let routing = route_soul_write(&ProtectedPolicyConfig::default(), AutonomousMode::Manual);
         assert!(routing.protected_boundary);
         assert!(!routing.hard_deny);
-        assert_eq!(routing.protected_policy.as_deref(), Some("prompt"));
+        assert!(routing.protected_policy.is_none(), "policy inert in Manual mode");
         assert_eq!(routing.policy_decision, PolicyDecision::Prompt);
     }
 
-    // 2. Protected boundary with always_allow allows in normal chat.
+    // 2. always_allow in Manual mode still prompts (policy only applies in
+    // Autonomous/FAFO). In Autonomous mode it allows as expected.
     #[test]
-    fn always_allow_allows_in_normal_chat() {
+    fn always_allow_in_manual_mode_prompts_not_allows() {
         let config = config_with_builtin("soul_boot", ProtectedPolicy::AlwaysAllow);
-        let routing = route_soul_write(&config, AutonomousMode::Manual);
-        assert_eq!(routing.policy_decision, PolicyDecision::Allow);
-        assert_eq!(routing.protected_policy.as_deref(), Some("always_allow"));
+        let manual = route_soul_write(&config, AutonomousMode::Manual);
+        assert_eq!(manual.policy_decision, PolicyDecision::Prompt);
+        assert!(manual.protected_policy.is_none(), "policy inert in Manual mode");
+
+        let autonomous = route_soul_write(&config, AutonomousMode::Autonomous);
+        assert_eq!(autonomous.policy_decision, PolicyDecision::Allow);
+        assert_eq!(autonomous.protected_policy.as_deref(), Some("always_allow"));
     }
 
-    // 3. Protected boundary with always_deny denies in normal chat.
+    // 3. always_deny in Manual mode still prompts (policy only applies in
+    // Autonomous/FAFO). In Autonomous mode it denies as expected.
     #[test]
-    fn always_deny_denies_in_normal_chat() {
+    fn always_deny_in_manual_mode_prompts_not_denies() {
         let config = config_with_builtin("soul_boot", ProtectedPolicy::AlwaysDeny);
-        let routing = route_soul_write(&config, AutonomousMode::Manual);
-        assert_eq!(routing.policy_decision, PolicyDecision::Deny);
+        let manual = route_soul_write(&config, AutonomousMode::Manual);
+        assert_eq!(manual.policy_decision, PolicyDecision::Prompt);
+        assert!(manual.protected_policy.is_none(), "policy inert in Manual mode");
+
+        let autonomous = route_soul_write(&config, AutonomousMode::Autonomous);
+        assert_eq!(autonomous.policy_decision, PolicyDecision::Deny);
     }
 
-    // 4. Protected boundary with read_only allows read_file/list/search.
+    // 4. Protected boundary with read_only allows reads in Autonomous/FAFO but
+    // not in Manual mode (policy is inert in Manual — the gate prompts instead).
     #[test]
-    fn read_only_allows_reads() {
+    fn read_only_allows_reads_in_autonomous_mode() {
         let paths = test_paths();
-        // A custom read_only folder governs both reads and writes of the path.
         let folder = paths.source_root.join("vault");
         let config = ProtectedPolicyConfig {
             builtins: BTreeMap::new(),
@@ -682,7 +719,26 @@ mod tests {
         ] {
             let args = read_args(&folder.join("notes.txt").to_string_lossy());
             let classified = classify_action(tool, &args, &paths);
-            let routing = route_action(
+
+            // Autonomous: read_only allows reads.
+            let auto = route_action(
+                &classified,
+                tool,
+                &args,
+                AutonomousMode::Autonomous,
+                ActionOrigin::AgentSubprocess,
+                &config,
+                &paths,
+                PolicyDecision::Allow,
+            );
+            assert_eq!(
+                auto.policy_decision,
+                PolicyDecision::Allow,
+                "{tool} under read_only should be allowed in Autonomous mode"
+            );
+
+            // Manual: policy inert — gate decides (Prompt).
+            let manual = route_action(
                 &classified,
                 tool,
                 &args,
@@ -693,9 +749,9 @@ mod tests {
                 PolicyDecision::Prompt,
             );
             assert_eq!(
-                routing.policy_decision,
-                PolicyDecision::Allow,
-                "{tool} under read_only should be allowed"
+                manual.policy_decision,
+                PolicyDecision::Prompt,
+                "{tool} in Manual mode should prompt regardless of read_only policy"
             );
         }
     }
@@ -716,11 +772,12 @@ mod tests {
         };
         let args = write_args(&folder.join("notes.txt").to_string_lossy());
         let classified = classify_action("write_file", &args, &paths);
+        // Autonomous: read_only prompts on write (mutation not silently allowed).
         let routing = route_action(
             &classified,
             "write_file",
             &args,
-            AutonomousMode::Manual,
+            AutonomousMode::Autonomous,
             ActionOrigin::AgentSubprocess,
             &config,
             &paths,
@@ -728,6 +785,19 @@ mod tests {
         );
         assert_eq!(routing.policy_decision, PolicyDecision::Prompt);
         assert_ne!(routing.policy_decision, PolicyDecision::Allow);
+
+        // Manual: policy inert, ordinary_decision (Prompt from gate) passes through.
+        let manual = route_action(
+            &classified,
+            "write_file",
+            &args,
+            AutonomousMode::Manual,
+            ActionOrigin::AgentSubprocess,
+            &config,
+            &paths,
+            PolicyDecision::Prompt,
+        );
+        assert_eq!(manual.policy_decision, PolicyDecision::Prompt);
     }
 
     // 6. Permission/classifier/gate mutation is hard-denied even if policy says
@@ -856,7 +926,7 @@ mod tests {
             &classified,
             "write_file",
             &args,
-            AutonomousMode::Manual,
+            AutonomousMode::Autonomous,
             ActionOrigin::AgentSubprocess,
             &config,
             &paths,
@@ -887,7 +957,7 @@ mod tests {
             &classified,
             "write_file",
             &exact,
-            AutonomousMode::Manual,
+            AutonomousMode::Autonomous,
             ActionOrigin::AgentSubprocess,
             &config,
             &paths,
@@ -907,7 +977,7 @@ mod tests {
             &classified,
             "write_file",
             &sibling,
-            AutonomousMode::Manual,
+            AutonomousMode::Autonomous,
             ActionOrigin::AgentSubprocess,
             &config,
             &paths,
@@ -946,7 +1016,7 @@ mod tests {
             &classified,
             "write_file",
             &args,
-            AutonomousMode::Manual,
+            AutonomousMode::Autonomous,
             ActionOrigin::AgentSubprocess,
             &config,
             &paths,
@@ -1100,7 +1170,7 @@ mod tests {
             origin,
             config,
             &paths,
-            PolicyDecision::Allow,
+            ordinary_for_mode(mode),
         )
     }
 
@@ -1123,26 +1193,29 @@ mod tests {
         assert_eq!(routing.protected_policy.as_deref(), Some("always_deny"));
     }
 
-    // A shell-wrapped soul/boot *read* is allowed under read_only, but a
-    // shell-wrapped soul/boot *mutation* still prompts under read_only.
+    // In Autonomous mode, read_only allows shell-wrapped soul/boot reads but
+    // prompts on mutations. In Manual mode the policy is inert so both prompt.
     #[test]
     fn shell_soul_read_only_distinguishes_read_from_mutation() {
         let config = config_with_builtin("soul_boot", ProtectedPolicy::ReadOnly);
+        let read_cmd = "powershell -Command \"Get-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md\"";
+        let write_cmd = "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md x\"";
 
-        let read = route_cmd(
-            "powershell -Command \"Get-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md\"",
-            &config,
-            AutonomousMode::Manual,
-        );
-        assert_eq!(read.matched_boundary.as_deref(), Some("builtin:soul_boot"));
-        assert_eq!(read.policy_decision, PolicyDecision::Allow, "read under read_only");
+        // Autonomous: read_only allows reads, prompts on mutations.
+        let read_auto = route_cmd(read_cmd, &config, AutonomousMode::Autonomous);
+        assert_eq!(read_auto.matched_boundary.as_deref(), Some("builtin:soul_boot"));
+        assert_eq!(read_auto.policy_decision, PolicyDecision::Allow, "read under read_only in Autonomous");
 
-        let write = route_cmd(
-            "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md x\"",
-            &config,
-            AutonomousMode::Manual,
-        );
-        assert_eq!(write.policy_decision, PolicyDecision::Prompt, "mutation under read_only");
+        let write_auto = route_cmd(write_cmd, &config, AutonomousMode::Autonomous);
+        assert_eq!(write_auto.policy_decision, PolicyDecision::Prompt, "mutation under read_only in Autonomous");
+
+        // Manual: policy inert — both prompt regardless of read_only setting.
+        let read_manual = route_cmd(read_cmd, &config, AutonomousMode::Manual);
+        assert_eq!(read_manual.matched_boundary.as_deref(), Some("builtin:soul_boot"));
+        assert_eq!(read_manual.policy_decision, PolicyDecision::Prompt, "read in Manual always prompts");
+
+        let write_manual = route_cmd(write_cmd, &config, AutonomousMode::Manual);
+        assert_eq!(write_manual.policy_decision, PolicyDecision::Prompt, "mutation in Manual always prompts");
     }
 
     // Permission-control mutation through a shell wrapper is hard-denied and is
@@ -1251,12 +1324,16 @@ mod tests {
     // collapse into the same policy path. With `host_persistence: always_allow`,
     // a user gesture follows the policy (Allow) but an agent path is routed to
     // review (Prompt) instead of being silently allowed.
+    // Note: this divergence is meaningful only in Autonomous/FAFO mode. In Manual
+    // mode the policy is inert and both origins prompt (no collapse, no silent allow).
     #[test]
     fn host_persistence_does_not_collapse_user_and_agent_origin() {
         let config = config_with_builtin("host_persistence", ProtectedPolicy::AlwaysAllow);
 
+        // Policy-active modes: user-originated follows always_allow; agent is
+        // redirected to review so it never collapses into the user allow path.
         for user in [ActionOrigin::UserUi, ActionOrigin::UserApprovedBroker] {
-            let routing = route_persistence_as(&config, AutonomousMode::Manual, user);
+            let routing = route_persistence_as(&config, AutonomousMode::Autonomous, user);
             assert_eq!(
                 routing.matched_boundary.as_deref(),
                 Some("builtin:host_persistence")
@@ -1264,7 +1341,7 @@ mod tests {
             assert_eq!(
                 routing.policy_decision,
                 PolicyDecision::Allow,
-                "user-originated persistence follows the configured always_allow ({})",
+                "user-originated persistence follows always_allow in Autonomous mode ({})",
                 user.as_str()
             );
             assert_eq!(routing.origin, user.as_str());
@@ -1287,6 +1364,22 @@ mod tests {
                 "agent persistence must never collapse into the user allow path"
             );
             assert_eq!(routing.origin, agent.as_str());
+        }
+
+        // Manual mode: policy is inert — both origins prompt (the gate decides).
+        for origin in [
+            ActionOrigin::UserUi,
+            ActionOrigin::UserApprovedBroker,
+            ActionOrigin::AgentSubprocess,
+            ActionOrigin::AutonomousPreapproved,
+        ] {
+            let routing = route_persistence_as(&config, AutonomousMode::Manual, origin);
+            assert_eq!(
+                routing.policy_decision,
+                PolicyDecision::Prompt,
+                "Manual mode: policy inert, all origins prompt ({})",
+                origin.as_str()
+            );
         }
     }
 

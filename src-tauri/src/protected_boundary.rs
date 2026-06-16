@@ -822,7 +822,16 @@ fn persistence_command_pattern(command: &str) -> Option<&'static str> {
 /// safe to treat as reversible-local. Anything not matched here falls through to
 /// the protected-by-default unknown classification.
 fn is_known_ordinary_command(command: &str) -> bool {
-    let first = command.split_whitespace().next().unwrap_or_default();
+    let raw_first = command.split_whitespace().next().unwrap_or_default();
+    // Normalize: strip any path prefix and .exe suffix so full-path invocations
+    // ("C:\Python312\python.exe script.py") match the allowlist the same way
+    // bare-name calls ("python script.py") do. Command is already lowercased.
+    let after_sep = raw_first
+        .rfind(|c| c == '/' || c == '\\')
+        .map(|i| &raw_first[i + 1..])
+        .unwrap_or(raw_first);
+    let first = after_sep.strip_suffix(".exe").unwrap_or(after_sep);
+
     const ORDINARY: &[&str] = &[
         // read / list / search
         "dir", "ls", "type", "cat", "get-content", "get-childitem", "gci", "echo",
@@ -832,16 +841,32 @@ fn is_known_ordinary_command(command: &str) -> bool {
         "git", "node", "npm", "npx", "pnpm", "yarn", "cargo", "rustc", "python", "python3",
         "pip", "pytest", "go", "deno", "bun", "tsc", "eslint", "prettier",
         // Script runners: ordinary only via `-File`/named script; their opaque
-        // inline/encoded forms are caught earlier by is_opaque_inline_execution.
+        // inline/encoded forms are caught by is_opaque_inline_execution or the
+        // inline-eval check below.
         "powershell", "pwsh",
     ];
     if !ORDINARY.contains(&first) {
         return false;
     }
+
     // Even an allowlisted leading binary is not "ordinary" if it carries a
     // mutation verb / redirect that could touch a sensitive target — let those
     // fall through to a more careful classification.
-    !command.contains(" > ") && !command.contains(" >> ")
+    if command.contains(" > ") || command.contains(" >> ") {
+        return false;
+    }
+
+    // Interpreter inline-eval flags: an arbitrary code string is executed rather
+    // than a named local script, making classification impossible. Check the
+    // second token so `python script.py -c cfg` is not caught.
+    let second = command.split_whitespace().nth(1).unwrap_or_default();
+    match first {
+        "python" | "python3" => second != "-c",
+        "node" => !matches!(second, "-e" | "-p" | "--eval" | "--print"),
+        "deno" => second != "eval",
+        "bun" => !matches!(second, "-e" | "--eval" | "--print"),
+        _ => true,
+    }
 }
 
 // --- path helpers -----------------------------------------------------------

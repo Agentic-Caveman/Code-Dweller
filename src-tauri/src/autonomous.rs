@@ -1375,7 +1375,7 @@ fn is_hard_boundary(action_class: &str) -> bool {
 /// lifecycle gate and run-start verification) — no per-tool-call disk I/O. Fails
 /// closed when the broker state is unavailable, so a missing broker can never
 /// silently confer autonomous authority.
-fn broker_integrity_trusted(app: &AppHandle, _paths: &CodeDwellerPaths) -> bool {
+pub(crate) fn broker_integrity_trusted(app: &AppHandle, _paths: &CodeDwellerPaths) -> bool {
     match app.try_state::<PermissionBrokerState>() {
         Some(broker) => broker.integrity_status().is_trusted(),
         None => false,
