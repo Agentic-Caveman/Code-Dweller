@@ -2225,6 +2225,7 @@ function ActiveCavemanSession() {
   // top; normal bottom-snapping is suppressed until the anchor is released.
   const pendingScrollTargetIdRef = useRef<string | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
+  const anchoredAssistantIdRef = useRef<string | null>(null);
   const prevStreamingRef = useRef(false);
   const [scrollSpacerHeight, setScrollSpacerHeight] = useState(0);
   // Stays true while a user message is anchored near the top, including after a
@@ -2316,9 +2317,15 @@ function ActiveCavemanSession() {
   // message that precedes it near the top — by explicit id, never inferred from
   // "the last message is a user message" (the assistant placeholder is appended
   // in the same update, so the last message is always the assistant).
+  // anchoredAssistantIdRef guards against re-firing when visibleMessages changes
+  // identity due to toolTimeline mutations on the same assistant message.
   useEffect(() => {
     activeAssistantIdRef.current = activeAssistantMessageId;
-    if (!isStreaming || !activeAssistantMessageId) return;
+    if (!isStreaming || !activeAssistantMessageId) {
+      anchoredAssistantIdRef.current = null;
+      return;
+    }
+    if (anchoredAssistantIdRef.current === activeAssistantMessageId) return;
     const index = visibleMessages.findIndex((message) => message.id === activeAssistantMessageId);
     if (index <= 0) return;
     let userId: string | null = null;
@@ -2328,7 +2335,10 @@ function ActiveCavemanSession() {
         break;
       }
     }
-    if (userId) scrollUserMessageToTop(userId);
+    if (userId) {
+      anchoredAssistantIdRef.current = activeAssistantMessageId;
+      scrollUserMessageToTop(userId);
+    }
   }, [activeAssistantMessageId, isStreaming, visibleMessages, scrollUserMessageToTop]);
 
   // Streaming tokens live in useStreamingMessageStore, not messages[]; subscribe
