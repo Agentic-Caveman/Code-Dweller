@@ -3495,8 +3495,8 @@ function PermissionsChip() {
 
   const options = [
     { mode: "ask", label: "Ask Permission", description: "prompt before each action", tone: "green" },
-    { mode: "autonomous", label: "Allowlist", description: "pre-approved actions run", tone: "amber" },
-    { mode: "fafo", label: "Welcome Home", description: "no prompts for ordinary actions", tone: "red" },
+    { mode: "autonomous", label: "Autonomous", description: "pre-approved actions run", tone: "amber" },
+    { mode: "fafo", label: "FAFO", description: "no prompts for ordinary actions", tone: "red" },
   ] as const;
 
   const choose = (next: PermissionMode) => {
@@ -5880,24 +5880,24 @@ function AutonomousModeRows() {
   return (
     <>
       <SettingsRow
-        label="Allowlist Mode"
+        label="Autonomous Mode"
         desc={`Removes per-action confirmations. ${agentName} acts on its own judgement inside the cave.`}
       >
         <span data-autonomous-mode-target className="inline-flex">
           <Toggle
             on={enabled}
             dataKey="autonomous-mode"
-            label="Allowlist Mode"
+            label="Autonomous Mode"
             onClick={() => void setEnabled(!enabled)}
           />
         </span>
       </SettingsRow>
       {enabled && (
         <SettingsRow
-          label="Welcome Home Mode"
-          desc="Skips permission prompts for ordinary actions. Protected-boundary policy still applies."
+          label="FAFO Mode"
+          desc="Skips permission prompts for ordinary actions. Protected-boundary policy applies in Autonomous and FAFO modes."
         >
-          <Toggle on={fafo} dataKey="fafo-mode" label="Welcome Home Mode" onClick={onFafoToggle} />
+          <Toggle on={fafo} dataKey="fafo-mode" label="FAFO Mode" onClick={onFafoToggle} />
         </SettingsRow>
       )}
       {confirmFafo && (
@@ -5940,7 +5940,7 @@ function FafoConfirmModal({
         className="w-full max-w-[520px] rounded-[12px] border border-[rgba(217,85,85,0.42)] bg-[rgba(11,22,38,0.97)] p-5 shadow-[0_22px_60px_rgba(0,0,0,0.55)] backdrop-blur-[30px]"
       >
         <div className="mb-3 mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-red)]">
-          Welcome Home Mode
+          FAFO Mode
         </div>
         <h2
           id="fafo-confirm-title"
@@ -5949,7 +5949,7 @@ function FafoConfirmModal({
           Let {agentName} run without prompts?
         </h2>
         <p className="mb-5 text-[12.5px] leading-[1.55] text-[var(--text-secondary)]">
-          Welcome Home runs ordinary actions immediately — no permission prompt and no pre-approval list.
+          FAFO runs ordinary actions immediately — no permission prompt and no pre-approval list.
           Protected boundaries still follow your protected-boundary policy, and any attempt to change
           permission, classifier, or gate authority stays hard-denied. You are responsible for
           everything {agentName} does.
