@@ -170,12 +170,7 @@ const LIVE_STATUSES = new Set<ToolCallStatus>(["pending", "running", "permission
 function ToolRow({ tool }: { tool: ToolCall }) {
   const status = STATUS_META[tool.status];
   const Icon = status.Icon;
-  const [open, setOpen] = useState(() => LIVE_STATUSES.has(tool.status));
-  const userToggledRef = useRef(false);
-  useEffect(() => {
-    if (userToggledRef.current) return;
-    if (!LIVE_STATUSES.has(tool.status)) setOpen(false);
-  }, [tool.status]);
+  const [open, setOpen] = useState(false);
   const targetEntries = toolTargetEntries(tool.target);
   const resultEntries = toolOutputEntries(tool);
   const auditEntries = permissionEntries(tool);
@@ -191,7 +186,7 @@ function ToolRow({ tool }: { tool: ToolCall }) {
     >
       <button
         type="button"
-        onClick={() => { userToggledRef.current = true; setOpen((v) => !v); }}
+        onClick={() => setOpen((v) => !v)}
         className="flex min-w-0 w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-[rgba(77,184,200,0.04)]"
       >
         <Chevron size={11} className="shrink-0 text-[var(--text-muted)]" />
@@ -222,6 +217,40 @@ function ToolRow({ tool }: { tool: ToolCall }) {
   );
 }
 
+function ToolGroup({ item }: { item: { id: string; title: string; tools: ToolCall[] } }) {
+  const tools = uniqueTools(item.tools);
+  const isLive = tools.some((t) => LIVE_STATUSES.has(t.status));
+  const [open, setOpen] = useState(true);
+  const userToggledRef = useRef(false);
+
+  useEffect(() => {
+    if (userToggledRef.current) return;
+    if (!isLive) setOpen(false);
+  }, [isLive]);
+
+  const Chevron = open ? ChevronDown : ChevronRight;
+
+  return (
+    <div data-tool-timeline-group="true" className="flex min-w-0 flex-col">
+      <button
+        type="button"
+        onClick={() => { userToggledRef.current = true; setOpen((v) => !v); }}
+        className="mono inline-flex items-center gap-1.5 self-start text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+      >
+        <Chevron size={10} className="shrink-0" />
+        {item.title}
+      </button>
+      {open && (
+        <div className="mt-2 flex flex-col gap-2">
+          {tools.map((tool) => (
+            <ToolRow key={tool.toolCallId} tool={tool} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ToolTimelineBlock({ timeline }: { timeline?: ToolTimeline }) {
   if (!timeline || timeline.items.length === 0) return null;
 
@@ -240,23 +269,7 @@ export function ToolTimelineBlock({ timeline }: { timeline?: ToolTimeline }) {
           );
         }
 
-        return (
-          <section
-            key={item.id}
-            data-tool-timeline-group="true"
-            className="flex min-w-0 flex-col gap-2 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.28)] p-2"
-          >
-            <div
-              data-tool-timeline-group-title="true"
-              className="mono px-1 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]"
-            >
-              {item.title}
-            </div>
-            {uniqueTools(item.tools).map((tool) => (
-              <ToolRow key={tool.toolCallId} tool={tool} />
-            ))}
-          </section>
-        );
+        return <ToolGroup key={item.id} item={item} />;
       })}
     </div>
   );
