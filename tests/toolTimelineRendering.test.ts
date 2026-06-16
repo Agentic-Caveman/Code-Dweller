@@ -62,12 +62,12 @@ function timelineFor(status: ToolCallStatus): ToolTimeline {
 }
 
 describe("ToolTimelineBlock rendering", () => {
-  test("renders progress before one tool row and leaves the final answer separate", () => {
+  test("while streaming, the latest group shows its row after the progress line", () => {
     const message: ChatTimelineMessage = {
       id: "assistant-render-1",
       role: "assistant",
       content: "The workspace contains the chat UI and timeline assembler.",
-      status: "ready",
+      status: "streaming",
       createdAt: 1,
       toolTimeline: timelineFor("success"),
     };
@@ -76,7 +76,7 @@ describe("ToolTimelineBlock rendering", () => {
       createElement(
         Fragment,
         null,
-        createElement(ToolTimelineBlock, { timeline: message.toolTimeline }),
+        createElement(ToolTimelineBlock, { timeline: message.toolTimeline, streaming: true }),
         createElement("div", { "data-final-answer": "true" }, message.content),
       ),
     );
@@ -84,33 +84,74 @@ describe("ToolTimelineBlock rendering", () => {
     expect(markup.indexOf('data-tool-timeline-progress="true"')).toBeLessThan(markup.indexOf('data-tool-call-id="call-render-1"'));
     expect(markup.match(/data-tool-call-id="call-render-1"/g)).toHaveLength(1);
     expect(markup).toContain('data-tool-status="success"');
-    expect(markup).toContain("E:\\code_dweller_tauri_dev");
-    expect(markup).toContain("Get-ChildItem src");
-    expect(markup).toContain("https://example.test/docs");
-    expect(markup).toContain("tool timeline renderer");
-    expect(markup).toContain("src\\App.tsx");
-    expect(markup).toContain("warning: trimmed");
-    expect(markup).toContain("exitCode");
-    expect(markup).toContain("matchCount");
-    expect(markup).toContain("entryCount");
+    // The active group is expanded, so its row summary is visible…
+    expect(markup).toContain("Ran workspace listing");
+    // …but the row itself spawns collapsed, so its detail block stays out of the markup.
+    expect(markup).not.toContain("Get-ChildItem src");
+    expect(markup).not.toContain("exitCode");
 
     const finalAnswerMarkup = markup.slice(markup.indexOf('data-final-answer="true"'));
     expect(htmlText(finalAnswerMarkup)).toContain(message.content);
     expect(htmlText(finalAnswerMarkup)).not.toContain("Let me inspect the workspace first.");
   });
 
-  test("renders permission-gated success and denied terminal rows without duplicate rows", () => {
-    const successMarkup = renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline: timelineFor("success") }));
-    const deniedMarkup = renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline: timelineFor("denied") }));
+  test("a finished turn collapses its command group to the title", () => {
+    // Not streaming -> the turn has ended, so the group tidies up to just its
+    // summary line (image 2) and hides the row, even though it is the last item.
+    const markup = renderToStaticMarkup(
+      createElement(ToolTimelineBlock, { timeline: timelineFor("success"), streaming: false }),
+    );
+
+    expect(markup).toContain("Ran 1 command");
+    expect(markup).not.toContain('data-tool-call-id="call-render-1"');
+    expect(markup).not.toContain("Ran workspace listing");
+  });
+
+  test("streaming success and denied rows render without duplicate rows", () => {
+    const successMarkup = renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline: timelineFor("success"), streaming: true }));
+    const deniedMarkup = renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline: timelineFor("denied"), streaming: true }));
 
     expect(successMarkup).toContain('data-tool-status="success"');
     expect(successMarkup.match(/data-tool-call-id="call-render-1"/g)).toHaveLength(1);
-    expect(successMarkup).toContain("Inspect local files");
-    expect(successMarkup).toContain("Reads project files only.");
-    expect(successMarkup).toContain("The tool needs to list source files.");
+    expect(successMarkup).toContain("Ran workspace listing");
+    // Audit detail lives behind the per-row toggle, so a collapsed row omits it.
+    expect(successMarkup).not.toContain("Inspect local files");
 
     expect(deniedMarkup).toContain('data-tool-status="denied"');
     expect(deniedMarkup.match(/data-tool-call-id="call-render-1"/g)).toHaveLength(1);
+  });
+
+  test("a superseded group collapses while the latest stays open (mid-stream)", () => {
+    const timeline: ToolTimeline = {
+      schemaVersion: 1,
+      host: { messageId: "assistant-render-2", source: "chat", requestId: "render-req-2" },
+      items: [
+        {
+          kind: "toolGroup",
+          id: "group-early",
+          title: "Ran 1 command",
+          tools: [{ toolCallId: "call-early", toolName: "run_command", status: "success", target: { summary: "Ran early step" } }],
+        },
+        { kind: "progress", id: "progress-mid", content: "Now grabbing branch/HEAD." },
+        {
+          kind: "toolGroup",
+          id: "group-latest",
+          title: "Ran 1 command",
+          tools: [{ toolCallId: "call-latest", toolName: "run_command", status: "success", target: { summary: "Ran latest step" } }],
+        },
+      ],
+    };
+
+    const markup = renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline, streaming: true }));
+
+    // Superseded group: terminal and no longer last -> collapsed, row not rendered…
+    expect(markup).not.toContain('data-tool-call-id="call-early"');
+    expect(markup).not.toContain("Ran early step");
+    // …while its title (and the next thought) stay visible.
+    expect(markup).toContain("Now grabbing branch/HEAD.");
+    // Latest group: still the most recent item of a streaming turn -> stays open.
+    expect(markup).toContain('data-tool-call-id="call-latest"');
+    expect(markup).toContain("Ran latest step");
   });
 
   test("assistant messages render ToolTimelineBlock before clean assistant content", () => {
