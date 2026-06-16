@@ -1,3 +1,4 @@
+mod agent_subprocess;
 mod agentic_evidence;
 mod agentic_plan;
 mod agentic_planner;

@@ -534,16 +534,16 @@ pub(crate) async fn execute_call(
                                 .await
                                 {
                                     ToolPermissionGate::Allowed => {
-                                        let run = run_tool(
+                                        run_allowed_tool_parts(
                                             app,
                                             paths,
                                             browser,
                                             &tool_name,
                                             &call.arguments,
                                             &metadata,
+                                            vault,
                                         )
-                                        .await;
-                                        tool_result_parts_from_run_tool_result(&tool_name, run, vault)
+                                        .await
                                     }
                                     ToolPermissionGate::Denied(parts) => parts,
                                 }
@@ -558,16 +558,16 @@ pub(crate) async fn execute_call(
                                     &target_view,
                                     "running",
                                 )?;
-                                let run = run_tool(
+                                run_allowed_tool_parts(
                                     app,
                                     paths,
                                     browser,
                                     &tool_name,
                                     &call.arguments,
                                     &metadata,
+                                    vault,
                                 )
-                                .await;
-                                tool_result_parts_from_run_tool_result(&tool_name, run, vault)
+                                .await
                             }
                         }
                         // always_deny on a protected boundary: a typed denial that is
@@ -594,16 +594,16 @@ pub(crate) async fn execute_call(
                                 &target_view,
                                 "running",
                             )?;
-                            let run = run_tool(
+                            run_allowed_tool_parts(
                                 app,
                                 paths,
                                 browser,
                                 &tool_name,
                                 &call.arguments,
                                 &metadata,
+                                vault,
                             )
-                            .await;
-                            tool_result_parts_from_run_tool_result(&tool_name, run, vault)
+                            .await
                         }
                         PolicyDecision::Prompt => {
                             // PERM-AWAIT-001: pause this exact tool call at the
@@ -625,16 +625,16 @@ pub(crate) async fn execute_call(
                             .await
                             {
                                 ToolPermissionGate::Allowed => {
-                                    let run = run_tool(
+                                    run_allowed_tool_parts(
                                         app,
                                         paths,
                                         browser,
                                         &tool_name,
                                         &call.arguments,
                                         &metadata,
+                                        vault,
                                     )
-                                    .await;
-                                    tool_result_parts_from_run_tool_result(&tool_name, run, vault)
+                                    .await
                                 }
                                 ToolPermissionGate::Denied(parts) => parts,
                             }
@@ -840,7 +840,7 @@ fn debug_eval_preapproved(
 fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
     match parts.permission.as_str() {
         "denied" | "policy-denied" | "hard-denied" | "persistence-review"
-        | "persistence-blocked" | "persistence-denied" => "denied",
+        | "persistence-blocked" | "persistence-denied" | "containment-denied" => "denied",
         "permission_timeout" | "permission_cancelled" => "cancelled",
         _ => {
             if parts.ok {
@@ -1515,6 +1515,35 @@ fn persistence_denied_tool_result_parts(
     }
 }
 
+/// Typed Phase-5 denial for an agent raw-shell subprocess that attempted to
+/// bypass the broker or launch elevated. The command did not execute.
+fn agent_subprocess_denial_tool_result_parts(
+    denial: &crate::agent_subprocess::ContainmentDenial,
+) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "containment-denied",
+            "decision": "deny",
+            "actionClass": denial.action_class,
+            "matchedBoundary": denial.matched_boundary,
+            "reason": denial.reason,
+            "safeAlternative": denial.safe_alternative,
+            "brokerPathAvailable": denial.broker_path_available,
+            "retryRawPathPointless": denial.retry_raw_path_pointless,
+            "surface": denial.surface.map(|surface| surface.as_str()),
+            "instruction": "Do not retry the same raw shell path. Use the safe alternative when one is available.",
+        })),
+        error: Some(denial.reason.clone()),
+        permission: "containment-denied".to_string(),
+        error_kind: Some("agent-subprocess-containment".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+    }
+}
+
 /// Build the typed tool result returned to the model when a call is not
 /// approved. The original `tool_call_id` is preserved by the caller.
 fn denied_tool_result_parts(
@@ -1658,7 +1687,7 @@ async fn run_tool(
         "search_large_file" => search_large_file_inner(app, paths, args, metadata).await,
         "read_large_file_range" => read_large_file_range_inner(app, paths, args, metadata).await,
         "read_json" => read_json(args),
-        "run_command" => run_command(app, paths, args).await,
+        "run_command" => run_command(app, paths, args, metadata).await,
         "knowledge_search" => {
             crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
         }
@@ -2221,10 +2250,39 @@ fn rehydrate_json(value: &mut Value, vault: &crate::secret_vault::SecretVault) {
     }
 }
 
+async fn run_allowed_tool_parts(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    browser: Option<&BrowserControllerState>,
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+    vault: &crate::secret_vault::SecretVault,
+) -> ToolResultParts {
+    if tool_name == "run_command" {
+        if let Some(command) = args.get("command").and_then(Value::as_str) {
+            match crate::agent_subprocess::evaluate_agent_command(
+                metadata_origin(metadata),
+                command,
+            ) {
+                crate::agent_subprocess::ContainmentDecision::Deny(denial) => {
+                    return agent_subprocess_denial_tool_result_parts(&denial);
+                }
+                crate::agent_subprocess::ContainmentDecision::AllowContained(_)
+                | crate::agent_subprocess::ContainmentDecision::AllowTrusted => {}
+            }
+        }
+    }
+
+    let run = run_tool(app, paths, browser, tool_name, args, metadata).await;
+    tool_result_parts_from_run_tool_result(tool_name, run, vault)
+}
+
 async fn run_command(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
     use tauri::Manager;
     let command_line = string_arg(args, "command")?;
@@ -2242,13 +2300,40 @@ async fn run_command(
         .filter(|value| !value.trim().is_empty())
         .map(|value| PathBuf::from(value.trim()))
         .unwrap_or_else(|| paths.source_root.clone());
-    // F3/18e: route this ordinary agent/tool subprocess's network traffic through
-    // the loopback egress checkpoint. The parent environment is inherited as-is;
-    // only the proxy vars are added (empty until the proxy has bound a port).
+    // F3/18e: route this subprocess's network traffic through the loopback egress
+    // checkpoint. The parent environment is inherited as-is; only the proxy vars
+    // are added (empty until the proxy has bound a port).
     let proxy_env = app
         .state::<crate::secret_egress::EgressProxyState>()
         .shared
         .proxy_env();
+    if crate::agent_subprocess::provenance_for_origin(metadata_origin(metadata))
+        .is_agent_raw_shell()
+    {
+        let output = crate::agent_subprocess::spawn_agent_default(
+            program.to_string(),
+            args_vec,
+            cwd.clone(),
+            proxy_env,
+        )
+        .await?;
+        let mut value = build_run_command_output(
+            &command_line,
+            program,
+            &cwd,
+            output.exit_code,
+            output.stdout,
+            output.stderr,
+        );
+        if let Some(object) = value.as_object_mut() {
+            object.insert("containment".to_string(), json!(output.containment));
+            if let Some(warning) = output.containment_warning {
+                object.insert("containmentWarning".to_string(), json!(warning));
+            }
+        }
+        return Ok(value);
+    }
+
     let output = tokio::process::Command::new(program)
         .args(&args_vec)
         .current_dir(&cwd)
@@ -4580,6 +4665,39 @@ mod tests {
     }
 
     #[test]
+    fn agent_subprocess_containment_denial_is_structured_tool_result() {
+        let denial = crate::agent_subprocess::ContainmentDenial {
+            action_class: "action:host-persistence",
+            matched_boundary: "host_persistence",
+            reason: "raw agent shell attempted to create or mutate Task Scheduler persistence"
+                .to_string(),
+            safe_alternative: "Submit the exact request through the typed host-persistence broker."
+                .to_string(),
+            broker_path_available: true,
+            retry_raw_path_pointless: true,
+            surface: Some(crate::agent_subprocess::PersistenceSurface::ScheduledTask),
+        };
+
+        let parts = agent_subprocess_denial_tool_result_parts(&denial);
+        assert!(!parts.ok);
+        assert_eq!(parts.permission, "containment-denied");
+        assert_eq!(
+            parts.error_kind.as_deref(),
+            Some("agent-subprocess-containment")
+        );
+        assert_eq!(terminal_tool_status(&parts), "denied");
+
+        let output = parts.output.expect("structured output");
+        assert_eq!(
+            output.get("actionClass").unwrap(),
+            "action:host-persistence"
+        );
+        assert_eq!(output.get("matchedBoundary").unwrap(), "host_persistence");
+        assert_eq!(output.get("brokerPathAvailable").unwrap(), true);
+        assert_eq!(output.get("retryRawPathPointless").unwrap(), true);
+    }
+
+    #[test]
     fn tool_output_view_projects_structured_fields() {
         let parts = ToolResultParts {
             ok: true,
@@ -4685,7 +4803,8 @@ mod tests {
     #[test]
     fn policy_denied_event_payload_carries_origin() {
         let root = std::env::temp_dir().join(format!("cd-origin-{}", Uuid::new_v4()));
-        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
         let mut args = BTreeMap::new();
         args.insert(
             "command".to_string(),
