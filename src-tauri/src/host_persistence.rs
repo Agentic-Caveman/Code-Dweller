@@ -697,14 +697,22 @@ pub struct PersistenceOutcome {
     pub detail: String,
 }
 
+/// A parked interception: the responder that wakes it, plus the generation
+/// `request_id` it belongs to so a stopped generation can release it
+/// ([`HostPersistenceState::cancel_request`]), mirroring the tool-permission gate.
+struct PersistenceWaiter {
+    generation_id: Option<String>,
+    responder: oneshot::Sender<PersistenceOutcome>,
+}
+
 #[derive(Default)]
 pub struct HostPersistenceState {
     pending: Mutex<Vec<PendingPersistence>>,
-    /// Blocking waiters keyed by request id. A raw-shell interception that routes
-    /// to review parks here until [`HostPersistenceState::signal`] delivers the
-    /// resolved outcome (or the await times out). The typed-entry path
-    /// ([`host_persistence_request`]) registers no waiter and is unaffected.
-    waiters: Mutex<HashMap<String, oneshot::Sender<PersistenceOutcome>>>,
+    /// Blocking waiters keyed by persistence request id. A raw-shell interception
+    /// that routes to review parks here until [`HostPersistenceState::signal`]
+    /// delivers the resolved outcome (or the await times out). The typed-entry
+    /// path ([`host_persistence_request`]) registers no waiter and is unaffected.
+    waiters: Mutex<HashMap<String, PersistenceWaiter>>,
 }
 
 impl HostPersistenceState {
@@ -749,9 +757,19 @@ impl HostPersistenceState {
     /// intercepted tool call awaits. Resolving the review (via
     /// [`host_persistence_resolve`]) signals this so the agent sees the real
     /// approve/deny outcome rather than a stale pending disposition.
-    pub fn register_waiter(&self, request_id: String) -> oneshot::Receiver<PersistenceOutcome> {
-        let (sender, receiver) = oneshot::channel();
-        self.waiters.lock().unwrap().insert(request_id, sender);
+    pub fn register_waiter(
+        &self,
+        request_id: String,
+        generation_id: Option<String>,
+    ) -> oneshot::Receiver<PersistenceOutcome> {
+        let (responder, receiver) = oneshot::channel();
+        self.waiters.lock().unwrap().insert(
+            request_id,
+            PersistenceWaiter {
+                generation_id,
+                responder,
+            },
+        );
         receiver
     }
 
@@ -759,14 +777,32 @@ impl HostPersistenceState {
     /// missing waiter (typed-entry path, an already timed-out call, or a cancelled
     /// generation) is a no-op.
     pub fn signal(&self, request_id: &str, outcome: PersistenceOutcome) {
-        if let Some(sender) = self.waiters.lock().unwrap().remove(request_id) {
-            let _ = sender.send(outcome);
+        if let Some(waiter) = self.waiters.lock().unwrap().remove(request_id) {
+            let _ = waiter.responder.send(outcome);
         }
     }
 
     /// Drop a waiter without resolving it (timeout / dropped-responder cleanup).
     pub fn remove_waiter(&self, request_id: &str) {
         self.waiters.lock().unwrap().remove(request_id);
+    }
+
+    /// Release every waiter tied to a stopped generation. Dropping the responder
+    /// both wakes any still-parked interception (its receiver resolves to an
+    /// error, falling back to the pending result) and frees the map entry so a
+    /// cancelled-without-resolve review cannot orphan a sender. Returns the number
+    /// released. Mirrors `PendingToolPermissions::cancel_request`.
+    pub fn cancel_request(&self, generation_id: &str) -> usize {
+        let mut waiters = self.waiters.lock().unwrap();
+        let ids: Vec<String> = waiters
+            .iter()
+            .filter(|(_, waiter)| waiter.generation_id.as_deref() == Some(generation_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            waiters.remove(id);
+        }
+        ids.len()
     }
 
     #[cfg(test)]
@@ -1307,7 +1343,7 @@ mod tests {
     #[test]
     fn waiter_receives_resolved_outcome_and_is_consumed() {
         let state = HostPersistenceState::default();
-        let mut receiver = state.register_waiter("persist-w".to_string());
+        let mut receiver = state.register_waiter("persist-w".to_string(), Some("gen-1".to_string()));
         // Nothing delivered yet.
         assert!(receiver.try_recv().is_err());
 
@@ -1342,7 +1378,8 @@ mod tests {
     #[test]
     fn removed_waiter_is_not_signalled() {
         let state = HostPersistenceState::default();
-        let mut receiver = state.register_waiter("persist-timeout".to_string());
+        let mut receiver =
+            state.register_waiter("persist-timeout".to_string(), Some("gen-1".to_string()));
         state.remove_waiter("persist-timeout");
         state.signal(
             "persist-timeout",
@@ -1355,6 +1392,33 @@ mod tests {
         );
         // Sender was dropped by remove_waiter; the receiver resolves to an error.
         assert!(receiver.try_recv().is_err());
+    }
+
+    // A stopped generation releases every waiter tied to it (and only those),
+    // freeing the map entry so a cancelled-without-resolve review cannot orphan a
+    // sender. Mirrors the tool-permission gate's cancel_request.
+    #[test]
+    fn cancel_request_releases_generation_waiters_only() {
+        let state = HostPersistenceState::default();
+        let mut mine = state.register_waiter("persist-a".to_string(), Some("gen-1".to_string()));
+        let mut other = state.register_waiter("persist-b".to_string(), Some("gen-2".to_string()));
+
+        let released = state.cancel_request("gen-1");
+        assert_eq!(released, 1);
+        // gen-1's waiter is gone: its sender was dropped, so the receiver errors
+        // and the map entry is freed (a later resolve is a no-op).
+        assert!(mine.try_recv().is_err());
+        // gen-2's waiter is untouched and still resolves normally.
+        state.signal(
+            "persist-b",
+            PersistenceOutcome {
+                approved: true,
+                executed: true,
+                ok: true,
+                detail: "kept".to_string(),
+            },
+        );
+        assert_eq!(other.try_recv().expect("untouched waiter woken").detail, "kept");
     }
 
     // Quote-aware tokenizer: a quoted field with spaces is one token with its

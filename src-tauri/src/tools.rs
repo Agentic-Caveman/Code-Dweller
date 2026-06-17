@@ -1396,7 +1396,9 @@ async fn intercept_host_persistence_command(
                 let receiver = state.as_ref().map(|state| {
                     let state = state.inner();
                     state.register(request_id.clone(), req.clone(), origin);
-                    state.register_waiter(request_id.clone())
+                    // Tie the waiter to the generation so a stopped generation
+                    // releases it (parity with the tool-permission gate).
+                    state.register_waiter(request_id.clone(), metadata.request_id.clone())
                 });
                 emit_requested(
                     &request_id,
