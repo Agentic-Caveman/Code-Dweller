@@ -47,6 +47,36 @@ fn default_allowlist() -> Vec<String> {
     vec!["localhost".to_string(), "127.0.0.1".to_string()]
 }
 
+/// Optional override for the tainted-session allowlist: a JSON array of host
+/// strings under the config dir. Absent in a default install.
+fn allowlist_config_path(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("egress-allowlist.json")
+}
+
+/// Resolve the tainted-session allowlist used at proxy startup: the configured
+/// override when it is present and parses to a non-empty host list, otherwise the
+/// default (loopback-only) allowlist.
+pub fn configured_allowlist(config_dir: &std::path::Path) -> Vec<String> {
+    let Ok(body) = std::fs::read_to_string(allowlist_config_path(config_dir)) else {
+        return default_allowlist();
+    };
+    match serde_json::from_str::<Vec<String>>(&body) {
+        Ok(hosts) => {
+            let hosts: Vec<String> = hosts
+                .into_iter()
+                .map(|host| host.trim().to_string())
+                .filter(|host| !host.is_empty())
+                .collect();
+            if hosts.is_empty() {
+                default_allowlist()
+            } else {
+                hosts
+            }
+        }
+        Err(_) => default_allowlist(),
+    }
+}
+
 /// Shared, mutable proxy policy. Held behind an `Arc` so the running accept loop
 /// and the session lifecycle both reference the same state.
 pub struct EgressShared {
@@ -503,6 +533,40 @@ mod tests {
             evaluate("127.0.0.1", "GET /", true, &allowlist(), &vault),
             EgressVerdict::Allow
         );
+    }
+
+    #[test]
+    fn set_allowlist_replaces_policy_lowercased() {
+        let shared = EgressShared::default();
+        shared.set_allowlist(vec!["API.Internal.Test".to_string()]);
+        assert_eq!(shared.allowlist(), vec!["api.internal.test".to_string()]);
+        assert!(hostname_allowed("api.internal.test", true, &shared.allowlist()));
+        assert!(!hostname_allowed("localhost", true, &shared.allowlist()));
+    }
+
+    #[test]
+    fn configured_allowlist_prefers_override_else_default() {
+        let dir = std::env::temp_dir().join(format!("cd-egress-allow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = allowlist_config_path(&dir);
+
+        // No override file → default loopback-only allowlist.
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(configured_allowlist(&dir), default_allowlist());
+
+        // Valid, non-empty override → applied verbatim.
+        std::fs::write(&path, br#"["api.internal.test"]"#).unwrap();
+        assert_eq!(configured_allowlist(&dir), vec!["api.internal.test".to_string()]);
+
+        // Empty array → falls back to the default.
+        std::fs::write(&path, b"[]").unwrap();
+        assert_eq!(configured_allowlist(&dir), default_allowlist());
+
+        // Invalid JSON → falls back to the default.
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(configured_allowlist(&dir), default_allowlist());
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
