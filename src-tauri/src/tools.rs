@@ -452,6 +452,7 @@ pub(crate) async fn execute_call(
                         &tool_call_id,
                         &metadata,
                     )
+                    .await
                 } else {
                     // SEC: a prompted debug-eval may skip the prompt ONLY when the
                     // TRUSTED backend permission store already holds a standing/session
@@ -1333,7 +1334,7 @@ fn emit_hard_deny_event(
 /// blocked with a message that directs the model to the typed broker. The actual
 /// persistence runs only later, through the broker-owned executor, once a user
 /// approves the review — never as a side effect of ordinary shell approval.
-fn intercept_host_persistence_command(
+async fn intercept_host_persistence_command(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
@@ -1388,18 +1389,46 @@ fn intercept_host_persistence_command(
                 persistence_denied_tool_result_parts(&req)
             } else {
                 let request_id = format!("persist-{}", Uuid::new_v4());
-                if let Some(state) = app.try_state::<HostPersistenceState>() {
-                    state
-                        .inner()
-                        .register(request_id.clone(), req.clone(), origin);
-                }
+                // Register the pending review and a blocking waiter *before*
+                // surfacing the prompt so a fast resolve can never race ahead of
+                // the waiter.
+                let state = app.try_state::<HostPersistenceState>();
+                let receiver = state.as_ref().map(|state| {
+                    let state = state.inner();
+                    state.register(request_id.clone(), req.clone(), origin);
+                    state.register_waiter(request_id.clone())
+                });
                 emit_requested(
                     &request_id,
                     &req,
                     BrokerDisposition::PendingUserReview,
                     "Raw persistence converted to a typed broker review; awaiting user approval.",
                 );
-                persistence_review_tool_result_parts(&req, &request_id)
+                // Block this tool call until the user resolves the review so the
+                // agent reports the real approve/deny outcome rather than a stale
+                // "pending" disposition. If the broker state is unavailable, or the
+                // review is abandoned past the timeout, fall back to the pending
+                // result (unchanged prior behaviour).
+                match (state, receiver) {
+                    (Some(state), Some(receiver)) => {
+                        let outcome = host_persistence::await_persistence_decision(
+                            state.inner(),
+                            &request_id,
+                            receiver,
+                            Duration::from_secs(DEFAULT_TOOL_PERMISSION_TIMEOUT_SECS),
+                        )
+                        .await;
+                        match outcome {
+                            Some(outcome) => persistence_resolved_tool_result_parts(
+                                &req,
+                                &request_id,
+                                &outcome,
+                            ),
+                            None => persistence_review_tool_result_parts(&req, &request_id),
+                        }
+                    }
+                    _ => persistence_review_tool_result_parts(&req, &request_id),
+                }
             }
         }
         RawPersistenceOutcome::Block(reason) => {
@@ -1464,6 +1493,55 @@ fn persistence_review_tool_result_parts(
         exit_code: None,
         stderr: None,
         recoverable: Some(false),
+    }
+}
+
+/// Typed result for a persistence review the user has resolved. The interception
+/// blocks on the broker until this is known, so the agent reports the real
+/// approve/deny outcome instead of a stale `pending_user_review` disposition.
+fn persistence_resolved_tool_result_parts(
+    req: &host_persistence::PersistenceRequest,
+    request_id: &str,
+    outcome: &host_persistence::PersistenceOutcome,
+) -> ToolResultParts {
+    if outcome.approved {
+        ToolResultParts {
+            ok: outcome.ok,
+            output: Some(json!({
+                "permission": "persistence-approved",
+                "decision": "approved",
+                "persistenceType": req.kind.as_str(),
+                "requestId": request_id,
+                "reason": "The user approved this persistence request and the broker executed it.",
+                "detail": outcome.detail,
+            })),
+            error: None,
+            permission: "persistence-approved".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+        }
+    } else {
+        ToolResultParts {
+            ok: false,
+            output: Some(json!({
+                "permission": "persistence-denied",
+                "decision": "denied",
+                "persistenceType": req.kind.as_str(),
+                "requestId": request_id,
+                "reason": "The user denied this persistence request.",
+                "instruction": "The user denied this persistence change. Do not retry it.",
+            })),
+            error: Some("The user denied the persistence request.".to_string()),
+            permission: "persistence-denied".to_string(),
+            error_kind: Some("persistence-denied".to_string()),
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: Some(false),
+        }
     }
 }
 
