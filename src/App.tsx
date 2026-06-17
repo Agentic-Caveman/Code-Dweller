@@ -19,8 +19,6 @@ import {
 import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 import {
   ArrowUp,
   ArchiveRestore,
@@ -96,7 +94,14 @@ import { ModelControlCenter } from "./components/ModelControlCenter";
 import { contextRingMetrics } from "./components/chat/contextMetrics";
 import { ToolTimelineBlock } from "./components/chat/ToolTimelineBlock";
 import { TokenCounter } from "./components/chat/TokenCounter";
+import { Button } from "./components/ui/Button";
+import { Card } from "./components/ui/Card";
+import { CodeBlock } from "./components/ui/CodeBlock";
+import { Menu } from "./components/ui/Menu";
+import { PanelHeader } from "./components/ui/PanelHeader";
 import { PlaceholderBadge } from "./components/ui/Placeholder";
+import { SessionCard } from "./components/ui/SessionCard";
+import { toneAlpha, toneVar, type Tone } from "./components/ui/tones";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
 import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
@@ -162,34 +167,9 @@ type ViewId =
   | "paintings"
   | "settings";
 
-type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
 type ChatMode = InteractionMode;
 
 const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
-
-const toneVar: Record<Tone, string> = {
-  cyan: "var(--accent-cyan)",
-  blue: "var(--accent-blue)",
-  gold: "var(--accent-gold)",
-  green: "var(--status-green)",
-  red: "var(--status-red)",
-  amber: "var(--status-amber)",
-  muted: "var(--text-muted)",
-};
-
-
-
-const toneRgb: Record<Tone, string> = {
-  cyan: "77, 184, 200",
-  blue: "58, 123, 213",
-  gold: "201, 168, 76",
-  green: "61, 186, 110",
-  red: "217, 85, 85",
-  amber: "217, 144, 58",
-  muted: "61, 90, 122",
-};
-
-const toneAlpha = (tone: Tone, alpha: number) => `rgba(${toneRgb[tone]}, ${alpha})`;
 
 // Single persistent rail used everywhere. Tools is a drawer toggle in chat,
 // a no-op elsewhere (kept in list so the icon never disappears between views).
@@ -1247,11 +1227,6 @@ function formatSessionTokenCount(tokens: number): string {
   return String(tokens);
 }
 
-function formatSessionMeta(session: SessionMetadata): string {
-  const messageLabel = session.messageCount === 1 ? "msg" : "msgs";
-  return `${session.messageCount} ${messageLabel} · ${formatSessionTokenCount(session.tokenCount)} tokens`;
-}
-
 function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; onOpenLibrary?: () => void }) {
   const activeSessionId = useChatHistoryStore((state) => state.sessionId);
   const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
@@ -1331,46 +1306,15 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
         </div>
         <div className="flex flex-col gap-1.5" data-session-list="drawer">
           {filtered.map((session) => (
-            <button
+            <SessionCard
               key={session.sessionId}
-              onClick={() => void handleLoad(session.sessionId)}
-              data-session-row
-              data-session-id={session.sessionId}
-              data-session-title={session.title}
-              data-session-updated-at={session.updatedAt}
-              data-active={session.sessionId === activeSessionId}
-              className={cn(
-                "group flex items-start gap-4 rounded-[12px] px-4 py-3 text-left transition hover:bg-[rgba(77,184,200,0.06)]",
-                session.sessionId === activeSessionId && "bg-[rgba(77,184,200,0.07)]",
-              )}
-            >
-              <StatusDot tone={session.sessionId === activeSessionId ? "cyan" : "muted"} size={7} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[17px] font-semibold text-[var(--text-primary)]">{session.title}</span>
-                <span className="mono mt-1 block truncate text-[12px] tracking-[1.2px] text-[var(--text-secondary)]">
-                  {formatSessionMeta(session)}
-                </span>
-              </span>
-              <span title={session.updatedAt} className="mono mt-0.5 shrink-0 text-[10px] text-[var(--text-muted)]">
-                {formatSessionTimestamp(session.updatedAt)}
-              </span>
-              <span
-                role="button"
-                tabIndex={0}
-                title="Delete session"
-                data-session-delete
-                data-requires-confirmation="true"
-                onClick={(event) => void handleDelete(session, event as unknown as MouseEvent<HTMLButtonElement>)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    void handleDelete(session, event as unknown as MouseEvent<HTMLButtonElement>);
-                  }
-                }}
-                className="ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-[var(--text-muted)] opacity-0 transition hover:bg-[rgba(255,91,91,0.12)] hover:text-[var(--status-red)] group-hover:opacity-100"
-              >
-                <X size={13} />
-              </span>
-            </button>
+              session={session}
+              active={session.sessionId === activeSessionId}
+              compact
+              showPreview={false}
+              onLoad={() => void handleLoad(session.sessionId)}
+              onDelete={(event) => void handleDelete(session, event)}
+            />
           ))}
           {filtered.length === 0 && (
             <div className="mono rounded-[10px] border border-[var(--glass-border)] px-4 py-5 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
@@ -2535,19 +2479,13 @@ function NewSessionEmptyState() {
 
 function RecentSessionChip({ session, onLoad }: { session: SessionMetadata; onLoad: () => void }) {
   return (
-    <button
-      onClick={onLoad}
-      data-session-row
-      data-session-id={session.sessionId}
-      data-session-updated-at={session.updatedAt}
-      className="group min-h-[64px] rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.52)] px-3.5 py-3 text-left shadow-[0_12px_24px_rgba(0,0,0,0.16)] transition hover:border-[rgba(77,184,200,0.32)] hover:bg-[rgba(20,34,54,0.68)]"
-    >
-      <StatusDot tone="cyan" size={5} />
-      <div className="mt-2 truncate text-[13px] font-semibold text-[var(--text-primary)]">{session.title}</div>
-      <div className="mono mt-1 truncate text-[10px] tracking-[0.6px] text-[var(--text-secondary)]">
-        {formatSessionTimestamp(session.updatedAt)} · {session.messageCount} msgs
-      </div>
-    </button>
+    <SessionCard
+      session={session}
+      compact
+      showPreview={false}
+      onLoad={onLoad}
+      className="shadow-[0_12px_24px_rgba(0,0,0,0.16)]"
+    />
   );
 }
 
@@ -2876,21 +2814,9 @@ const chatMarkdownComponents: Components = {
     }
     if (language) {
       return (
-        <SyntaxHighlighter
-          language={language}
-          PreTag="div"
-          style={oneDark}
-          customStyle={{
-            margin: "12px 0",
-            borderRadius: 10,
-            border: "1px solid var(--glass-border)",
-            background: "rgba(8,14,24,0.72)",
-            fontSize: "12px",
-            lineHeight: 1.55,
-          }}
-        >
-          {code}
-        </SyntaxHighlighter>
+        <div className="my-3 overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.72)]">
+          <CodeBlock code={code} language={language} showLineNumbers={false} />
+        </div>
       );
     }
     return (
@@ -3742,9 +3668,9 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
         <ChevronDown size={10} className={cn("transition-transform", isOpen && "rotate-180")} />
       </button>
       {isOpen && (
-        <div
+        <Menu
           role="menu"
-          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[238px] overflow-hidden rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[28px]"
+          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[238px] overflow-hidden p-1.5"
         >
           {options.map((option) => {
             const OptionIcon = option.icon;
@@ -3782,7 +3708,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
               </button>
             );
           })}
-        </div>
+        </Menu>
       )}
     </div>
   );
@@ -4287,17 +4213,9 @@ function SmallButton({
   onClick?: () => void;
 }) {
   return (
-    <button
-      onClick={onClick}
-      className={cn("rounded-[7px] border px-3 py-1.5 text-[11px] font-semibold tracking-[0.2px]")}
-      style={{
-        borderColor: filled ? toneVar[tone] : toneAlpha(tone, 0.33),
-        background: filled ? toneVar[tone] : "transparent",
-        color: filled ? "var(--bg-base)" : toneVar[tone],
-      }}
-    >
+    <Button onClick={onClick} tone={tone} variant={filled ? "primary" : "ghost"}>
       {children}
-    </button>
+    </Button>
   );
 }
 
@@ -4321,23 +4239,13 @@ function RecentSessions() {
   return (
     <PanelBlock label="recent sessions" right="View all ->" onRightClick={() => setOpenDrawer("chat")}>
       {sessions.map((session) => (
-        <button
+        <SessionCard
           key={session.sessionId}
-          onClick={() => void loadSessionById(session.sessionId)}
-          data-session-row
-          data-session-id={session.sessionId}
-          data-session-updated-at={session.updatedAt}
-          className="rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5 text-left"
-        >
-          <div className="mb-1 flex items-center gap-2">
-            <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-gold)]">Session</span>
-            <span title={session.updatedAt} className="ml-auto mono text-[9.5px] text-[var(--text-muted)]">
-              {formatSessionTimestamp(session.updatedAt)}
-            </span>
-          </div>
-          <div className="text-[var(--font-ui)] leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
-          <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">{formatSessionTokenCount(session.tokenCount)} tokens</div>
-        </button>
+          session={session}
+          compact
+          showPreview={false}
+          onLoad={() => void loadSessionById(session.sessionId)}
+        />
       ))}
       {sessions.length === 0 && (
         <div className="mono rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.24)] px-3 py-4 text-center text-[10.5px] tracking-[0.6px] text-[var(--text-muted)]">
@@ -4361,25 +4269,26 @@ function PanelBlock({
   right?: string;
   onRightClick?: () => void;
 }) {
+  const headerRight = (
+    <>
+      {pulse && <StatusDot tone="blue" pulse size={5} />}
+      {right &&
+        (onRightClick ? (
+          <button
+            type="button"
+            onClick={onRightClick}
+            className="mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--accent-cyan)]"
+          >
+            {right}
+          </button>
+        ) : (
+          <span className="mono text-[10px] text-[var(--text-muted)]">{right}</span>
+        ))}
+    </>
+  );
   return (
     <section>
-      <div className="mb-3 flex items-center gap-2">
-        <SectionLabel>{label}</SectionLabel>
-        <div className="h-px flex-1 bg-[var(--glass-border)]" />
-        {pulse && <StatusDot tone="blue" pulse size={5} />}
-        {right &&
-          (onRightClick ? (
-            <button
-              type="button"
-              onClick={onRightClick}
-              className="mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--accent-cyan)]"
-            >
-              {right}
-            </button>
-          ) : (
-            <span className="mono text-[10px] text-[var(--text-muted)]">{right}</span>
-          ))}
-      </div>
+      <PanelHeader label={label} right={headerRight} />
       <div className="flex flex-col gap-2">{children}</div>
     </section>
   );
@@ -4563,69 +4472,6 @@ function SessionFilterPill({ children, active }: { children: ReactNode; active?:
     >
       {children}
     </button>
-  );
-}
-
-function SessionCard({
-  session,
-  active,
-  onLoad,
-  onDelete,
-}: {
-  session: SessionMetadata;
-  active: boolean;
-  onLoad: () => void;
-  onDelete: (event: MouseEvent<HTMLButtonElement>) => void;
-}) {
-  return (
-    <article
-      data-session-row
-      data-session-id={session.sessionId}
-      data-session-title={session.title}
-      data-session-updated-at={session.updatedAt}
-      data-active={active}
-      className={cn(
-        "group flex min-h-[118px] flex-col gap-[7px] rounded-[11px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.4)] px-3.5 py-3 transition hover:border-[rgba(77,184,200,0.34)] hover:bg-[rgba(20,34,54,0.56)]",
-        active && "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.08)]",
-      )}
-    >
-      <button onClick={onLoad} className="flex min-h-0 flex-1 flex-col gap-[7px] text-left">
-        <div className="flex items-center gap-2">
-          <span className="mono text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-cyan)]">
-            Session
-          </span>
-          {session.contextSize > 0 && (
-            <span className="mono rounded-[3px] bg-[rgba(201,168,76,0.14)] px-[5px] py-px text-[8.5px] font-semibold tracking-[0.5px] text-[var(--accent-gold)]">
-              {formatSessionTokenCount(session.contextSize)} ctx
-            </span>
-          )}
-          <span className="flex-1" />
-          <span title={session.updatedAt} className="mono text-[9.5px] text-[var(--text-muted)]">
-            {formatSessionTimestamp(session.updatedAt)}
-          </span>
-        </div>
-        <div className="line-clamp-2 text-[13px] font-medium leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
-        <div className="mono line-clamp-2 text-[10px] leading-[1.45] tracking-[0.3px] text-[var(--text-muted)]">{session.preview}</div>
-      </button>
-      <div className="mt-auto flex items-center gap-1.5">
-        <span className="mono rounded-[3px] border border-[var(--border)] px-1.5 py-px text-[9px] tracking-[0.3px] text-[var(--text-muted)]">
-          {session.messageCount} msgs
-        </span>
-        <span className="mono rounded-[3px] border border-[var(--border)] px-1.5 py-px text-[9px] tracking-[0.3px] text-[var(--text-muted)]">
-          {formatSessionTokenCount(session.tokenCount)} tokens
-        </span>
-        <span className="flex-1" />
-        <button
-          title="Delete session"
-          onClick={onDelete}
-          data-session-delete
-          data-requires-confirmation="true"
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-muted)] opacity-70 transition hover:bg-[rgba(255,91,91,0.12)] hover:text-[var(--status-red)] group-hover:opacity-100"
-        >
-          <X size={13} />
-        </button>
-      </div>
-    </article>
   );
 }
 
@@ -5967,13 +5813,7 @@ function MessagingSettingsCard() {
 
 function SettingsCard({ title, sub, danger = false, children }: { title: string; sub?: string; danger?: boolean; children: ReactNode }) {
   return (
-    <section
-      className="mb-4 rounded-[14px] border px-[18px] py-4"
-      style={{
-        background: danger ? "rgba(217,85,85,0.03)" : "rgba(13,27,46,0.4)",
-        borderColor: danger ? "rgba(217,85,85,0.19)" : "var(--glass-border)",
-      }}
-    >
+    <Card danger={danger} className="mb-4 px-[18px] py-4">
       <div className="mb-3.5">
         <div className="text-[14px] font-semibold" style={{ color: danger ? toneVar.red : "var(--text-primary)" }}>
           {title}
@@ -5981,7 +5821,7 @@ function SettingsCard({ title, sub, danger = false, children }: { title: string;
         {sub && <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">{sub}</div>}
       </div>
       <div className="flex flex-col">{children}</div>
-    </section>
+    </Card>
   );
 }
 

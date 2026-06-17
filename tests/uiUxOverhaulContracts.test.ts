@@ -135,3 +135,40 @@ describe("Phase 2 token system", () => {
     expect(rootBlock).not.toContain("--glassBg");
   });
 });
+
+describe("Phase 3 UI primitives", () => {
+  test("shared UI primitive files exist and export the expected APIs", () => {
+    const primitiveFiles = [
+      ["Button.tsx", "export function Button"],
+      ["Chip.tsx", "export function Chip"],
+      ["Card.tsx", "export function Card"],
+      ["PanelHeader.tsx", "export function PanelHeader"],
+      ["Menu.tsx", "export function Menu"],
+      ["SessionCard.tsx", "export function SessionCard"],
+      ["CodeBlock.tsx", "export function CodeBlock"],
+      ["tones.ts", "export const toneVar"],
+    ] as const;
+
+    for (const [file, exportName] of primitiveFiles) {
+      const primitivePath = new URL(`../src/components/ui/${file}`, import.meta.url);
+      expect(existsSync(primitivePath)).toBe(true);
+      expect(readFileSync(primitivePath, "utf8")).toContain(exportName);
+    }
+  });
+
+  test("App consumes the shared primitive layer for common chrome", () => {
+    expect(appSource).toContain('from "./components/ui/Button"');
+    expect(appSource).toContain('from "./components/ui/Card"');
+    expect(appSource).toContain('from "./components/ui/CodeBlock"');
+    expect(appSource).toContain('from "./components/ui/Menu"');
+    expect(appSource).toContain('from "./components/ui/PanelHeader"');
+    expect(appSource).toContain('from "./components/ui/SessionCard"');
+    expect(appSource).toContain('from "./components/ui/tones"');
+    expect(appSource).toContain("<Button");
+    expect(appSource).toContain("<Card");
+    expect(appSource).toContain("<CodeBlock");
+    expect(appSource).toContain("<Menu");
+    expect(appSource).toContain("<PanelHeader");
+    expect(appSource).toContain("<SessionCard");
+  });
+});

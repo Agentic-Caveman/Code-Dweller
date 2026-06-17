@@ -1,0 +1,31 @@
+import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+
+export function CodeBlock({
+  code,
+  language = "text",
+  showLineNumbers = true,
+}: {
+  code: string;
+  language?: string;
+  showLineNumbers?: boolean;
+}) {
+  return (
+    <SyntaxHighlighter
+      language={language}
+      style={oneDark}
+      showLineNumbers={showLineNumbers}
+      customStyle={{
+        margin: 0,
+        minHeight: "100%",
+        background: "transparent",
+        color: "var(--text-primary)",
+        fontSize: "12px",
+        lineHeight: 1.55,
+      }}
+      codeTagProps={{ className: "mono" }}
+    >
+      {code}
+    </SyntaxHighlighter>
+  );
+}
