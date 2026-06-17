@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { useSessionUiStore } from "../src/stores/sessionUiStore";
 
 const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const appCssSource = readFileSync(new URL("../src/App.css", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const taskBoardStoreSource = readFileSync(new URL("../src/stores/taskBoardStore.ts", import.meta.url), "utf8");
 const sessionUiStoreSource = readFileSync(new URL("../src/stores/sessionUiStore.ts", import.meta.url), "utf8");
 const chatHistoryStoreSource = readFileSync(new URL("../src/stores/chatHistoryStore.ts", import.meta.url), "utf8");
@@ -106,5 +107,31 @@ describe("Phase 1 truth wiring", () => {
     expect(popover).toContain("onClick");
     expect(popover).toContain("disabled=");
     expect(popover).toContain("No session messages to compact");
+  });
+});
+
+describe("Phase 2 token system", () => {
+  test("global CSS exposes the requested type, color, surface, and radius tokens", () => {
+    expect(appCssSource).toContain("--font-display: 20px");
+    expect(appCssSource).toContain("--font-body: 14px");
+    expect(appCssSource).toContain("--font-ui: 12px");
+    expect(appCssSource).toContain("--font-label: 10.5px");
+    expect(appCssSource).toContain("--text-muted: #56789e");
+    expect(appCssSource).toContain("--status-amber: #e08230");
+    expect(appCssSource).toContain("--glass-bg-faint: rgba(13, 27, 46, 0.30)");
+    expect(appCssSource).toContain("--r-sm: 7px");
+    expect(appCssSource).toContain("--r-md: 12px");
+    expect(appCssSource).toContain("--r-lg: 20px");
+    expect(appCssSource).toContain("outline: 2px solid var(--accent-cyan)");
+  });
+
+  test("legacy camelCase CSS token aliases are removed from the root token block", () => {
+    const rootBlock = appCssSource.match(/:root \{[\s\S]*?\n\}/)?.[0] ?? "";
+
+    expect(rootBlock).not.toContain("--bgBase");
+    expect(rootBlock).not.toContain("--bgSurface");
+    expect(rootBlock).not.toContain("--textMuted");
+    expect(rootBlock).not.toContain("--accentGold");
+    expect(rootBlock).not.toContain("--glassBg");
   });
 });

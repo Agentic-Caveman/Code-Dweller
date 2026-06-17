@@ -509,10 +509,10 @@ function TopStrip({
   return (
     <header className="absolute left-[60px] right-0 top-0 z-10 flex h-12 items-center justify-between bg-[rgba(8,14,24,0.35)] px-6 backdrop-blur-[20px]">
       <div className="flex items-center gap-3">
-        <span data-session-title={title} className="text-[14.5px] font-semibold tracking-[0.1px] text-[var(--text-primary)]">
+        <span data-session-title={title} className="text-[var(--font-body)] font-semibold text-[var(--text-primary)]">
           {title}
         </span>
-        {subtitle && <span className="mono text-[11px] tracking-[0.4px] text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
+        {subtitle && <span className="mono text-[var(--font-label)] text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
       </div>
       <div className="flex items-center gap-2.5">
         {showActiveModel && <ActiveModelIndicator />}
@@ -1298,11 +1298,11 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
-      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[22px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.78)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
         <MessageCircle size={15} className="text-[var(--accent-cyan)]" />
-        <span className="mono text-[12px] font-semibold uppercase tracking-[4px] text-[var(--text-secondary)]">Chat Sessions</span>
+        <span className="text-[var(--font-label)] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">Chat Sessions</span>
         <button title="Close chat sessions" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
           <X size={18} />
         </button>
@@ -2919,7 +2919,7 @@ const chatMarkdownComponents: Components = {
 
 function ChatMarkdown({ content }: { content: string }) {
   return (
-    <div className="min-w-0 text-[13.5px] font-semibold leading-[1.65] text-[var(--text-primary)]">
+    <div className="min-w-0 text-[var(--font-body)] font-normal leading-[1.65] text-[var(--text-primary)]">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMarkdownComponents}>
         {content || " "}
       </ReactMarkdown>
@@ -3193,7 +3193,7 @@ function ChatBubble({
         onFocus={() => setIsComposerFocused(true)}
         onMouseDown={() => setIsComposerFocused(true)}
         className={cn(
-          "w-full max-w-[760px] rounded-[22px] border bg-[rgba(13,27,46,0.68)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-200",
+          "w-full max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-200",
           isComposerFocused ? focusGlow : "border-[var(--glass-border-hi)] shadow-[0_12px_48px_rgba(0,0,0,0.5)]",
         )}
       >
@@ -3207,7 +3207,7 @@ function ChatBubble({
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder={isEmptySession ? "what are we breaking today" : ""}
-          className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[14.5px] font-semibold leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+          className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[var(--font-body)] font-normal leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
         {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
@@ -4260,7 +4260,7 @@ function Dashboard() {
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
         <div className="flex min-w-0 flex-col gap-5 overflow-hidden">
-          <div className="flex h-full min-h-[300px] flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-[var(--glass-border)] bg-[rgba(8,16,28,0.2)] text-[var(--dashboard-muted)]">
+          <div className="flex h-full min-h-[300px] flex-col items-center justify-center gap-2 rounded-[var(--r-md)] border border-dashed border-[var(--glass-border)] bg-[var(--glass-bg-faint)] text-[var(--dashboard-muted)]">
             <span className="text-[13px] font-semibold">No active tasks</span>
             <span className="text-[11px]">Task board is empty</span>
           </div>
@@ -4335,7 +4335,7 @@ function RecentSessions() {
               {formatSessionTimestamp(session.updatedAt)}
             </span>
           </div>
-          <div className="text-[12.5px] leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
+          <div className="text-[var(--font-ui)] leading-[1.4] text-[var(--text-primary)]">{session.title}</div>
           <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">{formatSessionTokenCount(session.tokenCount)} tokens</div>
         </button>
       ))}
