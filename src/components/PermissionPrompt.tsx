@@ -126,6 +126,14 @@ export function PermissionPromptCard({
               Missing backend fields: {view.missingFields.join(", ")}
             </p>
           )}
+          {activeRequest.resolveError && (
+            <p
+              data-permission-resolve-error="true"
+              className="m-0 whitespace-pre-wrap rounded-[6px] border border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[11px] font-semibold text-[var(--status-red)]"
+            >
+              {activeRequest.resolveError} You can retry the approval.
+            </p>
+          )}
         </div>
 
         <PermissionDetailList title="target" entries={view.targetDetails} />
@@ -175,7 +183,7 @@ export function PermissionPromptCard({
             onClick={() => void approve()}
             className="rounded-[8px] border border-[rgba(201,168,76,0.45)] bg-[var(--accent-gold)] px-4 py-2 text-[12px] font-semibold text-[var(--bg-base)]"
           >
-            Allow
+            {activeRequest.resolveError ? "Retry" : "Allow"}
           </button>
         </div>
       </section>
