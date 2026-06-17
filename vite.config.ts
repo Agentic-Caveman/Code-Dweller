@@ -195,6 +195,8 @@ type DevPreferences = {
   agentName: string;
   userName: string;
   firstRun: boolean;
+  agentViewportOpenByDefault: boolean;
+  autoCompactAt75: boolean;
   [key: string]: unknown;
 };
 
@@ -887,6 +889,8 @@ function defaultDevPreferences(): DevPreferences {
     agentName: "Agent",
     userName: "User",
     firstRun: true,
+    agentViewportOpenByDefault: true,
+    autoCompactAt75: false,
   };
 }
 
@@ -898,6 +902,9 @@ async function readDevPreferencesDocument(): Promise<DevPreferences> {
     agentName: String(existing?.agentName || "Agent"),
     userName: String(existing?.userName || "User"),
     firstRun: typeof existing?.firstRun === "boolean" ? existing.firstRun : true,
+    agentViewportOpenByDefault:
+      typeof existing?.agentViewportOpenByDefault === "boolean" ? existing.agentViewportOpenByDefault : true,
+    autoCompactAt75: typeof existing?.autoCompactAt75 === "boolean" ? existing.autoCompactAt75 : false,
   };
 }
 
@@ -914,6 +921,10 @@ async function updateDevPreferences(request: IncomingMessage) {
   if (typeof patch?.agentName === "string") next.agentName = patch.agentName.trim() || "Agent";
   if (typeof patch?.userName === "string") next.userName = patch.userName.trim() || "User";
   if (typeof patch?.firstRun === "boolean") next.firstRun = patch.firstRun;
+  if (typeof patch?.agentViewportOpenByDefault === "boolean") {
+    next.agentViewportOpenByDefault = patch.agentViewportOpenByDefault;
+  }
+  if (typeof patch?.autoCompactAt75 === "boolean") next.autoCompactAt75 = patch.autoCompactAt75;
   await writeDevPreferencesDocument(next);
   return next;
 }

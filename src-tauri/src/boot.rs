@@ -15,6 +15,8 @@ use tauri::State;
 const DEFAULT_AGENT_NAME: &str = "Agent";
 const DEFAULT_USER_NAME: &str = "User";
 const DEFAULT_REASONING_EFFORT: &str = "medium";
+const DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT: bool = true;
+const DEFAULT_AUTO_COMPACT_AT_75: bool = false;
 const REASONING_EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
 
 fn normalize_reasoning_effort(value: &str) -> String {
@@ -41,6 +43,8 @@ pub struct AppPreferences {
     pub agent_name: String,
     pub user_name: String,
     pub first_run: bool,
+    pub agent_viewport_open_by_default: bool,
+    pub auto_compact_at75: bool,
     pub chatgpt_subscription_reasoning_effort: String,
 }
 
@@ -50,6 +54,8 @@ pub struct PreferencePatch {
     pub agent_name: Option<String>,
     pub user_name: Option<String>,
     pub first_run: Option<bool>,
+    pub agent_viewport_open_by_default: Option<bool>,
+    pub auto_compact_at75: Option<bool>,
     pub chatgpt_subscription_reasoning_effort: Option<String>,
 }
 
@@ -164,6 +170,8 @@ pub(crate) fn boot_context_for_paths(
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
+        agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
+        auto_compact_at75: preferences.auto_compact_at75,
         chatgpt_subscription_reasoning_effort: preferences
             .chatgpt_subscription_reasoning_effort
             .clone(),
@@ -245,6 +253,8 @@ pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResul
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
+        agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
+        auto_compact_at75: preferences.auto_compact_at75,
         chatgpt_subscription_reasoning_effort: preferences
             .chatgpt_subscription_reasoning_effort
             .clone(),
@@ -277,6 +287,8 @@ fn prompt_file_for_paths(paths: &CodeDwellerPaths, file_name: &str) -> CommandRe
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
+        agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
+        auto_compact_at75: preferences.auto_compact_at75,
         chatgpt_subscription_reasoning_effort: preferences
             .chatgpt_subscription_reasoning_effort
             .clone(),
@@ -369,6 +381,15 @@ fn preferences_set_inner(
     if let Some(first_run) = patch.first_run {
         document.insert("firstRun".to_string(), Value::Bool(first_run));
     }
+    if let Some(open_by_default) = patch.agent_viewport_open_by_default {
+        document.insert(
+            "agentViewportOpenByDefault".to_string(),
+            Value::Bool(open_by_default),
+        );
+    }
+    if let Some(auto_compact) = patch.auto_compact_at75 {
+        document.insert("autoCompactAt75".to_string(), Value::Bool(auto_compact));
+    }
     if let Some(effort) = patch.chatgpt_subscription_reasoning_effort {
         set_string(
             &mut document,
@@ -436,6 +457,24 @@ fn ensure_preference_defaults(document: &mut Map<String, Value>) {
         document.insert("firstRun".to_string(), Value::Bool(true));
     }
     if !document
+        .get("agentViewportOpenByDefault")
+        .is_some_and(Value::is_boolean)
+    {
+        document.insert(
+            "agentViewportOpenByDefault".to_string(),
+            Value::Bool(DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT),
+        );
+    }
+    if !document
+        .get("autoCompactAt75")
+        .is_some_and(Value::is_boolean)
+    {
+        document.insert(
+            "autoCompactAt75".to_string(),
+            Value::Bool(DEFAULT_AUTO_COMPACT_AT_75),
+        );
+    }
+    if !document
         .get("chatgptSubscriptionReasoningEffort")
         .is_some_and(Value::is_string)
     {
@@ -467,6 +506,14 @@ fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
             .get("firstRun")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        agent_viewport_open_by_default: document
+            .get("agentViewportOpenByDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or(DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT),
+        auto_compact_at75: document
+            .get("autoCompactAt75")
+            .and_then(Value::as_bool)
+            .unwrap_or(DEFAULT_AUTO_COMPACT_AT_75),
         chatgpt_subscription_reasoning_effort: normalize_reasoning_effort(
             document
                 .get("chatgptSubscriptionReasoningEffort")
@@ -1087,6 +1134,8 @@ Keep this user-authored text.
                 first_run: Some(false),
                 agent_name: None,
                 user_name: None,
+                agent_viewport_open_by_default: None,
+                auto_compact_at75: None,
                 chatgpt_subscription_reasoning_effort: None,
             },
         )
@@ -1115,6 +1164,8 @@ Keep this user-authored text.
                 first_run: Some(false),
                 agent_name: None,
                 user_name: None,
+                agent_viewport_open_by_default: None,
+                auto_compact_at75: None,
                 chatgpt_subscription_reasoning_effort: None,
             },
         )

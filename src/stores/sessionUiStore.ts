@@ -218,6 +218,7 @@ interface SessionUiStore {
   // Chronological docked-open order; the most recently opened panel docks
   // closest to the right edge. Panels leave the list when closed/detached.
   dockOrder: PanelId[];
+  openDrawer: "chat" | "tools" | null;
   noThink: boolean;
   incognito: boolean;
   setPanelMode: (panelId: PanelId, mode: PanelMode) => void;
@@ -225,6 +226,8 @@ interface SessionUiStore {
   setPanelWidth: (panelId: PanelId, width: number) => void;
   panelDockWidth: (panelId: PanelId) => number;
   setPanelAlwaysOnTop: (panelId: PanelId, alwaysOnTop: boolean) => void;
+  setOpenDrawer: (drawer: "chat" | "tools" | null) => void;
+  toggleOpenDrawer: (drawer: "chat" | "tools") => void;
   toggleNoThink: () => void;
   toggleIncognito: () => void;
 
@@ -279,6 +282,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   return {
   panels: createInitialPanels(),
   dockOrder: [],
+  openDrawer: null,
   noThink: false,
   incognito: false,
   setPanelMode: (panelId, mode) =>
@@ -325,6 +329,9 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       panels: {
         ...state.panels,
         [panelId]: { ...state.panels[panelId], alwaysOnTop } } })),
+  setOpenDrawer: (drawer) => instrumentedSet({ openDrawer: drawer }),
+  toggleOpenDrawer: (drawer) =>
+    instrumentedSet((state) => ({ openDrawer: state.openDrawer === drawer ? null : drawer })),
   toggleNoThink: () => instrumentedSet((state) => ({ noThink: !state.noThink })),
   toggleIncognito: () => instrumentedSet((state) => ({ incognito: !state.incognito })),
 

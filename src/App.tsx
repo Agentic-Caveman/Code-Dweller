@@ -96,6 +96,7 @@ import { ModelControlCenter } from "./components/ModelControlCenter";
 import { contextRingMetrics } from "./components/chat/contextMetrics";
 import { ToolTimelineBlock } from "./components/chat/ToolTimelineBlock";
 import { TokenCounter } from "./components/chat/TokenCounter";
+import { PlaceholderBadge } from "./components/ui/Placeholder";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
 import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
@@ -208,6 +209,7 @@ function App() {
   const panelRoute = getDetachedPanelRoute();
   useConsoleShortcut(panelRoute);
   useZoomShortcuts();
+  useNewSessionShortcut(panelRoute);
 
   if (panelRoute) {
     return <DetachedPanelShell panelId={panelRoute} />;
@@ -308,6 +310,22 @@ function useZoomShortcuts() {
   }, []);
 }
 
+function useNewSessionShortcut(panelRoute: PanelId | null) {
+  useEffect(() => {
+    if (panelRoute) return undefined;
+    const handler = (event: globalThis.KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.shiftKey) return;
+      const isNewSessionShortcut = event.key.toLowerCase() === "n";
+      if (!isNewSessionShortcut) return;
+      event.preventDefault();
+      void useChatHistoryStore.getState().createNewSession();
+      useSessionUiStore.getState().setOpenDrawer(null);
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [panelRoute]);
+}
+
 // Panels are independent open/closed states: opening one never closes another.
 // Clicking a panel control toggles only that panel.
 async function togglePanelDocked(panelId: PanelId): Promise<void> {
@@ -356,12 +374,11 @@ function LeftRail({
   setActiveView: (view: ViewId) => void;
   chatChrome?: boolean;
 }) {
-  const [activeDrawer, setActiveDrawer] = useState<"chat" | "tools" | null>(null);
+  const activeDrawer = useSessionUiStore((state) => state.openDrawer);
+  const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
+  const toggleOpenDrawer = useSessionUiStore((state) => state.toggleOpenDrawer);
   const helpMode = useSessionUiStore((state) => state.helpMode);
   const toggleHelpMode = useSessionUiStore((state) => state.toggleHelpMode);
-
-  const toggleDrawer = (drawer: "chat" | "tools") =>
-    setActiveDrawer((current) => (current === drawer ? null : drawer));
 
   return (
     <>
@@ -402,15 +419,15 @@ function LeftRail({
                 title={item.label}
                 onClick={() => {
                   if (isToolsItem) {
-                    toggleDrawer("tools");
+                    toggleOpenDrawer("tools");
                     return;
                   }
                   if (chatActsAsDrawer) {
-                    toggleDrawer("chat");
+                    toggleOpenDrawer("chat");
                     return;
                   }
                   if (isRealView) {
-                    setActiveDrawer(null);
+                    setOpenDrawer(null);
                     setActiveView(item.id as ViewId);
                   }
                 }}
@@ -464,8 +481,16 @@ function LeftRail({
           <Settings size={16} strokeWidth={1.7} />
         </button>
       </aside>
-      {activeDrawer === "chat" && <ChatSessionsDrawer onClose={() => setActiveDrawer(null)} />}
-      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setActiveDrawer(null)} setActiveView={setActiveView} />}
+      {activeDrawer === "chat" && (
+        <ChatSessionsDrawer
+          onClose={() => setOpenDrawer(null)}
+          onOpenLibrary={() => {
+            setOpenDrawer(null);
+            setActiveView("sessions");
+          }}
+        />
+      )}
+      {activeDrawer === "tools" && <ToolsDrawer onClose={() => setOpenDrawer(null)} setActiveView={setActiveView} />}
     </>
   );
 }
@@ -590,6 +615,9 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   const interactionMode = useChatHistoryStore((state) => state.interactionMode);
   const setInteractionMode = useChatHistoryStore((state) => state.setInteractionMode);
   const messages = useChatHistoryStore((state) => state.messages);
+  const agentViewportOpenByDefault = usePreferencesStore(
+    (state) => state.preferences?.agentViewportOpenByDefault ?? true,
+  );
   const handleModeChange = (mode: ChatMode) => {
     void setInteractionMode(mode).catch(() => undefined);
   };
@@ -601,14 +629,14 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   // the other. Caveman opens nothing and closes nothing.
   useEffect(() => {
     if (interactionMode === "agentic") {
-      void openPanelDocked("agentViewport");
+      if (agentViewportOpenByDefault) void openPanelDocked("agentViewport");
       void openPanelDocked("taskBoard");
     }
     if (interactionMode === "code") {
-      void openPanelDocked("codeViewport");
+      if (agentViewportOpenByDefault) void openPanelDocked("codeViewport");
       void openPanelDocked("projectRoot");
     }
-  }, [interactionMode]);
+  }, [agentViewportOpenByDefault, interactionMode]);
 
   return (
     <div
@@ -1224,7 +1252,7 @@ function formatSessionMeta(session: SessionMetadata): string {
   return `${session.messageCount} ${messageLabel} · ${formatSessionTokenCount(session.tokenCount)} tokens`;
 }
 
-function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
+function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; onOpenLibrary?: () => void }) {
   const activeSessionId = useChatHistoryStore((state) => state.sessionId);
   const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
   const createNewSession = useChatHistoryStore((state) => state.createNewSession);
@@ -1289,7 +1317,7 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
             <Plus size={18} />
           </span>
           <span className="text-[18px] font-extrabold text-[var(--text-primary)]">New Session</span>
-          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">⌘N</span>
+          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">Ctrl+N</span>
         </button>
         <SectionLabel>Recent</SectionLabel>
         <div className="mt-3 mb-3 flex items-center rounded-[11px] border border-[rgba(148,176,212,0.35)] bg-[rgba(8,14,24,0.28)] px-4 py-2.5">
@@ -1354,7 +1382,14 @@ function ChatSessionsDrawer({ onClose }: { onClose: () => void }) {
       <div className="mono flex items-center border-t border-[var(--glass-border)] px-5 py-4 text-[13px] tracking-[1.4px] text-[var(--text-secondary)]">
         <History size={14} className="mr-3" />
         {sessions.length} sessions
-        <span className="ml-auto">library -&gt;</span>
+        <button
+          type="button"
+          data-open-chat-library
+          onClick={onOpenLibrary}
+          className="mono ml-auto text-[13px] tracking-[1.4px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+        >
+          library -&gt;
+        </button>
       </div>
     </motion.aside>
   );
@@ -3179,7 +3214,7 @@ function ChatBubble({
           <BubbleIcon icon={Plus} title="Attach files" onClick={() => fileInputRef.current?.click()} />
           <ComposerToggle
             icon={Brain}
-            title="No-think backend support is not available in this Tauri build"
+            title="No-think — PLACEHOLDER (backend not in this build)"
             active={noThink}
             onClick={toggleNoThink}
             dataKey="no-think"
@@ -3228,6 +3263,14 @@ function ChatBubble({
 function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
   // Clicking the context ring itself is excluded so its own toggle handles it.
   const ref = useDismissableMenu<HTMLDivElement>(true, onClose, "[data-context-ring]");
+  const messageCount = useChatHistoryStore((state) => state.messages.length);
+  const runCompact = useChatHistoryStore((state) => state.runCompact);
+  const compactDisabled = messageCount === 0;
+  const handleCompact = async () => {
+    if (compactDisabled) return;
+    await runCompact("manual");
+    onClose();
+  };
   return (
     <div
       ref={ref}
@@ -3242,7 +3285,13 @@ function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
       </div>
       <div className="mt-4 flex items-center justify-between border-t border-[var(--glass-border)] pt-3">
           <ActiveModelIndicator compact />
-        <button className="mono text-[9.5px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+        <button
+          type="button"
+          disabled={compactDisabled}
+          title={compactDisabled ? "No session messages to compact" : "Compact this session"}
+          onClick={() => void handleCompact()}
+          className="mono text-[9.5px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+        >
           /compact -&gt;
         </button>
       </div>
@@ -3478,7 +3527,7 @@ function ComposerToggle({
       onClick={onClick}
       className={cn(
         "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full border transition",
-        disabled && "cursor-not-allowed opacity-45",
+        disabled && "cursor-not-allowed opacity-40",
         active
           ? "border-[rgba(77,184,200,0.32)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)] shadow-[0_0_12px_rgba(77,184,200,0.18)]"
           : "border-transparent bg-transparent text-[var(--text-muted)] hover:border-[var(--glass-border)] hover:text-[var(--text-primary)]",
@@ -4177,10 +4226,24 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
   );
 }
 
+function dashboardGreeting(date = new Date()) {
+  const hour = date.getHours();
+  if (hour < 5) return "Up late";
+  if (hour < 12) return "Good morning";
+  if (hour < 18) return "Good afternoon";
+  return "Good evening";
+}
+
 function Dashboard() {
   const preferences = usePreferencesStore((store) => store.preferences);
+  const tasks = useTaskBoardStore((store) => store.tasks);
+  const isStreaming = useChatHistoryStore((store) => store.isStreaming);
   const userName = preferences?.userName?.trim() ?? "";
   const agentName = preferences?.agentName?.trim() || "Caveman";
+  const queuedTaskCount = tasks.filter((task) => task.status === "queued").length;
+  const taskClause =
+    queuedTaskCount > 0 ? ` · ${queuedTaskCount} task${queuedTaskCount === 1 ? "" : "s"} queued` : "";
+  const greeting = dashboardGreeting();
   return (
     <div
       className="contents"
@@ -4192,8 +4255,8 @@ function Dashboard() {
       }
     >
       <TopStrip
-        title={userName ? `Good evening, ${userName}` : "Good evening"}
-        subtitle={`· ${agentName} is idle · 4 tasks queued`}
+        title={userName ? `${greeting}, ${userName}` : greeting}
+        subtitle={`· ${agentName} is ${isStreaming ? "working" : "idle"}${taskClause}`}
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
         <div className="flex min-w-0 flex-col gap-5 overflow-hidden">
@@ -4242,6 +4305,7 @@ function RecentSessions() {
   const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
   const listSessions = useChatHistoryStore((state) => state.listSessions);
   const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
+  const setOpenDrawer = useSessionUiStore((state) => state.setOpenDrawer);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
 
   useEffect(() => {
@@ -4255,7 +4319,7 @@ function RecentSessions() {
   }, [listSessions, refreshToken]);
 
   return (
-    <PanelBlock label="recent sessions" right="View all ->">
+    <PanelBlock label="recent sessions" right="View all ->" onRightClick={() => setOpenDrawer("chat")}>
       {sessions.map((session) => (
         <button
           key={session.sessionId}
@@ -4289,11 +4353,13 @@ function PanelBlock({
   children,
   pulse,
   right,
+  onRightClick,
 }: {
   label: string;
   children: ReactNode;
   pulse?: boolean;
   right?: string;
+  onRightClick?: () => void;
 }) {
   return (
     <section>
@@ -4301,7 +4367,18 @@ function PanelBlock({
         <SectionLabel>{label}</SectionLabel>
         <div className="h-px flex-1 bg-[var(--glass-border)]" />
         {pulse && <StatusDot tone="blue" pulse size={5} />}
-        {right && <span className="mono text-[10px] text-[var(--text-muted)]">{right}</span>}
+        {right &&
+          (onRightClick ? (
+            <button
+              type="button"
+              onClick={onRightClick}
+              className="mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--accent-cyan)]"
+            >
+              {right}
+            </button>
+          ) : (
+            <span className="mono text-[10px] text-[var(--text-muted)]">{right}</span>
+          ))}
       </div>
       <div className="flex flex-col gap-2">{children}</div>
     </section>
@@ -5315,7 +5392,17 @@ function ZoomSettingsRow() {
 }
 
 function SettingsBody() {
+  const preferences = usePreferencesStore((store) => store.preferences);
+  const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
   const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
+  const agentViewportOpenByDefault = preferences?.agentViewportOpenByDefault ?? true;
+  const autoCompactAt75 = preferences?.autoCompactAt75 ?? false;
+  const placeholderLabel = (label: string) => (
+    <span className="inline-flex items-center gap-2">
+      {label}
+      <PlaceholderBadge />
+    </span>
+  );
   return (
     <div className="overflow-auto p-6">
       <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
@@ -5325,21 +5412,31 @@ function SettingsBody() {
         <SettingsRow label="Your name" desc="How the agent addresses you.">
           <PreferenceNameInput field="userName" label="Your name" placeholder="Your name" />
         </SettingsRow>
-        <SettingsRow label="Theme">
+        <SettingsRow label={placeholderLabel("Theme")}>
           <Segmented options={["Dark", "Light"]} active="Dark" />
         </SettingsRow>
-        <SettingsRow label="Accent" desc="Active accent ripples across all views.">
+        <SettingsRow label={placeholderLabel("Accent")} desc="Active accent ripples across all views.">
           <SwatchGroup />
         </SettingsRow>
-        <SettingsRow label="Information density">
+        <SettingsRow label={placeholderLabel("Information density")}>
           <Segmented options={["Compact", "Balanced"]} active="Balanced" />
         </SettingsRow>
         <ZoomSettingsRow />
         <SettingsRow label="Agent Viewport open by default">
-          <Toggle on label="Agent Viewport open by default" />
+          <Toggle
+            on={agentViewportOpenByDefault}
+            onClick={() => void updatePreferences({ agentViewportOpenByDefault: !agentViewportOpenByDefault })}
+            dataKey="agentViewportOpenByDefault"
+            label="Agent Viewport open by default"
+          />
         </SettingsRow>
         <SettingsRow label="Auto-compact at 75% context">
-          <Toggle on={false} label="Auto-compact at 75% context" />
+          <Toggle
+            on={autoCompactAt75}
+            onClick={() => void updatePreferences({ autoCompactAt75: !autoCompactAt75 })}
+            dataKey="autoCompactAt75"
+            label="Auto-compact at 75% context"
+          />
         </SettingsRow>
         <SettingsRow label="Hints" desc="Contextual hints appear only on first encounter.">
           <HintsSettingsToggle />
@@ -6014,7 +6111,7 @@ function FafoConfirmModal({
   );
 }
 
-function SettingsRow({ label, desc, children }: { label: string; desc?: string; children: ReactNode }) {
+function SettingsRow({ label, desc, children }: { label: ReactNode; desc?: string; children: ReactNode }) {
   return (
     <div className="flex items-center gap-4 border-t border-[var(--glass-border)] py-3">
       <div className="min-w-0 flex-1">
@@ -6115,8 +6212,6 @@ function Swatch({ color, active = false, label }: { color: string; active?: bool
       aria-label={`${label} accent`}
       data-help={`${label} accent, contrast checked for WCAG AA.`}
       data-accent-swatch={label.toLowerCase()}
-      data-contrast-valid="true"
-      data-contrast-target="WCAG-AA"
       className="h-[30px] w-[30px] rounded-lg bg-transparent p-0"
       style={{ border: `2px solid ${active ? color : "transparent"}`, boxShadow: active ? `0 0 12px ${color}50` : "none" }}
     >
