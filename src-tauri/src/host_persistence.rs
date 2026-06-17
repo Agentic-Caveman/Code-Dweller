@@ -692,7 +692,6 @@ pub struct PendingPersistence {
 #[derive(Debug, Clone)]
 pub struct PersistenceOutcome {
     pub approved: bool,
-    pub executed: bool,
     pub ok: bool,
     pub detail: String,
 }
@@ -963,7 +962,6 @@ pub async fn host_persistence_resolve(
             &request_id,
             PersistenceOutcome {
                 approved: false,
-                executed: false,
                 ok: false,
                 detail: detail.clone(),
             },
@@ -1046,7 +1044,6 @@ pub async fn host_persistence_resolve(
             &request_id,
             PersistenceOutcome {
                 approved: true,
-                executed: true,
                 ok: true,
                 detail: exec.detail.clone(),
             },
@@ -1351,7 +1348,6 @@ mod tests {
             "persist-w",
             PersistenceOutcome {
                 approved: false,
-                executed: false,
                 ok: false,
                 detail: "denied".to_string(),
             },
@@ -1365,7 +1361,6 @@ mod tests {
             "persist-w",
             PersistenceOutcome {
                 approved: true,
-                executed: true,
                 ok: true,
                 detail: "late".to_string(),
             },
@@ -1385,7 +1380,6 @@ mod tests {
             "persist-timeout",
             PersistenceOutcome {
                 approved: true,
-                executed: true,
                 ok: true,
                 detail: "ignored".to_string(),
             },
@@ -1413,7 +1407,6 @@ mod tests {
             "persist-b",
             PersistenceOutcome {
                 approved: true,
-                executed: true,
                 ok: true,
                 detail: "kept".to_string(),
             },

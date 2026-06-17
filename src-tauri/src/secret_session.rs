@@ -94,8 +94,6 @@ impl Destination {
 
 #[derive(Debug, Clone)]
 struct PlaintextGrant {
-    session_id: String,
-    request_id: String,
     /// Number of detected secrets the user is approving (for the audit log only;
     /// the raw values are never stored here).
     secret_count: usize,
@@ -245,8 +243,6 @@ impl SecretSessionState {
         destination: Destination,
     ) {
         let grant = PlaintextGrant {
-            session_id: session_id.to_string(),
-            request_id: request_id.to_string(),
             secret_count,
             destination,
             first_confirmed: false,
@@ -522,6 +518,13 @@ pub fn secret_discard_handle(
     handle: String,
     vault: State<'_, Arc<SecretVault>>,
 ) -> CommandResult<()> {
+    // Only act on a handle this vault actually minted. A malformed or foreign
+    // handle is rejected rather than silently treated as a discardable secret.
+    if !vault.is_known_handle(&handle) {
+        return Err(CommandError::SecretVaultFailed(
+            "unknown secret handle".into(),
+        ));
+    }
     vault.discard(&handle).map_err(CommandError::SecretVaultFailed)
 }
 

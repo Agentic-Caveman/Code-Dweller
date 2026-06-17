@@ -844,6 +844,13 @@ fn apply_secret_policy(
         for message in messages.iter_mut() {
             crate::secret_sanitizer::commit_json_value(message, vault)
                 .map_err(CommandError::SecretVaultFailed)?;
+            // Tier-1 invariant: the model-facing payload must never carry a raw
+            // secret. Re-check the committed structure read-only; if a detector
+            // edge case left one un-vaulted, fail closed and redact rather than
+            // revealing the raw value to the model/provider.
+            if crate::secret_sanitizer::detect_json_value(message) {
+                crate::secret_sanitizer::redact_detected_json_value(message);
+            }
         }
     }
     Ok(messages)
@@ -3665,8 +3672,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::DataPortabilityFailed(message)
         | CommandError::PreferencesFailed(message)
         | CommandError::SecretVaultFailed(message)
-        | CommandError::SecretSessionFailed(message)
-        | CommandError::SecretEgressBlocked(message) => message.clone(),
+        | CommandError::SecretSessionFailed(message) => message.clone(),
     }
 }
 

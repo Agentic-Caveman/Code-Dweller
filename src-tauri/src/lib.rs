@@ -289,6 +289,9 @@ pub fn run() {
             ));
             let egress_state = secret_egress::EgressProxyState::default();
             let egress_shared = egress_state.shared.clone();
+            // Initialize the tainted-session allowlist from configuration when
+            // present, falling back to the default loopback-only allowlist.
+            egress_shared.set_allowlist(secret_egress::configured_allowlist(&paths.config));
             secret_egress::start(secret_vault.clone(), egress_shared.clone());
             let secret_session_state = secret_session::SecretSessionState::new(
                 paths.logs.join("secret-session-state.json"),
