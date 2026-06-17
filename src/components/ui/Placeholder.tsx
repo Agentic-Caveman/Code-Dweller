@@ -2,7 +2,7 @@ export function PlaceholderBadge() {
   return (
     <span
       data-placeholder="true"
-      className="mono inline-flex items-center rounded-[7px] border border-[var(--status-amber)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--status-amber)]"
+      className="mono inline-flex items-center rounded-[var(--r-sm)] border border-[var(--status-amber)] px-1.5 py-0.5 text-[var(--font-label)] font-semibold uppercase tracking-[1px] text-[var(--status-amber)]"
     >
       PLACEHOLDER
     </span>

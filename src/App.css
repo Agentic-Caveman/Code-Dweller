@@ -3,42 +3,32 @@
 
 :root {
   --bg-base: #060d1a;
-  --bgBase: #060d1a;
   --bg-elevated: #0d1b2e;
-  --bgElevated: #0d1b2e;
   --bg-surface: #142236;
-  --bgSurface: #142236;
   --bg-hover: #1a2d45;
-  --bgHover: #1a2d45;
   --border: #1e3352;
   --border-active: #2a4a7f;
-  --borderActive: #2a4a7f;
   --accent-blue: #3a7bd5;
-  --accentBlue: #3a7bd5;
   --accent-cyan: #4db8c8;
-  --accentCyan: #4db8c8;
   --accent-gold: #c9a84c;
-  --accentGold: #c9a84c;
   --text-primary: #d4e4f7;
-  --textPrimary: #d4e4f7;
   --text-secondary: #7a9bbf;
-  --textSecondary: #7a9bbf;
-  --text-muted: #3d5a7a;
-  --textMuted: #3d5a7a;
+  --text-muted: #56789e;
   --status-green: #3dba6e;
-  --statusGreen: #3dba6e;
   --status-red: #d95555;
-  --statusRed: #d95555;
-  --status-amber: #d9903a;
-  --statusAmber: #d9903a;
+  --status-amber: #e08230;
   --glass-bg: rgba(20, 34, 54, 0.55);
-  --glassBg: rgba(20, 34, 54, 0.55);
   --glass-bg-strong: rgba(13, 27, 46, 0.72);
-  --glassBgStrong: rgba(13, 27, 46, 0.72);
+  --glass-bg-faint: rgba(13, 27, 46, 0.30);
   --glass-border: rgba(77, 184, 200, 0.12);
-  --glassBorder: rgba(77, 184, 200, 0.12);
   --glass-border-hi: rgba(77, 184, 200, 0.25);
-  --glassBorderHi: rgba(77, 184, 200, 0.25);
+  --r-sm: 7px;
+  --r-md: 12px;
+  --r-lg: 20px;
+  --font-display: 20px;
+  --font-body: 14px;
+  --font-ui: 12px;
+  --font-label: 10.5px;
 
   font-family: Inter, sans-serif;
   color: var(--text-primary);
@@ -87,7 +77,7 @@ select:focus-visible,
 [role="menuitem"]:focus-visible,
 [role="menuitemradio"]:focus-visible,
 [tabindex]:not([tabindex="-1"]):focus-visible {
-  outline: 2px solid var(--accent-gold);
+  outline: 2px solid var(--accent-cyan);
   outline-offset: 2px;
 }
 
@@ -210,6 +200,7 @@ button[aria-disabled="true"] {
     --text-secondary: CanvasText;
     --text-muted: GrayText;
     --border: CanvasText;
+    --glass-bg-faint: Canvas;
     --glass-border: CanvasText;
     --glass-border-hi: CanvasText;
     --accent-cyan: Highlight;
