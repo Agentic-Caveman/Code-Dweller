@@ -29,6 +29,8 @@
   --font-body: 14px;
   --font-ui: 12px;
   --font-label: 10.5px;
+  --mode-accent: var(--accent-cyan);
+  --mode-accent-rgb: 77, 184, 200;
 
   font-family: Inter, sans-serif;
   color: var(--text-primary);

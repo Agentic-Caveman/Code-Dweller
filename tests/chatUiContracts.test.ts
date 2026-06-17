@@ -135,7 +135,11 @@ describe("chat transcript mode invariants", () => {
       await useChatHistoryStore.getState().setInteractionMode("code", { persist: false });
 
       expect(useChatHistoryStore.getState().interactionMode).toBe("code");
-      expect(useChatHistoryStore.getState().messages).toEqual(messagesBefore);
+      const messagesAfter = useChatHistoryStore.getState().messages;
+      expect(messagesAfter[0]).toEqual(messagesBefore[0]);
+      expect(messagesAfter[1]?.status).toBe("notice");
+      expect(messagesAfter[1]?.content).toContain("CODE DWELLER");
+      expect(messagesAfter[1]?.content).toContain("repo-aware coding agent");
       expect(useSessionUiStore.getState().panels).toEqual(panelsBefore);
     } finally {
       useChatHistoryStore.setState(chatBefore, true);
