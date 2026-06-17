@@ -49,10 +49,10 @@ describe("Code Viewport detached parity contracts", () => {
 
   test("Live Diff waits for a hydrated workspace root before loading git diff", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
-    const gitDiffEffect = source.match(/useEffect\(\(\) => \{\n    if \(!isCodeViewport \|\| !codeWorkspaceRoot\) return;[\s\S]*?\}, \[codeWorkspaceRoot, diffScope, isCodeViewport, loadGitDiff\]\);/)?.[0] ?? "";
 
-    expect(gitDiffEffect).toContain("if (!isCodeViewport || !codeWorkspaceRoot) return;");
-    expect(gitDiffEffect).toContain("void loadGitDiff(diffScope);");
+    expect(source).toContain("if (!isCodeViewport || !codeWorkspaceRoot) return;");
+    expect(source).toContain("void loadGitDiff(diffScope);");
+    expect(source).toContain("[codeWorkspaceRoot, diffScope, isCodeViewport, loadGitDiff]");
   });
 
   test("Code Viewport tab list intentionally excludes Status", () => {

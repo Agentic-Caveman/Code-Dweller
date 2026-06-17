@@ -16,7 +16,7 @@ export function ActiveModelIndicator({ compact = false }: ActiveModelIndicatorPr
 
   const loaded = Boolean(status?.loaded);
   const isLocal = (status?.route ?? "local") === "local";
-  const label = loaded ? shortModelId(status?.modelId ?? "") : "No local model";
+  const label = loaded ? shortModelId(status?.modelId ?? "") : compact ? "no local model" : "no local model · idle";
   const tone = loaded ? "var(--status-green)" : "var(--text-muted)";
 
   return (
@@ -38,7 +38,7 @@ export function ActiveModelIndicator({ compact = false }: ActiveModelIndicatorPr
       </span>
       {!compact && (
         <span className="mono shrink-0 text-[9.5px] text-[var(--text-muted)]">
-          {loaded ? (isLocal ? `${status?.contextMax ?? 0} ctx` : status?.route) : "idle"}
+          {loaded ? (isLocal ? `${status?.contextMax ?? 0} ctx` : status?.route) : ""}
         </span>
       )}
     </div>

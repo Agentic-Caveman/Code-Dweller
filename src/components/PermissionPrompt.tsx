@@ -57,15 +57,26 @@ export function PermissionPrompt() {
 
   if (!activeRequest) return null;
 
-  return <PermissionPromptCard activeRequest={activeRequest} respondToPermission={respondToPermission} />;
+  return (
+    <PermissionPromptCard
+      activeRequest={activeRequest}
+      respondToPermission={respondToPermission}
+      queuePosition={1}
+      queueTotal={requests.length}
+    />
+  );
 }
 
 export function PermissionPromptCard({
   activeRequest,
   respondToPermission,
+  queuePosition = 1,
+  queueTotal = 1,
 }: {
   activeRequest: PermissionRequestEvent;
   respondToPermission: (requestId: string, decision: PermissionDecision, context?: string) => Promise<void>;
+  queuePosition?: number;
+  queueTotal?: number;
 }) {
   const [scope, setScope] = useState<Exclude<PermissionDecision, "deny">>("allow");
   const [context, setContext] = useState("");
@@ -111,7 +122,14 @@ export function PermissionPromptCard({
             <Shield size={16} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--accent-gold)]">Permission Required</div>
+            <div className="mono flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-amber)]">
+              <span>Permission Required</span>
+              {queueTotal > 1 && (
+                <span data-permission-queue-count className="rounded-[6px] border border-[rgba(224,130,48,0.32)] px-1.5 py-px text-[9px] tracking-[0.6px]">
+                  {queuePosition} of {queueTotal}
+                </span>
+              )}
+            </div>
             <h2 id="permission-prompt-title" className="m-0 break-words text-[16px] font-semibold leading-[1.35] text-[var(--text-primary)]">
               {view.title}
             </h2>
