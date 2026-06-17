@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import clsx, { type ClassValue } from "clsx";
 import {
   useCallback,
@@ -101,6 +101,7 @@ import { CodeBlock } from "./components/ui/CodeBlock";
 import { Menu } from "./components/ui/Menu";
 import { PanelHeader } from "./components/ui/PanelHeader";
 import { PlaceholderBadge } from "./components/ui/Placeholder";
+import { PopMotion } from "./components/ui/PopMotion";
 import { SessionCard } from "./components/ui/SessionCard";
 import { toneAlpha, toneVar, type Tone } from "./components/ui/tones";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
@@ -610,9 +611,11 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   );
   const theme = modeTheme[interactionMode];
   const ModeIcon = modeIcons[interactionMode];
+  const reflowStyle = useChatReflowStyle();
   const modeStyle = {
     "--mode-accent": theme.accentVar,
     "--mode-accent-rgb": theme.accentRgb,
+    ...reflowStyle,
   } as CSSProperties;
   const handleModeChange = (mode: ChatMode) => {
     void setInteractionMode(mode).catch(() => undefined);
@@ -696,14 +699,31 @@ function PanelDockLayer() {
   let rightOffset = 0;
 
   return (
-    <>
+    <AnimatePresence initial={false}>
       {rightDocked.map((panelId) => {
         const currentOffset = rightOffset;
         rightOffset += panelDockWidth(panelId);
         return <DockedPanel key={panelId} panelId={panelId} rightOffset={currentOffset} />;
       })}
-    </>
+    </AnimatePresence>
   );
+}
+
+function useChatReflowStyle(): CSSProperties {
+  const panels = useSessionUiStore((state) => state.panels);
+  const dockOrder = useSessionUiStore((state) => state.dockOrder);
+  const panelDockWidth = useSessionUiStore((state) => state.panelDockWidth);
+  const ordered = [...dockOrder];
+  for (const panelId of PANEL_IDS) {
+    if (panels[panelId].mode === "docked" && !ordered.includes(panelId)) ordered.push(panelId);
+  }
+  const rightDocked = ordered.filter((panelId) => panelId !== "projectRoot" && panels[panelId].mode === "docked");
+  const rightInset = rightDocked.length > 0 ? rightDocked.reduce((sum, panelId) => sum + panelDockWidth(panelId), 24) : 0;
+  const leftInset = panels.projectRoot.mode === "docked" ? 312 : 0;
+  return {
+    "--chat-reflow-left": `${leftInset}px`,
+    "--chat-reflow-right": `${rightInset}px`,
+  } as CSSProperties;
 }
 
 function DockedPanel({ panelId, rightOffset }: { panelId: PanelId; rightOffset: number }) {
@@ -786,7 +806,8 @@ function PanelChrome({
       data-anchored-flex-column={mode === "docked" ? "true" : "false"}
       initial={false}
       animate={mode === "docked" ? { x: 0, opacity: 1 } : undefined}
-      transition={{ duration: 0.22, ease: "easeOut" }}
+      exit={mode === "docked" ? { x: 24, opacity: 0 } : undefined}
+      transition={{ duration: 0.18, ease: "easeOut" }}
       style={panelStyle}
       className={cn(
         "relative z-20 flex flex-col overflow-hidden border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[32px]",
@@ -2410,7 +2431,7 @@ function ActiveCavemanSession() {
   return (
     <section
       data-chat-timeline
-      className="absolute bottom-[178px] left-[60px] right-0 top-14 z-10 overflow-hidden pt-6"
+      className="absolute bottom-[178px] left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] top-14 z-10 overflow-hidden pt-6 transition-[left,right] duration-200 ease-in-out"
     >
       <div ref={timelineRef} onScroll={handleScroll} className="h-full overflow-y-auto overflow-x-hidden px-8 pb-8">
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
@@ -2484,7 +2505,7 @@ function NewSessionEmptyState() {
   const recentSessions = sessions.slice(0, 3);
 
   return (
-    <section className="absolute inset-y-0 left-[60px] right-0 z-10 flex items-center justify-center px-8 pb-[220px] pt-10 max-[700px]:px-4 max-[700px]:pb-[190px]">
+    <section className="absolute inset-y-0 left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] z-10 flex items-center justify-center px-8 pb-[220px] pt-10 transition-[left,right] duration-200 ease-in-out max-[700px]:px-4 max-[700px]:pb-[190px]">
       <div className="flex w-full max-w-[760px] flex-col items-center">
         <img
           src="/code-dweller-logo.png"
@@ -2617,11 +2638,14 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   };
 
   return (
-    <article
+    <motion.article
       data-chat-message-id={message.id}
       data-chat-message-role={message.role}
       data-chat-message-status={message.status}
       data-chat-message-no-model={message.noModel ?? false}
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.16, ease: "easeOut" }}
       className={cn("flex flex-col", isUser ? "items-end" : "items-start")}
     >
       {!isUser && (
@@ -2753,7 +2777,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           </button>
         </div>
       )}
-    </article>
+    </motion.article>
   );
 }
 
@@ -3123,24 +3147,34 @@ function ChatBubble({
 
   return (
     <div
-      className="absolute bottom-6 z-30 flex flex-col items-center gap-2.5 left-[calc(60px+min(18vw,360px))] right-[min(18vw,360px)] max-[759px]:left-[76px] max-[759px]:right-4"
+      className="absolute bottom-6 z-30 flex flex-col items-center gap-2.5 left-[calc(60px+var(--chat-reflow-left)+min(18vw,360px))] right-[calc(var(--chat-reflow-right)+min(18vw,360px))] transition-[left,right] duration-200 ease-in-out max-[759px]:left-[calc(76px+var(--chat-reflow-left))] max-[759px]:right-[calc(1rem+var(--chat-reflow-right))]"
     >
-      {contextOpen && <ContextDetailsPopover onClose={() => onContextToggle?.()} />}
+      <AnimatePresence>
+        {contextOpen && (
+          <PopMotion>
+            <ContextDetailsPopover onClose={() => onContextToggle?.()} />
+          </PopMotion>
+        )}
+      </AnimatePresence>
       <SmartPasteModal onInsert={insertDraftText} />
       {previewAttachment && <AttachmentPreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} />}
-      {slashMatches.length > 0 && (
-        <SlashCommandPopup
-          commands={slashMatches}
-          selectedIndex={slashSelectedIndex}
-          onSelect={(command) => {
-            if (command.fillInput) {
-              setDraft(command.fillInput);
-              return;
-            }
-            void dispatchDraftSlashCommand(`/${command.name}`);
-          }}
-        />
-      )}
+      <AnimatePresence>
+        {slashMatches.length > 0 && (
+          <PopMotion className="w-full max-w-[760px]">
+            <SlashCommandPopup
+              commands={slashMatches}
+              selectedIndex={slashSelectedIndex}
+              onSelect={(command) => {
+                if (command.fillInput) {
+                  setDraft(command.fillInput);
+                  return;
+                }
+                void dispatchDraftSlashCommand(`/${command.name}`);
+              }}
+            />
+          </PopMotion>
+        )}
+      </AnimatePresence>
       {smartPasteAttachments.length > 0 && (
         <ComposerSmartPasteCards
           attachments={smartPasteAttachments}
@@ -3711,49 +3745,50 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
         <span className="max-w-[128px] truncate text-[var(--font-ui)] font-semibold">{activeTheme.label}</span>
         <ChevronDown size={10} className={cn("transition-transform", isOpen && "rotate-180")} />
       </button>
-      {isOpen && (
-        <Menu
-          role="menu"
-          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[258px] overflow-hidden p-1.5"
-        >
-          {options.map((option) => {
-            const OptionIcon = option.icon;
-            const selected = option.mode === mode;
-            return (
-              <button
-                type="button"
-                key={option.mode}
-                data-mode-option={option.mode}
-                role="menuitemradio"
-                aria-checked={selected}
-                onClick={() => selectMode(option.mode)}
-                className={cn(
-                  "flex w-full items-center gap-3 rounded-[var(--r-sm)] px-3 py-2.5 text-left transition hover:bg-[rgba(255,255,255,0.04)]",
-                  selected && "bg-[rgba(255,255,255,0.045)]",
-                )}
-              >
-                <span
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--r-sm)] border"
-                  style={{
-                    borderColor: toneAlpha(option.tone, selected ? 0.42 : 0.24),
-                    background: toneAlpha(option.tone, selected ? 0.12 : 0.06),
-                    color: toneVar[option.tone],
-                  }}
-                >
-                  <OptionIcon size={14} />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">{option.label}</span>
-                  <span className="mt-0.5 block text-[var(--font-label)] leading-[1.35] text-[var(--text-secondary)]">
-                    {option.description}
-                  </span>
-                </span>
-                {selected && <StatusDot tone={option.tone} size={6} />}
-              </button>
-            );
-          })}
-        </Menu>
-      )}
+      <AnimatePresence>
+        {isOpen && (
+          <PopMotion className="absolute bottom-[calc(100%+8px)] right-0 z-50">
+            <Menu role="menu" className="w-[258px] overflow-hidden p-1.5">
+              {options.map((option) => {
+                const OptionIcon = option.icon;
+                const selected = option.mode === mode;
+                return (
+                  <button
+                    type="button"
+                    key={option.mode}
+                    data-mode-option={option.mode}
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    onClick={() => selectMode(option.mode)}
+                    className={cn(
+                      "flex w-full items-center gap-3 rounded-[var(--r-sm)] px-3 py-2.5 text-left transition hover:bg-[rgba(255,255,255,0.04)]",
+                      selected && "bg-[rgba(255,255,255,0.045)]",
+                    )}
+                  >
+                    <span
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--r-sm)] border"
+                      style={{
+                        borderColor: toneAlpha(option.tone, selected ? 0.42 : 0.24),
+                        background: toneAlpha(option.tone, selected ? 0.12 : 0.06),
+                        color: toneVar[option.tone],
+                      }}
+                    >
+                      <OptionIcon size={14} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">{option.label}</span>
+                      <span className="mt-0.5 block text-[var(--font-label)] leading-[1.35] text-[var(--text-secondary)]">
+                        {option.description}
+                      </span>
+                    </span>
+                    {selected && <StatusDot tone={option.tone} size={6} />}
+                  </button>
+                );
+              })}
+            </Menu>
+          </PopMotion>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -3906,11 +3941,13 @@ function ModelPicker() {
         </span>
         <ChevronDown size={10} className={cn("shrink-0 text-[var(--text-secondary)] transition-transform", isOpen && "rotate-180")} />
       </button>
-      {isOpen && (
-        <div
-          role="menu"
-          className="absolute bottom-[calc(100%+8px)] left-0 z-50 max-h-[360px] w-[280px] overflow-auto rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[28px]"
-        >
+      <AnimatePresence>
+        {isOpen && (
+          <PopMotion className="absolute bottom-[calc(100%+8px)] left-0 z-50">
+            <div
+              role="menu"
+              className="max-h-[360px] w-[280px] overflow-auto rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[28px]"
+            >
           {error && <div className="px-3 py-2 text-[10.5px] font-semibold text-[var(--status-red)]">{error}</div>}
 
           {roleChoiceFor && (
@@ -4119,8 +4156,10 @@ function ModelPicker() {
             </>
           )}
           </>)}
-        </div>
-      )}
+            </div>
+          </PopMotion>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

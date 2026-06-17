@@ -15,6 +15,7 @@ const toolTimelineSource = readFileSync(new URL("../src/components/chat/ToolTime
 const permissionPromptSource = readFileSync(new URL("../src/components/PermissionPrompt.tsx", import.meta.url), "utf8");
 const activeModelIndicatorSource = readFileSync(new URL("../src/components/ActiveModelIndicator.tsx", import.meta.url), "utf8");
 const tauriConfigSource = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
+const popMotionSource = readFileSync(new URL("../src/components/ui/PopMotion.tsx", import.meta.url), "utf8");
 
 describe("Phase 0 placeholder convention", () => {
   test("exports the shared placeholder primitive used by inert controls", () => {
@@ -249,5 +250,30 @@ describe("Phase 5 surface redesigns", () => {
     expect(permissionPromptSource).toContain("of {queueTotal}");
     expect(activeModelIndicatorSource).toContain("no local model · idle");
     expect(tauriConfigSource).toContain('"title": "Code Dweller"');
+  });
+});
+
+describe("Phase 6 motion and layout reflow", () => {
+  test("popover motion is shared and reduced-motion aware", () => {
+    expect(popMotionSource).toContain("export function PopMotion");
+    expect(popMotionSource).toContain("useReducedMotion");
+    expect(appSource).toContain("AnimatePresence");
+    expect(appSource).toContain("<PopMotion");
+  });
+
+  test("docked panels exit and chat content reflows around docked panels", () => {
+    expect(appSource).toContain("function useChatReflowStyle");
+    expect(appSource).toContain("--chat-reflow-left");
+    expect(appSource).toContain("--chat-reflow-right");
+    expect(appSource).toContain("<AnimatePresence initial={false}>");
+    expect(appSource).toContain("exit={mode === \"docked\" ? { x: 24, opacity: 0 } : undefined}");
+    expect(appSource).toContain("left-[calc(60px+var(--chat-reflow-left))]");
+    expect(appSource).toContain("right-[var(--chat-reflow-right)]");
+  });
+
+  test("streaming rows keep a visible caret and new messages ease in", () => {
+    expect(appSource).toContain("<motion.article");
+    expect(appSource).toContain("initial={{ opacity: 0, y: 6 }}");
+    expect(appSource).toContain("animate-[blink_1s_infinite]");
   });
 });
