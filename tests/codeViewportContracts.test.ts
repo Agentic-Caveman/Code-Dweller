@@ -57,7 +57,7 @@ describe("Code Viewport detached parity contracts", () => {
 
   test("Code Viewport tab list intentionally excludes Status", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
-    const codeTabs = source.match(/const CODE_TABS = \[\s\S]*?\] as const/)?.[0] ?? "";
+    const codeTabs = source.match(/const CODE_TABS = \[[\s\S]*?\] as const/)?.[0] ?? "";
 
     expect(codeTabs).toContain('id: "live_diff"');
     expect(codeTabs).toContain('id: "code"');

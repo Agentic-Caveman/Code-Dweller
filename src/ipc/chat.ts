@@ -14,6 +14,6 @@ export type CavemanPrompt = BootContext;
 
 
 
-export function readCavemanPrompt(): Promise<CavemanPrompt> {
-  return getBootContext();
+export function readCavemanPrompt(mode?: "agentic" | "caveman" | "code"): Promise<CavemanPrompt> {
+  return getBootContext(mode);
 }

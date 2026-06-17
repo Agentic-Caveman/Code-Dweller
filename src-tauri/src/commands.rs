@@ -108,7 +108,7 @@ pub fn panel_get_runtime_paths(paths: State<'_, CodeDwellerPaths>) -> PanelRunti
 
 #[tauri::command]
 pub fn chat_read_caveman(paths: State<'_, CodeDwellerPaths>) -> CommandResult<CavemanPrompt> {
-    let context = boot::boot_context_for_paths(paths.inner())
+    let context = boot::boot_context_for_paths(paths.inner(), None, None)
         .map_err(|error| CommandError::ChatFailed(format!("boot context failed: {error:?}")))?;
     Ok(CavemanPrompt {
         exists: context.exists,

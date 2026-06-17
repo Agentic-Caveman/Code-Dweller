@@ -22,15 +22,28 @@ describe("agentic send routing source contracts", () => {
   test("raw queued-task notice text is gone from the send path", () => {
     expect(storeSource).not.toContain("Queued agentic task");
     expect(storeSource).not.toContain('source: "chat-agentic"');
+    // Code Dweller's orphaned placeholder path is gone too — it shares the
+    // Agentic Caveman send flow now, creating no fake task and no raw notice.
+    expect(storeSource).not.toContain("Queued Code Dweller task");
+    expect(storeSource).not.toContain('source: "chat-code"');
   });
 
-  test("agentic branch is gated on the planning trigger, not the mode alone", () => {
+  test("promotion is gated on the planning trigger, not the mode alone", () => {
     expect(storeSource).toContain("shouldUseAgenticPlanning({ mode, message: userContent })");
   });
 
-  test("agentic branch routes to the backend planner command", () => {
-    expect(storeSource).toContain("agenticPlanRequest({");
-    expect(storeSource).toContain("describePlanResponse(response)");
+  test("a fired net attaches the one-directional promotion to the payload only", () => {
+    expect(storeSource).toContain("buildPromotionAttachment()");
+    expect(storeSource).toContain("appendToLastUserPayloadMessage(payloadMessages, buildPromotionAttachment())");
+    // No separate hidden planning transaction — the promotion rides the normal
+    // streamed turn and routing happens on the artifact afterwards.
+    expect(storeSource).not.toContain("agenticPlanRequest({");
+  });
+
+  test("the streamed reply is routed, with the plan going to intake-only", () => {
+    expect(storeSource).toContain("routePlannerResponse(run.content)");
+    expect(storeSource).toContain("agenticPlanIntake({");
+    expect(storeSource).toContain("describePlanResponse(planResponse)");
   });
 
   test("status follow-ups append task-board context to the payload only", () => {

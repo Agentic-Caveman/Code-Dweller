@@ -333,7 +333,7 @@ pub fn workspace_git_create_and_checkout_branch(
 
 
 
-fn current_root(
+pub(crate) fn current_root(
     paths: &CodeDwellerPaths,
     state: &CodeModeState,
 ) -> CommandResult<Option<PathBuf>> {

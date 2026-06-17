@@ -99,6 +99,7 @@ import { TokenCounter } from "./components/chat/TokenCounter";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
 import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
+import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
 import {
   closePanel,
   detachPanel,
@@ -2540,7 +2541,13 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
           : message.status === "error"
             ? "error"
             : "";
-  const liveContent = streamingActiveMessageId === message.id ? streamingContent || message.content : message.content;
+  // While a promoted turn streams, the model may emit its plan JSON wrapped in
+  // %%PLAN_START%% / %%PLAN_END%% delimiters. Strip that region from the live
+  // bubble so raw JSON never flashes; the final routed content replaces it.
+  const liveContent =
+    streamingActiveMessageId === message.id
+      ? stripPlanDelimitedRegion(streamingContent) || message.content
+      : message.content;
   const liveReasoningContent =
     streamingActiveMessageId === message.id
       ? streamingReasoningContent || message.reasoningContent || ""

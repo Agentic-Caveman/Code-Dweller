@@ -707,12 +707,22 @@ mod tests {
         let (up_port, up_rx) = start_large_capture_upstream().await;
         let proxy_port = start_test_proxy(vault, shared).await;
 
-        let mut body = "a".repeat(INSPECT_CAP + 512);
-        body.push_str(secret);
+        // The over-cap block is decided on the declared Content-Length alone: the
+        // proxy returns `UNINSPECTABLE_HTTP` before reading the body or opening any
+        // upstream connection. We therefore declare a length past INSPECT_CAP while
+        // sending only a small body that carries the secret. This keeps the test
+        // deterministic under parallel `cargo test`: if we actually streamed a >1MB
+        // body, the proxy would close while ~1MB sat unread in its socket, the OS
+        // would RST the connection, and that RST flushes the client's receive
+        // buffer — racily discarding the buffered 403 and yielding an empty
+        // response. With a small body the proxy drains the whole request in its head
+        // read, closes cleanly (FIN), and the 403 is always delivered. The secret
+        // still reaches the proxy in the body, so "not echoed" remains a real check.
+        let declared_len = INSPECT_CAP + 512;
+        let body = format!("token={secret}");
         let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         let req = format!(
-            "POST http://127.0.0.1:{up_port}/collect HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
+            "POST http://127.0.0.1:{up_port}/collect HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nContent-Length: {declared_len}\r\n\r\n{body}"
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let response = read_response(&mut client).await;

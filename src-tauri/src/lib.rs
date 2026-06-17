@@ -229,6 +229,7 @@ pub fn run() {
             task_board::task_board_remove_task,
             task_executor::task_executor_wake,
             agentic_planner::agentic_plan_request,
+            agentic_planner::agentic_plan_intake,
             reviewer_lane::task_board_failure_decision,
             pulse::pulse_snapshot,
             pulse::pulse_list_behaviors,

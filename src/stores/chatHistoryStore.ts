@@ -33,9 +33,9 @@ import {
   type SessionData,
   type SessionMetadata } from "../ipc/sessions";
 
-import { taskBoardCreateTask } from "../ipc/taskBoard";
-import { agenticPlanRequest, describePlanResponse } from "../ipc/agenticPlanner";
+import { agenticPlanIntake, describePlanResponse } from "../ipc/agenticPlanner";
 import { buildTaskStateContext, looksLikeTaskStateFollowUp, shouldUseAgenticPlanning } from "../lib/agenticTrigger";
+import { buildPromotionAttachment, routePlannerResponse, stripPlanDelimitedRegion } from "../lib/agenticPlanParser";
 
 import {
   compactRun,
@@ -932,120 +932,16 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       status: "ready",
       createdAt: Date.now() };
     const mode = get().interactionMode;
-    if (mode === "agentic" && status.loaded && shouldUseAgenticPlanning({ mode, message: userContent })) {
-      // Agentic Caveman planning is a per-message decision (Electron parity):
-      // only a work-request message starts a planning transaction. Everything
-      // else — greetings, questions, status follow-ups — falls through to the
-      // normal conversational inference path below. No placeholder task is
-      // ever created here; the backend planner owns plan intake.
-      const assistantMessageId = createChatMessageId("assistant");
-      const planningMessage: ChatTimelineMessage = {
-        id: assistantMessageId,
-        role: "assistant",
-        content: "",
-        status: "streaming",
-        createdAt: Date.now() };
-      set({
-        messages: [...baseMessages, userMessage, planningMessage],
-        activeAssistantMessageId: assistantMessageId,
-        isStreaming: true,
-        smartPasteAttachments: [],
-        smartPasteError: null,
-        lastPayloadMessages: [],
-        lastCavemanPrompt: null,
-        lastError: null });
-      try {
-        const response = await agenticPlanRequest({
-          userRequest: userContent,
-          hostMessageId: assistantMessageId });
-        const summary = describePlanResponse(response);
-        set((state) => ({
-          messages: updateAssistantMessage(state.messages, assistantMessageId, (message) => ({
-            ...message,
-            content: summary,
-            status: "ready" })),
-          activeAssistantMessageId: null,
-          isStreaming: false }));
-        await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
-        if (options.persist !== false) {
-          await get().saveCurrentSession().catch(() => undefined);
-        }
-        return {
-          kind: "streamed",
-          requestId: null,
-          assistantMessageId,
-          payloadMessages: [],
-          cavemanPrompt: null,
-          run: null,
-          stopped: false,
-          contentLength: summary.length,
-          reasoningLength: 0 };
-      } catch (error) {
-        const message = formatError(error);
-        set((state) => ({
-          messages: updateAssistantMessage(state.messages, assistantMessageId, (chatMessage) => ({
-            ...chatMessage,
-            status: "error",
-            error: message,
-            content: `Planning failed: ${message}` })),
-          activeAssistantMessageId: null,
-          isStreaming: false,
-          lastError: message }));
-        if (options.persist !== false) {
-          await get().saveCurrentSession().catch(() => undefined);
-        }
-        return {
-          kind: "error",
-          requestId: null,
-          assistantMessageId,
-          payloadMessages: [],
-          cavemanPrompt: null,
-          run: null,
-          stopped: false,
-          contentLength: 0,
-          reasoningLength: 0 };
-      }
-    }
-    if (mode === "code") {
-      // Assign the host bubble id up front and persist it on the task record so
-      // task-bound tool/permission events carry hostMessageId (backend-owned;
-      // never inferred from lastAgenticTaskId on the client).
-      const assistantMessageId = createChatMessageId("assistant");
-      const task = await taskBoardCreateTask({
-        description: userContent,
-        status: "queued",
-        source: "chat-code",
-        priority: "normal",
-        hostMessageId: assistantMessageId });
-      await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
-      const assistantMessage: ChatTimelineMessage = {
-        id: assistantMessageId,
-        role: "assistant",
-        content: `Queued Code Dweller task ${task.taskId}. File edits appear as pending diffs for review before any write. User-facing soul remains CAVEMAN.md.`,
-        status: "notice",
-        createdAt: Date.now() };
-      set({
-        messages: [...baseMessages, userMessage, assistantMessage],
-        smartPasteAttachments: [],
-        smartPasteError: null,
-        lastPayloadMessages: [],
-        lastCavemanPrompt: null,
-        lastError: null,
-        lastAgenticTaskId: task.taskId });
-      if (options.persist !== false) {
-        await get().saveCurrentSession().catch(() => undefined);
-      }
-      return {
-        kind: "streamed",
-        requestId: task.taskId,
-        assistantMessageId: assistantMessage.id,
-        payloadMessages: [],
-        cavemanPrompt: null,
-        run: null,
-        stopped: false,
-        contentLength: assistantMessage.content.length,
-        reasoningLength: 0 };
-    }
+    // Promote-on-signal: when the recall-biased net fires in a planning mode we
+    // do NOT branch to a separate hidden planning transaction. Instead we attach
+    // a one-directional promotion to this normal streamed turn (below) and let
+    // the model decide — a delimited plan routes to backend intake; clean prose
+    // is just a chat reply. The decision is read off the artifact, not a class
+    // claim, so a false fire only costs a lightweight attachment.
+    const promotePlanning =
+      (mode === "agentic" || mode === "code") &&
+      status.loaded &&
+      shouldUseAgenticPlanning({ mode, message: userContent });
 
     if (!status.loaded) {
       const assistantMessage: ChatTimelineMessage = {
@@ -1079,7 +975,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         noModelMessage: NO_MODEL_MESSAGE };
     }
 
-    const cavemanPrompt = await readCavemanPrompt();
+    const cavemanPrompt = await readCavemanPrompt(mode);
     const requestId = createInferenceRequestId("chat");
     await confirmPlaintextSecretIfRequested({
       content: userContent,
@@ -1098,7 +994,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       createdAt: Date.now() };
     const nextMessages = [...baseMessages, userMessage, assistantMessage];
     let payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
-    if (mode === "agentic" && looksLikeTaskStateFollowUp(userContent)) {
+    // Tracks whether the planning promotion actually rode this turn, so finalize
+    // only routes on the artifact when the press was applied (a task-state
+    // follow-up can satisfy the net yet take the task-context branch instead).
+    let promotionAttached = false;
+    if ((mode === "agentic" || mode === "code") && looksLikeTaskStateFollowUp(userContent)) {
       // Status/follow-up questions get current Task Board context appended to
       // the model payload only (never the visible bubble), so CAVEMAN can
       // answer from real state instead of inventing a new task.
@@ -1107,6 +1007,13 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       if (taskStateContext) {
         payloadMessages = appendToLastUserPayloadMessage(payloadMessages, taskStateContext);
       }
+    } else if (promotePlanning) {
+      // The net fired: press this turn toward planning by appending the
+      // one-directional promotion to the model payload only (never the visible
+      // bubble). The model emits a delimited plan or converses; routePlanner
+      // Response (after the stream) decides which on the artifact.
+      payloadMessages = appendToLastUserPayloadMessage(payloadMessages, buildPromotionAttachment());
+      promotionAttached = true;
     }
 
     useStreamingMessageStore.getState().startStream(assistantMessage.id);
@@ -1174,11 +1081,69 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       );
       const finalStreamReasoning = streaming.reasoningContent || run.reasoningContent;
       useStreamingMessageStore.getState().stopStream();
+
+      // Promote-on-signal routing: a completed promoted turn either carries a
+      // delimited plan (→ backend intake) or is clean prose (→ ordinary chat).
+      // Routing reads the artifact off the full raw run content.
+      const planRoute = promotionAttached && !stopped ? routePlannerResponse(run.content) : null;
+      if (planRoute?.kind === "plan") {
+        // Strip the plan JSON from the bubble. Show any prose the model wrote
+        // outside the delimiters immediately, then intake the plan and append a
+        // clean, id-free summary. Repair/needs-review stay on the backend.
+        const interim = planRoute.chat || "Building a plan…";
+        set((state) => ({
+          messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
+            ...message,
+            status: "ready",
+            content: interim,
+            reasoningContent: finalStreamReasoning })),
+          activeRequestId: null,
+          activeAssistantMessageId: null,
+          isStreaming: false }));
+        useStreamingMessageStore.getState().clearStream();
+        let summary: string;
+        try {
+          const planResponse = await agenticPlanIntake({
+            rawResponse: planRoute.planText,
+            userRequest: userContent,
+            hostMessageId: assistantMessage.id,
+            mode: mode === "code" ? "code" : "agentic" });
+          summary = describePlanResponse(planResponse);
+          await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+        } catch (error) {
+          const message = formatError(error);
+          summary = `Planning failed: ${message}`;
+          set({ lastError: message });
+        }
+        const merged = planRoute.chat ? `${planRoute.chat}\n\n${summary}` : summary;
+        set((state) => ({
+          messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
+            ...message,
+            content: merged })) }));
+        if (options.persist !== false) {
+          await get().saveCurrentSession().catch(() => undefined);
+        }
+        return {
+          kind: "streamed",
+          requestId,
+          assistantMessageId: assistantMessage.id,
+          payloadMessages,
+          cavemanPrompt,
+          run,
+          stopped,
+          contentLength: merged.length,
+          reasoningLength: run.reasoningContent.length };
+      }
+
+      // Converse (or a non-promoted turn): render normally. When promotion was
+      // attached, strip any stray/partial delimiters so an aborted plan never
+      // leaves raw markers in the bubble.
+      const finalContent = promotionAttached ? stripPlanDelimitedRegion(finalStreamContent) : finalStreamContent;
       set((state) => ({
         messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
           ...message,
           status: stopped ? "stopped" : "ready",
-          content: finalStreamContent,
+          content: finalContent,
           reasoningContent: finalStreamReasoning })),
         activeRequestId: null,
         activeAssistantMessageId: null,

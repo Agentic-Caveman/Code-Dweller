@@ -299,7 +299,7 @@ describe("panel control wiring", () => {
     const chrome = appSource.match(/function PanelChrome\([\s\S]*?\n\}\n\nfunction CodeFilesDrawer/)?.[0] ?? "";
 
     expect(chrome).toContain('panelId === "codeViewport"');
-    expect(chrome).toContain("onPointerDown={startCodeViewportResize}");
+    expect(chrome).toContain("onPointerDown={startPanelResize}");
     expect(chrome).toContain('data-panel-resize-edge="left"');
     expect(chrome).toContain("cursor-ew-resize");
     expect(chrome).toContain("aria-hidden");

@@ -2,6 +2,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const AGENTIC_PLANNER_COMMANDS = {
   planRequest: "agentic_plan_request",
+  planIntake: "agentic_plan_intake",
 } as const;
 
 /** Mirrors `agentic_planner::AgenticPlanOutcome` on the Rust side. */
@@ -17,6 +18,8 @@ export interface AgenticPlanRequest {
   userRequest: string;
   /** Backend-owned chat bubble id so plan/worker events correlate to chat. */
   hostMessageId: string;
+  /** Source chat mode so the backend can choose the matching primary soul. */
+  mode?: "agentic" | "code";
 }
 
 export interface AgenticPlanResponse {
@@ -35,6 +38,26 @@ export interface AgenticPlanResponse {
 
 export function agenticPlanRequest(request: AgenticPlanRequest): Promise<AgenticPlanResponse> {
   return invoke<AgenticPlanResponse>(AGENTIC_PLANNER_COMMANDS.planRequest, { request });
+}
+
+export interface AgenticPlanIntakeRequest {
+  /** Raw text from between the `%%PLAN_START%%` / `%%PLAN_END%%` delimiters. */
+  rawResponse: string;
+  /** The user's original work request (the plan is intaken for this verbatim). */
+  userRequest: string;
+  /** Backend-owned chat bubble id so plan/worker events correlate to chat. */
+  hostMessageId: string;
+  /** Source chat mode so repair uses the matching primary soul. */
+  mode?: "agentic" | "code";
+}
+
+/**
+ * Intake a plan that the normal streamed turn already produced (promote-on-
+ * signal path). No fresh planning inference runs; the backend extracts,
+ * normalizes, repairs, and intakes the provided raw plan text.
+ */
+export function agenticPlanIntake(request: AgenticPlanIntakeRequest): Promise<AgenticPlanResponse> {
+  return invoke<AgenticPlanResponse>(AGENTIC_PLANNER_COMMANDS.planIntake, { request });
 }
 
 /** Clean, user-facing summary for a planner result. No task ids, no soul files. */
