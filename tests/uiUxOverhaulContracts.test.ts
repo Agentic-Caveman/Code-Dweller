@@ -123,7 +123,7 @@ describe("Phase 2 token system", () => {
     expect(appCssSource).toContain("--font-body: 14px");
     expect(appCssSource).toContain("--font-ui: 12px");
     expect(appCssSource).toContain("--font-label: 10.5px");
-    expect(appCssSource).toContain("--text-muted: #56789e");
+    expect(appCssSource).toContain("--text-muted: #5a7fa7");
     expect(appCssSource).toContain("--status-amber: #e08230");
     expect(appCssSource).toContain("--glass-bg-faint: rgba(13, 27, 46, 0.30)");
     expect(appCssSource).toContain("--r-sm: 7px");
