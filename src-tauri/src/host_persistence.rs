@@ -28,9 +28,12 @@
 //! backend when a pending review is actually approved through the trusted resolve
 //! command.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 use serde_json::{json, Value};
 use tauri::{AppHandle, State};
 use uuid::Uuid;
@@ -683,9 +686,25 @@ pub struct PendingPersistence {
 /// Backend-owned registry of persistence requests awaiting user review. Kept free
 /// of any wire-settable origin so a pending entry's provenance is always the one
 /// the backend recorded.
+/// Terminal outcome of a persistence review, delivered to a blocked interception
+/// so it reports the real approve/deny decision to the agent instead of a stale
+/// `pending_user_review` disposition.
+#[derive(Debug, Clone)]
+pub struct PersistenceOutcome {
+    pub approved: bool,
+    pub executed: bool,
+    pub ok: bool,
+    pub detail: String,
+}
+
 #[derive(Default)]
 pub struct HostPersistenceState {
     pending: Mutex<Vec<PendingPersistence>>,
+    /// Blocking waiters keyed by request id. A raw-shell interception that routes
+    /// to review parks here until [`HostPersistenceState::signal`] delivers the
+    /// resolved outcome (or the await times out). The typed-entry path
+    /// ([`host_persistence_request`]) registers no waiter and is unaffected.
+    waiters: Mutex<HashMap<String, oneshot::Sender<PersistenceOutcome>>>,
 }
 
 impl HostPersistenceState {
@@ -726,9 +745,51 @@ impl HostPersistenceState {
             .map(|index| pending.remove(index))
     }
 
+    /// Register a blocking waiter for a pending review and return the receiver the
+    /// intercepted tool call awaits. Resolving the review (via
+    /// [`host_persistence_resolve`]) signals this so the agent sees the real
+    /// approve/deny outcome rather than a stale pending disposition.
+    pub fn register_waiter(&self, request_id: String) -> oneshot::Receiver<PersistenceOutcome> {
+        let (sender, receiver) = oneshot::channel();
+        self.waiters.lock().unwrap().insert(request_id, sender);
+        receiver
+    }
+
+    /// Wake a blocked interception with the terminal outcome of its review. A
+    /// missing waiter (typed-entry path, an already timed-out call, or a cancelled
+    /// generation) is a no-op.
+    pub fn signal(&self, request_id: &str, outcome: PersistenceOutcome) {
+        if let Some(sender) = self.waiters.lock().unwrap().remove(request_id) {
+            let _ = sender.send(outcome);
+        }
+    }
+
+    /// Drop a waiter without resolving it (timeout / dropped-responder cleanup).
+    pub fn remove_waiter(&self, request_id: &str) {
+        self.waiters.lock().unwrap().remove(request_id);
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.pending.lock().unwrap().len()
+    }
+}
+
+/// Await a registered persistence waiter, applying the abandoned-review timeout.
+/// On timeout or a dropped responder the waiter is cleaned up and `None` is
+/// returned so the interception never hangs.
+pub async fn await_persistence_decision(
+    state: &HostPersistenceState,
+    request_id: &str,
+    receiver: oneshot::Receiver<PersistenceOutcome>,
+    timeout: Duration,
+) -> Option<PersistenceOutcome> {
+    match tokio::time::timeout(timeout, receiver).await {
+        Ok(Ok(outcome)) => Some(outcome),
+        Ok(Err(_)) | Err(_) => {
+            state.remove_waiter(request_id);
+            None
+        }
     }
 }
 
@@ -860,12 +921,23 @@ pub async fn host_persistence_resolve(
                 ),
             },
         );
+        let detail = "User denied the persistence request.".to_string();
+        // Wake any blocked interception so the agent reports the denial.
+        state.signal(
+            &request_id,
+            PersistenceOutcome {
+                approved: false,
+                executed: false,
+                ok: false,
+                detail: detail.clone(),
+            },
+        );
         return Ok(PersistenceResolveView {
             request_id,
             approved: false,
             executed: false,
             ok: false,
-            detail: "User denied the persistence request.".to_string(),
+            detail,
         });
     }
 
@@ -930,6 +1002,19 @@ pub async fn host_persistence_resolve(
     // and a corrected approval can be retried.
     if exec.ok {
         state.take(&request_id);
+        // Success is terminal — wake the blocked interception with the executed
+        // outcome. A failure deliberately does NOT signal: the request stays
+        // pending and the interception stays blocked so a retried approval can
+        // still resolve it.
+        state.signal(
+            &request_id,
+            PersistenceOutcome {
+                approved: true,
+                executed: true,
+                ok: true,
+                detail: exec.detail.clone(),
+            },
+        );
     }
 
     Ok(emit_and_view(&exec, true))
@@ -1214,6 +1299,62 @@ mod tests {
         assert_eq!(taken.origin, "agent-subprocess");
         assert_eq!(state.len(), 0);
         assert!(state.take("persist-x").is_none());
+    }
+
+    // A blocking interception registers a waiter; resolving the review signals it
+    // with the terminal outcome (here a denial) so the await wakes with the real
+    // decision. Signalling consumes the waiter, so a second signal is a no-op.
+    #[test]
+    fn waiter_receives_resolved_outcome_and_is_consumed() {
+        let state = HostPersistenceState::default();
+        let mut receiver = state.register_waiter("persist-w".to_string());
+        // Nothing delivered yet.
+        assert!(receiver.try_recv().is_err());
+
+        state.signal(
+            "persist-w",
+            PersistenceOutcome {
+                approved: false,
+                executed: false,
+                ok: false,
+                detail: "denied".to_string(),
+            },
+        );
+        let outcome = receiver.try_recv().expect("waiter woken on resolve");
+        assert!(!outcome.approved);
+        assert_eq!(outcome.detail, "denied");
+
+        // The waiter is gone; a stray second resolve does not panic or re-deliver.
+        state.signal(
+            "persist-w",
+            PersistenceOutcome {
+                approved: true,
+                executed: true,
+                ok: true,
+                detail: "late".to_string(),
+            },
+        );
+    }
+
+    // A waiter that is explicitly removed (timeout / dropped responder cleanup) no
+    // longer receives a later signal, so a stale resolve cannot wake a call that
+    // already gave up.
+    #[test]
+    fn removed_waiter_is_not_signalled() {
+        let state = HostPersistenceState::default();
+        let mut receiver = state.register_waiter("persist-timeout".to_string());
+        state.remove_waiter("persist-timeout");
+        state.signal(
+            "persist-timeout",
+            PersistenceOutcome {
+                approved: true,
+                executed: true,
+                ok: true,
+                detail: "ignored".to_string(),
+            },
+        );
+        // Sender was dropped by remove_waiter; the receiver resolves to an error.
+        assert!(receiver.try_recv().is_err());
     }
 
     // Quote-aware tokenizer: a quoted field with spaces is one token with its
