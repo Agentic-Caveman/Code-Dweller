@@ -1,0 +1,110 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { useSessionUiStore } from "../src/stores/sessionUiStore";
+
+const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const taskBoardStoreSource = readFileSync(new URL("../src/stores/taskBoardStore.ts", import.meta.url), "utf8");
+const sessionUiStoreSource = readFileSync(new URL("../src/stores/sessionUiStore.ts", import.meta.url), "utf8");
+const chatHistoryStoreSource = readFileSync(new URL("../src/stores/chatHistoryStore.ts", import.meta.url), "utf8");
+const bootTsSource = readFileSync(new URL("../src/ipc/boot.ts", import.meta.url), "utf8");
+const bootRsSource = readFileSync(new URL("../src-tauri/src/boot.rs", import.meta.url), "utf8");
+
+describe("Phase 0 placeholder convention", () => {
+  test("exports the shared placeholder primitive used by inert controls", () => {
+    const placeholderPath = new URL("../src/components/ui/Placeholder.tsx", import.meta.url);
+
+    expect(existsSync(placeholderPath)).toBe(true);
+
+    const source = readFileSync(placeholderPath, "utf8");
+    expect(source).toContain("export function PlaceholderBadge");
+    expect(source).toContain('data-placeholder="true"');
+    expect(source).toContain("export function placeholderText");
+    expect(source).toContain("PLACEHOLDER");
+  });
+
+  test("dead personalization controls and no-think affordance are visibly marked placeholders", () => {
+    expect(appSource).toContain("<PlaceholderBadge");
+    expect(appSource).toContain("Theme");
+    expect(appSource).toContain("Accent");
+    expect(appSource).toContain("Information density");
+    expect(appSource).toContain("No-think — PLACEHOLDER (backend not in this build)");
+    expect(appSource).toContain("opacity-40");
+    expect(appSource).not.toContain('data-contrast-valid="true"');
+    expect(appSource).not.toContain("data-contrast-target");
+  });
+
+  test("browser task fixtures are marked as placeholders in their user-facing descriptions", () => {
+    expect(taskBoardStoreSource).toContain("description: `PLACEHOLDER:");
+  });
+});
+
+describe("Phase 1 truth wiring", () => {
+  test("dashboard status is derived from task and streaming state instead of hardcoded copy", () => {
+    expect(appSource).not.toContain("Good evening, ${userName}");
+    expect(appSource).not.toContain("4 tasks queued");
+    expect(appSource).toContain("queuedTaskCount");
+    expect(appSource).toContain('task.status === "queued"');
+    expect(appSource).toContain("useTaskBoardStore");
+    expect(appSource).toContain("isStreaming");
+    expect(appSource).toContain("dashboardGreeting");
+  });
+
+  test("chat sessions drawer open state lives in the session UI store", () => {
+    const before = useSessionUiStore.getState();
+    try {
+      useSessionUiStore.setState({ openDrawer: null }, false);
+
+      useSessionUiStore.getState().setOpenDrawer("chat");
+      expect(useSessionUiStore.getState().openDrawer).toBe("chat");
+
+      useSessionUiStore.getState().toggleOpenDrawer("chat");
+      expect(useSessionUiStore.getState().openDrawer).toBeNull();
+
+      expect(sessionUiStoreSource).toContain('openDrawer: "chat" | "tools" | null');
+      expect(appSource).not.toContain('useState<"chat" | "tools" | null>');
+      expect(appSource).toContain("setOpenDrawer");
+      expect(appSource).toContain("toggleOpenDrawer");
+    } finally {
+      useSessionUiStore.setState(before, true);
+    }
+  });
+
+  test("existing library links open the chat sessions drawer through shared state", () => {
+    expect(appSource).toContain("onRightClick");
+    expect(appSource).toContain('setOpenDrawer("chat")');
+    expect(appSource).toContain('toggleOpenDrawer("chat")');
+    expect(appSource).toContain("data-open-chat-library");
+  });
+
+  test("UI preferences include and wire the two half-backed settings", () => {
+    for (const field of ["agentViewportOpenByDefault", "autoCompactAt75"]) {
+      expect(bootTsSource).toContain(`${field}: boolean`);
+      expect(bootTsSource).toContain(`${field}?: boolean`);
+      expect(bootRsSource).toContain(field);
+    }
+    expect(appSource).toContain("updatePreferences");
+    expect(appSource).toContain("preferences?.agentViewportOpenByDefault");
+    expect(appSource).toContain("preferences?.autoCompactAt75");
+    expect(chatHistoryStoreSource).toContain("usePreferencesStore");
+    expect(chatHistoryStoreSource).toContain("autoCompactAt75");
+    expect(chatHistoryStoreSource).toContain('runCompact("auto")');
+  });
+
+  test("Ctrl+N is a wired Windows shortcut for creating a new session", () => {
+    expect(appSource).toContain("function useNewSessionShortcut");
+    expect(appSource).toContain('event.key.toLowerCase() === "n"');
+    expect(appSource).toContain("event.ctrlKey");
+    expect(appSource).toContain("createNewSession");
+    expect(appSource).toContain("Ctrl+N");
+    expect(appSource).not.toContain("⌘N");
+  });
+
+  test("context popover compact action calls the existing compact path and can disable safely", () => {
+    const popover = appSource.match(/function ContextDetailsPopover\([\s\S]*?\n\}\n\nfunction /)?.[0] ?? "";
+
+    expect(popover).toContain("runCompact");
+    expect(popover).toContain("onClick");
+    expect(popover).toContain("disabled=");
+    expect(popover).toContain("No session messages to compact");
+  });
+});

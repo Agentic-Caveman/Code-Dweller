@@ -31,7 +31,7 @@ function browserTask(taskId: string, description: string, status: TaskStatus, pr
   return {
     id: `browser-${taskId}`,
     taskId,
-    description,
+    description: `PLACEHOLDER: ${description}`,
     status,
     created: "2026-06-03T07:30:00.000Z",
     source: "browser-design-fixture",

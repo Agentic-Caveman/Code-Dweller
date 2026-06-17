@@ -41,6 +41,7 @@ import {
   compactRun,
   type CompactRunResult } from "../ipc/compact";
 import { formatError, useInferenceStreamStore, type InferenceStreamRun } from "./inferenceStreamStore";
+import { usePreferencesStore } from "./preferencesStore";
 import { useSessionUiStore } from "./sessionUiStore";
 import { useTaskBoardStore } from "./taskBoardStore";
 import { ttsSpeak } from "../ipc/tts";
@@ -469,6 +470,17 @@ function updateAssistantMessage(
   updater: (message: ChatTimelineMessage) => ChatTimelineMessage,
 ): ChatTimelineMessage[] {
   return messages.map((message) => (message.id === assistantMessageId ? updater(message) : message));
+}
+
+async function maybeRunAutoCompactAt75(runAutoCompact: () => Promise<CompactRunResult>, fallbackContextSize: number) {
+  const autoCompactAt75 = usePreferencesStore.getState().preferences?.autoCompactAt75 ?? false;
+  if (!autoCompactAt75) return;
+  const status = await inferenceGetStatus().catch(() => null);
+  const contextMax = status?.contextMax ?? Math.max(fallbackContextSize, 1);
+  const contextUsed = status?.contextUsed ?? fallbackContextSize;
+  if (contextMax > 0 && contextUsed / contextMax >= 0.75) {
+    await runAutoCompact();
+  }
 }
 
 export function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimelineMessage[] {
@@ -1121,6 +1133,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
             content: merged })) }));
         if (options.persist !== false) {
           await get().saveCurrentSession().catch(() => undefined);
+          await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
         }
         return {
           kind: "streamed",
@@ -1153,6 +1166,9 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       }
       if (options.persist !== false) {
         await get().saveCurrentSession().catch(() => undefined);
+        if (!stopped) {
+          await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
+        }
       }
       return {
         kind: "streamed",
