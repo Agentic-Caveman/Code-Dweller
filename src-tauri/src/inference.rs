@@ -408,11 +408,15 @@ pub async fn inference_generate(
 pub fn inference_cancel(
     inference: State<'_, InferenceState>,
     pending_tools: State<'_, crate::tool_permission_gate::PendingToolPermissions>,
+    host_persistence: State<'_, crate::host_persistence::HostPersistenceState>,
     request_id: String,
 ) -> bool {
     // PERM-AWAIT-001: a stopped generation must release any tool call parked at
     // the permission boundary so the backend never hangs awaiting a decision.
     pending_tools.inner().cancel_request(&request_id);
+    // Likewise release any interception parked on a persistence review, so a
+    // cancelled-without-resolve review cannot orphan a waiter.
+    host_persistence.inner().cancel_request(&request_id);
     cancel_request(inference.inner(), &request_id)
 }
 
