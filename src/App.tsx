@@ -1661,8 +1661,20 @@ function TaskBoardDrawer({
             loading tasks
           </div>
         ) : sortedTasks.length === 0 ? (
-          <div className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] px-3 py-3 text-[12px] font-semibold text-[var(--text-secondary)]">
-            No tasks queued.
+          <div className="flex min-h-[210px] flex-col justify-center gap-3 rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] px-3 py-4">
+            <article
+              data-placeholder="true"
+              className="opacity-40 rounded-[var(--r-md)] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.44)] px-3 py-3"
+            >
+              <div className="mono mb-2 text-[var(--font-label)] font-semibold uppercase tracking-[1px] text-[var(--status-amber)]">
+                PLACEHOLDER — example task
+              </div>
+              <div className="text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">Audit repo state and propose next action</div>
+              <div className="mono mt-2 text-[var(--font-label)] text-[var(--text-muted)]">queued → running → review → done</div>
+            </article>
+            <div className="text-[var(--font-ui)] text-[var(--text-secondary)]">
+              Task lifecycle: queued → running → review → done
+            </div>
           </div>
         ) : (
           sections.map((section) => {
@@ -1687,9 +1699,12 @@ function TaskBoardDrawer({
         {lastError && <div className="text-[10px] font-semibold text-[var(--status-red)]">{lastError}</div>}
       </div>
       <div className="border-t border-[var(--glass-border)] px-4 py-3">
-        <div className="mono mb-2 flex items-center justify-between text-[9.5px] font-semibold tracking-[1.6px] text-[var(--text-secondary)]">
-          <span className="uppercase">Reactive via Tauri events</span>
-          <span>{tasks.length} tasks</span>
+        <div
+          title="Reactive via Tauri events"
+          className="mono mb-2 flex items-center justify-between text-[9.5px] font-semibold tracking-[1.2px] text-[var(--text-secondary)]"
+        >
+          <span>{tasks.length} tasks · live</span>
+          <span data-task-board-live="true" className="text-[var(--status-green)]">live</span>
         </div>
         <div className="h-1 overflow-hidden rounded-sm bg-[rgba(255,255,255,0.06)]">
           <div className="h-full rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(58,123,213,0.45)]" style={{ width: `${Math.min(100, tasks.length * 10)}%` }} />
@@ -3162,49 +3177,56 @@ function ChatBubble({
         />
         {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
-          <BubbleIcon icon={Plus} title="Attach files" onClick={() => fileInputRef.current?.click()} />
-          <ComposerToggle
-            icon={Brain}
-            title="No-think — PLACEHOLDER (backend not in this build)"
-            active={noThink}
-            onClick={toggleNoThink}
-            dataKey="no-think"
-            disabled
-          />
-          <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={handleIncognitoToggle} dataKey="incognito" />
+          <div data-composer-cluster="attachments" className="flex shrink-0 items-center gap-1">
+            <BubbleIcon icon={Plus} title="Attach files" onClick={() => fileInputRef.current?.click()} />
+            <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={handleIncognitoToggle} dataKey="incognito" />
+            <ComposerToggle
+              icon={Brain}
+              title="No-think — PLACEHOLDER (backend not in this build)"
+              active={noThink}
+              onClick={toggleNoThink}
+              dataKey="no-think"
+              disabled
+            />
+          </div>
           <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
-          <ModelPicker />
-          <PermissionsChip />
-          <WorkspaceRootChip root={workspaceRoot} />
+          <div data-composer-cluster="context" className="flex min-w-0 items-center gap-1">
+            <ModelPicker />
+            <PermissionsChip />
+            <WorkspaceRootChip root={workspaceRoot} />
+          </div>
+          <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <div className="flex-1" />
-          <ModePicker mode={mode} onModeChange={onModeChange} />
-          <ContextRing active={contextOpen} onClick={onContextToggle} />
-          <BubbleIcon
-            icon={Mic}
-            title={voiceBusy ? "Transcribing" : "Voice"}
-            onClick={() => void handleVoiceInput()}
-            data-tts-mic-button="true"
-            data-stt-engine={lastTranscription?.engine ?? "faster-whisper"}
-            data-stt-noop-replaced={lastTranscription?.replacesWebSpeechNoop ?? false}
-          />
-          <button
-            type="submit"
-            data-chat-send-button={!isStreaming}
-            data-chat-stop-button={isStreaming}
-            disabled={!isStreaming && !canSend}
-            title={isStreaming ? "Stop" : "Send"}
-            className={cn(
-              "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)] transition-[background,box-shadow] duration-[250ms] ease-in-out",
-              !isStreaming && !canSend && "cursor-not-allowed opacity-45",
-              mode === "agentic" && "text-[var(--text-primary)]",
-            )}
-            style={{
-              background: activeTheme.accentVar,
-              boxShadow: `0 0 18px rgba(var(--mode-accent-rgb),0.42)`,
-            }}
-          >
-            {isStreaming ? <X size={14} strokeWidth={2.2} /> : <ArrowUp size={14} strokeWidth={2.2} />}
-          </button>
+          <div data-composer-cluster="actions" className="flex shrink-0 items-center gap-1">
+            <ModePicker mode={mode} onModeChange={onModeChange} />
+            <ContextRing active={contextOpen} onClick={onContextToggle} />
+            <BubbleIcon
+              icon={Mic}
+              title={voiceBusy ? "Transcribing" : "Voice"}
+              onClick={() => void handleVoiceInput()}
+              data-tts-mic-button="true"
+              data-stt-engine={lastTranscription?.engine ?? "faster-whisper"}
+              data-stt-noop-replaced={lastTranscription?.replacesWebSpeechNoop ?? false}
+            />
+            <button
+              type="submit"
+              data-chat-send-button={!isStreaming}
+              data-chat-stop-button={isStreaming}
+              disabled={!isStreaming && !canSend}
+              title={isStreaming ? "Stop" : "Send"}
+              className={cn(
+                "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)] transition-[background,box-shadow] duration-[250ms] ease-in-out",
+                !isStreaming && !canSend && "cursor-not-allowed opacity-45",
+                mode === "agentic" && "text-[var(--text-primary)]",
+              )}
+              style={{
+                background: activeTheme.accentVar,
+                boxShadow: `0 0 18px rgba(var(--mode-accent-rgb),0.42)`,
+              }}
+            >
+              {isStreaming ? <X size={14} strokeWidth={2.2} /> : <ArrowUp size={14} strokeWidth={2.2} />}
+            </button>
+          </div>
         </div>
       </form>
     </div>
@@ -4142,17 +4164,18 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
   return (
     <button
       type="button"
-      title="Context, cost, session tokens"
+      title="Current context usage, cost, and session tokens"
       aria-expanded={active}
       data-compact-behavior-target="true"
       data-context-ring="true"
       onClick={onClick}
       className={cn(
-        "relative flex h-[30px] w-[30px] items-center justify-center rounded-full transition",
+        "relative flex h-[30px] min-w-[46px] items-center justify-center gap-1 rounded-full px-1.5 transition",
         active && "bg-[rgba(61,186,110,0.07)] shadow-[0_0_14px_rgba(61,186,110,0.16)]",
       )}
     >
-      <svg width="24" height="24" viewBox="0 0 24 24">
+      <span className="mono text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">ctx</span>
+      <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden>
         <circle cx="12" cy="12" r="10.75" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="2.5" />
         <circle
           cx="12"
@@ -4186,12 +4209,29 @@ function Dashboard() {
   const preferences = usePreferencesStore((store) => store.preferences);
   const tasks = useTaskBoardStore((store) => store.tasks);
   const isStreaming = useChatHistoryStore((store) => store.isStreaming);
+  const refreshToken = useChatHistoryStore((store) => store.sessionListRefreshToken);
+  const listSessions = useChatHistoryStore((store) => store.listSessions);
+  const loadSessionById = useChatHistoryStore((store) => store.loadSessionById);
+  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const userName = preferences?.userName?.trim() ?? "";
   const agentName = preferences?.agentName?.trim() || "Caveman";
   const queuedTaskCount = tasks.filter((task) => task.status === "queued").length;
   const taskClause =
     queuedTaskCount > 0 ? ` · ${queuedTaskCount} task${queuedTaskCount === 1 ? "" : "s"} queued` : "";
   const greeting = dashboardGreeting();
+  const recentSession = sessions[0] ?? null;
+  const topTasks = tasks.slice(0, 3);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listSessions().then((nextSessions) => {
+      if (!cancelled) setSessions(nextSessions);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [listSessions, refreshToken]);
+
   return (
     <div
       className="contents"
@@ -4207,11 +4247,47 @@ function Dashboard() {
         subtitle={`· ${agentName} is ${isStreaming ? "working" : "idle"}${taskClause}`}
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 grid grid-cols-[1fr_360px] gap-6 overflow-hidden p-6">
-        <div className="flex min-w-0 flex-col gap-5 overflow-hidden">
-          <div className="flex h-full min-h-[300px] flex-col items-center justify-center gap-2 rounded-[var(--r-md)] border border-dashed border-[var(--glass-border)] bg-[var(--glass-bg-faint)] text-[var(--dashboard-muted)]">
-            <span className="text-[13px] font-semibold">No active tasks</span>
-            <span className="text-[11px]">Task board is empty</span>
-          </div>
+        <div className="flex min-w-0 flex-col gap-4 overflow-auto pr-1">
+          <section className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4" data-dashboard-resume>
+            <PanelHeader label="resume" right={<ActiveModelIndicator compact />} />
+            {recentSession ? (
+              <SessionCard session={recentSession} onLoad={() => void loadSessionById(recentSession.sessionId)} />
+            ) : (
+              <div className="mono rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.28)] px-3 py-5 text-center text-[var(--font-ui)] text-[var(--text-muted)]">
+                No saved sessions
+              </div>
+            )}
+            <div className="mt-3 flex items-center justify-between rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-3 py-2">
+              <span className="text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">Model status</span>
+              <ActiveModelIndicator compact />
+            </div>
+          </section>
+          <section className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4" data-dashboard-task-preview>
+            <PanelHeader label="top tasks" right={<span className="mono text-[var(--font-label)] text-[var(--text-muted)]">{tasks.length} total</span>} />
+            <div className="flex flex-col gap-2">
+              {topTasks.length > 0 ? (
+                topTasks.map((task) => {
+                  const meta = taskStatusMeta[task.status];
+                  return (
+                    <div key={task.taskId} className="rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] px-3 py-2">
+                      <div className="flex items-center gap-2">
+                        <span className="h-1.5 w-1.5 rounded-full" style={{ background: toneVar[meta.tone] }} />
+                        <span className="min-w-0 flex-1 truncate text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">{task.description}</span>
+                        <span className="mono text-[var(--font-label)] uppercase tracking-[0.6px]" style={{ color: toneVar[meta.tone] }}>{meta.label}</span>
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="rounded-[var(--r-sm)] border border-dashed border-[var(--glass-border)] px-3 py-4 text-[var(--font-ui)] text-[var(--text-muted)]">
+                  No active task rows yet
+                </div>
+              )}
+            </div>
+            <div data-placeholder="true" className="mono mt-3 rounded-[var(--r-sm)] border border-dashed border-[var(--glass-border-hi)] px-3 py-3 text-center text-[var(--font-label)] uppercase tracking-[0.8px] text-[var(--status-amber)]">
+              Active tasks render here · PLACEHOLDER
+            </div>
+          </section>
         </div>
         <div className="ml-[-4px] flex min-w-0 flex-col gap-5 overflow-hidden border-l border-[var(--glass-border)] pl-6">
           <SubAgentLanePanel />

@@ -10,6 +10,11 @@ const chatHistoryStoreSource = readFileSync(new URL("../src/stores/chatHistorySt
 const modeThemeSource = readFileSync(new URL("../src/lib/modeTheme.ts", import.meta.url), "utf8");
 const bootTsSource = readFileSync(new URL("../src/ipc/boot.ts", import.meta.url), "utf8");
 const bootRsSource = readFileSync(new URL("../src-tauri/src/boot.rs", import.meta.url), "utf8");
+const agentViewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+const toolTimelineSource = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
+const permissionPromptSource = readFileSync(new URL("../src/components/PermissionPrompt.tsx", import.meta.url), "utf8");
+const activeModelIndicatorSource = readFileSync(new URL("../src/components/ActiveModelIndicator.tsx", import.meta.url), "utf8");
+const tauriConfigSource = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
 
 describe("Phase 0 placeholder convention", () => {
   test("exports the shared placeholder primitive used by inert controls", () => {
@@ -202,5 +207,47 @@ describe("Phase 4 mode environment", () => {
     expect(appSource).toContain("data-chat-system-notice");
     expect(appSource).toContain("text-[var(--mode-accent)]");
     expect(appSource).toContain("border-[rgba(var(--mode-accent-rgb),0.28)]");
+  });
+});
+
+describe("Phase 5 surface redesigns", () => {
+  test("composer controls are grouped and the context ring has a ctx label", () => {
+    expect(appSource).toContain('data-composer-cluster="attachments"');
+    expect(appSource).toContain('data-composer-cluster="context"');
+    expect(appSource).toContain('data-composer-cluster="actions"');
+    expect(appSource).toContain(">ctx<");
+    expect(appSource).toContain("Current context usage");
+  });
+
+  test("agent and code viewports have designed idle and code credibility states", () => {
+    expect(agentViewportSource).toContain("AgentViewportIdleState");
+    expect(agentViewportSource).toContain("IDLE");
+    expect(agentViewportSource).toContain("Show raw status");
+    expect(agentViewportSource).toContain("Persona");
+    expect(agentViewportSource).toContain("Knowledge graph");
+    expect(agentViewportSource).toContain("Live feed");
+    expect(agentViewportSource).toContain("from \"./ui/CodeBlock\"");
+    expect(agentViewportSource).toContain("<CodeBlock");
+    expect(agentViewportSource).toContain("READ ONLY");
+  });
+
+  test("task board, dashboard, and execution stream replace raw scaffolding copy", () => {
+    expect(appSource).toContain("PLACEHOLDER — example task");
+    expect(appSource).toContain("queued → running → review → done");
+    expect(appSource).toContain("tasks · live");
+    expect(appSource).toContain("Active tasks render here · PLACEHOLDER");
+    expect(toolTimelineSource).toContain("DETAIL_LABELS");
+    expect(toolTimelineSource).toContain("commandPreview: \"command\"");
+    expect(toolTimelineSource).toContain("exitCode: \"exit code\"");
+    expect(toolTimelineSource).toContain("<summary>Raw</summary>");
+    expect(toolTimelineSource).not.toContain("toolName:");
+    expect(toolTimelineSource).not.toContain("toolCallId:");
+  });
+
+  test("small fixes expose the requested user-facing labels", () => {
+    expect(permissionPromptSource).toContain("queuePosition");
+    expect(permissionPromptSource).toContain("of {queueTotal}");
+    expect(activeModelIndicatorSource).toContain("no local model · idle");
+    expect(tauriConfigSource).toContain('"title": "Code Dweller"');
   });
 });

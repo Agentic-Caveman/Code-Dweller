@@ -25,6 +25,17 @@ type DetailEntry = {
   tone?: "default" | "error";
 };
 
+const DETAIL_LABELS: Record<string, string> = {
+  commandPreview: "command",
+  exitCode: "exit code",
+  matchCount: "matches",
+  entryCount: "entries",
+  permissionTitle: "permission",
+  permissionRisk: "risk",
+  permissionReason: "reason",
+  actionClass: "action class",
+};
+
 type StatusMeta = {
   label: string;
   className: string;
@@ -39,7 +50,7 @@ const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
   },
   permission_required: {
     label: "permission required",
-    className: "border-[rgba(201,168,76,0.38)] bg-[rgba(201,168,76,0.1)] text-[var(--accent-gold)]",
+    className: "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)]",
     Icon: ShieldAlert,
   },
   running: {
@@ -77,7 +88,7 @@ function preview(value: string, maxLength = 900): string {
 function maybeEntry(label: string, value: string | number | undefined, pre = false): DetailEntry | null {
   if (typeof value === "number") return { label, value: String(value), pre };
   if (!value) return null;
-  return { label, value: pre ? preview(value) : value, pre };
+  return { label: DETAIL_LABELS[label] ?? label, value: pre ? preview(value) : value, pre };
 }
 
 export function toolTargetEntries(target: ToolTargetView): DetailEntry[] {
@@ -175,6 +186,7 @@ function ToolRow({ tool }: { tool: ToolCall }) {
   const resultEntries = toolOutputEntries(tool);
   const auditEntries = permissionEntries(tool);
   const Chevron = open ? ChevronDown : ChevronRight;
+  const summary = [tool.target.summary || tool.toolName, status.label, tool.runtime].filter(Boolean).join(" · ");
 
   return (
     <article
@@ -192,7 +204,7 @@ function ToolRow({ tool }: { tool: ToolCall }) {
         <Chevron size={11} className="shrink-0 text-[var(--text-muted)]" />
         <Terminal size={12} className="shrink-0 text-[var(--accent-cyan)]" />
         <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">
-          {tool.target.summary || tool.toolName}
+          {summary}
         </span>
         <span
           data-tool-status-label={tool.status}
@@ -204,13 +216,16 @@ function ToolRow({ tool }: { tool: ToolCall }) {
       </button>
       {open && (
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
-          <div className="mono flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-[9.5px] text-[var(--text-muted)]">
-            <span>toolName: <span className="text-[var(--accent-cyan)]">{tool.toolName}</span></span>
-            <span>toolCallId: <span className="text-[var(--text-secondary)]">{tool.toolCallId}</span></span>
-          </div>
           <DetailList entries={targetEntries} />
           <DetailList entries={resultEntries} />
           <DetailList entries={auditEntries} />
+          <details className="mono mt-2 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.3)] px-2 py-1.5 text-[9.5px] text-[var(--text-muted)]">
+            <summary>Raw</summary>
+            <div className="mt-1 grid gap-1">
+              <span>tool name <span className="text-[var(--accent-cyan)]">{tool.toolName}</span></span>
+              <span>tool call id <span className="text-[var(--text-secondary)]">{tool.toolCallId}</span></span>
+            </div>
+          </details>
         </div>
       )}
     </article>

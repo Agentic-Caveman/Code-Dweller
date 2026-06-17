@@ -25,6 +25,7 @@ import { codeModeGetWorkspaceRoot, type PendingDiff, type WorkspaceGitDiff } fro
 import { buildLiveDiffRenderState } from "../lib/liveDiffModel";
 import type { GitDiffLine, GitDiffLineType } from "../lib/gitDiffModel";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
+import { CodeBlock } from "./ui/CodeBlock";
 
 type ViewportTabId = "live_diff" | "status" | "code" | "terminal" | "browser" | "reasoning";
 type ObservationRecord = Record<string, unknown>;
@@ -189,6 +190,26 @@ function contentText(observation: ObservationRecord): string {
   return String(observation.content ?? observation.summary ?? observation.plainStatus ?? observation.command ?? "");
 }
 
+function languageFromPath(path: string | null): string {
+  const ext = path?.split(".").pop()?.toLowerCase();
+  if (!ext) return "text";
+  const map: Record<string, string> = {
+    css: "css",
+    html: "html",
+    js: "javascript",
+    jsx: "jsx",
+    json: "json",
+    md: "markdown",
+    py: "python",
+    rs: "rust",
+    ts: "typescript",
+    tsx: "tsx",
+    yml: "yaml",
+    yaml: "yaml",
+  };
+  return map[ext] ?? "text";
+}
+
 function countByType(observations: ObservationRecord[], type: string) {
   return observations.filter((observation) => obsType(observation) === type).length;
 }
@@ -335,6 +356,8 @@ export function AgentViewportPanel({
   const browserObservations = observations.filter((observation) => obsType(observation) === "browserAction");
   const reasoningObservations = observations.filter((observation) => obsType(observation) === "reasoningStep");
   const selectorLabels = new Set(tasks.map((task) => STATUS_META[task.status]?.label).filter(Boolean));
+  const activeFileDiff = codePendingDiffs.find((diff) => diff.path === codeActiveFilePath) ?? null;
+  const agentIdle = !isCodeViewport && !selectedTask;
 
   return (
     <PanelChrome panelId={panelId} mode={mode} rightOffset={rightOffset}>
@@ -412,7 +435,17 @@ export function AgentViewportPanel({
               onClearScope={() => setDiffScope(null)}
             />
           )}
-          {activeTab === "status" && (
+          {agentIdle ? (
+            <AgentViewportIdleState>
+              <StatusTab
+                task={selectedTask}
+                observations={observations}
+                statusObservation={statusObservation}
+                live={live}
+                historical={historical}
+              />
+            </AgentViewportIdleState>
+          ) : activeTab === "status" && (
             <StatusTab
               task={selectedTask}
               observations={observations}
@@ -423,7 +456,7 @@ export function AgentViewportPanel({
           )}
           {activeTab === "code" &&
             (isCodeViewport ? (
-              <WorkspaceCodeTab path={codeActiveFilePath} content={codeActiveFileContent} />
+              <WorkspaceCodeTab path={codeActiveFilePath} content={codeActiveFileContent} diff={activeFileDiff} />
             ) : (
               <CodeTab observations={codeObservations} live={live} historical={historical} />
             ))}
@@ -601,7 +634,7 @@ function gitDiffLineClass(type: GitDiffLineType): string {
   return "text-[var(--text-secondary)]";
 }
 
-function WorkspaceCodeTab({ path, content }: { path: string | null; content: string }) {
+function WorkspaceCodeTab({ path, content, diff }: { path: string | null; content: string; diff?: PendingDiff | null }) {
   return (
     <div
       data-viewport-code-tab="true"
@@ -610,14 +643,19 @@ function WorkspaceCodeTab({ path, content }: { path: string | null; content: str
       aria-readonly="true"
       className="flex h-full flex-col overflow-hidden bg-[rgba(3,7,13,0.7)]"
     >
-      <div className="mono flex h-9 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
+      <div className="sticky top-0 z-10 mono flex h-9 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(8,14,24,0.86)] px-3 text-[10px] text-[var(--text-secondary)] backdrop-blur-[18px]">
         <FileText size={12} className="text-[var(--accent-cyan)]" />
         <span className="min-w-0 flex-1 truncate">{path ?? "No file selected"}</span>
-        <span className="uppercase text-[var(--text-muted)]">read only</span>
+        {diff && (
+          <span className="rounded-[var(--r-sm)] border border-[rgba(77,184,200,0.24)] px-1.5 py-px text-[var(--font-label)] text-[var(--accent-cyan)]">
+            +{diff.added} -{diff.removed}
+          </span>
+        )}
+        <span className="rounded-[var(--r-sm)] border border-[var(--glass-border)] px-1.5 py-px text-[var(--font-label)] uppercase text-[var(--text-muted)]">READ ONLY</span>
       </div>
-      <pre className="mono m-0 min-h-0 flex-1 overflow-auto whitespace-pre-wrap p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
-        {content || "No source loaded"}
-      </pre>
+      <div className="min-h-0 flex-1 overflow-auto p-3">
+        <CodeBlock code={content || "No source loaded"} language={languageFromPath(path)} showLineNumbers />
+      </div>
     </div>
   );
 }
@@ -655,6 +693,30 @@ function DiffPreview({ diff }: { diff: PendingDiff }) {
           <span className="min-w-0 overflow-hidden whitespace-pre">{row.code}</span>
         </div>
       ))}
+    </div>
+  );
+}
+
+function AgentViewportIdleState({ children }: { children: ReactNode }) {
+  return (
+    <div data-agent-viewport-idle="true" className="flex h-full min-h-0 flex-col items-center justify-center gap-3 p-4">
+      <div className="flex flex-col items-center gap-2 text-center">
+        <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent-blue)] shadow-[0_0_16px_rgba(58,123,213,0.5)]" />
+        <div className="mono text-[var(--font-label)] font-semibold uppercase tracking-[1.2px] text-[var(--accent-blue)]">
+          IDLE — no bound task
+        </div>
+        <div className="max-w-[300px] text-[var(--font-ui)] leading-[1.5] text-[var(--text-secondary)]">
+          Start or select a task to bind the Agentic Viewport to live execution state.
+        </div>
+      </div>
+      <details className="w-full max-w-[420px] rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)] p-2">
+        <summary className="mono cursor-pointer text-[var(--font-label)] font-semibold uppercase tracking-[0.8px] text-[var(--text-muted)]">
+          Show raw status
+        </summary>
+        <div className="mt-2 h-[240px] overflow-hidden rounded-[var(--r-sm)] border border-[var(--glass-border)]">
+          {children}
+        </div>
+      </details>
     </div>
   );
 }
@@ -772,7 +834,7 @@ function StatusTab({
       <div className="grid grid-cols-2 gap-2 border-b border-[var(--glass-border)] p-3">
         <DataPanel title="Identity">
           <DataRow label="Agent" value={task?.assignedAgent ?? obsString(statusObservation, "agentName") ?? "unassigned"} />
-          <DataRow label="Soul" value={obsString(statusObservation, "soul") || "none"} />
+          <DataRow label="Persona" value={obsString(statusObservation, "soul") || "none"} />
           <DataRow label="Mode" value={obsString(statusObservation, "mode") || task?.taskType || "task"} />
         </DataPanel>
         <DataPanel title="Bound task">
@@ -804,13 +866,13 @@ function StatusTab({
           <DataRow label="Frontier" value={String(tokens.frontierCost ?? "$0.00")} />
         </DataPanel>
         <DataPanel title="Memory">
-          <DataRow label="KG read" value={String(memory.lastKgRead ?? "none")} />
-          <DataRow label="KG write" value={String(memory.lastKgWrite ?? "none")} />
+          <DataRow label="Knowledge graph read" value={String(memory.lastKgRead ?? "none")} />
+          <DataRow label="Knowledge graph write" value={String(memory.lastKgWrite ?? "none")} />
           <DataRow label="Skill" value={String(memory.lastSkillAccess ?? "none")} />
           <DataRow label="Nodes" value={String(memory.nodeCount ?? countByType(observations, "memoryActivity"))} />
         </DataPanel>
         <DataPanel title="Observation record">
-          <DataRow label="Live" value={live ? "subscribed" : "frozen"} />
+          <DataRow label="Live feed" value={live ? "subscribed" : "paused"} />
           <DataRow label="Historical" value={historical ? "loaded" : "available"} />
           <DataRow label="Count" value={String(observations.length)} />
         </DataPanel>
