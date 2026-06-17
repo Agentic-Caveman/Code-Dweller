@@ -670,7 +670,6 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       tokenCount: session.tokenCount,
       contextSize: session.contextSize,
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
-      interactionMode: normalizeInteractionMode(session.interactionMode),
       workspaceRoot: state.workspaceRoot ?? session.workspaceRoot ?? null,
       sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     return session.sessionId;
