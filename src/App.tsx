@@ -96,6 +96,7 @@ import { ToolTimelineBlock } from "./components/chat/ToolTimelineBlock";
 import { TokenCounter } from "./components/chat/TokenCounter";
 import { Button } from "./components/ui/Button";
 import { Card } from "./components/ui/Card";
+import { Chip } from "./components/ui/Chip";
 import { CodeBlock } from "./components/ui/CodeBlock";
 import { Menu } from "./components/ui/Menu";
 import { PanelHeader } from "./components/ui/PanelHeader";
@@ -105,6 +106,7 @@ import { toneAlpha, toneVar, type Tone } from "./components/ui/tones";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
 import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
+import { modeTheme } from "./lib/modeTheme";
 import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
 import {
   closePanel,
@@ -134,7 +136,6 @@ import { useStreamingMessageStore } from "./stores/streamingMessageStore";
 import {
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
-  isModeSwitchNotice,
   useChatHistoryStore,
   type InteractionMode,
   type ChatTimelineMessage,
@@ -170,6 +171,12 @@ type ViewId =
 type ChatMode = InteractionMode;
 
 const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
+
+const modeIcons: Record<ChatMode, LucideIcon> = {
+  caveman: MessageCircle,
+  agentic: Grid2X2,
+  code: Code2,
+};
 
 // Single persistent rail used everywhere. Tools is a drawer toggle in chat,
 // a no-op elsewhere (kept in list so the icon never disappears between views).
@@ -336,10 +343,10 @@ function Ambient() {
   return (
     <div
       aria-hidden
-      className="pointer-events-none absolute inset-0"
+      className="pointer-events-none absolute inset-0 transition-[background] duration-[250ms] ease-in-out"
       style={{
         background:
-          "radial-gradient(90% 60% at 50% 110%, rgba(77,184,200,0.06), transparent 60%), radial-gradient(50% 40% at 50% -10%, rgba(58,123,213,0.043), transparent 60%)",
+          "radial-gradient(90% 60% at 50% 110%, rgba(var(--mode-accent-rgb), 0.07), transparent 60%), radial-gradient(50% 40% at 50% -10%, rgba(58,123,213,0.043), transparent 60%)",
       }}
     />
   );
@@ -478,11 +485,13 @@ function LeftRail({
 function TopStrip({
   title,
   subtitle,
+  titleMeta,
   right,
   showActiveModel = true,
 }: {
   title: string;
   subtitle?: string;
+  titleMeta?: ReactNode;
   right?: ReactNode;
   showActiveModel?: boolean;
 }) {
@@ -492,6 +501,7 @@ function TopStrip({
         <span data-session-title={title} className="text-[var(--font-body)] font-semibold text-[var(--text-primary)]">
           {title}
         </span>
+        {titleMeta}
         {subtitle && <span className="mono text-[var(--font-label)] text-[var(--dashboard-muted,var(--text-muted))]">{subtitle}</span>}
       </div>
       <div className="flex items-center gap-2.5">
@@ -598,6 +608,12 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
   const agentViewportOpenByDefault = usePreferencesStore(
     (state) => state.preferences?.agentViewportOpenByDefault ?? true,
   );
+  const theme = modeTheme[interactionMode];
+  const ModeIcon = modeIcons[interactionMode];
+  const modeStyle = {
+    "--mode-accent": theme.accentVar,
+    "--mode-accent-rgb": theme.accentRgb,
+  } as CSSProperties;
   const handleModeChange = (mode: ChatMode) => {
     void setInteractionMode(mode).catch(() => undefined);
   };
@@ -622,9 +638,14 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
     <div
       data-chat-surface="true"
       data-interaction-mode={interactionMode}
+      style={modeStyle}
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)]"
     >
       <Ambient />
+      <div
+        aria-hidden
+        className="pointer-events-none absolute left-[60px] right-0 top-0 z-20 h-[2px] bg-[linear-gradient(90deg,transparent,rgba(var(--mode-accent-rgb),0.55),transparent)] transition-[background] duration-[250ms] ease-in-out"
+      />
       <LeftRail activeView="chat" setActiveView={setActiveView} chatChrome />
       {messages.length === 0 ? (
         <NewSessionEmptyState />
@@ -632,6 +653,11 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
         <>
           <TopStrip
             title={sessionTitle || "New session"}
+            titleMeta={
+              <span data-mode-topstrip-chip="true">
+                <Chip tone={theme.tone} icon={<ModeIcon size={11} />} label={theme.label} />
+              </span>
+            }
             subtitle={incognito ? "· private" : "· active"}
             right={incognito ? <IncognitoBadge /> : undefined}
             showActiveModel={false}
@@ -2193,7 +2219,7 @@ function ActiveCavemanSession() {
   const messages = useChatHistoryStore((state) => state.messages);
   const isStreaming = useChatHistoryStore((state) => state.isStreaming);
   const activeAssistantMessageId = useChatHistoryStore((state) => state.activeAssistantMessageId);
-  const visibleMessages = useMemo(() => messages.filter((message) => !isModeSwitchNotice(message)), [messages]);
+  const visibleMessages = messages;
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -2539,7 +2565,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         data-chat-system-notice="true"
         className="flex justify-center"
       >
-        <div className="mono max-w-[640px] rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-3 py-2 text-center text-[10.5px] font-semibold uppercase tracking-[1px] text-[var(--accent-gold)]">
+        <div className="mono max-w-[640px] rounded-[var(--r-sm)] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.08)] px-3 py-2 text-center text-[var(--font-label)] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)] transition-colors duration-[250ms] ease-in-out">
           {message.content}
         </div>
       </article>
@@ -2938,12 +2964,13 @@ function ChatBubble({
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const noThink = useSessionUiStore((state) => state.noThink);
   const toggleNoThink = useSessionUiStore((state) => state.toggleNoThink);
-  const focusGlow =
-    mode === "agentic"
-      ? "border-[rgba(58,123,213,0.56)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(58,123,213,0.18),0_0_28px_rgba(58,123,213,0.16)]"
-      : mode === "code"
-        ? "border-[rgba(201,168,76,0.5)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(201,168,76,0.15),0_0_28px_rgba(201,168,76,0.14)]"
-        : "border-[rgba(77,184,200,0.52)] shadow-[0_12px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.16),0_0_28px_rgba(77,184,200,0.16)]";
+  const activeTheme = modeTheme[mode];
+  const composerStyle = {
+    borderColor: `rgba(var(--mode-accent-rgb), ${isComposerFocused ? 0.56 : 0.3})`,
+    boxShadow: isComposerFocused
+      ? `0 12px 48px rgba(0,0,0,0.5), 0 0 0 1px rgba(var(--mode-accent-rgb),0.18), 0 0 28px rgba(var(--mode-accent-rgb),0.16)`
+      : "0 12px 48px rgba(0,0,0,0.5)",
+  } as CSSProperties;
   const canSend = draft.trim().length > 0 || smartPasteAttachments.length > 0;
   const slashPrefix = draft.startsWith("/") && !draft.includes("\n") ? draft.slice(1).split(/\s+/)[0] : "";
   const slashMatches = draft.startsWith("/") && !draft.includes("\n") ? filterSlashCommands(slashPrefix) : [];
@@ -3118,10 +3145,8 @@ function ChatBubble({
         }}
         onFocus={() => setIsComposerFocused(true)}
         onMouseDown={() => setIsComposerFocused(true)}
-        className={cn(
-          "w-full max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-200",
-          isComposerFocused ? focusGlow : "border-[var(--glass-border-hi)] shadow-[0_12px_48px_rgba(0,0,0,0.5)]",
-        )}
+        className="w-full max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-[250ms] ease-in-out"
+        style={composerStyle}
       >
         <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileInputChange} />
         <textarea
@@ -3169,14 +3194,14 @@ function ChatBubble({
             disabled={!isStreaming && !canSend}
             title={isStreaming ? "Stop" : "Send"}
             className={cn(
-              "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)]",
+              "flex h-8 w-8 items-center justify-center rounded-full border-0 text-[var(--bg-base)] transition-[background,box-shadow] duration-[250ms] ease-in-out",
               !isStreaming && !canSend && "cursor-not-allowed opacity-45",
-              mode === "agentic"
-                ? "bg-[var(--accent-blue)] shadow-[0_0_18px_rgba(58,123,213,0.45)] text-[var(--text-primary)]"
-                : mode === "code"
-                  ? "bg-[var(--accent-gold)] shadow-[0_0_16px_rgba(201,168,76,0.33)]"
-                  : "bg-[var(--accent-cyan)] shadow-[0_0_18px_rgba(77,184,200,0.45)]",
+              mode === "agentic" && "text-[var(--text-primary)]",
             )}
+            style={{
+              background: activeTheme.accentVar,
+              boxShadow: `0 0 18px rgba(var(--mode-accent-rgb),0.42)`,
+            }}
           >
             {isStreaming ? <X size={14} strokeWidth={2.2} /> : <ArrowUp size={14} strokeWidth={2.2} />}
           </button>
@@ -3632,14 +3657,13 @@ function useDismissableMenu<T extends HTMLElement>(
 function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeChange?: (mode: ChatMode) => void }) {
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
-  const options = [
-    { mode: "caveman", label: "Caveman", description: "chat + simple tools", icon: MessageCircle, tone: "cyan" },
-    { mode: "agentic", label: "Agentic Caveman", description: "agentic tool calling", icon: Grid2X2, tone: "blue" },
-    { mode: "code", label: "Code Dweller", description: "coding structure", icon: Code2, tone: "gold" },
-  ] as const;
-  const activeOption = options.find((option) => option.mode === mode) ?? options[0];
-  const caveman = mode === "agentic" || mode === "caveman";
-  const Icon = activeOption.icon;
+  const options = (["caveman", "agentic", "code"] as const).map((optionMode) => ({
+    mode: optionMode,
+    icon: modeIcons[optionMode],
+    ...modeTheme[optionMode],
+  }));
+  const activeTheme = modeTheme[mode];
+  const Icon = modeIcons[mode];
   const selectMode = (nextMode: ChatMode) => {
     onModeChange?.(nextMode);
     setIsOpen(false);
@@ -3654,23 +3678,21 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
         aria-expanded={isOpen}
         aria-haspopup="menu"
         onClick={() => setIsOpen((value) => !value)}
-        className={cn(
-          "flex min-w-0 items-center gap-1.5 rounded-[12px] border px-2 py-1.5 text-left transition",
-          mode === "agentic"
-            ? "border-[rgba(58,123,213,0.34)] bg-[rgba(58,123,213,0.1)] text-[var(--accent-blue)] hover:border-[rgba(58,123,213,0.58)]"
-            : caveman
-              ? "border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)] hover:border-[rgba(77,184,200,0.52)]"
-              : "border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] text-[var(--accent-gold)] hover:border-[rgba(201,168,76,0.52)]",
-        )}
+        className="flex min-w-0 items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1.5 text-left transition"
+        style={{
+          borderColor: toneAlpha(activeTheme.tone, 0.34),
+          background: toneAlpha(activeTheme.tone, 0.1),
+          color: toneVar[activeTheme.tone],
+        }}
       >
         <Icon size={13} />
-        <span className="max-w-[104px] truncate text-[11px] font-semibold">{activeOption.label}</span>
+        <span className="max-w-[128px] truncate text-[var(--font-ui)] font-semibold">{activeTheme.label}</span>
         <ChevronDown size={10} className={cn("transition-transform", isOpen && "rotate-180")} />
       </button>
       {isOpen && (
         <Menu
           role="menu"
-          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[238px] overflow-hidden p-1.5"
+          className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[258px] overflow-hidden p-1.5"
         >
           {options.map((option) => {
             const OptionIcon = option.icon;
@@ -3684,27 +3706,27 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
                 aria-checked={selected}
                 onClick={() => selectMode(option.mode)}
                 className={cn(
-                  "flex w-full items-center gap-3 rounded-[10px] px-3 py-2.5 text-left transition hover:bg-[rgba(255,255,255,0.04)]",
+                  "flex w-full items-center gap-3 rounded-[var(--r-sm)] px-3 py-2.5 text-left transition hover:bg-[rgba(255,255,255,0.04)]",
                   selected && "bg-[rgba(255,255,255,0.045)]",
                 )}
               >
                 <span
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] border"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--r-sm)] border"
                   style={{
-                    borderColor: toneAlpha(option.tone as Tone, selected ? 0.42 : 0.24),
-                    background: toneAlpha(option.tone as Tone, selected ? 0.12 : 0.06),
-                    color: toneVar[option.tone as Tone],
+                    borderColor: toneAlpha(option.tone, selected ? 0.42 : 0.24),
+                    background: toneAlpha(option.tone, selected ? 0.12 : 0.06),
+                    color: toneVar[option.tone],
                   }}
                 >
                   <OptionIcon size={14} />
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-[12px] font-extrabold text-[var(--text-primary)]">{option.label}</span>
-                  <span className="mono mt-0.5 block truncate text-[9.5px] tracking-[0.6px] text-[var(--text-secondary)]">
+                  <span className="block text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">{option.label}</span>
+                  <span className="mt-0.5 block text-[var(--font-label)] leading-[1.35] text-[var(--text-secondary)]">
                     {option.description}
                   </span>
                 </span>
-                {selected && <StatusDot tone={option.tone as Tone} size={6} />}
+                {selected && <StatusDot tone={option.tone} size={6} />}
               </button>
             );
           })}

@@ -198,7 +198,7 @@ describe("panel control wiring", () => {
     expect(appSource).toContain('void openPanelDocked("agentViewport");');
     expect(appSource).toContain('void openPanelDocked("codeViewport");');
     expect(appSource).toContain('void openPanelDocked("projectRoot");');
-    const modeEffect = appSource.match(/Mode changes only ever OPEN[\s\S]*?\[interactionMode\]\);/)?.[0] ?? "";
+    const modeEffect = appSource.match(/Mode changes only ever OPEN[\s\S]*?\[agentViewportOpenByDefault, interactionMode\]\);/)?.[0] ?? "";
     // Agentic Caveman opens Agentic Viewport + Task Board.
     expect(modeEffect).toContain('if (interactionMode === "agentic")');
     expect(modeEffect).toContain('void openPanelDocked("agentViewport");');

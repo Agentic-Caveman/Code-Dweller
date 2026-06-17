@@ -36,6 +36,7 @@ import {
 import { agenticPlanIntake, describePlanResponse } from "../ipc/agenticPlanner";
 import { buildTaskStateContext, looksLikeTaskStateFollowUp, shouldUseAgenticPlanning } from "../lib/agenticTrigger";
 import { buildPromotionAttachment, routePlannerResponse, stripPlanDelimitedRegion } from "../lib/agenticPlanParser";
+import { isModeNoticeText, modeNoticeText } from "../lib/modeTheme";
 
 import {
   compactRun,
@@ -541,12 +542,7 @@ export function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelin
 }
 
 export function isModeSwitchNotice(message: Pick<ChatTimelineMessage, "content" | "status">): boolean {
-  return (
-    message.status === "notice" &&
-    /^Mode switched to (?:Caveman|Agentic Caveman|Code Dweller)\. User-facing soul remains CAVEMAN\.md\.$/.test(
-      message.content.trim(),
-    )
-  );
+  return message.status === "notice" && isModeNoticeText(message.content);
 }
 
 function displaySessionTitle(title: string): string {
@@ -749,13 +745,21 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   setInteractionMode: async (mode, options = {}) => {
     const nextMode = normalizeInteractionMode(mode);
     let sequence = 0;
+    const shouldRecord = options.record !== false;
     set((state) => {
       sequence = nextEventSequence(state);
+      const messages = state.messages.filter((message) => !isModeSwitchNotice(message));
+      const notice: ChatTimelineMessage = {
+        id: createChatMessageId("assistant"),
+        role: "assistant",
+        content: modeNoticeText(nextMode),
+        status: "notice",
+        createdAt: Date.now() };
       return {
         interactionMode: nextMode,
         modeEventSequence: sequence,
         verificationSequence: sequence,
-        messages: state.messages.filter((message) => !isModeSwitchNotice(message)) };
+        messages: shouldRecord ? [...messages, notice] : messages };
     });
     if (options.persist !== false) {
       await get().saveCurrentSession().catch(() => undefined);

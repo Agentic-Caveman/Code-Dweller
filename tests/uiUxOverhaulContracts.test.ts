@@ -7,6 +7,7 @@ const appCssSource = readFileSync(new URL("../src/App.css", import.meta.url), "u
 const taskBoardStoreSource = readFileSync(new URL("../src/stores/taskBoardStore.ts", import.meta.url), "utf8");
 const sessionUiStoreSource = readFileSync(new URL("../src/stores/sessionUiStore.ts", import.meta.url), "utf8");
 const chatHistoryStoreSource = readFileSync(new URL("../src/stores/chatHistoryStore.ts", import.meta.url), "utf8");
+const modeThemeSource = readFileSync(new URL("../src/lib/modeTheme.ts", import.meta.url), "utf8");
 const bootTsSource = readFileSync(new URL("../src/ipc/boot.ts", import.meta.url), "utf8");
 const bootRsSource = readFileSync(new URL("../src-tauri/src/boot.rs", import.meta.url), "utf8");
 
@@ -170,5 +171,36 @@ describe("Phase 3 UI primitives", () => {
     expect(appSource).toContain("<Menu");
     expect(appSource).toContain("<PanelHeader");
     expect(appSource).toContain("<SessionCard");
+  });
+});
+
+describe("Phase 4 mode environment", () => {
+  test("central mode theme map owns labels, accents, and behavioral descriptions", () => {
+    expect(modeThemeSource).toContain("export const modeTheme");
+    expect(modeThemeSource).toContain("direct chat");
+    expect(modeThemeSource).toContain("decides per message");
+    expect(modeThemeSource).toContain("repo-aware coding agent");
+    expect(modeThemeSource).toContain("accentRgb");
+    expect(modeThemeSource).toContain("modeNoticeText");
+  });
+
+  test("chat surface consumes mode variables and renders visible mode context", () => {
+    expect(appCssSource).toContain("--mode-accent");
+    expect(appCssSource).toContain("--mode-accent-rgb");
+    expect(appSource).toContain('from "./lib/modeTheme"');
+    expect(appSource).toContain('data-interaction-mode={interactionMode}');
+    expect(appSource).toContain('"--mode-accent": theme.accentVar');
+    expect(appSource).toContain('"--mode-accent-rgb": theme.accentRgb');
+    expect(appSource).toContain("linear-gradient(90deg,transparent,rgba(var(--mode-accent-rgb),0.55),transparent)");
+    expect(appSource).toContain("data-mode-topstrip-chip");
+    expect(appSource).toContain("rgba(var(--mode-accent-rgb), 0.07)");
+  });
+
+  test("mode changes create a visible mode-tinted system notice", () => {
+    expect(chatHistoryStoreSource).toContain("modeNoticeText(nextMode)");
+    expect(appSource).not.toContain("messages.filter((message) => !isModeSwitchNotice(message))");
+    expect(appSource).toContain("data-chat-system-notice");
+    expect(appSource).toContain("text-[var(--mode-accent)]");
+    expect(appSource).toContain("border-[rgba(var(--mode-accent-rgb),0.28)]");
   });
 });
