@@ -42,6 +42,8 @@ export interface BootContext {
   userName: string;
   seededBoot: boolean;
   seededCaveman: boolean;
+  seededAgenticCaveman: boolean;
+  seededCodeDweller: boolean;
   repairedCavemanPaths: boolean;
   timestamp: string;
 }
@@ -76,9 +78,10 @@ export async function setPreferences(patch: PreferencePatch): Promise<AppPrefere
   });
 }
 
-export async function getBootContext(): Promise<BootContext> {
+export async function getBootContext(mode?: "agentic" | "caveman" | "code"): Promise<BootContext> {
   if (hasTauriRuntime()) {
-    return invoke<BootContext>(BOOT_COMMANDS.getContext);
+    return invoke<BootContext>(BOOT_COMMANDS.getContext, { mode });
   }
-  return fetchJson<BootContext>("/__codedweller/boot-context");
+  const query = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+  return fetchJson<BootContext>(`/__codedweller/boot-context${query}`);
 }

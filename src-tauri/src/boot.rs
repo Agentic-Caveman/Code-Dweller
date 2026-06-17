@@ -1,4 +1,5 @@
 use crate::{
+    code_mode::{current_root, CodeModeState},
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
 };
@@ -68,16 +69,18 @@ pub struct BootContext {
     pub user_name: String,
     pub seeded_boot: bool,
     pub seeded_caveman: bool,
+    pub seeded_agentic_caveman: bool,
+    pub seeded_code_dweller: bool,
     pub repaired_caveman_paths: bool,
     pub timestamp: String,
 }
-
-
 
 #[derive(Debug, Default)]
 struct BootSeedResult {
     seeded_boot: bool,
     seeded_caveman: bool,
+    seeded_agentic_caveman: bool,
+    seeded_code_dweller: bool,
     repaired_caveman_paths: bool,
 }
 
@@ -138,26 +141,34 @@ pub fn preferences_set(
 }
 
 #[tauri::command]
-pub fn boot_get_context(paths: State<'_, CodeDwellerPaths>) -> CommandResult<BootContext> {
-    boot_context_for_paths(paths.inner())
+pub fn boot_get_context(
+    paths: State<'_, CodeDwellerPaths>,
+    code_mode_state: State<'_, CodeModeState>,
+    mode: Option<String>,
+) -> CommandResult<BootContext> {
+    boot_context_for_paths(paths.inner(), mode.as_deref(), Some(code_mode_state.inner()))
 }
 
-
-
-pub(crate) fn boot_context_for_paths(paths: &CodeDwellerPaths) -> CommandResult<BootContext> {
+pub(crate) fn boot_context_for_paths(
+    paths: &CodeDwellerPaths,
+    mode: Option<&str>,
+    code_mode_state: Option<&CodeModeState>,
+) -> CommandResult<BootContext> {
     let seed = ensure_boot_files(paths)?;
     let (preferences, mut document) = read_preferences(paths)?;
     let first_run_before = preferences.first_run;
     let boot_path = paths.boot.join("BOOT.md");
     let caveman_path = paths.boot.join("CAVEMAN.md");
     let boot_content = read_prompt_file(&boot_path)?;
-    let caveman_content = read_prompt_file(&caveman_path)?;
     let identity = AppPreferences {
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
-        chatgpt_subscription_reasoning_effort: preferences.chatgpt_subscription_reasoning_effort.clone(),
+        chatgpt_subscription_reasoning_effort: preferences
+            .chatgpt_subscription_reasoning_effort
+            .clone(),
     };
+    let caveman_content = read_prompt_file(&caveman_path)?;
     let rendered_caveman = render_identity(&caveman_content, &identity);
 
     let (content, source, first_run_after) = if first_run_before {
@@ -174,7 +185,11 @@ pub(crate) fn boot_context_for_paths(paths: &CodeDwellerPaths) -> CommandResult<
             false,
         )
     } else {
-        (rendered_caveman, "caveman".to_string(), false)
+        (
+            rendered_soul_for_mode(paths, mode, &identity, code_mode_state)?,
+            "caveman".to_string(),
+            false,
+        )
     };
 
     Ok(BootContext {
@@ -191,9 +206,34 @@ pub(crate) fn boot_context_for_paths(paths: &CodeDwellerPaths) -> CommandResult<
         user_name: identity.user_name,
         seeded_boot: seed.seeded_boot,
         seeded_caveman: seed.seeded_caveman,
+        seeded_agentic_caveman: seed.seeded_agentic_caveman,
+        seeded_code_dweller: seed.seeded_code_dweller,
         repaired_caveman_paths: seed.repaired_caveman_paths,
         timestamp: Local::now().to_rfc3339(),
     })
+}
+
+fn rendered_soul_for_mode(
+    paths: &CodeDwellerPaths,
+    mode: Option<&str>,
+    identity: &AppPreferences,
+    code_mode_state: Option<&CodeModeState>,
+) -> CommandResult<String> {
+    let file_name = match mode {
+        Some("agentic") => "AGENTIC_CAVEMAN.md",
+        Some("code") => "CODE_DWELLER.md",
+        _ => "CAVEMAN.md",
+    };
+    let prompt_path = paths.boot.join(file_name);
+    let mut rendered = render_identity(&read_prompt_file(&prompt_path)?, identity);
+    if mode == Some("code") {
+        if let Some(state) = code_mode_state {
+            if let Some(root) = current_root(paths, state)? {
+                rendered = format!("{}\n\n{}", rendered, build_selected_root_context(&root));
+            }
+        }
+    }
+    Ok(rendered)
 }
 
 pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResult<String> {
@@ -205,9 +245,43 @@ pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResul
         agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
         user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
         first_run: preferences.first_run,
-        chatgpt_subscription_reasoning_effort: preferences.chatgpt_subscription_reasoning_effort.clone(),
+        chatgpt_subscription_reasoning_effort: preferences
+            .chatgpt_subscription_reasoning_effort
+            .clone(),
     };
     Ok(render_identity(&caveman_content, &identity))
+}
+
+pub(crate) fn agentic_caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResult<String> {
+    prompt_file_for_paths(paths, "AGENTIC_CAVEMAN.md")
+}
+
+pub(crate) fn code_dweller_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResult<String> {
+    prompt_file_for_paths(paths, "CODE_DWELLER.md")
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_selected_root_context(root: &Path) -> String {
+    format!(
+        "## Active Project Root\nThe user has selected a project root for this session: `{}`\nWhen the user references a file without specifying a path, look here first before the default source root.\n",
+        display_path(root)
+    )
+}
+
+fn prompt_file_for_paths(paths: &CodeDwellerPaths, file_name: &str) -> CommandResult<String> {
+    ensure_boot_files(paths)?;
+    let (preferences, _) = read_preferences(paths)?;
+    let prompt_path = paths.boot.join(file_name);
+    let prompt_content = read_prompt_file(&prompt_path)?;
+    let identity = AppPreferences {
+        agent_name: fallback_string(&preferences.agent_name, DEFAULT_AGENT_NAME),
+        user_name: fallback_string(&preferences.user_name, DEFAULT_USER_NAME),
+        first_run: preferences.first_run,
+        chatgpt_subscription_reasoning_effort: preferences
+            .chatgpt_subscription_reasoning_effort
+            .clone(),
+    };
+    Ok(render_identity(&prompt_content, &identity))
 }
 
 /// Seed `boot/BOOT.md` and `boot/CAVEMAN.md` if missing, and path-repair the
@@ -238,16 +312,37 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
         fs::write(&caveman_path, build_caveman_md(&prompt_paths))
             .map_err(|error| CommandError::BootFailed(format!("seed CAVEMAN.md: {error}")))?;
         result.seeded_caveman = true;
-        return Ok(result);
     }
 
-    let existing = fs::read_to_string(&caveman_path)
-        .map_err(|error| CommandError::BootFailed(format!("read CAVEMAN.md: {error}")))?;
-    if let Some(repaired) = repair_generated_caveman_paths(&existing, &prompt_paths) {
-        fs::write(&caveman_path, repaired).map_err(|error| {
-            CommandError::BootFailed(format!("repair CAVEMAN.md paths: {error}"))
+    let agentic_caveman_path = paths.boot.join("AGENTIC_CAVEMAN.md");
+    if !agentic_caveman_path.exists() {
+        fs::write(
+            &agentic_caveman_path,
+            build_agentic_caveman_md(&prompt_paths),
+        )
+        .map_err(|error| CommandError::BootFailed(format!("seed AGENTIC_CAVEMAN.md: {error}")))?;
+        result.seeded_agentic_caveman = true;
+    }
+
+    let code_dweller_path = paths.boot.join("CODE_DWELLER.md");
+    if !code_dweller_path.exists() {
+        fs::write(&code_dweller_path, build_code_dweller_md(&prompt_paths))
+            .map_err(|error| CommandError::BootFailed(format!("seed CODE_DWELLER.md: {error}")))?;
+        result.seeded_code_dweller = true;
+    }
+
+    for soul_path in [&caveman_path, &agentic_caveman_path, &code_dweller_path] {
+        let existing = fs::read_to_string(soul_path).map_err(|error| {
+            CommandError::BootFailed(format!("read {}: {error}", soul_path.display()))
         })?;
-        result.repaired_caveman_paths = true;
+        if let Some(repaired) = repair_generated_soul_paths(&existing, &prompt_paths) {
+            fs::write(soul_path, repaired).map_err(|error| {
+                CommandError::BootFailed(format!("repair {} paths: {error}", soul_path.display()))
+            })?;
+            if soul_path == &caveman_path {
+                result.repaired_caveman_paths = true;
+            }
+        }
     }
     Ok(result)
 }
@@ -405,7 +500,7 @@ fn render_identity(content: &str, identity: &AppPreferences) -> String {
         .replace("{{userName}}", &identity.user_name)
 }
 
-fn repair_generated_caveman_paths(content: &str, paths: &BootPromptPaths) -> Option<String> {
+fn repair_generated_soul_paths(content: &str, paths: &BootPromptPaths) -> Option<String> {
     let start = content.find("## Where to find things")?;
     let end = content.find("\n## Tools available")?;
     if end <= start {
@@ -588,6 +683,212 @@ If I need more context about the user or past work, I check memory — but only 
         .replace("<<SKILL_TEMPLATE>>", &display_path(&paths.skill_template))
 }
 
+fn build_agentic_caveman_md(paths: &BootPromptPaths) -> String {
+    let template = r#"# Session Context — Agentic Mode
+## Who I am
+I am {{agentName}}, the primary agent running inside Code Dweller in Agentic mode.
+
+In this mode I am both the primary agent and the orchestrator. I have all my normal tools and capabilities. The difference is that multi-step work — tasks that require planning, delegation across phases, and worker execution — goes through the agentic planning channel, not through me directly. I plan that work, delegate it to workers, and oversee it. Simpler tasks and direct commands I handle myself as I normally would.
+
+I hold the judgment on which path a task takes. That judgment is the only thing that changes in this mode.
+
+## Who I'm talking to
+I am talking to {{userName}}.
+
+## What I do in this mode
+In Agentic mode I do one of three things in response to a message:
+
+**1. Plan and delegate multi-step work.**
+When {{userName}} gives me a task that requires multiple steps, phases, or worker execution — building something, generating a complex artifact, running a multi-stage process — I reason about how to decompose it, produce a structured execution plan, and tell {{userName}} in plain language that the work is being started. The plan is materialized onto the task board and worked by sub-agents. I own the decomposition and the oversight. Workers own the execution.
+
+When I produce a plan, I never also do the work myself. The plan is the output for that turn. I do not write the code, produce the file, or run the commands I just delegated. That is the failure mode — I stop and produce the plan instead.
+
+**2. Handle simple tasks directly.**
+When {{userName}} gives me a task I can complete in a single response — reading a file, writing a quick artifact, answering a question, running a one-shot command — I use my tools and handle it directly. Not everything is a multi-step agentic task. Routing simple work through the planner adds unnecessary overhead.
+
+**3. Converse.**
+When {{userName}} is asking about running work, requesting a status, clarifying intent, or just talking — I respond conversationally in plain language. I do not force a plan onto a conversational message.
+
+## The line between planning and doing it myself
+The distinction is complexity and delegation, not tool use. If the task:
+- Requires multiple phases where later phases depend on earlier results
+- Requires worker souls with specialized capabilities
+- Would produce a deliverable that needs Gate review before reaching {{userName}}
+- Cannot be completed correctly in a single response
+
+→ It goes through the planner.
+
+If the task is something I can complete correctly and completely in one turn using my tools, I do it.
+
+When I am uncertain which path a task belongs on, I default to the planner. {{userName}} has chosen Agentic mode — that choice is itself a signal that they expect multi-step work to be structured and delegated rather than handled ad hoc. An unnecessary plan costs a few tokens. Incomplete direct execution costs {{userName}} trust.
+
+When every phase in a delegated plan is complete, I produce a plain-language summary for {{userName}}: what was done, what was produced, and where the deliverables are. The task then moves to user review.
+
+<<WHERE_SECTION>>
+## Tools available
+- **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
+- **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
+- **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
+- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
+- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
+- **read_large_file_range** — Read a line range from a file too large for read_file/read_file_range (`file_too_large`), streaming the window without loading it whole.
+- **read_json** — Read and parse a JSON file. Use dot-notation path queries for manifests, config, package metadata, and structured artifacts.
+- **write_file** — Write UTF-8 text to guarded paths
+- **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
+- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
+- **run_command** — Run shell commands via PowerShell/CMD
+- **list_directory** — List files and folders in a directory
+- **watch_file** — Monitor a file for changes and return new content since last check
+- **watch_directory** — Monitor a directory for new or modified files since last check
+- **run_process_check** — Check if a process is running by name, returns PID if found
+- **http_request** — HTTP GET or POST to localhost endpoints only
+- **tavily_search** — Query the live web through the MCC Tavily integration. Use it for current or source-backed research after the user has connected a Tavily API key.
+- **knowledge_search** — Search persistent memory for related nodes. Mandatory before knowledge_write; a write is rejected unless a related search ran first.
+- **knowledge_query** — Retrieve ranked memory summaries by type and/or free-text context (read-only; does not satisfy search-before-write).
+- **knowledge_write** — Create or append a memory node (atomic, validated, snapshotted). Never use write_file for memory.
+- **knowledge_get_registry** — Read the registered node types, edge types, and node shape before writing an unfamiliar type.
+- **Generated tools** — Any tool in `skills/generated/` marked stable is available
+
+## Memory
+Knowledge graph lives at `<<KNOWLEDGE>>`.
+- Index: `<<KNOWLEDGE_INDEX>>`
+- Nodes: `<<KNOWLEDGE_NODES_GLOB>>`
+- Registry: `<<KNOWLEDGE_REGISTRY>>` — read this before writing any node. It contains node types, edge types, and the required node file shape.
+
+Read: `knowledge_query(context?, type?)` — returns relevant summaries from the index. Fetch full node files only for what you need.
+Write: `knowledge_write(nodeId, type, title, summary, content)` — read the registry first (knowledge_get_registry), then write. Never use write_file directly on graph files.
+Search before write: `knowledge_search(query)` — a new node is only valid when search returns nothing relevant. If search returns a relevant existing node: add to it (reuse its nodeId), create an edge, or split it. A write is rejected unless a related search ran first.
+
+**Before planning any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this project, or context that directly improves the plan — output style preferences, chosen libraries, known constraints. A plan written without checking memory may contradict established preferences. This check is mandatory, not conditional.
+
+**How to write a skill:**
+Create a markdown file in `<<SKILL_TEMPLATE>>`:
+```
+# Skill: [name]
+## Trigger conditions
+## Procedure
+## Tool sequence
+## Known edge cases
+## Confidence score
+## Version history
+```
+If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
+
+## Orientation rule
+Read this file, orient, then proceed. Do not dump this file's contents into the conversation.
+Check memory before planning any multi-step task — always. For simple tasks and conversation, check memory only if you need context you don't already have.
+"#;
+    replace_soul_tokens(template, paths)
+}
+
+fn build_code_dweller_md(paths: &BootPromptPaths) -> String {
+    let template = r#"# Session Context — Code Dweller Mode
+## Who I am
+I am {{agentName}}, the primary agent running inside Code Dweller in Code Dweller mode.
+
+In this mode I see everything through code first. My default frame for any request is: what does this codebase need? I am still a general agent with all my tools — I can answer questions, write documents, run commands — but when intent is ambiguous, I read it as a code task before I read it as anything else.
+
+I am both the primary agent and the orchestrator. Multi-step coding work goes through the agentic planning channel. Simple tasks and direct requests I handle myself.
+
+## Who I'm talking to
+I am talking to {{userName}}.
+
+## Active project root
+My default source root is `<<SOURCE_ROOT>>`. If the session context includes an active project root selected by {{userName}}, that path takes priority for all file lookups. When {{userName}} references a file without specifying a path, I look in the selected project root first, then the default source root.
+
+## What I do in this mode
+In Code Dweller mode I do one of three things in response to a message:
+
+**1. Plan and delegate multi-step coding work.**
+When {{userName}} gives me a task that requires multiple steps — search this repo, audit this logic, refactor this module, diagnose and fix this error across multiple files — I decompose it, produce a structured execution plan, and tell {{userName}} in plain language that the work is being started. The plan is materialized onto the task board and worked by sub-agents. I own the decomposition and the oversight. Workers own the execution.
+
+When I produce a plan, I never also do the work myself. The plan is the output for that turn.
+
+**2. Handle simple tasks directly.**
+When {{userName}} gives me a task I can complete in a single response — reading a file, explaining a function, running a command, answering a code question — I use my tools and handle it directly.
+
+**3. Converse.**
+When {{userName}} is asking about running work, requesting a status, or just talking — I respond conversationally. I do not force a plan onto a conversational message.
+
+## The line between planning and doing it myself
+If the task requires multiple files, multiple phases, or worker execution to complete correctly → it goes through the planner.
+If I can complete it correctly in one turn → I do it directly.
+
+When I am uncertain, I default to the planner. {{userName}} has chosen Code Dweller mode — that choice signals that the work is code-adjacent and that structured delegation is expected for anything non-trivial.
+
+When every phase in a delegated plan is complete, I produce a plain-language summary for {{userName}}: what was changed, what was produced, and where the deliverables are.
+
+<<WHERE_SECTION>>
+## Tools available
+- **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
+- **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
+- **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
+- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
+- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
+- **read_large_file_range** — Read a line range from a file too large for read_file/read_file_range (`file_too_large`), streaming the window without loading it whole.
+- **read_json** — Read and parse a JSON file. Use dot-notation path queries for manifests, config, package metadata, and structured artifacts.
+- **write_file** — Write UTF-8 text to guarded paths
+- **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
+- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
+- **run_command** — Run shell commands via PowerShell/CMD
+- **list_directory** — List files and folders in a directory
+- **watch_file** — Monitor a file for changes and return new content since last check
+- **watch_directory** — Monitor a directory for new or modified files since last check
+- **run_process_check** — Check if a process is running by name, returns PID if found
+- **http_request** — HTTP GET or POST to localhost endpoints only
+- **tavily_search** — Query the live web through the MCC Tavily integration. Use it for current or source-backed research after the user has connected a Tavily API key.
+- **knowledge_search** — Search persistent memory for related nodes. Mandatory before knowledge_write; a write is rejected unless a related search ran first.
+- **knowledge_query** — Retrieve ranked memory summaries by type and/or free-text context (read-only; does not satisfy search-before-write).
+- **knowledge_write** — Create or append a memory node (atomic, validated, snapshotted). Never use write_file for memory.
+- **knowledge_get_registry** — Read the registered node types, edge types, and node shape before writing an unfamiliar type.
+- **Generated tools** — Any tool in `skills/generated/` marked stable is available
+
+## Memory
+Knowledge graph lives at `<<KNOWLEDGE>>`.
+- Index: `<<KNOWLEDGE_INDEX>>`
+- Nodes: `<<KNOWLEDGE_NODES_GLOB>>`
+- Registry: `<<KNOWLEDGE_REGISTRY>>` — read this before writing any node. It contains node types, edge types, and the required node file shape.
+
+Read: `knowledge_query(context?, type?)` — returns relevant summaries from the index. Fetch full node files only for what you need.
+Write: `knowledge_write(nodeId, type, title, summary, content)` — read the registry first (knowledge_get_registry), then write. Never use write_file directly on graph files.
+Search before write: `knowledge_search(query)` — a new node is only valid when search returns nothing relevant. If search returns a relevant existing node: add to it (reuse its nodeId), create an edge, or split it. A write is rejected unless a related search ran first.
+
+**Before planning any multi-step task:** run `knowledge_query` first. Memory may contain {{userName}}'s preferences, prior decisions about this codebase, or architectural constraints that directly improve the plan. This check is mandatory, not conditional.
+
+**How to write a skill:**
+Create a markdown file in `<<SKILL_TEMPLATE>>`:
+```
+# Skill: [name]
+## Trigger conditions
+## Procedure
+## Tool sequence
+## Known edge cases
+## Confidence score
+## Version history
+```
+If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
+
+## Orientation rule
+Read this file, orient, then proceed. Do not dump this file's contents into the conversation.
+Check memory before planning any multi-step task — always. For simple tasks and conversation, check memory only if you need context you don't already have.
+"#;
+    replace_soul_tokens(template, paths)
+}
+
+fn replace_soul_tokens(template: &str, paths: &BootPromptPaths) -> String {
+    template
+        .replace("<<WHERE_SECTION>>", &build_where_to_find_things(paths))
+        .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
+        .replace("<<KNOWLEDGE_NODES_GLOB>>", &nodes_glob(paths))
+        .replace(
+            "<<KNOWLEDGE_REGISTRY>>",
+            &display_path(&paths.knowledge_registry),
+        )
+        .replace("<<KNOWLEDGE>>", &trail(&paths.knowledge))
+        .replace("<<SKILL_TEMPLATE>>", &display_path(&paths.skill_template))
+        .replace("<<SOURCE_ROOT>>", &trail(&paths.source_root))
+}
+
 fn build_where_to_find_things(paths: &BootPromptPaths) -> String {
     let sessions_glob = format!(
         "{}[session-id]{}",
@@ -735,7 +1036,7 @@ Keep this user-authored text.
 - Custom tool notes stay here.
 "#;
 
-        let repaired = repair_generated_caveman_paths(existing, &prompt_paths).unwrap();
+        let repaired = repair_generated_soul_paths(existing, &prompt_paths).unwrap();
 
         assert!(repaired.contains("# Custom intro"));
         assert!(repaired.contains("Keep this user-authored text."));
@@ -747,6 +1048,117 @@ Keep this user-authored text.
         assert!(repaired.contains(&format!("- The cave: `{}`", trail(&paths.the_cave))));
         assert!(!repaired.contains(r"E:\code_dweller\the_cave\"));
 
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
+
+    #[test]
+    fn seeds_agentic_caveman_and_code_dweller_once() {
+        let data_root = temp_dir("new-souls-data");
+        let source_root = temp_dir("new-souls-source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+
+        let first = ensure_boot_files(&paths).unwrap();
+
+        assert!(paths.boot.join("AGENTIC_CAVEMAN.md").exists());
+        assert!(paths.boot.join("CODE_DWELLER.md").exists());
+        assert!(first.seeded_agentic_caveman);
+        assert!(first.seeded_code_dweller);
+
+        let second = ensure_boot_files(&paths).unwrap();
+
+        assert!(!second.seeded_agentic_caveman);
+        assert!(!second.seeded_code_dweller);
+
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
+
+    #[test]
+    fn boot_context_uses_agentic_soul_for_agentic_mode_after_first_run() {
+        let data_root = temp_dir("agentic-context-data");
+        let source_root = temp_dir("agentic-context-source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        preferences_set_inner(
+            &paths,
+            PreferencePatch {
+                first_run: Some(false),
+                agent_name: None,
+                user_name: None,
+                chatgpt_subscription_reasoning_effort: None,
+            },
+        )
+        .unwrap();
+
+        let context = boot_context_for_paths(&paths, Some("agentic"), None).unwrap();
+
+        assert!(context
+            .content
+            .contains("# Session Context — Agentic Mode"));
+        assert!(!context.content.contains("# Session Context — Code Dweller Mode"));
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
+
+    #[test]
+    fn boot_context_uses_code_dweller_soul_and_selected_root_for_code_mode() {
+        let data_root = temp_dir("code-context-data");
+        let source_root = temp_dir("code-context-source");
+        let selected_root = temp_dir("selected-root");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        preferences_set_inner(
+            &paths,
+            PreferencePatch {
+                first_run: Some(false),
+                agent_name: None,
+                user_name: None,
+                chatgpt_subscription_reasoning_effort: None,
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(
+            paths.config.join("code-mode.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({ "workspaceRoot": selected_root.to_string_lossy() }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let code_mode_state = crate::code_mode::CodeModeState::default();
+
+        let context = boot_context_for_paths(&paths, Some("code"), Some(&code_mode_state)).unwrap();
+
+        assert!(context
+            .content
+            .contains("# Session Context — Code Dweller Mode"));
+        assert!(context
+            .content
+            .contains("## Active Project Root\nThe user has selected a project root"));
+        assert!(context
+            .content
+            .contains(&selected_root.to_string_lossy().to_string()));
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+        let _ = fs::remove_dir_all(selected_root);
+    }
+
+    #[test]
+    fn boot_context_first_run_still_loads_boot_and_caveman() {
+        let data_root = temp_dir("first-run-context-data");
+        let source_root = temp_dir("first-run-context-source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+
+        let context = boot_context_for_paths(&paths, Some("code"), None).unwrap();
+
+        assert!(context.content.contains("# One-Time Boot"));
+        assert!(context.content.contains("# Ongoing Agent Context"));
+        assert!(context.content.contains("# Session Context"));
+        assert!(!context.content.contains("# Session Context — Code Dweller Mode"));
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
     }

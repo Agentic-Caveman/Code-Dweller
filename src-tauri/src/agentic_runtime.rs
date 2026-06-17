@@ -536,7 +536,7 @@ pub(crate) fn build_population_messages(
     dependency_outputs: &Value,
     waiting_phase: &crate::agentic_types::PhaseRecord,
 ) -> CommandResult<Vec<Value>> {
-    let system = crate::boot::caveman_prompt_for_paths(paths)?;
+    let system = crate::boot::agentic_caveman_prompt_for_paths(paths)?;
     let skill = crate::agentic_planner::read_planning_skill(paths);
     let souls = crate::soul_defaults::worker_soul_allowlist().join(" | ");
     let user = [

@@ -51,6 +51,22 @@ pub struct AgenticPlanRequest {
     pub user_request: String,
     #[serde(default)]
     pub host_message_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// Intake-only request: the plan text was already produced by the normal
+/// streamed turn and extracted from the plan delimiters on the frontend.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgenticPlanIntakeRequest {
+    /// Raw text from between `%%PLAN_START%%` and `%%PLAN_END%%`.
+    pub raw_response: String,
+    pub user_request: String,
+    #[serde(default)]
+    pub host_message_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -121,8 +137,13 @@ fn json_only_directive() -> String {
 pub(crate) fn build_planner_messages(
     paths: &CodeDwellerPaths,
     user_request: &str,
+    mode: Option<&str>,
 ) -> CommandResult<Vec<Value>> {
-    let system = boot::caveman_prompt_for_paths(paths)?;
+    let system = if mode == Some("code") {
+        boot::code_dweller_prompt_for_paths(paths)?
+    } else {
+        boot::agentic_caveman_prompt_for_paths(paths)?
+    };
     let skill = read_planning_skill(paths);
     let user = [user_request.trim(), skill.trim(), &json_only_directive()]
         .iter()
@@ -227,6 +248,18 @@ fn criteria_to_object(value: Value) -> Value {
     match value {
         Value::String(summary) => json!({ "summary": summary }),
         Value::Object(map) => Value::Object(map),
+        // The lightweight promotion skeleton emits criteria as a string array
+        // (`["verifiable artifact or state"]`); the first entry becomes the
+        // summary and the remainder are preserved as mustHave items.
+        Value::Array(entries) => {
+            let mut strings = entries.into_iter().filter_map(|entry| match entry {
+                Value::String(text) if !text.trim().is_empty() => Some(text),
+                _ => None,
+            });
+            let summary = strings.next().unwrap_or_default();
+            let must_have: Vec<Value> = strings.map(Value::String).collect();
+            json!({ "summary": summary, "mustHave": must_have })
+        }
         _ => json!({ "summary": "" }),
     }
 }
@@ -242,6 +275,35 @@ fn depends_on_to_single(value: Value) -> Value {
             .unwrap_or(Value::Null),
         Value::String(s) if s.trim().is_empty() => Value::Null,
         other => other,
+    }
+}
+
+/// Fill the strict `id`/`description` phase fields from the lightweight
+/// promotion skeleton's `phase` number and `label` when they are absent. A
+/// phase that already names `id`/`description` is left untouched.
+fn synthesize_phase_identity(phase: &mut Map<String, Value>, index: usize) {
+    let has_id = phase
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_id {
+        let id = match phase.get("phase") {
+            Some(Value::Number(number)) => format!("phase_{number}"),
+            Some(Value::String(text)) if !text.trim().is_empty() => format!("phase_{}", text.trim()),
+            _ => format!("phase_{}", index + 1),
+        };
+        phase.insert("id".to_string(), Value::String(id));
+    }
+    let has_description = phase
+        .get("description")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_description {
+        if let Some(Value::String(label)) = phase.get("label").cloned() {
+            if !label.trim().is_empty() {
+                phase.insert("description".to_string(), Value::String(label));
+            }
+        }
     }
 }
 
@@ -298,6 +360,19 @@ pub(crate) fn normalize_plan_value(
             Value::String(user_request.to_string()),
         );
     }
+    // The lightweight promotion skeleton names the plan with a top-level
+    // `goal`; carry it into `intentSummary` when the planner did not supply one.
+    if !object
+        .get("intentSummary")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        if let Some(Value::String(goal)) = object.remove("goal") {
+            if !goal.trim().is_empty() {
+                object.insert("intentSummary".to_string(), Value::String(goal));
+            }
+        }
+    }
     if let Some(parent_criteria) = object.remove("parentCompletionCriteria") {
         object.insert(
             "parentCompletionCriteria".to_string(),
@@ -307,8 +382,14 @@ pub(crate) fn normalize_plan_value(
     if let Some(Value::Array(phases)) = object.get_mut("phases").map(Value::take) {
         let normalized: Vec<Value> = phases
             .into_iter()
-            .map(|mut phase| {
+            .enumerate()
+            .map(|(index, mut phase)| {
                 if let Some(phase_object) = phase.as_object_mut() {
+                    // The promotion skeleton identifies phases by a numeric
+                    // `phase` + human `label` rather than the envelope's
+                    // `id`/`description`. Synthesize the strict fields when the
+                    // strict ones are absent so the lighter shape deserializes.
+                    synthesize_phase_identity(phase_object, index);
                     if let Some(depends_on) = phase_object.remove("dependsOn") {
                         phase_object
                             .insert("dependsOn".to_string(), depends_on_to_single(depends_on));
@@ -409,15 +490,20 @@ pub(crate) fn build_repair_prompt(
     .join("\n")
 }
 
-/// Repair messages: CAVEMAN system prompt + one user turn (repair prompt +
-/// planning skill + JSON contract). Deliberately NO session history — the
-/// repair is a fresh, isolated transaction.
+/// Repair messages: original authoring soul prompt + one user turn (repair
+/// prompt + planning skill + JSON contract). Deliberately NO session history —
+/// the repair is a fresh, isolated transaction.
 pub(crate) fn build_repair_messages(
     paths: &CodeDwellerPaths,
     original_plan_json: &str,
     errors: &[crate::agentic_plan::ValidationError],
+    mode: Option<&str>,
 ) -> CommandResult<Vec<Value>> {
-    let system = boot::caveman_prompt_for_paths(paths)?;
+    let system = if mode == Some("code") {
+        boot::code_dweller_prompt_for_paths(paths)?
+    } else {
+        boot::agentic_caveman_prompt_for_paths(paths)?
+    };
     let skill = read_planning_skill(paths);
     let user = [
         build_repair_prompt(original_plan_json, errors),
@@ -447,15 +533,17 @@ pub(crate) struct RepairOutcome {
 }
 
 /// Validate, and on failure run up to `MAX_PLAN_REPAIR_ATTEMPTS` targeted
-/// CAVEMAN repair inferences. `repair_infer` receives fully built repair
-/// messages (system + single user turn) and returns the raw model output —
-/// injected so the loop is unit-testable without a live model.
+/// repair inferences using the same primary soul that authored the malformed
+/// plan. `repair_infer` receives fully built repair messages (system + single
+/// user turn) and returns the raw model output — injected so the loop is
+/// unit-testable without a live model.
 pub(crate) async fn repair_plan_loop<F, Fut>(
     paths: &CodeDwellerPaths,
     original: PlanEnvelope,
     original_plan_json: String,
     user_request: &str,
     souls: &[String],
+    mode: Option<&str>,
     mut repair_infer: F,
 ) -> RepairOutcome
 where
@@ -481,10 +569,11 @@ where
         repair_count += 1;
         // The repair prompt always carries the ORIGINAL authored plan plus the
         // CURRENT error set (Electron parity).
-        let messages = match build_repair_messages(paths, &original_plan_json, &last_errors) {
-            Ok(messages) => messages,
-            Err(_) => continue,
-        };
+        let messages =
+            match build_repair_messages(paths, &original_plan_json, &last_errors, mode) {
+                Ok(messages) => messages,
+                Err(_) => continue,
+            };
         let raw = match repair_infer(messages).await {
             Ok(raw) => raw,
             Err(_) => continue,
@@ -580,7 +669,7 @@ pub async fn agentic_plan_request(
 
     // 1. Planning inference — tools off, output captured transactionally,
     // never streamed to chat as assistant prose.
-    let messages = build_planner_messages(&paths, &user_request)?;
+    let messages = build_planner_messages(&paths, &user_request, request.mode.as_deref())?;
     let browser_state = app.try_state::<BrowserControllerState>();
     let request_id = format!("agentic-plan-{}", Uuid::new_v4());
     let tool_config = InferenceToolConfig {
@@ -624,35 +713,89 @@ pub async fn agentic_plan_request(
         }
     };
 
+    // 2-6. Extract → normalize → repair → validated intake → ignition.
+    let response =
+        process_planner_output(&app, &paths, &raw, &user_request, request.host_message_id.as_deref(), request.mode.as_deref())
+            .await?;
+    // Keep the unused binding lint honest: executor_state participates through
+    // wake_from_app's app-state lookup; reference it so the dependency is explicit.
+    let _ = executor_state;
+    Ok(response)
+}
+
+/// Plan-intake-only entry point: the plan JSON was already generated by the
+/// normal streamed chat turn (the promote-on-signal path) and extracted from the
+/// `%%PLAN_START%% … %%PLAN_END%%` delimiters on the frontend. This runs the
+/// same steps 2-6 as `agentic_plan_request` on the provided raw text WITHOUT a
+/// fresh planning inference. Repair (which may call the model) is unchanged.
+#[tauri::command]
+pub async fn agentic_plan_intake(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    executor_state: State<'_, TaskExecutorState>,
+    request: AgenticPlanIntakeRequest,
+) -> CommandResult<AgenticPlanResponse> {
+    let user_request = request.user_request.trim().to_string();
+    if user_request.is_empty() {
+        return Ok(AgenticPlanResponse::failure(
+            AgenticPlanOutcomeKind::ParseFailed,
+            "empty planning request".to_string(),
+        ));
+    }
+    let response = process_planner_output(
+        &app,
+        &paths,
+        &request.raw_response,
+        &user_request,
+        request.host_message_id.as_deref(),
+        request.mode.as_deref(),
+    )
+    .await?;
+    let _ = executor_state;
+    Ok(response)
+}
+
+/// Steps 2-6 shared by the (legacy) inference-driven planner and the
+/// promote-on-signal intake path: extract the `phases` object from noisy text,
+/// normalize the lightweight skeleton into a `PlanEnvelope`, run the repair
+/// loop, hand the result to validated intake, and ignite the executor.
+async fn process_planner_output(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    raw: &str,
+    user_request: &str,
+    host_message_id: Option<&str>,
+    mode: Option<&str>,
+) -> CommandResult<AgenticPlanResponse> {
     // 2-3. Extract + normalize.
-    let Some(plan_value) = extract_json_object_with_key(&raw, "phases") else {
+    let Some(plan_value) = extract_json_object_with_key(raw, "phases") else {
         return Ok(surface_parse_failure(
-            &app,
-            &paths,
-            &user_request,
+            app,
+            paths,
+            user_request,
             "no { \"phases\": [...] } structure was found in the planner response",
-            &raw,
+            raw,
         ));
     };
-    let envelope = match normalize_plan_value(plan_value, &user_request) {
+    let envelope = match normalize_plan_value(plan_value, user_request) {
         Ok(envelope) => envelope,
         Err(error) => {
             return Ok(surface_parse_failure(
-                &app,
-                &paths,
-                &user_request,
+                app,
+                paths,
+                user_request,
                 &command_error_text(&error),
-                &raw,
+                raw,
             ));
         }
     };
     if envelope.phases.is_empty() {
         return Ok(surface_parse_failure(
-            &app,
-            &paths,
-            &user_request,
+            app,
+            paths,
+            user_request,
             "the plan has an empty phases array",
-            &raw,
+            raw,
         ));
     }
 
@@ -664,11 +807,12 @@ pub async fn agentic_plan_request(
     let original_plan_checksum = crate::task_board::plan_checksum(&envelope);
     let app_for_repair = app.clone();
     let repair = repair_plan_loop(
-        &paths,
+        paths,
         envelope,
         original_plan_json,
-        &user_request,
+        user_request,
         &souls,
+        mode,
         move |messages| {
             let app = app_for_repair.clone();
             async move {
@@ -699,8 +843,8 @@ pub async fn agentic_plan_request(
             .map(|error| error.code().to_string())
             .collect();
         let _ = emit_task_event(
-            &app,
-            &paths,
+            app,
+            paths,
             ExecutionEventType::PlanSurface,
             json!({
                 "kind": "validation_error",
@@ -719,7 +863,7 @@ pub async fn agentic_plan_request(
 
     // 4. Validated intake (existing path — emits IntakeStarted/Completed/
     // Failed and planSurface validation_error itself).
-    let intake = intake_agentic_plan(&app, &paths, &envelope)?;
+    let intake = intake_agentic_plan(app, paths, &envelope)?;
     let response = match &intake {
         IntakeOutcome::Created {
             parent_task_id,
@@ -727,14 +871,14 @@ pub async fn agentic_plan_request(
             subtask_ids,
         } => {
             // 5. Correlate chat bubble → task records for tool timelines.
-            if let Some(host) = request.host_message_id.as_deref() {
+            if let Some(host) = host_message_id {
                 let mut all_ids = subtask_ids.clone();
                 all_ids.push(parent_task_id.clone());
-                let _ = stamp_host_message_id(&paths, &all_ids, host);
+                let _ = stamp_host_message_id(paths, &all_ids, host);
             }
             let _ = emit_task_event(
-                &app,
-                &paths,
+                app,
+                paths,
                 ExecutionEventType::PlanMaterialized,
                 json!({
                     "parentTaskId": parent_task_id,
@@ -743,7 +887,7 @@ pub async fn agentic_plan_request(
                 }),
             );
             // 6. Ignition — the executor pump spawns eligible first-phase work.
-            wake_from_app(&app, QueueWakeTrigger::TaskQueued, "agentic plan intake");
+            wake_from_app(app, QueueWakeTrigger::TaskQueued, "agentic plan intake");
             AgenticPlanResponse {
                 outcome: AgenticPlanOutcomeKind::Created,
                 task_count: subtask_ids.len(),
@@ -789,9 +933,6 @@ pub async fn agentic_plan_request(
             repaired_plan_checksum: repaired_plan_checksum.clone(),
         },
     };
-    // Keep the unused binding lint honest: executor_state participates through
-    // wake_from_app's app-state lookup; reference it so the dependency is explicit.
-    let _ = executor_state;
     Ok(response)
 }
 
@@ -837,6 +978,19 @@ mod tests {
         )
         .unwrap();
         (base, paths)
+    }
+
+    #[test]
+    fn planner_messages_use_code_dweller_soul_for_code_mode() {
+        let (base, paths) = temp_paths();
+
+        let messages = build_planner_messages(&paths, "Refactor the parser", Some("code")).unwrap();
+
+        assert!(messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("# Session Context — Code Dweller Mode"));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     fn criteria(summary: &str) -> CompletionCriteria {
@@ -943,6 +1097,37 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_promotion_skeleton_shape() {
+        // The lightweight promotion attachment uses `goal` + `phase`/`label`
+        // and array `completionCriteria` rather than the strict envelope fields.
+        let plan = serde_json::json!({
+            "goal": "ship the thing",
+            "phases": [
+                {
+                    "phase": 1,
+                    "label": "Build it",
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "description": "Build the report",
+                            "soul": "CODING",
+                            "completionCriteria": ["Report exists", "Renders cleanly"],
+                            "dependsOn": []
+                        }
+                    ]
+                }
+            ]
+        });
+        let envelope = normalize_plan_value(plan, "build the report").expect("envelope");
+        assert_eq!(envelope.intent_summary, "ship the thing");
+        assert_eq!(envelope.phases[0].id, "phase_1");
+        assert_eq!(envelope.phases[0].description, "Build it");
+        let criteria = &envelope.phases[0].tasks[0].completion_criteria;
+        assert_eq!(criteria.summary, "Report exists");
+        assert_eq!(criteria.must_have, vec!["Renders cleanly".to_string()]);
+    }
+
+    #[test]
     fn normalization_preserves_structured_criteria_objects() {
         let plan = serde_json::json!({
             "phases": [
@@ -1030,6 +1215,7 @@ mod tests {
             original_json,
             "Build a report",
             &["CODING".to_string()],
+            None,
             move |messages| {
                 let repaired = repaired.clone();
                 let seen = Arc::clone(&seen);
@@ -1057,6 +1243,59 @@ mod tests {
             "Report exists and renders"
         );
         assert!(seen_messages.lock().unwrap()[0].contains("has no completionCriteria"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn repair_plan_loop_uses_original_code_mode_soul() {
+        let (base, paths) = temp_paths();
+        let original = envelope_with(vec![phase(
+            "phase_build",
+            None,
+            vec![plan_task("Build it", "CODING", "")],
+        )]);
+        let original_json = serde_json::to_string_pretty(&original).unwrap();
+        let repaired = serde_json::json!({
+            "phases": [{
+                "id": "phase_build",
+                "description": "phase phase_build",
+                "tasks": [{
+                    "description": "Build it",
+                    "soul": "CODING",
+                    "completionCriteria": "Report exists and renders"
+                }]
+            }]
+        })
+        .to_string();
+        let seen_system = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::clone(&seen_system);
+
+        let outcome = repair_plan_loop(
+            &paths,
+            original,
+            original_json,
+            "Build a report",
+            &["CODING".to_string()],
+            Some("code"),
+            move |messages| {
+                let repaired = repaired.clone();
+                let seen = Arc::clone(&seen);
+                async move {
+                    *seen.lock().unwrap() = messages[0]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    Ok(repaired)
+                }
+            },
+        )
+        .await;
+
+        assert!(outcome.valid);
+        assert!(seen_system
+            .lock()
+            .unwrap()
+            .contains("# Session Context — Code Dweller Mode"));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1097,6 +1336,7 @@ mod tests {
             original_json,
             "Build a report",
             &["CODING".to_string(), "WRITER".to_string()],
+            None,
             move |_messages| {
                 let invalid_repair = invalid_repair.clone();
                 let attempts = Arc::clone(&attempts_seen);

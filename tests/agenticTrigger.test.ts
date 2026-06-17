@@ -32,9 +32,53 @@ describe("looksLikeAgenticWorkRequest", () => {
     expect(looksLikeAgenticWorkRequest("fix the failing test in src/foo.ts")).toBe(true);
   });
 
-  test("a work verb without a concrete artifact does not trigger", () => {
-    expect(looksLikeAgenticWorkRequest("make me laugh")).toBe(false);
+  test("recall-biased: a bare work verb fires (the soul converses if needed)", () => {
+    // The net is intentionally recall-biased — a false fire only costs a
+    // lightweight promotion attachment, so "make me laugh" fires on "make".
+    expect(looksLikeAgenticWorkRequest("make me laugh")).toBe(true);
   });
+});
+
+describe("promote-on-signal net (Part 4 fixture)", () => {
+  const shouldFire = [
+    "fix the status bar color", // the confirmed false negative that drove this work
+    "update the progress bar component",
+    "build me a recipe organizer",
+    "I need help writing a python script",
+    "can you refactor this function",
+    "the login button is broken",
+    "add a search feature to the dashboard",
+  ];
+  const shouldNotFire = [
+    "hello",
+    "how are you",
+    "what is a recursive function",
+    "explain how the auth flow works",
+    "what did you change",
+    "what's the status of my tasks",
+  ];
+  const ambiguousFires = [
+    "what about the error handling", // "error" state signal — net fires, model decides
+    "can you look at this", // soft work verb, no artifact — net fires, model decides
+  ];
+
+  for (const message of shouldFire) {
+    test(`fires: ${message}`, () => {
+      expect(looksLikeAgenticWorkRequest(message)).toBe(true);
+    });
+  }
+
+  for (const message of shouldNotFire) {
+    test(`stays quiet: ${message}`, () => {
+      expect(looksLikeAgenticWorkRequest(message)).toBe(false);
+    });
+  }
+
+  for (const message of ambiguousFires) {
+    test(`fires (model decides via soul): ${message}`, () => {
+      expect(looksLikeAgenticWorkRequest(message)).toBe(true);
+    });
+  }
 });
 
 describe("isAgenticStatusFollowUp", () => {
@@ -63,13 +107,15 @@ describe("looksLikeTaskStateFollowUp", () => {
 });
 
 describe("shouldUseAgenticPlanning", () => {
-  test("requires agentic mode AND a work request", () => {
+  test("requires agentic or code mode AND a work request", () => {
     expect(shouldUseAgenticPlanning({ mode: "agentic", message: "hello" })).toBe(false);
     expect(shouldUseAgenticPlanning({ mode: "agentic", message: "how are you" })).toBe(false);
     expect(shouldUseAgenticPlanning({ mode: "agentic", message: "what is the current status" })).toBe(false);
     expect(shouldUseAgenticPlanning({ mode: "agentic", message: "build a benchmark html report from these json files" })).toBe(true);
     expect(shouldUseAgenticPlanning({ mode: "caveman", message: "build a benchmark html report from these json files" })).toBe(false);
-    expect(shouldUseAgenticPlanning({ mode: "code", message: "build a benchmark html report from these json files" })).toBe(false);
+    // Code Dweller mode now shares the Agentic Caveman send flow.
+    expect(shouldUseAgenticPlanning({ mode: "code", message: "hello" })).toBe(false);
+    expect(shouldUseAgenticPlanning({ mode: "code", message: "build a benchmark html report from these json files" })).toBe(true);
   });
 });
 
