@@ -2799,10 +2799,39 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
   );
 }
 
+// Tool results carry self-describing sentinels marking them as tool output, not
+// conversational content. If the model parrots a serialized tool result into its
+// prose as a ```json block, suppress it here — the structured payload already has
+// a home in the collapsed tool timeline. Keyed off the sentinel fields (not "looks
+// like JSON") so ordinary JSON the user asked about still renders normally.
+function isToolOutputPayload(code: string): boolean {
+  const trimmed = code.trim();
+  if (!trimmed.startsWith("{")) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    return (
+      parsed.instructionBoundary === "tool-output-not-user-instruction" ||
+      parsed.contentRole === "tool"
+    );
+  } catch {
+    return false;
+  }
+}
+
 const chatMarkdownComponents: Components = {
   code({ className, children, ...props }) {
     const language = /language-(\w+)/.exec(className ?? "")?.[1];
     const code = String(children).replace(/\n$/, "");
+    if (language === "json" && isToolOutputPayload(code)) {
+      return (
+        <div
+          data-suppressed-tool-output="true"
+          className="my-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)] px-3 py-2 text-[11px] italic text-[var(--text-muted)]"
+        >
+          Tool result — see the tool timeline above for details.
+        </div>
+      );
+    }
     if (language) {
       return (
         <SyntaxHighlighter

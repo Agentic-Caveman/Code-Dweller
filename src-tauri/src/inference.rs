@@ -2388,6 +2388,51 @@ fn process_subscription_sse_data(
     Ok(false)
 }
 
+/// Broker dispositions where the host action was captured for user review or
+/// denied. The full `ToolExecutionResult` carries internal routing fields
+/// (requestId, persistenceType, contentRole, instructionBoundary, timestamp,
+/// …) that belong in the tool timeline and logs — not in the model's context,
+/// where the model tends to parrot the whole JSON blob into chat prose. For
+/// these results we hand the model a compact projection: just enough to know it
+/// was blocked, why, and that it must not retry. The full payload is unchanged
+/// on the timeline/diagnostics path.
+fn is_broker_review_disposition(permission: &str) -> bool {
+    matches!(
+        permission,
+        "persistence-review"
+            | "persistence-blocked"
+            | "persistence-denied"
+            | "containment-denied"
+    )
+}
+
+fn model_facing_tool_result(result: &crate::tools::ToolExecutionResult) -> Value {
+    if is_broker_review_disposition(&result.permission) {
+        let output = result.output.as_ref();
+        let pick = |key: &str| output.and_then(|o| o.get(key)).cloned();
+        let mut compact = json!({
+            "ok": result.ok,
+            "permission": result.permission,
+            "contentRole": result.content_role,
+            "instructionBoundary": result.instruction_boundary,
+        });
+        if let Some(error) = &result.error {
+            compact["error"] = json!(error);
+        }
+        if let Some(reason) = pick("reason") {
+            compact["reason"] = reason;
+        }
+        if let Some(instruction) = pick("instruction") {
+            compact["instruction"] = instruction;
+        }
+        if let Some(decision) = pick("decision") {
+            compact["decision"] = decision;
+        }
+        return compact;
+    }
+    serde_json::to_value(result).unwrap_or_else(|_| json!({ "ok": result.ok }))
+}
+
 async fn execute_normalized_tool_calls(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2447,7 +2492,7 @@ async fn execute_normalized_tool_calls(
                 timestamp: chrono::Local::now().to_rfc3339(),
             },
         };
-        let content = serde_json::to_string(&result).map_err(|error| {
+        let content = serde_json::to_string(&model_facing_tool_result(&result)).map_err(|error| {
             CommandError::InferenceFailed(format!("serialize tool execution result: {error}"))
         })?;
         tool_messages.push(json!({
