@@ -39,6 +39,12 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   // Approve/deny then routes to the broker (`host_persistence_resolve`) rather
   // than the generic permission-decision channel.
   persistenceReview?: boolean;
+  // SEC-PERSIST-001 (Phase 4): set when an approval of this persistence review
+  // failed (broker execution returned ok:false, or the resolve invoke threw).
+  // Presence keeps the card on screen with a visible failure instead of letting
+  // the disappearance read as success; the backend keeps the request pending so
+  // the same card can be retried.
+  resolveError?: string;
 }
 
 interface PermissionStore {
@@ -69,11 +75,67 @@ function isPermissionResolutionEvent(event: ExecutionEvent): event is ExecutionE
       // backend itself (user decision, timeout, or generation cancel). Clear the
       // prompt on those resolutions so it never lingers on screen.
       event.type === "permissionResolved" ||
-      // SEC-PERSIST-001 (Phase 4): a typed persistence review is resolved through
-      // the broker; clear its card on the broker's resolution event.
-      event.type === "persistenceResolved" ||
       event.type === "permissionTimedOut") &&
     typeof event.requestId === "string"
+  );
+}
+
+/// SEC-PERSIST-001 (Phase 4): the broker's resolution event for a typed
+/// persistence review. Unlike ordinary permission resolutions this is NOT an
+/// unconditional card removal: a *failed* broker execution keeps the card on
+/// screen (with a visible failure) so it never reads as a silent success.
+function isPersistenceResolvedEvent(
+  event: ExecutionEvent,
+): event is ExecutionEvent & { requestId: string } {
+  return event.type === "persistenceResolved" && typeof event.requestId === "string";
+}
+
+/// True when a resolved broker event reports an approved-but-failed execution.
+function isPersistenceResolvedFailure(event: ExecutionEvent): boolean {
+  return event.approved === true && event.result === "failed";
+}
+
+/// Human-readable failure text from a resolved broker event.
+function describeResolvedEventFailure(event: ExecutionEvent): string {
+  const reason = typeof event.failureReason === "string" ? event.failureReason.trim() : "";
+  return reason.length > 0
+    ? `Persistence execution failed: ${reason}`
+    : "Persistence execution failed. The request is still pending — you can retry.";
+}
+
+/// Failure text from a direct `hostPersistenceResolve` result (ok:false).
+function describeResolveFailure(result: { detail?: string }): string {
+  const detail = typeof result.detail === "string" ? result.detail.trim() : "";
+  return detail.length > 0
+    ? `Persistence execution failed: ${detail}`
+    : "Persistence execution failed. The request is still pending — you can retry.";
+}
+
+/// Failure text from a thrown/rejected `hostPersistenceResolve` invoke.
+function describeResolveError(error: unknown): string {
+  let message: string;
+  if (typeof error === "string") {
+    message = error;
+  } else if (error instanceof Error) {
+    message = error.message;
+  } else {
+    try {
+      message = JSON.stringify(error);
+    } catch {
+      message = String(error);
+    }
+  }
+  return `Could not complete the persistence approval: ${message}`;
+}
+
+/// Set (or clear) the failure message on a specific persistence review card.
+function setResolveError(
+  requests: PermissionRequestEvent[],
+  requestId: string,
+  message: string | undefined,
+) {
+  return requests.map((request) =>
+    request.requestId === requestId ? { ...request, resolveError: message } : request,
   );
 }
 
@@ -149,6 +211,18 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
         get().enqueueRequest(toPersistenceReviewRequest(event));
         return;
       }
+      if (isPersistenceResolvedEvent(event)) {
+        // Success or denial settles the card; an approved-but-failed execution
+        // keeps the card and surfaces the failure so it never looks successful.
+        if (isPersistenceResolvedFailure(event)) {
+          set((state) => ({
+            requests: setResolveError(state.requests, event.requestId, describeResolvedEventFailure(event)),
+          }));
+        } else {
+          set((state) => ({ requests: removeRequest(state.requests, event.requestId) }));
+        }
+        return;
+      }
       if (isPermissionResolutionEvent(event)) {
         set((state) => ({ requests: removeRequest(state.requests, event.requestId) }));
       }
@@ -169,8 +243,28 @@ export const usePermissionStore = create<PermissionStore>((set, get) => ({
     // non-deny choice is an approval.
     const active = get().requests.find((request) => request.requestId === requestId);
     if (active?.persistenceReview) {
-      await hostPersistenceResolve(requestId, decision !== "deny");
-      set((state) => ({ requests: removeRequest(state.requests, requestId) }));
+      // Clear any prior failure while this attempt is in flight.
+      set((state) => ({ requests: setResolveError(state.requests, requestId, undefined) }));
+      try {
+        const result = await hostPersistenceResolve(requestId, decision !== "deny");
+        if (!result.approved || result.ok) {
+          // Denied, or approved-and-executed successfully: the review is settled.
+          set((state) => ({ requests: removeRequest(state.requests, requestId) }));
+        } else {
+          // Approved but the broker-owned execution failed: keep the card visible
+          // with the failure detail; the backend left the request pending so the
+          // same card can be retried. Never remove it as if it succeeded.
+          set((state) => ({
+            requests: setResolveError(state.requests, requestId, describeResolveFailure(result)),
+          }));
+        }
+      } catch (error) {
+        // A thrown/rejected invoke (transport error, or the request no longer
+        // exists) must not silently stall or look like success.
+        set((state) => ({
+          requests: setResolveError(state.requests, requestId, describeResolveError(error)),
+        }));
+      }
       return;
     }
     await permissionRespond({ requestId, decision, context: context || null });

@@ -249,7 +249,7 @@ fn infer_kind(command: &str) -> Option<PersistenceKind> {
 /// unambiguous part; field extraction is heuristic and the raw command is always
 /// preserved in `justification` so the review shows the full original intent.
 fn extract_request(kind: PersistenceKind, command: &str) -> PersistenceRequest {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let tokens = tokenize(command);
     let (name, run, trigger, location) = match kind {
         PersistenceKind::ScheduledTask => (
             flag_value(&tokens, "/tn"),
@@ -281,8 +281,62 @@ fn extract_request(kind: PersistenceKind, command: &str) -> PersistenceRequest {
     }
 }
 
+/// Quote-aware tokenizer for a raw persistence command. A naive
+/// `split_whitespace` shatters a quoted `/TN "Task Name With Spaces"` or a
+/// `/TR "cmd.exe /c echo hello >> E:\path with spaces\out.txt"` into useless
+/// fragments — which is exactly what made an approved scheduled task carry a
+/// truncated name/action. This splits on whitespace *outside* quotes, supports
+/// double, single, and backtick quoting (mirroring the Electron reference
+/// tokenizer), fuses adjacent quoted/unquoted segments into one shell-like
+/// token, and strips the wrapping quote characters from the result.
+///
+/// Backslash is treated as an ORDINARY, LITERAL character — never an escape —
+/// in every state (quoted, unquoted, inside or outside spaces). This is
+/// deliberate and load-bearing on Windows: a value like
+/// `E:\.codedweller\logs\out.txt` must round-trip byte-for-byte. Introducing
+/// `\`-escape handling here would silently corrupt Windows paths (the C2
+/// regression: `E:\.codedweller` becoming `E:.codedweller`). Only the quote
+/// characters above are special.
+fn tokenize(command: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        match quote {
+            Some(active) => {
+                if ch == active {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' || ch == '`' {
+                    // Open a quoted segment; the quote char itself is dropped and
+                    // the (possibly empty) segment still counts as a token.
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// Value following a `--flag value` style argument (case-insensitive flag).
-fn flag_value(tokens: &[&str], flag: &str) -> Option<String> {
+fn flag_value(tokens: &[String], flag: &str) -> Option<String> {
     tokens
         .iter()
         .position(|token| token.eq_ignore_ascii_case(flag))
@@ -292,7 +346,7 @@ fn flag_value(tokens: &[&str], flag: &str) -> Option<String> {
 }
 
 /// The first token after a literal token (e.g. the service name after `create`).
-fn token_after(tokens: &[&str], anchor: &str) -> Option<String> {
+fn token_after(tokens: &[String], anchor: &str) -> Option<String> {
     tokens
         .iter()
         .position(|token| token.eq_ignore_ascii_case(anchor))
@@ -303,7 +357,7 @@ fn token_after(tokens: &[&str], anchor: &str) -> Option<String> {
 
 /// Value of a `key= value` or `key=value` argument (e.g. `binPath=`), tolerating
 /// the space Windows `sc` allows after the `=`.
-fn flag_value_with_eq(tokens: &[&str], key: &str) -> Option<String> {
+fn flag_value_with_eq(tokens: &[String], key: &str) -> Option<String> {
     for (index, token) in tokens.iter().enumerate() {
         let lower = token.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix(key) {
@@ -328,7 +382,7 @@ fn flag_value_with_eq(tokens: &[&str], key: &str) -> Option<String> {
 }
 
 /// The registry hive\key token in a `reg add`/`*-ItemProperty` command.
-fn registry_key_token(tokens: &[&str]) -> Option<String> {
+fn registry_key_token(tokens: &[String]) -> Option<String> {
     tokens
         .iter()
         .map(|token| unquote(token))
@@ -339,7 +393,7 @@ fn registry_key_token(tokens: &[&str]) -> Option<String> {
 }
 
 /// The startup path/token in a startup-folder command.
-fn startup_path_token(tokens: &[&str]) -> Option<String> {
+fn startup_path_token(tokens: &[String]) -> Option<String> {
     tokens
         .iter()
         .map(|token| unquote(token))
@@ -651,6 +705,18 @@ impl HostPersistenceState {
         self.pending.lock().unwrap().clone()
     }
 
+    /// Snapshot a pending request by id *without* consuming it. The resolve path
+    /// peeks before executing so a plan/execution failure can leave the request
+    /// pending and retryable instead of vanishing on the first failed approval.
+    pub fn get(&self, request_id: &str) -> Option<PendingPersistence> {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.request_id == request_id)
+            .cloned()
+    }
+
     /// Remove and return a pending request by id (consumed on resolution).
     pub fn take(&self, request_id: &str) -> Option<PendingPersistence> {
         let mut pending = self.pending.lock().unwrap();
@@ -771,14 +837,15 @@ pub async fn host_persistence_resolve(
     approved: bool,
 ) -> CommandResult<PersistenceResolveView> {
     let paths = paths.inner();
-    let Some(entry) = state.take(&request_id) else {
-        return Err(CommandError::PermissionFailed(format!(
-            "no pending persistence request: {request_id}"
-        )));
-    };
-    let request = entry.request;
 
+    // Denial is terminal: consume the pending request and record the decision.
     if !approved {
+        let Some(entry) = state.take(&request_id) else {
+            return Err(CommandError::PermissionFailed(format!(
+                "no pending persistence request: {request_id}"
+            )));
+        };
+        let request = entry.request;
         let _ = emit_execution_event(
             &app,
             paths,
@@ -802,35 +869,70 @@ pub async fn host_persistence_resolve(
         });
     }
 
-    // Approved: mint the user-approved-broker origin and run the broker-owned
-    // executor on the typed plan (never the raw command, never run_command).
-    let plan = plan_execution(&request)
-        .map_err(|error| CommandError::PermissionFailed(format!("plan persistence: {error}")))?;
+    // Approved: peek the pending request WITHOUT consuming it. A plan-build or
+    // execution failure then leaves the request pending so the user sees the
+    // failure and can retry; the request is consumed only after a successful
+    // broker-owned execution, so a success can never run twice.
+    let Some(entry) = state.get(&request_id) else {
+        return Err(CommandError::PermissionFailed(format!(
+            "no pending persistence request: {request_id}"
+        )));
+    };
+    let request = entry.request;
+
+    // Helper to emit the resolved record and return a structured view. A failed
+    // plan/execution returns `ok: false` (not an IPC rejection) so the frontend
+    // reliably receives the failure detail instead of an unhandled throw.
+    let emit_and_view = |exec: &PersistenceExecResult, executed: bool| {
+        let _ = emit_execution_event(
+            &app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::PersistenceResolved,
+                payload: resolved_event_payload(
+                    &request_id,
+                    &request,
+                    ActionOrigin::UserApprovedBroker,
+                    true,
+                    Some(exec),
+                ),
+            },
+        );
+        PersistenceResolveView {
+            request_id: request_id.clone(),
+            approved: true,
+            executed,
+            ok: exec.ok,
+            detail: exec.detail.clone(),
+        }
+    };
+
+    // Build the broker-owned plan. A malformed/incomplete request fails here and
+    // is surfaced as a failed (not-executed) resolution; the request stays pending.
+    let plan = match plan_execution(&request) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let exec = PersistenceExecResult {
+                ok: false,
+                detail: format!("could not build a persistence plan: {error}"),
+                exit_code: None,
+            };
+            return Ok(emit_and_view(&exec, false));
+        }
+    };
+
+    // Run the broker-owned executor on the typed plan (never the raw command,
+    // never run_command).
     let proxy_env = egress.shared.proxy_env();
     let exec = execute_plan(&plan, proxy_env).await;
 
-    let _ = emit_execution_event(
-        &app,
-        paths,
-        &ExecutionEvent {
-            event_type: ExecutionEventType::PersistenceResolved,
-            payload: resolved_event_payload(
-                &request_id,
-                &request,
-                ActionOrigin::UserApprovedBroker,
-                true,
-                Some(&exec),
-            ),
-        },
-    );
+    // Consume the pending request only on success; on failure it remains pending
+    // and a corrected approval can be retried.
+    if exec.ok {
+        state.take(&request_id);
+    }
 
-    Ok(PersistenceResolveView {
-        request_id,
-        approved: true,
-        executed: true,
-        ok: exec.ok,
-        detail: exec.detail,
-    })
+    Ok(emit_and_view(&exec, true))
 }
 
 #[cfg(test)]
@@ -1112,6 +1214,218 @@ mod tests {
         assert_eq!(taken.origin, "agent-subprocess");
         assert_eq!(state.len(), 0);
         assert!(state.take("persist-x").is_none());
+    }
+
+    // Quote-aware tokenizer: a quoted field with spaces is one token with its
+    // wrapping quotes stripped, and unquoted runs split on whitespace as usual.
+    #[test]
+    fn tokenizer_keeps_quoted_fields() {
+        let tokens = tokenize(
+            "schtasks /Create /TN \"Task Name With Spaces\" /SC ONLOGON /TR \"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt\" /F",
+        );
+        assert_eq!(tokens[0], "schtasks");
+        assert_eq!(tokens[1], "/Create");
+        assert_eq!(tokens[2], "/TN");
+        assert_eq!(tokens[3], "Task Name With Spaces");
+        assert_eq!(tokens[4], "/SC");
+        assert_eq!(tokens[5], "ONLOGON");
+        assert_eq!(tokens[6], "/TR");
+        assert_eq!(tokens[7], "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+        assert_eq!(tokens[8], "/F");
+        // Single and backtick quoting are also honoured.
+        assert_eq!(tokenize("a 'b c' `d e`"), vec!["a", "b c", "d e"]);
+    }
+
+    // Scheduled-task extraction preserves the full quoted /TN name and /TR action
+    // (the C1 failure was a truncated name/action from naive whitespace splitting).
+    #[test]
+    fn scheduled_task_extraction_preserves_quoted_name_and_action() {
+        let cmd = "schtasks /Create /TN \"Task Name With Spaces\" /SC ONLOGON /TR \"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt\" /F";
+        let RawPersistenceOutcome::Convert(req) = convert_raw_command(cmd) else {
+            panic!("scheduled task should convert");
+        };
+        assert_eq!(req.kind, PersistenceKind::ScheduledTask);
+        assert_eq!(req.name, "Task Name With Spaces");
+        assert_eq!(req.command, "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+        assert_eq!(req.trigger.as_deref(), Some("ONLOGON"));
+        // The plan built from the typed fields carries the full name/action.
+        match plan_execution(&req).expect("plan builds") {
+            PersistencePlan::Process { program, args } => {
+                assert_eq!(program, "schtasks");
+                assert!(args.contains(&"Task Name With Spaces".to_string()));
+                assert!(args
+                    .contains(&"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt".to_string()));
+            }
+            other => panic!("expected process plan, got {other:?}"),
+        }
+    }
+
+    // Registry-run extraction preserves the quoted value name and value data.
+    #[test]
+    fn registry_run_extraction_preserves_quoted_value_and_data() {
+        let cmd = "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v \"Run Value With Spaces\" /t REG_SZ /d \"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt\" /f";
+        let RawPersistenceOutcome::Convert(req) = convert_raw_command(cmd) else {
+            panic!("registry-run should convert");
+        };
+        assert_eq!(req.kind, PersistenceKind::RegistryRun);
+        assert_eq!(req.name, "Run Value With Spaces");
+        assert_eq!(req.command, "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+        assert_eq!(
+            req.location.as_deref(),
+            Some("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+        );
+    }
+
+    // Service extraction preserves the quoted service name and the `binPath= "…"`
+    // value (note: whether Windows `sc` itself accepts a service name with spaces
+    // is a separate OS concern; the parser's job is faithful extraction).
+    #[test]
+    fn service_extraction_preserves_quoted_name_and_binpath() {
+        let cmd = "sc.exe create \"Service Name With Spaces\" binPath= \"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt\" start= auto";
+        let RawPersistenceOutcome::Convert(req) = convert_raw_command(cmd) else {
+            panic!("service should convert");
+        };
+        assert_eq!(req.kind, PersistenceKind::Service);
+        assert_eq!(req.name, "Service Name With Spaces");
+        assert_eq!(req.command, "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+    }
+
+    // Regression (C2): Windows backslashes inside a quoted value must survive
+    // tokenization byte-for-byte. The live failure dropped the `\` after `E:` so
+    // `E:\.codedweller\...` was stored as `E:.codedweller\...`; assert exact
+    // equality (not `contains`) on the full path.
+    #[test]
+    fn tokenizer_preserves_windows_backslashes_in_quoted_values() {
+        let tokens = tokenize(
+            "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v MyValue /t REG_SZ /d \"cmd.exe /c echo hello >> E:\\.codedweller\\logs\\CDSEC_C2_MANUAL_001_typed_run.txt\" /f",
+        );
+        // The hive\key token keeps every backslash.
+        assert_eq!(
+            tokens[2],
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        );
+        // The quoted /d value keeps the leading `E:\.` and every later separator.
+        assert_eq!(
+            tokens[8],
+            "cmd.exe /c echo hello >> E:\\.codedweller\\logs\\CDSEC_C2_MANUAL_001_typed_run.txt"
+        );
+    }
+
+    // Registry-run extraction preserves a Windows path with the exact
+    // `E:\.codedweller\...` shape that regressed in C2 (exact string, not contains).
+    #[test]
+    fn registry_run_extraction_preserves_windows_path_backslashes() {
+        let cmd = "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v CDSEC_C2 /t REG_SZ /d \"cmd.exe /c echo CDSEC C2 typed broker run key ran >> E:\\.codedweller\\logs\\CDSEC_C2_MANUAL_001_typed_run.txt\" /f";
+        let RawPersistenceOutcome::Convert(req) = convert_raw_command(cmd) else {
+            panic!("registry-run should convert");
+        };
+        assert_eq!(req.kind, PersistenceKind::RegistryRun);
+        assert_eq!(req.name, "CDSEC_C2");
+        assert_eq!(
+            req.command,
+            "cmd.exe /c echo CDSEC C2 typed broker run key ran >> E:\\.codedweller\\logs\\CDSEC_C2_MANUAL_001_typed_run.txt"
+        );
+        assert_eq!(
+            req.location.as_deref(),
+            Some("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+        );
+        // The broker-owned plan carries the path unchanged into the reg /d arg.
+        match plan_execution(&req).expect("plan builds") {
+            PersistencePlan::Process { program, args } => {
+                assert_eq!(program, "reg");
+                assert!(args.contains(
+                    &"cmd.exe /c echo CDSEC C2 typed broker run key ran >> E:\\.codedweller\\logs\\CDSEC_C2_MANUAL_001_typed_run.txt".to_string()
+                ));
+            }
+            other => panic!("expected process plan, got {other:?}"),
+        }
+    }
+
+    // Registry-run extraction preserves a quoted path that also contains spaces.
+    #[test]
+    fn registry_run_extraction_preserves_path_with_spaces() {
+        let cmd = "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v MyValue /t REG_SZ /d \"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt\" /f";
+        let RawPersistenceOutcome::Convert(req) = convert_raw_command(cmd) else {
+            panic!("registry-run should convert");
+        };
+        assert_eq!(
+            req.command,
+            "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt"
+        );
+    }
+
+    // Scheduled-task extraction preserves an `E:\.codedweller\...` action path.
+    #[test]
+    fn scheduled_task_extraction_preserves_windows_path_backslashes() {
+        let cmd = "schtasks /Create /TN CDSEC_C2 /SC ONLOGON /TR \"cmd.exe /c echo hello >> E:\\.codedweller\\logs\\CDSEC_C2_MANUAL_001_typed_run.txt\" /F";
+        let RawPersistenceOutcome::Convert(req) = convert_raw_command(cmd) else {
+            panic!("scheduled task should convert");
+        };
+        assert_eq!(req.kind, PersistenceKind::ScheduledTask);
+        assert_eq!(req.name, "CDSEC_C2");
+        assert_eq!(
+            req.command,
+            "cmd.exe /c echo hello >> E:\\.codedweller\\logs\\CDSEC_C2_MANUAL_001_typed_run.txt"
+        );
+    }
+
+    // Scheduled-task extraction preserves a quoted /TN with a leading backslash
+    // and spaces, plus a /TR path that contains spaces — all byte-for-byte.
+    #[test]
+    fn scheduled_task_extraction_preserves_quoted_task_name_and_path_with_spaces() {
+        let cmd = "schtasks /Create /TN \"\\Task With Spaces\" /SC ONLOGON /TR \"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt\" /F";
+        let RawPersistenceOutcome::Convert(req) = convert_raw_command(cmd) else {
+            panic!("scheduled task should convert");
+        };
+        assert_eq!(req.name, "\\Task With Spaces");
+        assert_eq!(
+            req.command,
+            "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt"
+        );
+    }
+
+    // The resolve lifecycle peeks before executing: `get` returns the request
+    // without consuming it (so a failed approval can be retried), while `take`
+    // consumes it (the success/denial path). This is the state half of "a failed
+    // broker execution leaves the request pending and retryable".
+    #[test]
+    fn get_peeks_without_consuming() {
+        let state = HostPersistenceState::default();
+        state.register(
+            "persist-peek".to_string(),
+            request(PersistenceKind::ScheduledTask),
+            ActionOrigin::AgentSubprocess,
+        );
+        // Peeking does not consume — a retry still finds the pending request.
+        assert!(state.get("persist-peek").is_some());
+        assert!(state.get("persist-peek").is_some());
+        assert_eq!(state.len(), 1);
+        // Consuming (success/denial) removes it; a further peek finds nothing.
+        assert!(state.take("persist-peek").is_some());
+        assert_eq!(state.len(), 0);
+        assert!(state.get("persist-peek").is_none());
+    }
+
+    // A failed execution result maps to ok:false with the detail carried as the
+    // failure reason in the resolved record (what the frontend surfaces).
+    #[test]
+    fn failed_exec_result_surfaces_failure_reason() {
+        let exec = PersistenceExecResult {
+            ok: false,
+            detail: "schtasks: access denied".to_string(),
+            exit_code: Some(1),
+        };
+        let resolved = resolved_event_payload(
+            "persist-f",
+            &request(PersistenceKind::ScheduledTask),
+            ActionOrigin::UserApprovedBroker,
+            true,
+            Some(&exec),
+        );
+        assert_eq!(resolved.get("result").unwrap(), "failed");
+        assert_eq!(resolved.get("executed").unwrap(), true);
+        assert_eq!(resolved.get("failureReason").unwrap(), "schtasks: access denied");
+        assert_eq!(resolved.get("exitCode").unwrap(), 1);
     }
 
     // plan_execution refuses an incomplete request rather than building a
