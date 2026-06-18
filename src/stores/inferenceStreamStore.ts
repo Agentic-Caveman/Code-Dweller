@@ -130,7 +130,6 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       } else {
         run.content += payload.token;
       }
-      set({ content: run.content, tokenCount: run.tokenCount });
       options.onToken?.(payload, run);
       if (options.cancelOnFirstToken && run.tokenCount === 1) {
         void inferenceCancel(requestId);
@@ -143,6 +142,8 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
       run.doneAt = Date.now();
       set({
         status: payload.finishReason === "abort" ? "cancelled" : "done",
+        content: run.content,
+        tokenCount: run.tokenCount,
         done: payload,
         activeRequestId: null });
     });
@@ -172,6 +173,8 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
         run.doneAt = Date.now();
         set({
           status: done.finishReason === "abort" ? "cancelled" : "done",
+          content: run.content,
+          tokenCount: run.tokenCount,
           done,
           activeRequestId: null });
       }

@@ -157,7 +157,7 @@ describe("ToolTimelineBlock rendering", () => {
   test("assistant messages render ToolTimelineBlock before clean assistant content", () => {
     const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
     const timelineRenderIndex = appSource.indexOf("<ToolTimelineBlock timeline={message.toolTimeline}");
-    const markdownRenderIndex = appSource.indexOf("<ChatMarkdown content={liveContent}");
+    const markdownRenderIndex = appSource.indexOf("<StreamingAwareMarkdown content={liveContent}");
 
     expect(timelineRenderIndex).toBeGreaterThan(0);
     expect(markdownRenderIndex).toBeGreaterThan(0);
