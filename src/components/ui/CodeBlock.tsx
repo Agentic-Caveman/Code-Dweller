@@ -18,12 +18,14 @@ export function CodeBlock({
       customStyle={{
         margin: 0,
         minHeight: "100%",
+        overflowX: "auto",
         background: "transparent",
         color: "var(--text-primary)",
         fontSize: "12px",
         lineHeight: 1.55,
+        whiteSpace: "pre",
       }}
-      codeTagProps={{ className: "mono" }}
+      codeTagProps={{ className: "mono", style: { whiteSpace: "pre" } }}
     >
       {code}
     </SyntaxHighlighter>

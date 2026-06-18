@@ -27,6 +27,7 @@ import {
   type ToolTimelineHost,
   type ToolTimelineSource,
 } from "../lib/toolTimeline";
+import { useCodeModeStore } from "./codeModeStore";
 
 let unlisten: UnlistenFn | null = null;
 
@@ -86,6 +87,7 @@ function applyEvent(event: NormalizedToolEvent): void {
 /** Single ingestion path: decode a raw execution event and apply it. Used by
  *  the live subscription and exercised directly by tests. */
 export function ingestExecutionEvent(event: ExecutionEvent): void {
+  useCodeModeStore.getState().recordObservedRead(event);
   const normalized = normalizeExecutionEvent(event);
   if (normalized) applyEvent(normalized);
 }

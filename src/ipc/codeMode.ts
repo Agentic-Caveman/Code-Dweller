@@ -58,6 +58,10 @@ export interface WorkspaceFileContent {
   path: string;
   content: string;
   readOnly: boolean;
+  tooLarge: boolean;
+  sizeBytes: number;
+  limitBytes: number;
+  message?: string | null;
 }
 
 export interface ApplyDiffResult {

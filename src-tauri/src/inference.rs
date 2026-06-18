@@ -15,7 +15,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -295,10 +295,23 @@ pub struct GenerateParams {
     pub repeat_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
     pub stop: Option<Vec<String>>,
+    #[serde(default)]
+    pub suppress_thinking: bool,
     /// True when this generation originates from a sub-agent rather than the
     /// main chat. Routes to subagent_route when one is configured.
     #[serde(default)]
     pub is_subagent: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum NoThinkMechanism {
+    #[serde(rename = "template_kwarg")]
+    TemplateKwarg { name: String },
+    #[serde(rename = "control_token")]
+    ControlToken { token: String },
+    #[serde(rename = "none")]
+    None,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -312,6 +325,7 @@ pub struct InferenceStatus {
     pub context_max: u32,
     pub cumulative_inferred_tokens: u32,
     pub frontier_cost_usd: f64,
+    pub no_think: NoThinkMechanism,
     /// Model id active for sub-agents, if different from the caveman route.
     pub subagent_model_id: Option<String>,
     /// Route name for sub-agents ("local" | "frontier" | "subscription"),
@@ -1673,9 +1687,19 @@ fn chat_completion_request_body(
         Some("google") => return google_request_body(messages, params, native_tools_enabled, allowed_tools),
         _ => {}
     }
+    let no_think = no_think_mechanism_for_route(route);
+    let suppress_thinking = params.suppress_thinking && !matches!(&no_think, NoThinkMechanism::None);
+    let request_messages = if suppress_thinking {
+        match &no_think {
+            NoThinkMechanism::ControlToken { token } => prepend_control_token_to_latest_user(messages, token),
+            _ => messages.to_vec(),
+        }
+    } else {
+        messages.to_vec()
+    };
     let mut body = json!({
         "model": route.model_id(),
-        "messages": messages,
+        "messages": request_messages,
         "stream": true,
         "temperature": params.temperature.unwrap_or(0.7),
         "top_p": params.top_p.unwrap_or(1.0),
@@ -1709,7 +1733,57 @@ fn chat_completion_request_body(
         body["tools"] = json!(chat_completion_tools(allowed_tools));
         body["tool_choice"] = json!("auto");
     }
+    if suppress_thinking {
+        if let NoThinkMechanism::TemplateKwarg { name } = no_think {
+            let mut kwargs = Map::new();
+            kwargs.insert(name, json!(false));
+            body["chat_template_kwargs"] = Value::Object(kwargs);
+        }
+    }
     body
+}
+
+fn no_think_mechanism_for_route(route: &GenerationRoute) -> NoThinkMechanism {
+    no_think_mechanism_for_model(route.model_id(), matches!(route, GenerationRoute::Local { .. }))
+}
+
+fn no_think_mechanism_for_model(model_id: &str, local: bool) -> NoThinkMechanism {
+    if !local {
+        return NoThinkMechanism::None;
+    }
+    let model = model_id.to_ascii_lowercase();
+    if model.contains("qwen3") || model.contains("qwen-3") || model.contains("qwq") {
+        return NoThinkMechanism::TemplateKwarg {
+            name: "enable_thinking".to_string(),
+        };
+    }
+    if model.contains("no_think") || model.contains("nothink") {
+        return NoThinkMechanism::ControlToken {
+            token: "/no_think".to_string(),
+        };
+    }
+    NoThinkMechanism::None
+}
+
+fn prepend_control_token_to_latest_user(messages: &[Value], token: &str) -> Vec<Value> {
+    let mut next = messages.to_vec();
+    for message in next.iter_mut().rev() {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = message.get_mut("content") else {
+            continue;
+        };
+        if let Some(text) = content.as_str() {
+            *content = json!(format!("{token}\n\n{text}"));
+            return next;
+        }
+        if let Some(parts) = content.as_array_mut() {
+            parts.insert(0, json!({ "type": "text", "text": token }));
+            return next;
+        }
+    }
+    next
 }
 
 // Split messages into an Anthropic-style system string + role-filtered messages.
@@ -3237,6 +3311,7 @@ fn inference_status_with_context_max(
             context_max: context_max_override.unwrap_or(caveman.context_max()),
             cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
             frontier_cost_usd: inner.frontier_cost_usd,
+            no_think: no_think_mechanism_for_model(caveman.model_id(), caveman.route_name() == "local"),
             subagent_model_id,
             subagent_route: subagent_route_name,
         };
@@ -3245,7 +3320,7 @@ fn inference_status_with_context_max(
     // frontier override.
     let sidecar_status = sidecar::sidecar_status_snapshot(sidecar);
     InferenceStatus {
-        model_id: sidecar_status.model_id,
+        model_id: sidecar_status.model_id.clone(),
         loaded: sidecar_status.loaded || subagent_route_name.is_some(),
         route: "local".to_string(),
         provider_id: None,
@@ -3253,6 +3328,7 @@ fn inference_status_with_context_max(
         context_max: context_max_override.unwrap_or(sidecar_status.context_max),
         cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
         frontier_cost_usd: inner.frontier_cost_usd,
+        no_think: no_think_mechanism_for_model(&sidecar_status.model_id, true),
         subagent_model_id,
         subagent_route: subagent_route_name,
     }

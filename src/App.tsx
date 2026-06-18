@@ -314,8 +314,8 @@ function useNewSessionShortcut(panelRoute: PanelId | null) {
   }, [panelRoute]);
 }
 
-// Panels are independent open/closed states: opening one never closes another.
-// Clicking a panel control toggles only that panel.
+// Most panels are independent open/closed states. The two viewport identities
+// share one dock slot, so opening one closes the other.
 async function togglePanelDocked(panelId: PanelId): Promise<void> {
   const mode = useSessionUiStore.getState().panels[panelId].mode;
   await (mode === "closed" ? openPanelDocked(panelId) : closePanel(panelId));
@@ -621,11 +621,9 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
     void setInteractionMode(mode).catch(() => undefined);
   };
 
-  // Mode changes only ever OPEN the panels that mode needs; panels that are
-  // already open stay open regardless of which mode the user switches to.
-  // Viewport identity is explicit: Agentic Caveman opens the Agentic Viewport,
-  // Code Dweller opens the Code Viewport, and neither one transforms or closes
-  // the other. Caveman opens nothing and closes nothing.
+  // Mode changes open the panels that mode needs. The viewport slot is
+  // exclusive: opening Agentic Viewport closes Code Viewport, and opening Code
+  // Viewport closes Agentic Viewport.
   useEffect(() => {
     if (interactionMode === "agentic") {
       if (agentViewportOpenByDefault) void openPanelDocked("agentViewport");
@@ -719,7 +717,7 @@ function useChatReflowStyle(): CSSProperties {
   }
   const rightDocked = ordered.filter((panelId) => panelId !== "projectRoot" && panels[panelId].mode === "docked");
   const rightInset = rightDocked.length > 0 ? rightDocked.reduce((sum, panelId) => sum + panelDockWidth(panelId), 24) : 0;
-  const leftInset = panels.projectRoot.mode === "docked" ? 312 : 0;
+  const leftInset = panels.projectRoot.mode === "docked" ? 288 : 0;
   return {
     "--chat-reflow-left": `${leftInset}px`,
     "--chat-reflow-right": `${rightInset}px`,
@@ -933,7 +931,7 @@ function CodeFilesDrawer() {
       data-branch={tree?.branch ?? ""}
       data-aggregate-added={tree?.aggregateAdded ?? 0}
       data-aggregate-removed={tree?.aggregateRemoved ?? 0}
-      className="absolute bottom-4 left-[60px] top-4 z-20 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
+      className="absolute bottom-4 left-[60px] top-10 z-20 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
     >
       <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
         <Folder size={12} className="text-[var(--accent-cyan)]" />
@@ -1402,8 +1400,8 @@ function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiv
                 ? Folder
                 : History,
   }));
-  // Each tool toggles only its own panel: opening one never closes the others,
-  // and clicking an already-open panel closes just that panel.
+  // Tools toggle their target panel; the viewport tools share one exclusive
+  // slot, so opening one viewport replaces the other.
   const handleToolAction = (action: ToolsDrawerAction) => {
     onClose();
     if (action === "sessions") {
@@ -3003,6 +3001,15 @@ function ChatBubble({
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const noThink = useSessionUiStore((state) => state.noThink);
   const toggleNoThink = useSessionUiStore((state) => state.toggleNoThink);
+  const activeModelStatus = useActiveModelStore((state) => state.status);
+  const noThinkSupported = Boolean(activeModelStatus?.loaded && activeModelStatus.noThink && activeModelStatus.noThink.kind !== "none");
+  const noThinkTooltip = !activeModelStatus?.loaded
+    ? "Load a model to enable reasoning suppression"
+    : !noThinkSupported
+      ? "Loaded model does not support reasoning suppression"
+      : noThink
+        ? "Reasoning suppressed"
+        : "Suppress reasoning";
   const activeTheme = modeTheme[mode];
   const composerStyle = {
     borderColor: `rgba(var(--mode-accent-rgb), ${isComposerFocused ? 0.56 : 0.3})`,
@@ -3147,7 +3154,7 @@ function ChatBubble({
 
   return (
     <div
-      className="absolute bottom-6 z-30 flex flex-col items-center gap-2.5 left-[calc(60px+var(--chat-reflow-left)+min(18vw,360px))] right-[calc(var(--chat-reflow-right)+min(18vw,360px))] transition-[left,right] duration-200 ease-in-out max-[759px]:left-[calc(76px+var(--chat-reflow-left))] max-[759px]:right-[calc(1rem+var(--chat-reflow-right))]"
+      className="absolute bottom-7 z-30 flex flex-col items-center gap-2.5 px-[clamp(16px,4vw,96px)] left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] transition-[left,right] duration-200 ease-in-out max-[759px]:left-[calc(76px+var(--chat-reflow-left))] max-[759px]:right-[var(--chat-reflow-right)] max-[759px]:px-4"
     >
       <AnimatePresence>
         {contextOpen && (
@@ -3194,7 +3201,7 @@ function ChatBubble({
         }}
         onFocus={() => setIsComposerFocused(true)}
         onMouseDown={() => setIsComposerFocused(true)}
-        className="w-full max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-[250ms] ease-in-out"
+        className="w-full min-w-[560px] max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] px-3.5 pb-3 pt-3.5 backdrop-blur-[40px] outline-none transition-[border-color,box-shadow] duration-[250ms] ease-in-out max-[700px]:min-w-0"
         style={composerStyle}
       >
         <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileInputChange} />
@@ -3216,24 +3223,18 @@ function ChatBubble({
             <ComposerToggle icon={Ghost} title="Incognito" active={incognito} onClick={handleIncognitoToggle} dataKey="incognito" />
             <ComposerToggle
               icon={Brain}
-              title="No-think — PLACEHOLDER (backend not in this build)"
-              active={noThink}
-              onClick={toggleNoThink}
+              title={noThinkTooltip}
+              active={noThink && noThinkSupported}
+              onClick={() => {
+                if (noThinkSupported) toggleNoThink();
+              }}
               dataKey="no-think"
-              disabled
+              disabled={!noThinkSupported}
             />
           </div>
-          <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
-          <div data-composer-cluster="context" className="flex min-w-0 items-center gap-1">
-            <ModelPicker />
-            <PermissionsChip />
-            <WorkspaceRootChip root={workspaceRoot} />
-          </div>
-          <div className="mx-px h-[18px] w-px shrink-0 bg-[var(--glass-border)]" />
           <div className="flex-1" />
           <div data-composer-cluster="actions" className="flex shrink-0 items-center gap-1">
             <ModePicker mode={mode} onModeChange={onModeChange} />
-            <ContextRing active={contextOpen} onClick={onContextToggle} />
             <BubbleIcon
               icon={Mic}
               title={voiceBusy ? "Transcribing" : "Voice"}
@@ -3263,6 +3264,16 @@ function ChatBubble({
           </div>
         </div>
       </form>
+      <div className="flex w-full min-w-[560px] max-w-[760px] items-center justify-between px-2 max-[700px]:min-w-0">
+        <div className="flex min-w-0 items-center gap-1">
+          <PermissionsChip />
+          <WorkspaceRootChip root={workspaceRoot} />
+        </div>
+        <div className="flex items-center justify-end gap-1">
+          <ModelPicker />
+          <ContextRing active={contextOpen} onClick={onContextToggle} />
+        </div>
+      </div>
     </div>
   );
 }
@@ -3514,6 +3525,7 @@ function ComposerToggle({
   active,
   onClick,
   dataKey,
+  placeholder = false,
   disabled = false,
 }: {
   icon: LucideIcon;
@@ -3521,6 +3533,7 @@ function ComposerToggle({
   active: boolean;
   onClick: () => void;
   dataKey: "no-think" | "incognito";
+  placeholder?: boolean;
   disabled?: boolean;
 }) {
   return (
@@ -3530,6 +3543,7 @@ function ComposerToggle({
       aria-pressed={active}
       data-composer-toggle={dataKey}
       data-active={active}
+      data-placeholder={placeholder ? "true" : undefined}
       disabled={disabled}
       onClick={onClick}
       className={cn(
@@ -3561,11 +3575,10 @@ function WorkspaceRootChip({ root }: { root: string | null }) {
       data-workspace-root={root ?? ""}
       title={root ?? "Select project root folder"}
       onClick={() => void handleClick()}
-      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[rgba(201,168,76,0.25)] bg-[rgba(201,168,76,0.07)] px-1.5 py-1 text-[10.5px] text-[var(--accent-gold)]"
+      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-transparent bg-transparent px-1.5 py-1 text-[10.5px] text-[var(--accent-gold)] transition hover:bg-[rgba(201,168,76,0.09)] hover:shadow-[0_0_14px_rgba(201,168,76,0.12)]"
     >
       <Folder size={11} style={{ color: toneVar.gold }} />
       <span className="truncate" style={{ maxWidth: 112 }}>{label}</span>
-      <ChevronDown size={9} className="text-[var(--text-muted)]" />
     </button>
   );
 }
@@ -3611,15 +3624,14 @@ function PermissionsChip() {
         aria-haspopup="menu"
         title="Permission mode"
         onClick={() => setIsOpen((value) => !value)}
-        className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-[var(--border)] bg-[rgba(255,255,255,0.04)] px-1.5 py-1 text-[10.5px] text-[var(--text-primary)]"
+        className="mono flex shrink-0 items-center gap-1.5 rounded-[10px] border border-transparent bg-transparent px-2 py-1.5 text-[13px] text-[var(--text-primary)] transition hover:bg-[rgba(255,255,255,0.06)] hover:shadow-[0_0_14px_rgba(255,255,255,0.08)]"
       >
-        <Shield size={11} className="text-[var(--text-secondary)]" />
-        <span className="flex gap-0.5">
-          <StatusDot tone="green" size={5} dim={mode !== "ask"} />
-          <StatusDot tone="amber" size={5} dim={mode !== "autonomous"} />
-          <StatusDot tone="red" size={5} dim={mode !== "fafo"} />
+        <Shield size={14} className="text-[var(--text-secondary)]" />
+        <span className="flex gap-1">
+          <StatusDot tone="green" size={6} dim={mode !== "ask"} />
+          <StatusDot tone="amber" size={6} dim={mode !== "autonomous"} />
+          <StatusDot tone="red" size={6} dim={mode !== "fafo"} />
         </span>
-        <ChevronDown size={9} className={cn("text-[var(--text-muted)] transition-transform", isOpen && "rotate-180")} />
       </button>
       {isOpen && (
         <div
@@ -3734,7 +3746,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
         aria-expanded={isOpen}
         aria-haspopup="menu"
         onClick={() => setIsOpen((value) => !value)}
-        className="flex min-w-0 items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1.5 text-left transition"
+        className="flex w-max max-w-none items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1.5 text-left transition"
         style={{
           borderColor: toneAlpha(activeTheme.tone, 0.34),
           background: toneAlpha(activeTheme.tone, 0.1),
@@ -3742,7 +3754,7 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
         }}
       >
         <Icon size={13} />
-        <span className="max-w-[128px] truncate text-[var(--font-ui)] font-semibold">{activeTheme.label}</span>
+        <span className="whitespace-nowrap text-[var(--font-ui)] font-semibold">{activeTheme.label}</span>
         <ChevronDown size={10} className={cn("transition-transform", isOpen && "rotate-180")} />
       </button>
       <AnimatePresence>
@@ -3933,13 +3945,12 @@ function ModelPicker() {
         aria-haspopup="menu"
         onClick={toggle}
         title={loaded ? activeId : "No model loaded — pick one"}
-        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-[rgba(77,184,200,0.22)] bg-[rgba(77,184,200,0.07)] px-2 hover:border-[rgba(77,184,200,0.5)]"
+        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2 transition hover:bg-[rgba(77,184,200,0.09)] hover:shadow-[0_0_14px_rgba(77,184,200,0.14)]"
       >
         <Cpu size={12} className="shrink-0" style={{ color: tone }} />
         <span className="mono min-w-0 truncate text-[10.5px] font-semibold" style={{ color: tone }}>
           {label}
         </span>
-        <ChevronDown size={10} className={cn("shrink-0 text-[var(--text-secondary)] transition-transform", isOpen && "rotate-180")} />
       </button>
       <AnimatePresence>
         {isOpen && (
@@ -4209,11 +4220,10 @@ function ContextRing({ active = false, onClick }: { active?: boolean; onClick?: 
       data-context-ring="true"
       onClick={onClick}
       className={cn(
-        "relative flex h-[30px] min-w-[46px] items-center justify-center gap-1 rounded-full px-1.5 transition",
+        "relative flex h-[30px] w-[30px] items-center justify-center rounded-full transition hover:bg-[rgba(61,186,110,0.09)] hover:shadow-[0_0_14px_rgba(61,186,110,0.14)]",
         active && "bg-[rgba(61,186,110,0.07)] shadow-[0_0_14px_rgba(61,186,110,0.16)]",
       )}
     >
-      <span className="mono text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">ctx</span>
       <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden>
         <circle cx="12" cy="12" r="10.75" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="2.5" />
         <circle

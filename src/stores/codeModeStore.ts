@@ -20,11 +20,26 @@ import {
   type WorkspaceGitBranches,
   type WorkspaceGitDiff,
   type WorkspaceGitStatus,
+  type WorkspaceFileContent,
   type WorkspaceTree,
 } from "../ipc/codeMode";
+import type { ExecutionEvent } from "../ipc/executionStream";
 import { gitDiffScopeForSelection } from "../lib/gitDiffModel";
 import { performBranchAction } from "../lib/gitBranchModel";
 import { useChatHistoryStore } from "./chatHistoryStore";
+
+export interface ObservedFileRead {
+  path: string;
+  content: string;
+  startLine: number | null;
+  endLine: number | null;
+  totalLines: number | null;
+  toolName: string;
+  toolCallId: string | null;
+  complete: boolean;
+  message: string | null;
+  updatedAt: number;
+}
 
 interface CodeModeStore {
   workspaceRoot: string | null;
@@ -33,6 +48,9 @@ interface CodeModeStore {
   pendingDiffs: PendingDiff[];
   activeFilePath: string | null;
   activeFileContent: string;
+  activeFilePreview: WorkspaceFileContent | null;
+  activeFileObservation: ObservedFileRead | null;
+  observedReads: Record<string, ObservedFileRead>;
   diffScope: DiffScope;
   gitDiff: WorkspaceGitDiff | null;
   gitDiffLoading: boolean;
@@ -54,6 +72,7 @@ interface CodeModeStore {
   setWorkspaceRoot: (path: string, options?: { persistSession?: boolean }) => Promise<void>;
   refresh: () => Promise<void>;
   selectFile: (path: string) => Promise<void>;
+  recordObservedRead: (event: ExecutionEvent) => void;
   registerPendingDiff: (path: string, newContent: string) => Promise<PendingDiff>;
   acceptDiff: (path: string) => Promise<void>;
   acceptAllDiffs: () => Promise<void>;
@@ -91,6 +110,80 @@ function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
+function normalizeSlashes(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^\/+/, "");
+}
+
+function relativeObservedPath(workspaceRoot: string | null, rawPath: string): string | null {
+  const normalizedPath = normalizeSlashes(rawPath.trim());
+  if (!normalizedPath) return null;
+  if (!workspaceRoot) return normalizedPath;
+  const root = normalizeSlashes(workspaceRoot).replace(/\/+$/, "");
+  const lowerPath = normalizedPath.toLowerCase();
+  const lowerRoot = root.toLowerCase();
+  if (lowerPath === lowerRoot) return null;
+  if (lowerPath.startsWith(`${lowerRoot}/`)) return normalizedPath.slice(root.length + 1);
+  return normalizedPath;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function recordFromExecutionEvent(
+  event: ExecutionEvent,
+  workspaceRoot: string | null,
+): ObservedFileRead | null {
+  if (event.type !== "toolExecuted" && event.type !== "tool_executed") return null;
+  const toolName = stringOrNull(event.toolName) ?? "";
+  if (!["read_file", "read_file_range", "read_around_match", "read_large_file_range"].includes(toolName)) return null;
+  const output = event.output;
+  if (!output || typeof output !== "object" || Array.isArray(output)) return null;
+  const raw = output as Record<string, unknown>;
+  const rawPath = stringOrNull(raw.path);
+  if (!rawPath) return null;
+  const path = relativeObservedPath(workspaceRoot, rawPath);
+  if (!path) return null;
+  const content = typeof raw.content === "string" ? raw.content : "";
+  const startLine = numberOrNull(raw.startLine);
+  const endLine = numberOrNull(raw.endLine);
+  const totalLines = numberOrNull(raw.totalLines);
+  const coverage = raw.coverage && typeof raw.coverage === "object" ? raw.coverage as Record<string, unknown> : null;
+  const complete = coverage?.complete === false ? false : true;
+  const message =
+    stringOrNull(raw.message) ??
+    stringOrNull(coverage?.reason) ??
+    (complete ? null : "Only the lines observed by the agent are available.");
+  return {
+    path,
+    content,
+    startLine,
+    endLine,
+    totalLines,
+    toolName,
+    toolCallId: stringOrNull(event.toolCallId),
+    complete,
+    message,
+    updatedAt: Date.now(),
+  };
+}
+
+function previewFromObservation(read: ObservedFileRead): WorkspaceFileContent {
+  return {
+    path: read.path,
+    content: read.content,
+    readOnly: true,
+    tooLarge: !read.complete && read.content.trim() === "",
+    sizeBytes: 0,
+    limitBytes: 0,
+    message: read.message,
+  };
+}
+
 export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   workspaceRoot: null,
   dialogAvailable: false,
@@ -98,6 +191,9 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   pendingDiffs: [],
   activeFilePath: null,
   activeFileContent: "",
+  activeFilePreview: null,
+  activeFileObservation: null,
+  observedReads: {},
   diffScope: null,
   gitDiff: null,
   gitDiffLoading: false,
@@ -224,6 +320,9 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
           pendingDiffs: [],
           activeFilePath: null,
           activeFileContent: "",
+          activeFilePreview: null,
+          activeFileObservation: null,
+          observedReads: {},
           diffScope: null,
           gitDiff: null,
           gitDiffLoading: false,
@@ -272,7 +371,10 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         gitBranches: null,
         gitBranchError: null,
         activeFilePath: null,
-        activeFileContent: "" });
+        activeFileContent: "",
+        activeFilePreview: null,
+        activeFileObservation: null,
+        observedReads: {} });
       if (options.persistSession !== false) {
         await useChatHistoryStore.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
       }
@@ -288,8 +390,16 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     const tree = await codeModeWorkspaceTree();
     const pendingDiffs = await codeModePendingDiffs();
     const activeFilePath = activeFileOrFirst(tree, pendingDiffs, get().activeFilePath);
-    set({ tree, pendingDiffs, activeFilePath, lastError: null });
-    if (activeFilePath) await get().selectFile(activeFilePath);
+    const activeFileStillPresent = activeFilePath === get().activeFilePath;
+    set({
+      tree,
+      pendingDiffs,
+      activeFilePath: activeFileStillPresent ? activeFilePath : null,
+      activeFileContent: activeFileStillPresent ? get().activeFileContent : "",
+      activeFilePreview: activeFileStillPresent ? get().activeFilePreview : null,
+      activeFileObservation: activeFileStillPresent ? get().activeFileObservation : null,
+      lastError: null,
+    });
     await Promise.all([
       get().refreshGitStatus(),
       get().refreshGitBranches(),
@@ -298,16 +408,45 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   },
 
   selectFile: async (path) => {
+    const observed = get().observedReads[path];
+    if (observed) {
+      set({
+        activeFilePath: observed.path,
+        activeFileContent: observed.content,
+        activeFilePreview: previewFromObservation(observed),
+        activeFileObservation: observed,
+        lastError: null,
+      });
+      return;
+    }
     try {
       const file = await codeModeReadWorkspaceFile(path);
-      set({ activeFilePath: file.path, activeFileContent: file.content, lastError: null });
+      set({ activeFilePath: file.path, activeFileContent: file.content, activeFilePreview: file, activeFileObservation: null, lastError: null });
     } catch (error) {
       const pending = get().pendingDiffs.find((diff) => diff.path === path);
       set({
         activeFilePath: path,
         activeFileContent: pending?.oldContent ?? "",
+        activeFilePreview: null,
+        activeFileObservation: null,
         lastError: pending ? null : errorText(error) });
     }
+  },
+
+  recordObservedRead: (event) => {
+    const observed = recordFromExecutionEvent(event, get().workspaceRoot);
+    if (!observed) return;
+    set((state) => {
+      const observedReads = { ...state.observedReads, [observed.path]: observed };
+      return {
+        observedReads,
+        activeFilePath: observed.path,
+        activeFileContent: observed.content,
+        activeFilePreview: previewFromObservation(observed),
+        activeFileObservation: observed,
+        lastError: null,
+      };
+    });
   },
 
   registerPendingDiff: async (path, newContent) => {
@@ -328,7 +467,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     const result = await codeModeAcceptAllDiffs();
     const pendingDiffs = await codeModePendingDiffs();
     const activeFilePath = firstFile(result.tree, pendingDiffs);
-    set({ tree: result.tree, pendingDiffs, activeFilePath, lastError: null });
+    set({ tree: result.tree, pendingDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
     await get().loadGitDiff();
   },
@@ -337,7 +476,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     const tree = await codeModeRejectDiff(path);
     const pendingDiffs = await codeModePendingDiffs();
     const activeFilePath = firstFile(tree, pendingDiffs);
-    set({ tree, pendingDiffs, activeFilePath, lastError: null });
+    set({ tree, pendingDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
     await get().loadGitDiff();
   },
