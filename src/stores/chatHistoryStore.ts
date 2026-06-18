@@ -46,7 +46,7 @@ import { usePreferencesStore } from "./preferencesStore";
 import { useSessionUiStore } from "./sessionUiStore";
 import { useTaskBoardStore } from "./taskBoardStore";
 import { ttsSpeak } from "../ipc/tts";
-import { useStreamingMessageStore, finalAssistantContent } from "./streamingMessageStore";
+import { useStreamingMessageStore, finalAssistantContent, notifyStreamingMessage } from "./streamingMessageStore";
 import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
 import type { ToolTimeline } from "../lib/toolTimeline";
 import { flushTimelineRun, submitOrdered } from "../lib/timelineSequencer";
@@ -1048,6 +1048,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         verificationSequence: sequence };
     });
 
+    let streamingContentRef = "";
+    let streamingReasoningRef = "";
     const appendToken = (payload: InferenceTokenPayload) => {
       const token = payload.token;
       // Apply tokens in backend per-run seq order (TIMELINE-ORDER-001) through
@@ -1057,10 +1059,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       submitOrdered(requestId, payload.seq, () => {
         if (!token) return;
         if (payload.kind === "reasoning") {
-          useStreamingMessageStore.getState().appendReasoning(token);
+          streamingReasoningRef += token;
         } else if (payload.kind !== "toolCall") {
-          useStreamingMessageStore.getState().appendContent(token);
+          streamingContentRef += token;
         }
+        notifyStreamingMessage(assistantMessage.id, streamingContentRef, streamingReasoningRef);
       });
     };
 

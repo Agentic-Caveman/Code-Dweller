@@ -1,5 +1,14 @@
 import { create } from "zustand";
 
+type StreamingListener = () => void;
+
+export interface StreamingMessageProvider {
+  getContent: () => string;
+  getReasoningContent: () => string;
+  getSnapshot: () => string;
+  subscribe: (listener: StreamingListener) => () => void;
+}
+
 interface StreamingMessageStore {
   activeMessageId: string | null;
   content: string;
@@ -12,6 +21,8 @@ interface StreamingMessageStore {
   startStream: (messageId: string) => void;
   appendContent: (token: string) => void;
   appendReasoning: (token: string) => void;
+  notify: (messageId: string, content: string, reasoningContent?: string) => void;
+  getProvider: (messageId: string) => StreamingMessageProvider;
   // Move all not-yet-flushed prose into a returned segment (for a progress
   // item) and advance the watermark. Returns "" when there is nothing new.
   commitProgressFlush: () => string;
@@ -21,42 +32,108 @@ interface StreamingMessageStore {
   clearStream: () => void;
 }
 
+let activeContent = "";
+let activeReasoningContent = "";
+const listenersByMessage = new Map<string, Set<StreamingListener>>();
+
+function emitMessage(messageId: string): void {
+  const listeners = listenersByMessage.get(messageId);
+  if (!listeners) return;
+  for (const listener of [...listeners]) listener();
+}
+
+export function notifyStreamingMessage(
+  messageId: string,
+  content: string,
+  reasoningContent = activeReasoningContent,
+): void {
+  const activeMessageId = useStreamingMessageStore.getState().activeMessageId;
+  if (activeMessageId !== messageId) return;
+  activeContent = content;
+  activeReasoningContent = reasoningContent;
+  emitMessage(messageId);
+}
+
+export function getStreamingMessageProvider(messageId: string): StreamingMessageProvider {
+  return {
+    getContent: () =>
+      useStreamingMessageStore.getState().activeMessageId === messageId ? activeContent : "",
+    getReasoningContent: () =>
+      useStreamingMessageStore.getState().activeMessageId === messageId ? activeReasoningContent : "",
+    getSnapshot: () =>
+      useStreamingMessageStore.getState().activeMessageId === messageId ? activeContent : "",
+    subscribe: (listener) => {
+      const listeners = listenersByMessage.get(messageId) ?? new Set<StreamingListener>();
+      listeners.add(listener);
+      listenersByMessage.set(messageId, listeners);
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) listenersByMessage.delete(messageId);
+      };
+    },
+  };
+}
+
 export const useStreamingMessageStore = create<StreamingMessageStore>((set, get) => ({
   activeMessageId: null,
   content: "",
   reasoningContent: "",
   status: "idle",
   flushedContentLength: 0,
-  startStream: (messageId) =>
+  startStream: (messageId) => {
+    activeContent = "";
+    activeReasoningContent = "";
     set({
       activeMessageId: messageId,
       content: "",
       reasoningContent: "",
       status: "streaming",
       flushedContentLength: 0,
-    }),
-  appendContent: (token) => set((state) => ({ content: state.content + token })),
-  appendReasoning: (token) => set((state) => ({ reasoningContent: state.reasoningContent + token })),
+    });
+    emitMessage(messageId);
+  },
+  appendContent: (token) => {
+    const activeMessageId = get().activeMessageId;
+    if (!activeMessageId) return;
+    notifyStreamingMessage(activeMessageId, activeContent + token);
+  },
+  appendReasoning: (token) => {
+    const activeMessageId = get().activeMessageId;
+    if (!activeMessageId) return;
+    notifyStreamingMessage(activeMessageId, activeContent, activeReasoningContent + token);
+  },
+  notify: notifyStreamingMessage,
+  getProvider: getStreamingMessageProvider,
   commitProgressFlush: () => {
-    const { content, flushedContentLength } = get();
-    if (content.length <= flushedContentLength) return "";
-    const prose = content.slice(flushedContentLength);
-    set({ flushedContentLength: content.length });
+    const { flushedContentLength } = get();
+    if (activeContent.length <= flushedContentLength) return "";
+    const prose = activeContent.slice(flushedContentLength);
+    set({ flushedContentLength: activeContent.length });
     return prose;
   },
   modelFacingContent: () => {
-    const { content, flushedContentLength } = get();
-    return content.slice(flushedContentLength);
+    const { flushedContentLength } = get();
+    return activeContent.slice(flushedContentLength);
   },
-  stopStream: () => set({ status: "stopped" }),
-  clearStream: () =>
+  stopStream: () =>
+    set({
+      content: activeContent,
+      reasoningContent: activeReasoningContent,
+      status: "stopped",
+    }),
+  clearStream: () => {
+    const messageId = get().activeMessageId;
+    activeContent = "";
+    activeReasoningContent = "";
     set({
       activeMessageId: null,
       content: "",
       reasoningContent: "",
       status: "idle",
       flushedContentLength: 0,
-    }),
+    });
+    if (messageId) emitMessage(messageId);
+  },
 }));
 
 /**

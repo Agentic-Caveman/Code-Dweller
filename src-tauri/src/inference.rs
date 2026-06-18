@@ -895,6 +895,7 @@ async fn generate_inner_with_options(
     // sees it (Tier 1). Only an exactly-approved Tier-3 plaintext grant for this
     // (session, request, destination) reveals the raw value, for this request only.
     let messages = apply_secret_policy(app, messages, &route, session_id.as_deref(), &request_id)?;
+    let submitted_messages = messages.clone();
     // Anthropic/Google expose authoritative count endpoints; use them for the
     // pre-generation context meter, falling back to the estimate on any failure.
     // OpenAI/OpenRouter/local have no count endpoint, so the estimate stands.
@@ -962,6 +963,13 @@ async fn generate_inner_with_options(
 
     match result {
         Ok(outcome) => {
+            if let Some(completed_size) =
+                estimate_completed_generation_tokens(&submitted_messages, &outcome.generated_content)
+            {
+                let mut inner = inference.inner.lock().unwrap();
+                set_authoritative_context_used(&mut inner, completed_size, route.context_max());
+                emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
+            }
             emit_done(app, &outcome.done)?;
             Ok(outcome)
         }
@@ -1244,6 +1252,12 @@ async fn stream_chat_completion(
 
     loop {
         let prepared = prepare_chat_tool_transport(&route, &working_messages, &tool_config);
+        if tool_loop_safety.pass_count > 0 {
+            let payload_tokens = estimate_payload_tokens(&prepared.messages);
+            charge_tool_workspace_pass(inference, payload_tokens);
+            let inner = inference.inner.lock().unwrap();
+            emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
+        }
         set_transport_turn_state(inference, &request_id, prepared.nonce.clone());
         let pass = stream_chat_completion_once(
             app,
@@ -1629,7 +1643,7 @@ async fn stream_chat_completion_once(
             paths,
             inference,
             estimate_text_tokens(&parsed_remainder.visible),
-            estimate_text_tokens(&parsed_remainder.visible),
+            0,
             route.context_max(),
         )?;
         if !buffer_visible_content {
@@ -1987,6 +2001,12 @@ async fn stream_subscription_responses(
     let mut accumulated_reasoning_length = 0_usize;
 
     loop {
+        if tool_loop_safety.pass_count > 0 {
+            let payload_tokens = estimate_payload_tokens(&working_messages);
+            charge_tool_workspace_pass(inference, payload_tokens);
+            let inner = inference.inner.lock().unwrap();
+            emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
+        }
         let pass = stream_subscription_responses_once(
             app,
             paths,
@@ -2325,7 +2345,7 @@ fn process_subscription_sse_data(
                         paths,
                         inference,
                         estimate_text_tokens(delta),
-                        estimate_text_tokens(delta),
+                        0,
                         route.context_max(),
                     )?;
                     emit_token(
@@ -2419,7 +2439,7 @@ fn process_subscription_sse_data(
                         paths,
                         inference,
                         estimate_text_tokens(delta),
-                        estimate_text_tokens(delta),
+                        0,
                         route.context_max(),
                     )?;
                     emit_token(
@@ -2882,7 +2902,7 @@ fn emit_content_chunk(
             paths,
             inference,
             estimate_text_tokens(&parsed.visible),
-            estimate_text_tokens(&parsed.visible),
+            0,
             route.context_max(),
         )?;
         if emit_content_immediately {
@@ -2935,7 +2955,7 @@ fn record_tool_call_delta(
         paths,
         inference,
         estimate_text_tokens(&serialized),
-        estimate_text_tokens(&serialized),
+        0,
         route.context_max(),
     )?;
     emit_token(
@@ -3518,6 +3538,11 @@ fn add_cumulative_inferred_tokens(inner: &mut InferenceInner, tokens: u32) {
     inner.cumulative_inferred_tokens = inner.cumulative_inferred_tokens.saturating_add(tokens);
 }
 
+fn charge_tool_workspace_pass(inference: &InferenceState, payload_tokens: u32) {
+    let mut inner = inference.inner.lock().unwrap();
+    add_cumulative_inferred_tokens(&mut inner, payload_tokens);
+}
+
 fn auto_compact_threshold(context_max: u32) -> u32 {
     context_max.saturating_mul(AUTO_COMPACT_THRESHOLD_PERCENT) / 100
 }
@@ -3659,6 +3684,20 @@ fn estimate_payload_tokens(messages: &[Value]) -> u32 {
         .iter()
         .map(estimate_message_tokens)
         .fold(0_u32, u32::saturating_add)
+}
+
+fn estimate_completed_generation_tokens(
+    messages: &[Value],
+    final_visible_content: &str,
+) -> Option<u32> {
+    let mut completed_payload = messages.to_vec();
+    if !final_visible_content.trim().is_empty() {
+        completed_payload.push(json!({
+            "role": "assistant",
+            "content": final_visible_content,
+        }));
+    }
+    Some(estimate_payload_tokens(&completed_payload))
 }
 
 fn estimate_message_tokens(message: &Value) -> u32 {
@@ -4171,5 +4210,53 @@ mod tests {
             TOOL_LOOP_NO_PROGRESS_LIMIT
         );
         assert!(tool_loop_no_progress_exhausted(&safety));
+    }
+
+    #[test]
+    fn completed_generation_tokens_count_only_final_visible_assistant_content() {
+        let messages = vec![
+            json!({ "role": "system", "content": "System prompt." }),
+            json!({ "role": "user", "content": "Use tools, then answer." }),
+        ];
+        let final_visible = "Final answer only.";
+
+        let counted = estimate_completed_generation_tokens(&messages, final_visible);
+        let expected = estimate_payload_tokens(&[
+            messages[0].clone(),
+            messages[1].clone(),
+            json!({ "role": "assistant", "content": final_visible }),
+        ]);
+
+        assert_eq!(counted, Some(expected));
+    }
+
+    #[test]
+    fn tool_workspace_pass_charges_payload_without_rebasing_context() {
+        let inference = InferenceState::default();
+        {
+            let mut inner = inference.inner.lock().unwrap();
+            set_authoritative_context_used(&mut inner, 100, 4096);
+            add_cumulative_inferred_tokens(&mut inner, 100);
+        }
+        let working_messages = vec![
+            json!({ "role": "user", "content": "Need tools." }),
+            json!({
+                "role": "assistant",
+                "content": "I will inspect that.",
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": { "name": "run_command", "arguments": "{\"command\":\"pwd\"}" }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call-1", "content": "{\"ok\":true}" }),
+        ];
+        let payload_tokens = estimate_payload_tokens(&working_messages);
+
+        charge_tool_workspace_pass(&inference, payload_tokens);
+
+        let inner = inference.inner.lock().unwrap();
+        assert_eq!(inner.authoritative_context_used, 100);
+        assert_eq!(inner.cumulative_inferred_tokens, 100 + payload_tokens);
     }
 }

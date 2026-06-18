@@ -6,6 +6,8 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
+  memo,
   type ButtonHTMLAttributes,
   type ChangeEvent,
   type CSSProperties,
@@ -130,7 +132,7 @@ import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/tran
 
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
-import { useStreamingMessageStore } from "./stores/streamingMessageStore";
+import { getStreamingMessageProvider, useStreamingMessageStore } from "./stores/streamingMessageStore";
 
 
 
@@ -2385,11 +2387,12 @@ function ActiveCavemanSession() {
   // imperatively so the follow tick runs per token without re-rendering the
   // whole timeline.
   useEffect(() => {
-    if (!isStreaming) return undefined;
-    return useStreamingMessageStore.subscribe(() => {
+    if (!isStreaming || !activeAssistantMessageId) return undefined;
+    const provider = getStreamingMessageProvider(activeAssistantMessageId);
+    return provider.subscribe(() => {
       streamingScrollTick();
     });
-  }, [isStreaming, streamingScrollTick]);
+  }, [activeAssistantMessageId, isStreaming, streamingScrollTick]);
 
   // Generic auto-scroll: only when not generating, not anchoring, and the user
   // is already near the bottom.
@@ -2554,8 +2557,17 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const agentName = usePreferencesStore((state) => state.preferences?.agentName);
   const agentLabel = agentName?.trim() || "Caveman";
   const streamingActiveMessageId = useStreamingMessageStore((state) => state.activeMessageId);
-  const streamingContent = useStreamingMessageStore((state) => state.content);
-  const streamingReasoningContent = useStreamingMessageStore((state) => state.reasoningContent);
+  const streamingProvider = useMemo(() => getStreamingMessageProvider(message.id), [message.id]);
+  const streamingContent = useSyncExternalStore(
+    streamingProvider.subscribe,
+    streamingProvider.getContent,
+    streamingProvider.getContent,
+  );
+  const streamingReasoningContent = useSyncExternalStore(
+    streamingProvider.subscribe,
+    streamingProvider.getReasoningContent,
+    streamingProvider.getReasoningContent,
+  );
   const copyMessage = useChatHistoryStore((state) => state.copyMessage);
   const editUserMessage = useChatHistoryStore((state) => state.editUserMessage);
   const regenerateAssistantMessage = useChatHistoryStore((state) => state.regenerateAssistantMessage);
@@ -2707,7 +2719,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         ) : (
           <>
             <ToolTimelineBlock timeline={message.toolTimeline} streaming={message.status === "streaming"} />
-            <ChatMarkdown content={liveContent} />
+            <StreamingAwareMarkdown content={liveContent} streaming={message.status === "streaming"} />
           </>
         )}
         {isUser && message.attachments && message.attachments.length > 0 && (
@@ -2912,6 +2924,34 @@ function ChatMarkdown({ content }: { content: string }) {
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMarkdownComponents}>
         {content || " "}
       </ReactMarkdown>
+    </div>
+  );
+}
+
+const MemoizedMarkdown = memo(ChatMarkdown);
+
+function splitStreamingMarkdown(content: string): { completedBlocks: string[]; activeTail: string } {
+  const normalized = content.replace(/\r\n/g, "\n");
+  const boundary = normalized.lastIndexOf("\n\n");
+  if (boundary < 0) return { completedBlocks: [], activeTail: content };
+
+  const completed = normalized.slice(0, boundary).trimEnd();
+  return {
+    completedBlocks: completed ? completed.split(/\n{2,}/).filter((block) => block.trim().length > 0) : [],
+    activeTail: normalized.slice(boundary + 2),
+  };
+}
+
+function StreamingAwareMarkdown({ content, streaming }: { content: string; streaming: boolean }) {
+  if (!streaming) return <MemoizedMarkdown content={content} />;
+
+  const { completedBlocks, activeTail } = splitStreamingMarkdown(content);
+  return (
+    <div className="min-w-0 text-[var(--font-body)] font-normal leading-[1.65] text-[var(--text-primary)]">
+      {completedBlocks.map((block, index) => (
+        <MemoizedMarkdown key={index} content={block} />
+      ))}
+      {activeTail ? <span className="whitespace-pre-wrap">{activeTail}</span> : completedBlocks.length === 0 ? <span> </span> : null}
     </div>
   );
 }
