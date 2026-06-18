@@ -107,8 +107,10 @@ describe("chat transcript mode invariants", () => {
     expect(appSource).toContain('void openPanelDocked("projectRoot");');
     expect(appSource).toContain('void openPanelDocked("taskBoard");');
     expect(appSource).not.toContain("openSoloDockedPanel");
-    expect(appSource).toContain('left-[calc(60px+var(--chat-reflow-left)+min(18vw,360px))]');
-    expect(appSource).toContain('right-[calc(var(--chat-reflow-right)+min(18vw,360px))]');
+    expect(appSource).toContain('left-[calc(60px+var(--chat-reflow-left))]');
+    expect(appSource).toContain('right-[var(--chat-reflow-right)]');
+    expect(appSource).toContain("px-[clamp(16px,4vw,96px)]");
+    expect(appSource).toContain("min-w-[560px]");
     expect(appSource).not.toContain('left-[300px] right-[520px]');
     expect(appSource).not.toContain('left-[380px] right-[540px]');
   });

@@ -30,15 +30,34 @@ describe("Phase 0 placeholder convention", () => {
     expect(source).toContain("PLACEHOLDER");
   });
 
-  test("dead personalization controls and no-think affordance are visibly marked placeholders", () => {
+  test("dead personalization controls stay placeholders while no-think is wired to model support", () => {
     expect(appSource).toContain("<PlaceholderBadge");
     expect(appSource).toContain("Theme");
     expect(appSource).toContain("Accent");
     expect(appSource).toContain("Information density");
-    expect(appSource).toContain("No-think — PLACEHOLDER (backend not in this build)");
+    expect(appSource).toContain("activeModelStatus.noThink && activeModelStatus.noThink.kind !== \"none\"");
+    expect(appSource).toContain("Suppress reasoning");
+    expect(appSource).toContain("Reasoning suppressed");
+    expect(appSource).toContain("Loaded model does not support reasoning suppression");
+    expect(appSource).toContain("if (noThinkSupported) toggleNoThink();");
+    expect(appSource).not.toContain("No-think");
     expect(appSource).toContain("opacity-40");
     expect(appSource).not.toContain('data-contrast-valid="true"');
     expect(appSource).not.toContain("data-contrast-target");
+  });
+
+  test("no-think sends reasoning suppression through the Tauri inference path", () => {
+    const inferenceTsSource = readFileSync(new URL("../src/ipc/inference.ts", import.meta.url), "utf8");
+    const inferenceRsSource = readFileSync(new URL("../src-tauri/src/inference.rs", import.meta.url), "utf8");
+
+    expect(chatHistoryStoreSource).toContain("status.noThink && status.noThink.kind !== \"none\"");
+    expect(chatHistoryStoreSource).toContain("suppressThinking: noThink && noThinkSupported");
+    expect(inferenceTsSource).toContain("suppressThinking?: boolean");
+    expect(inferenceTsSource).toContain("NoThinkMechanism");
+    expect(inferenceRsSource).toContain("pub suppress_thinking: bool");
+    expect(inferenceRsSource).toContain("fn no_think_mechanism_for_route");
+    expect(inferenceRsSource).toContain('"chat_template_kwargs"');
+    expect(inferenceRsSource).toContain("prepend_control_token_to_latest_user");
   });
 
   test("browser task fixtures are marked as placeholders in their user-facing descriptions", () => {
@@ -212,11 +231,14 @@ describe("Phase 4 mode environment", () => {
 });
 
 describe("Phase 5 surface redesigns", () => {
-  test("composer controls are grouped and the context ring has a ctx label", () => {
+  test("composer controls are grouped and secondary controls live below the composer", () => {
     expect(appSource).toContain('data-composer-cluster="attachments"');
-    expect(appSource).toContain('data-composer-cluster="context"');
     expect(appSource).toContain('data-composer-cluster="actions"');
-    expect(appSource).toContain(">ctx<");
+    expect(appSource).toContain("<PermissionsChip />");
+    expect(appSource).toContain("<WorkspaceRootChip root={workspaceRoot} />");
+    expect(appSource).toContain("<ModelPicker />");
+    expect(appSource).toContain('data-context-ring="true"');
+    expect(appSource).not.toContain(">ctx<");
     expect(appSource).toContain("Current context usage");
   });
 
@@ -269,6 +291,16 @@ describe("Phase 6 motion and layout reflow", () => {
     expect(appSource).toContain("exit={mode === \"docked\" ? { x: 24, opacity: 0 } : undefined}");
     expect(appSource).toContain("left-[calc(60px+var(--chat-reflow-left))]");
     expect(appSource).toContain("right-[var(--chat-reflow-right)]");
+  });
+
+  test("permission prompt follows the same reflow and width rails as the composer", () => {
+    expect(permissionPromptSource).toContain("left-[calc(60px+var(--chat-reflow-left))]");
+    expect(permissionPromptSource).toContain("right-[var(--chat-reflow-right)]");
+    expect(permissionPromptSource).toContain("px-[clamp(16px,4vw,96px)]");
+    expect(permissionPromptSource).toContain("max-w-[760px]");
+    expect(permissionPromptSource).toContain("rounded-[var(--r-lg)]");
+    expect(permissionPromptSource).toContain("bg-[var(--glass-bg-strong)]");
+    expect(permissionPromptSource).not.toContain("left-[calc(60px+min(18vw,360px))]");
   });
 
   test("streaming rows keep a visible caret and new messages ease in", () => {

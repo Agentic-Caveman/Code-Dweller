@@ -31,7 +31,7 @@ import {
   type ConsolePreferences,
   type ConsoleShell,
   type ConsoleStateSnapshot } from "../ipc/console";
-import { MAX_DOCKED_PANEL_WIDTH, PANEL_CONFIG, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
+import { maxDockedPanelWidth, PANEL_CONFIG, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
 
 interface ConsoleOutputEvent {
   sessionId: string;
@@ -162,7 +162,13 @@ function errorText(error: unknown) {
 
 function clampPanelWidth(panelId: PanelId, width: number): number {
   const minWidth = PANEL_CONFIG[panelId].minWidth;
-  return Math.min(MAX_DOCKED_PANEL_WIDTH, Math.max(minWidth, Math.round(width)));
+  return Math.min(maxDockedPanelWidth(panelId), Math.max(minWidth, Math.round(width)));
+}
+
+function peerViewportPanel(panelId: PanelId): PanelId | null {
+  if (panelId === "agentViewport") return "codeViewport";
+  if (panelId === "codeViewport") return "agentViewport";
+  return null;
 }
 
 function percentFromEvent(event: ExecutionEvent): number {
@@ -286,19 +292,28 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   noThink: false,
   incognito: false,
   setPanelMode: (panelId, mode) =>
-    instrumentedSet((state) => ({
-      panels: {
+    instrumentedSet((state) => {
+      const peerPanelId = mode === "docked" ? peerViewportPanel(panelId) : null;
+      const panels = {
         ...state.panels,
         [panelId]: {
           ...state.panels[panelId],
           mode,
-          alwaysOnTop: mode === "detached" ? state.panels[panelId].alwaysOnTop : false } },
-      dockOrder:
+          alwaysOnTop: mode === "detached" ? state.panels[panelId].alwaysOnTop : false } };
+      if (peerPanelId) {
+        panels[peerPanelId] = {
+          ...state.panels[peerPanelId],
+          mode: "closed",
+          alwaysOnTop: false };
+      }
+      const dockOrder =
         mode === "docked"
           ? state.dockOrder.includes(panelId)
-            ? state.dockOrder
-            : [...state.dockOrder, panelId]
-          : state.dockOrder.filter((id) => id !== panelId) })),
+            ? state.dockOrder.filter((id) => id !== peerPanelId)
+            : [...state.dockOrder.filter((id) => id !== peerPanelId), panelId]
+          : state.dockOrder.filter((id) => id !== panelId);
+      return { panels, dockOrder };
+    }),
   setPanelBounds: (panelId, bounds, persisted) =>
     instrumentedSet((state) => ({
       panels: {
@@ -316,10 +331,10 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   },
   panelDockWidth: (panelId) => {
     const panel = get().panels[panelId];
-    if (panelId === "codeViewport") {
-      return clampPanelWidth(panelId, panel.bounds.width || PANEL_CONFIG[panelId].width);
+    if (panelId === "codeViewport" || panelId === "agentViewport") {
+      return panel.persisted ? clampPanelWidth(panelId, panel.bounds.width) : PANEL_CONFIG[panelId].width;
     }
-    if ((panelId === "agentViewport" || panelId === "taskBoard") && panel.persisted) {
+    if (panelId === "taskBoard" && panel.persisted) {
       return clampPanelWidth(panelId, panel.bounds.width);
     }
     return PANEL_CONFIG[panelId].width;

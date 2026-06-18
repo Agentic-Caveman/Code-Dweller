@@ -19,9 +19,9 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBoardStore";
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
-import { useCodeModeStore } from "../stores/codeModeStore";
+import { useCodeModeStore, type ObservedFileRead } from "../stores/codeModeStore";
 import { diffScopeLabel, type DiffScope } from "../lib/workspaceTreeModel";
-import { codeModeGetWorkspaceRoot, type PendingDiff, type WorkspaceGitDiff } from "../ipc/codeMode";
+import { codeModeGetWorkspaceRoot, type PendingDiff, type WorkspaceFileContent, type WorkspaceGitDiff } from "../ipc/codeMode";
 import { buildLiveDiffRenderState } from "../lib/liveDiffModel";
 import type { GitDiffLine, GitDiffLineType } from "../lib/gitDiffModel";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
@@ -248,6 +248,8 @@ export function AgentViewportPanel({
   const codePendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
   const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
   const codeActiveFileContent = useCodeModeStore((state) => state.activeFileContent);
+  const codeActiveFilePreview = useCodeModeStore((state) => state.activeFilePreview);
+  const codeActiveFileObservation = useCodeModeStore((state) => state.activeFileObservation);
   const acceptAllCodeDiffs = useCodeModeStore((state) => state.acceptAllDiffs);
   const diffScope = useCodeModeStore((state) => state.diffScope);
   const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
@@ -456,7 +458,13 @@ export function AgentViewportPanel({
           )}
           {activeTab === "code" &&
             (isCodeViewport ? (
-              <WorkspaceCodeTab path={codeActiveFilePath} content={codeActiveFileContent} diff={activeFileDiff} />
+              <WorkspaceCodeTab
+                path={codeActiveFilePath}
+                content={codeActiveFileContent}
+                preview={codeActiveFilePreview}
+                observation={codeActiveFileObservation}
+                diff={activeFileDiff}
+              />
             ) : (
               <CodeTab observations={codeObservations} live={live} historical={historical} />
             ))}
@@ -609,17 +617,17 @@ function LiveDiffTab({
 
 function GitDiffPreview({ lines }: { lines: GitDiffLine[] }) {
   return (
-    <div className="min-w-full py-1">
+    <div className="min-w-full overflow-x-auto py-1">
       {lines.map((line, index) => (
         <div
           key={`${index}-${line.text}`}
           data-git-diff-line-type={line.type}
-          className={`grid min-w-full grid-cols-[42px_minmax(0,1fr)] px-0 pr-3 ${gitDiffLineClass(line.type)}`}
+          className={`grid w-max min-w-full grid-cols-[42px_max-content] px-0 pr-3 ${gitDiffLineClass(line.type)}`}
         >
           <span className="select-none pr-2 text-right text-[var(--text-muted)] opacity-65">
             {line.type === "meta" || line.type === "hunk" ? "" : index + 1}
           </span>
-          <span className="min-w-0 overflow-hidden whitespace-pre">{line.text}</span>
+          <span className="whitespace-pre">{line.text}</span>
         </div>
       ))}
     </div>
@@ -634,7 +642,25 @@ function gitDiffLineClass(type: GitDiffLineType): string {
   return "text-[var(--text-secondary)]";
 }
 
-function WorkspaceCodeTab({ path, content, diff }: { path: string | null; content: string; diff?: PendingDiff | null }) {
+function WorkspaceCodeTab({
+  path,
+  content,
+  preview,
+  observation,
+  diff,
+}: {
+  path: string | null;
+  content: string;
+  preview: WorkspaceFileContent | null;
+  observation: ObservedFileRead | null;
+  diff?: PendingDiff | null;
+}) {
+  const previewTooLarge = Boolean(preview?.tooLarge);
+  const observedRange = observation
+    ? observation.startLine && observation.endLine
+      ? `lines ${observation.startLine}-${observation.endLine}`
+      : "observed file slice"
+    : null;
   return (
     <div
       data-viewport-code-tab="true"
@@ -646,6 +672,15 @@ function WorkspaceCodeTab({ path, content, diff }: { path: string | null; conten
       <div className="sticky top-0 z-10 mono flex h-9 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(8,14,24,0.86)] px-3 text-[10px] text-[var(--text-secondary)] backdrop-blur-[18px]">
         <FileText size={12} className="text-[var(--accent-cyan)]" />
         <span className="min-w-0 flex-1 truncate">{path ?? "No file selected"}</span>
+        {observation && (
+          <span
+            data-code-observed-read="true"
+            className="min-w-0 max-w-[46%] truncate rounded-[var(--r-sm)] border border-[rgba(77,184,200,0.24)] px-1.5 py-px text-[var(--font-label)] text-[var(--accent-cyan)]"
+            title={`${observation.toolName}${observedRange ? ` · ${observedRange}` : ""}`}
+          >
+            {observation.toolName} · {observedRange}
+          </span>
+        )}
         {diff && (
           <span className="rounded-[var(--r-sm)] border border-[rgba(77,184,200,0.24)] px-1.5 py-px text-[var(--font-label)] text-[var(--accent-cyan)]">
             +{diff.added} -{diff.removed}
@@ -654,7 +689,21 @@ function WorkspaceCodeTab({ path, content, diff }: { path: string | null; conten
         <span className="rounded-[var(--r-sm)] border border-[var(--glass-border)] px-1.5 py-px text-[var(--font-label)] uppercase text-[var(--text-muted)]">READ ONLY</span>
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-3">
-        <CodeBlock code={content || "No source loaded"} language={languageFromPath(path)} showLineNumbers />
+        {previewTooLarge ? (
+          <div
+            data-code-preview-too-large="true"
+            data-code-preview-size={preview?.sizeBytes ?? 0}
+            data-code-preview-limit={preview?.limitBytes ?? 0}
+            className="mono rounded-[8px] border border-[rgba(201,168,76,0.26)] bg-[rgba(201,168,76,0.08)] p-3 text-[10.5px] leading-[1.6] text-[var(--accent-gold)]"
+          >
+            <div className="mb-1 font-semibold uppercase tracking-[0.8px]">File too large for full preview</div>
+            <div className="text-[var(--text-secondary)]">
+              {preview?.message ?? "The Code pane only shows content the agent actually read for large files."}
+            </div>
+          </div>
+        ) : (
+          <CodeBlock code={content || "No source loaded"} language={languageFromPath(path)} showLineNumbers />
+        )}
       </div>
     </div>
   );
@@ -663,12 +712,12 @@ function WorkspaceCodeTab({ path, content, diff }: { path: string | null; conten
 function DiffPreview({ diff }: { diff: PendingDiff }) {
   const rows = buildDiffRows(diff);
   return (
-    <div className="min-w-full py-1">
+    <div className="min-w-full overflow-x-auto py-1">
       {rows.map((row) => (
         <div
           key={row.key}
           data-diff-row-type={row.type}
-          className={`grid min-w-full grid-cols-[42px_16px_minmax(0,1fr)] px-0 pr-3 ${
+          className={`grid w-max min-w-full grid-cols-[42px_16px_max-content] px-0 pr-3 ${
             row.type === "add"
               ? "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]"
               : row.type === "rem"
@@ -690,7 +739,7 @@ function DiffPreview({ diff }: { diff: PendingDiff }) {
           >
             {row.prefix}
           </span>
-          <span className="min-w-0 overflow-hidden whitespace-pre">{row.code}</span>
+          <span className="whitespace-pre">{row.code}</span>
         </div>
       ))}
     </div>
@@ -914,16 +963,16 @@ function CodeTab({
               <span className="uppercase">{obsString(observation, "mode") || "stream"}</span>
             </div>
             {obsString(observation, "mode") === "diff" ? (
-              <div className="mono p-3 text-[10.5px] leading-[1.55]">
+              <div className="mono overflow-x-auto p-3 text-[10.5px] leading-[1.55]">
                 {nestedArray(observation, "oldLines").map((line) => (
-                  <div key={`old-${line}`} className="text-[var(--status-red)]">{line}</div>
+                  <div key={`old-${line}`} className="w-max min-w-full whitespace-pre text-[var(--status-red)]">{line}</div>
                 ))}
                 {nestedArray(observation, "newLines").map((line) => (
-                  <div key={`new-${line}`} className="text-[var(--status-green)]">{line}</div>
+                  <div key={`new-${line}`} className="w-max min-w-full whitespace-pre text-[var(--status-green)]">{line}</div>
                 ))}
               </div>
             ) : (
-              <pre className="mono m-0 overflow-auto p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
+              <pre className="mono m-0 overflow-auto whitespace-pre p-3 text-[10.5px] leading-[1.55] text-[var(--text-secondary)]">
                 {obsString(observation, "content") || "No streamed source body"}
               </pre>
             )}

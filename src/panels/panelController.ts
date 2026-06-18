@@ -90,7 +90,16 @@ export function panelLabel(panelId: PanelId): string {
   return PANEL_CONFIG[panelId].label;
 }
 
+function peerViewportPanel(panelId: PanelId): PanelId | null {
+  if (panelId === "agentViewport") return "codeViewport";
+  if (panelId === "codeViewport") return "agentViewport";
+  return null;
+}
+
 export async function openPanelDocked(panelId: PanelId): Promise<void> {
+  const peerPanelId = peerViewportPanel(panelId);
+  if (peerPanelId) await closePanel(peerPanelId);
+
   const existing = await WebviewWindow.getByLabel(panelLabel(panelId)).catch(() => null);
   if (existing) {
     await captureAndPersistBounds(panelId, existing).catch(() => undefined);

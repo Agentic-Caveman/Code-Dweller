@@ -1066,8 +1066,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
     try {
       const rawParams = options.params ?? get().generationParams;
+      const noThink = useSessionUiStore.getState().noThink;
+      const noThinkSupported = Boolean(status.loaded && status.noThink && status.noThink.kind !== "none");
       const resolvedParams: GenerateParams = {
         ...rawParams,
+        suppressThinking: noThink && noThinkSupported,
         maxTokens: (!rawParams.maxTokens || rawParams.maxTokens <= 0)
           ? (status.contextMax > 0 ? status.contextMax : undefined)
           : rawParams.maxTokens,

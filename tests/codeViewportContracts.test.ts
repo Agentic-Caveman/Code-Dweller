@@ -13,6 +13,59 @@ describe("Code Viewport git diff contracts", () => {
     expect(source).toContain("data-git-diff-line-type={line.type}");
     expect(source).not.toContain("Do not fake");
   });
+
+  test("Live Diff and Code panes preserve long lines with horizontal scrolling", () => {
+    const viewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+    const codeBlockSource = readFileSync(new URL("../src/components/ui/CodeBlock.tsx", import.meta.url), "utf8");
+
+    expect(viewportSource).toContain("min-w-full overflow-x-auto py-1");
+    expect(viewportSource).toContain("grid w-max min-w-full grid-cols-[42px_max-content]");
+    expect(viewportSource).toContain("grid w-max min-w-full grid-cols-[42px_16px_max-content]");
+    expect(viewportSource).toContain("overflow-x-auto p-3 text-[10.5px]");
+    expect(viewportSource).toContain("w-max min-w-full whitespace-pre");
+    expect(codeBlockSource).toContain('overflowX: "auto"');
+    expect(codeBlockSource).toContain('whiteSpace: "pre"');
+  });
+
+  test("Code pane refuses unsafe full-file preview reads", () => {
+    const backendSource = readFileSync(new URL("../src-tauri/src/code_mode.rs", import.meta.url), "utf8");
+    const storeSource = readFileSync(new URL("../src/stores/codeModeStore.ts", import.meta.url), "utf8");
+    const viewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+
+    expect(backendSource).toContain("const MAX_WORKSPACE_PREVIEW_BYTES: u64 = 1_000_000;");
+    expect(backendSource).toContain("if metadata.len() > MAX_WORKSPACE_PREVIEW_BYTES");
+    expect(backendSource).toContain("too_large: true");
+    const refreshBody = storeSource.match(/refresh: async \(\) => \{[\s\S]*?await Promise\.all/)?.[0] ?? "";
+    expect(refreshBody).not.toContain("selectFile(activeFilePath)");
+    expect(storeSource).toContain("activeFileStillPresent ? get().activeFileContent : \"\"");
+    expect(viewportSource).toContain("data-code-preview-too-large=\"true\"");
+    expect(viewportSource).toContain("File too large for full preview");
+  });
+
+  test("Code pane follows observed read ranges from tool execution events", () => {
+    const storeSource = readFileSync(new URL("../src/stores/codeModeStore.ts", import.meta.url), "utf8");
+    const timelineStoreSource = readFileSync(new URL("../src/stores/toolTimelineStore.ts", import.meta.url), "utf8");
+    const viewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+
+    expect(storeSource).toContain("interface ObservedFileRead");
+    expect(storeSource).toContain('"read_file_range"');
+    expect(storeSource).toContain('"read_large_file_range"');
+    expect(storeSource).toContain("recordObservedRead: (event)");
+    expect(storeSource).toContain("activeFilePath: observed.path");
+    expect(storeSource).toContain("previewFromObservation(observed)");
+    expect(timelineStoreSource).toContain("useCodeModeStore.getState().recordObservedRead(event);");
+    expect(viewportSource).toContain('data-code-observed-read="true"');
+    expect(viewportSource).toContain("lines ${observation.startLine}-${observation.endLine}");
+  });
+
+  test("Project Root aggregate diff totals come from the full git diff, not the truncated tree", () => {
+    const backendSource = readFileSync(new URL("../src-tauri/src/code_mode.rs", import.meta.url), "utf8");
+
+    expect(backendSource).toContain("let (aggregate_added, aggregate_removed) = aggregate_diff_counts(&git_stats, pending);");
+    expect(backendSource).toContain('run_git(root, &["diff", "HEAD", "--numstat", "--"])');
+    expect(backendSource).toContain("fn aggregate_diff_counts(");
+    expect(backendSource).not.toContain("let aggregate_added = files.iter().map(|file| file.added).sum();");
+  });
 });
 
 describe("Project Root branch picker contracts", () => {

@@ -17,6 +17,7 @@ use tauri::{AppHandle, State};
 
 const CONFIG_FILE: &str = "code-mode.json";
 const MAX_TREE_FILES: usize = 600;
+const MAX_WORKSPACE_PREVIEW_BYTES: u64 = 1_000_000;
 
 #[derive(Default)]
 pub struct CodeModeState {
@@ -75,6 +76,10 @@ pub struct WorkspaceFileContent {
     path: String,
     content: String,
     read_only: bool,
+    too_large: bool,
+    size_bytes: u64,
+    limit_bytes: u64,
+    message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,12 +194,29 @@ pub fn read_workspace_file(
     let root = require_root(&paths, &state)?;
     let target = path_inside_root(&root, &path)?;
     let relative = normalize_relative(&root, &target);
+    let metadata = fs::metadata(&target)
+        .map_err(|error| CommandError::ToolFailed(format!("read workspace file metadata: {error}")))?;
+    if metadata.len() > MAX_WORKSPACE_PREVIEW_BYTES {
+        return Ok(WorkspaceFileContent {
+            path: relative,
+            content: String::new(),
+            read_only: true,
+            too_large: true,
+            size_bytes: metadata.len(),
+            limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+            message: Some("File too large for full Code Viewport preview. Showing only content the agent actually reads.".to_string()),
+        });
+    }
     let content = fs::read_to_string(&target)
         .map_err(|error| CommandError::ToolFailed(format!("read workspace file: {error}")))?;
     Ok(WorkspaceFileContent {
         path: relative,
         content,
         read_only: true,
+        too_large: false,
+        size_bytes: metadata.len(),
+        limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+        message: None,
     })
 }
 
@@ -417,8 +439,7 @@ fn build_tree(
     collect_files(root, root, pending, &git_stats, &mut files)?;
     files.sort_by(|left, right| left.path.cmp(&right.path));
     let branch = git_branch(root);
-    let aggregate_added = files.iter().map(|file| file.added).sum();
-    let aggregate_removed = files.iter().map(|file| file.removed).sum();
+    let (aggregate_added, aggregate_removed) = aggregate_diff_counts(&git_stats, pending);
     Ok(WorkspaceTree {
         root: root.to_string_lossy().to_string(),
         branch,
@@ -426,6 +447,28 @@ fn build_tree(
         aggregate_added,
         aggregate_removed,
     })
+}
+
+fn aggregate_diff_counts(
+    git_stats: &BTreeMap<String, (u32, u32)>,
+    pending: &BTreeMap<String, PendingDiff>,
+) -> (u32, u32) {
+    let git_added = git_stats.values().map(|(added, _)| *added).sum::<u32>();
+    let git_removed = git_stats
+        .values()
+        .map(|(_, removed)| *removed)
+        .sum::<u32>();
+    let pending_added = pending
+        .iter()
+        .filter(|(path, _)| !git_stats.contains_key(*path))
+        .map(|(_, diff)| diff.added)
+        .sum::<u32>();
+    let pending_removed = pending
+        .iter()
+        .filter(|(path, _)| !git_stats.contains_key(*path))
+        .map(|(_, diff)| diff.removed)
+        .sum::<u32>();
+    (git_added + pending_added, git_removed + pending_removed)
 }
 
 fn collect_files(
@@ -478,7 +521,7 @@ fn git_branch(root: &Path) -> String {
 }
 
 fn git_diff_stats(root: &Path) -> BTreeMap<String, (u32, u32)> {
-    let Some(stdout) = run_git(root, &["diff", "--numstat", "--"]) else {
+    let Some(stdout) = run_git(root, &["diff", "HEAD", "--numstat", "--"]) else {
         return BTreeMap::new();
     };
     let mut stats = BTreeMap::new();

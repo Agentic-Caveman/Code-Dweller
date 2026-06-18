@@ -1,10 +1,15 @@
 import { Code2, Diff, Eye, Folder, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
 
 export const PANEL_IDS = ["agentViewport", "codeViewport", "taskBoard", "taskDetails", "console", "projectRoot"] as const;
-export const MAX_DOCKED_PANEL_WIDTH = 860;
+export const MAX_DOCKED_PANEL_WIDTH = 640;
+export const DEFAULT_VIEWPORT_DOCKED_WIDTH = 488;
 
 export type PanelId = (typeof PANEL_IDS)[number];
 export type PanelMode = "closed" | "docked" | "detached";
+
+export function maxDockedPanelWidth(_panelId: PanelId): number {
+  return MAX_DOCKED_PANEL_WIDTH;
+}
 
 export interface PanelBounds {
   x: number;
@@ -41,7 +46,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     route: "agentViewport",
     title: "Agentic Viewport - Code Dweller",
     chromeTitle: "Agentic Viewport",
-    width: 488,
+    width: DEFAULT_VIEWPORT_DOCKED_WIDTH,
     minWidth: 320,
     minHeight: 220,
     icon: Eye,
@@ -53,7 +58,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     route: "codeViewport",
     title: "Code Viewport - Code Dweller",
     chromeTitle: "Code Viewport",
-    width: 488,
+    width: DEFAULT_VIEWPORT_DOCKED_WIDTH,
     minWidth: 320,
     minHeight: 220,
     icon: Diff,

@@ -109,11 +109,15 @@ export function PermissionPromptCard({
   };
 
   return (
-    <div className="fixed bottom-[150px] left-[calc(60px+min(18vw,360px))] right-[min(18vw,360px)] z-[65] flex justify-center max-[759px]:left-[76px] max-[759px]:right-4" role="presentation">
+    <div
+      className="fixed bottom-[calc(1.75rem+132px)] left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] z-[65] flex justify-center px-[clamp(16px,4vw,96px)] transition-[left,right] duration-200 ease-in-out max-[759px]:left-[calc(76px+var(--chat-reflow-left))] max-[759px]:right-[var(--chat-reflow-right)] max-[759px]:px-4"
+      role="presentation"
+    >
       <section
         data-permission-prompt="true"
         data-permission-action={activeRequest.actionType}
-        className="w-full max-w-[760px] rounded-[12px] border border-[rgba(201,168,76,0.36)] bg-[rgba(11,22,38,0.96)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.5)] backdrop-blur-[30px]"
+        className="w-full min-w-[560px] max-w-[760px] rounded-[var(--r-lg)] border bg-[var(--glass-bg-strong)] p-4 shadow-[0_12px_48px_rgba(0,0,0,0.5)] backdrop-blur-[40px] max-[700px]:min-w-0"
+        style={{ borderColor: "rgba(var(--mode-accent-rgb), 0.3)" }}
         role="dialog"
         aria-labelledby="permission-prompt-title"
       >

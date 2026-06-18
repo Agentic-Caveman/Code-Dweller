@@ -35,7 +35,13 @@ export interface GenerateParams {
   repeatPenalty?: number;
   presencePenalty?: number;
   stop?: string[];
+  suppressThinking?: boolean;
 }
+
+export type NoThinkMechanism =
+  | { kind: "template_kwarg"; name: string }
+  | { kind: "control_token"; token: string }
+  | { kind: "none" };
 
 export interface InferenceStatus {
   modelId: string;
@@ -46,6 +52,7 @@ export interface InferenceStatus {
   contextMax: number;
   cumulativeInferredTokens: number;
   frontierCostUsd: number;
+  noThink?: NoThinkMechanism;
   /** Set when a separate sub-agent route is active (different from the caveman route). */
   subagentModelId?: string | null;
   subagentRoute?: string | null;
