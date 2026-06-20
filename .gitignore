@@ -24,3 +24,8 @@ dist-ssr
 *.sln
 *.sw?
 Code Dweller/
+
+# Large sidecar binaries - not tracked in git
+src-tauri/binaries/*.dll
+src-tauri/binaries/llama/
+src-tauri/binaries/chrome-headless-shell-win64/
