@@ -35,3 +35,19 @@ src-tauri/binaries/**
 !src-tauri/binaries/
 !src-tauri/binaries/.gitkeep
 !src-tauri/binaries/README.md
+
+# Runtime/build/local payloads - never source Git
+src-tauri/binaries/**
+!src-tauri/binaries/
+!src-tauri/binaries/.gitkeep
+!src-tauri/binaries/README.md
+src-tauri/target/
+target/
+node_modules/
+dist/
+
+# Local audit/design artifacts - not source Git
+design-qa-artifacts/
+dev_docs/
+docs/
+audit/
