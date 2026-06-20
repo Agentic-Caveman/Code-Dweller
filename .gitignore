@@ -51,3 +51,9 @@ design-qa-artifacts/
 dev_docs/
 docs/
 audit/
+
+# Removed local/root artifacts - not source Git
+/design-qa.md
+/BOOTSTRAP_PARITY_PLAN.md
+/code-dweller-logo.png
+/head_inference.rs
