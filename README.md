@@ -1,7 +1,5 @@
-# Tauri + React + Typescript
+# Code Dweller
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+Code Dweller is a local-first Windows desktop AI workspace built with Tauri, React, TypeScript, and Rust.
 
-## Recommended IDE Setup
-
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+This repository contains the Tauri application source. Runtime sidecars, model files, generated artifacts, local logs, and machine-specific configuration are intentionally not tracked.
