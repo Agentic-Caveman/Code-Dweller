@@ -205,6 +205,49 @@ pub struct ToolCall {
 // Timeline items — prose narration vs. grouped tool calls.
 // ---------------------------------------------------------------------------
 
+/// Persisted checkpoint card for the tool timeline. Mirrors the frontend
+/// `ToolWorkspaceCheckpoint` (src/lib/toolTimeline.ts) field-for-field in
+/// camelCase. Display/session artifact only — never part of model-facing history.
+/// All fields are tolerant (default/optional) so partial or older cards still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolWorkspaceCheckpoint {
+    #[serde(default)]
+    pub checkpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub collapsed_pairs: u32,
+    #[serde(default)]
+    pub retained_pairs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_workspace_tokens_before: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_workspace_tokens_after: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tool_workspace_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_tokens_before: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_tokens_after: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serialization_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_used: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serialization_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_prompt_footprint: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_inferred_usage_contribution: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ToolTimelineItem {
@@ -215,6 +258,12 @@ pub enum ToolTimelineItem {
         id: String,
         title: String,
         tools: Vec<ToolCall>,
+    },
+    /// Tool-workspace compaction marker (debug/visibility card). Carries no
+    /// model-facing content; it is a display artifact only.
+    Checkpoint {
+        id: String,
+        checkpoint: ToolWorkspaceCheckpoint,
     },
 }
 
@@ -317,6 +366,13 @@ pub fn validate_timeline(timeline: &ToolTimeline) -> Result<(), ToolTimelineErro
                             tool.tool_call_id
                         )));
                     }
+                }
+            }
+            ToolTimelineItem::Checkpoint { id, .. } => {
+                if id.trim().is_empty() {
+                    return Err(ToolTimelineError::Malformed(format!(
+                        "items[{index}].id (checkpoint) must not be empty"
+                    )));
                 }
             }
         }
@@ -702,6 +758,79 @@ mod tests {
     fn absent_timeline_is_ok_none() {
         assert_eq!(timeline_from_optional_json(None), Ok(None));
         assert_eq!(timeline_from_optional_json(Some(&Value::Null)), Ok(None));
+    }
+
+    // --- B7: checkpoint timeline variant loads instead of quarantining --------
+
+    fn checkpoint_timeline_json() -> Value {
+        json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "assistant-1", "source": "chat" },
+            "items": [
+                { "kind": "progress", "id": "progress-1", "content": "Auditing." },
+                {
+                    "kind": "checkpoint",
+                    "id": "checkpoint-1",
+                    "checkpoint": {
+                        "checkpointId": "twc-1-abc",
+                        "collapsedPairs": 2,
+                        "retainedPairs": 1,
+                        "toolWorkspaceTokensBefore": 4048,
+                        "toolWorkspaceTokensAfter": 1842,
+                        "serializationChannel": "user-envelope",
+                        "fallbackUsed": true,
+                        "checkpointReason": "checkpoint_threshold",
+                        "checkpointTrigger": "context_pressure",
+                        "compactedPromptFootprint": 1842,
+                        "internal": true
+                    }
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn checkpoint_item_round_trips_and_validates() {
+        // This is exactly the shape that previously failed on load with
+        // "unknown variant checkpoint, expected progress or toolGroup".
+        let parsed = timeline_from_json(&checkpoint_timeline_json())
+            .expect("checkpoint timeline parses and validates");
+        assert_eq!(parsed.items.len(), 2);
+        match &parsed.items[1] {
+            ToolTimelineItem::Checkpoint { id, checkpoint } => {
+                assert_eq!(id, "checkpoint-1");
+                assert_eq!(checkpoint.collapsed_pairs, 2);
+                assert_eq!(checkpoint.retained_pairs, 1);
+                assert_eq!(checkpoint.serialization_channel.as_deref(), Some("user-envelope"));
+                assert_eq!(checkpoint.compacted_prompt_footprint, Some(1842));
+                assert_eq!(checkpoint.internal, Some(true));
+            }
+            other => panic!("expected checkpoint item, got {other:?}"),
+        }
+
+        // Round-trips back to JSON and reparses identically (no field loss).
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        let reparsed = timeline_from_json(&reserialized).expect("re-parse");
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn optional_checkpoint_timeline_loads_without_quarantine() {
+        // Mirrors the session loader entry point (sessions.rs deserialize_tool_timeline).
+        let parsed = timeline_from_optional_json(Some(&checkpoint_timeline_json()))
+            .expect("checkpoint timeline must load, not quarantine");
+        assert!(parsed.is_some());
+    }
+
+    #[test]
+    fn checkpoint_item_with_empty_id_is_malformed() {
+        let bad = json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "m1", "source": "chat" },
+            "items": [{ "kind": "checkpoint", "id": "", "checkpoint": { "checkpointId": "x" } }]
+        });
+        let err = timeline_from_json(&bad).unwrap_err();
+        assert!(matches!(err, ToolTimelineError::Malformed(_)));
     }
 
     #[test]

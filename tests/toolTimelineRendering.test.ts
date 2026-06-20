@@ -57,6 +57,19 @@ function timelineFor(status: ToolCallStatus): ToolTimeline {
           },
         ],
       },
+      {
+        kind: "checkpoint",
+        id: "checkpoint-1",
+        checkpoint: {
+          checkpointId: "twc-1",
+          collapsedPairs: 2,
+          retainedPairs: 0,
+          toolWorkspaceTokensBefore: 3200,
+          toolWorkspaceTokensAfter: 1400,
+          compactedPromptFootprint: 1800,
+          serializationChannel: "user-envelope",
+        },
+      },
     ],
   };
 }
@@ -84,6 +97,10 @@ describe("ToolTimelineBlock rendering", () => {
     expect(markup.indexOf('data-tool-timeline-progress="true"')).toBeLessThan(markup.indexOf('data-tool-call-id="call-render-1"'));
     expect(markup.match(/data-tool-call-id="call-render-1"/g)).toHaveLength(1);
     expect(markup).toContain('data-tool-status="success"');
+    expect(markup).toContain('data-tool-timeline-checkpoint="true"');
+    expect(markup).toContain("Checkpointed 2 completed tool pairs");
+    expect(markup).toContain("via user-envelope");
+    expect(markup).toContain("footprint 1800");
     // The active group is expanded, so its row summary is visible…
     expect(markup).toContain("Ran workspace listing");
     // …but the row itself spawns collapsed, so its detail block stays out of the markup.
@@ -93,6 +110,7 @@ describe("ToolTimelineBlock rendering", () => {
     const finalAnswerMarkup = markup.slice(markup.indexOf('data-final-answer="true"'));
     expect(htmlText(finalAnswerMarkup)).toContain(message.content);
     expect(htmlText(finalAnswerMarkup)).not.toContain("Let me inspect the workspace first.");
+    expect(htmlText(finalAnswerMarkup)).not.toContain("Checkpointed 2 completed tool pairs");
   });
 
   test("a finished turn collapses its command group to the title", () => {
@@ -103,6 +121,7 @@ describe("ToolTimelineBlock rendering", () => {
     );
 
     expect(markup).toContain("Ran 1 command");
+    expect(markup).toContain("Checkpointed 2 completed tool pairs");
     expect(markup).not.toContain('data-tool-call-id="call-render-1"');
     expect(markup).not.toContain("Ran workspace listing");
   });
@@ -162,5 +181,10 @@ describe("ToolTimelineBlock rendering", () => {
     expect(timelineRenderIndex).toBeGreaterThan(0);
     expect(markdownRenderIndex).toBeGreaterThan(0);
     expect(timelineRenderIndex).toBeLessThan(markdownRenderIndex);
+  });
+
+  test("live assistant content does not fall back across the flushed-progress boundary", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    expect(appSource).not.toContain("stripPlanDelimitedRegion(streamingContent) || message.content");
   });
 });

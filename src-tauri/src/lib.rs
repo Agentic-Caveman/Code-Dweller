@@ -51,6 +51,7 @@ mod task_board;
 mod task_executor;
 mod task_intake;
 mod tool_permission_gate;
+mod tool_retrieval_redundancy;
 mod tool_timeline;
 mod tools;
 mod tts;

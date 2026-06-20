@@ -36,6 +36,11 @@ let activeContent = "";
 let activeReasoningContent = "";
 const listenersByMessage = new Map<string, Set<StreamingListener>>();
 
+function unflushedContent(): string {
+  const { flushedContentLength } = useStreamingMessageStore.getState();
+  return activeContent.slice(flushedContentLength);
+}
+
 function emitMessage(messageId: string): void {
   const listeners = listenersByMessage.get(messageId);
   if (!listeners) return;
@@ -57,11 +62,11 @@ export function notifyStreamingMessage(
 export function getStreamingMessageProvider(messageId: string): StreamingMessageProvider {
   return {
     getContent: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? activeContent : "",
+      useStreamingMessageStore.getState().activeMessageId === messageId ? unflushedContent() : "",
     getReasoningContent: () =>
       useStreamingMessageStore.getState().activeMessageId === messageId ? activeReasoningContent : "",
     getSnapshot: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? activeContent : "",
+      useStreamingMessageStore.getState().activeMessageId === messageId ? unflushedContent() : "",
     subscribe: (listener) => {
       const listeners = listenersByMessage.get(messageId) ?? new Set<StreamingListener>();
       listeners.add(listener);
@@ -105,19 +110,19 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
   notify: notifyStreamingMessage,
   getProvider: getStreamingMessageProvider,
   commitProgressFlush: () => {
-    const { flushedContentLength } = get();
+    const { activeMessageId, flushedContentLength } = get();
     if (activeContent.length <= flushedContentLength) return "";
     const prose = activeContent.slice(flushedContentLength);
     set({ flushedContentLength: activeContent.length });
+    if (activeMessageId) emitMessage(activeMessageId);
     return prose;
   },
   modelFacingContent: () => {
-    const { flushedContentLength } = get();
-    return activeContent.slice(flushedContentLength);
+    return unflushedContent();
   },
   stopStream: () =>
     set({
-      content: activeContent,
+      content: unflushedContent(),
       reasoningContent: activeReasoningContent,
       status: "stopped",
     }),

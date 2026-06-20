@@ -12,7 +12,7 @@ use std::{
 };
 use tauri::State;
 
-const DEFAULT_AGENT_NAME: &str = "Agent";
+const DEFAULT_AGENT_NAME: &str = "CAVEMAN";
 const DEFAULT_USER_NAME: &str = "User";
 const DEFAULT_REASONING_EFFORT: &str = "medium";
 const DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT: bool = true;
@@ -447,7 +447,12 @@ fn preferences_path(paths: &CodeDwellerPaths) -> PathBuf {
 }
 
 fn ensure_preference_defaults(document: &mut Map<String, Value>) {
-    if !document.get("agentName").is_some_and(Value::is_string) {
+    if !document.get("agentName").is_some_and(Value::is_string)
+        || document
+            .get("agentName")
+            .and_then(Value::as_str)
+            .is_some_and(is_stale_agent_name)
+    {
         set_string(document, "agentName", DEFAULT_AGENT_NAME);
     }
     if !document.get("userName").is_some_and(Value::is_string) {
@@ -488,12 +493,11 @@ fn ensure_preference_defaults(document: &mut Map<String, Value>) {
 
 fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
     AppPreferences {
-        agent_name: fallback_string(
+        agent_name: safe_agent_name(
             document
                 .get("agentName")
                 .and_then(Value::as_str)
                 .unwrap_or(DEFAULT_AGENT_NAME),
-            DEFAULT_AGENT_NAME,
         ),
         user_name: fallback_string(
             document
@@ -521,6 +525,17 @@ fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
                 .unwrap_or(DEFAULT_REASONING_EFFORT),
         ),
     }
+}
+
+fn safe_agent_name(value: &str) -> String {
+    if is_stale_agent_name(value) {
+        return DEFAULT_AGENT_NAME.to_string();
+    }
+    fallback_string(value, DEFAULT_AGENT_NAME)
+}
+
+fn is_stale_agent_name(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("Lisa")
 }
 
 fn set_string(document: &mut Map<String, Value>, key: &str, value: &str) {
@@ -1195,6 +1210,47 @@ Keep this user-authored text.
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
         let _ = fs::remove_dir_all(selected_root);
+    }
+
+
+    #[test]
+    fn stale_lisa_preference_falls_back_to_caveman_identity() {
+        let mut document = Map::new();
+        document.insert("agentName".to_string(), Value::String("Lisa".to_string()));
+        document.insert("userName".to_string(), Value::String("User".to_string()));
+
+        ensure_preference_defaults(&mut document);
+        let preferences = preferences_from_document(&document);
+
+        assert_eq!(document.get("agentName").and_then(Value::as_str), Some("CAVEMAN"));
+        assert_eq!(preferences.agent_name, "CAVEMAN");
+        assert_eq!(render_identity("{{agentName}} helps {{userName}}", &preferences), "CAVEMAN helps User");
+    }
+
+    #[test]
+    fn boot_context_does_not_render_lisa_from_stale_preference() {
+        let data_root = temp_dir("lisa-migration-data");
+        let source_root = temp_dir("lisa-migration-source");
+        let paths = CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::write(
+            preferences_path(&paths),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "agentName": "Lisa",
+                "userName": "User",
+                "firstRun": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let context = boot_context_for_paths(&paths, Some("caveman"), None).unwrap();
+
+        assert_eq!(context.agent_name, "CAVEMAN");
+        assert!(!context.content.contains("Lisa"));
+        assert!(context.content.contains("CAVEMAN"));
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
     }
 
     #[test]

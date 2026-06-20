@@ -16,6 +16,7 @@ import type {
   ToolOutputView,
   ToolTargetView,
   ToolTimeline,
+  ToolWorkspaceCheckpoint,
 } from "../../lib/toolTimeline";
 
 type DetailEntry = {
@@ -291,10 +292,41 @@ function ToolGroup({
   );
 }
 
+function CheckpointRow({ checkpoint }: { checkpoint: ToolWorkspaceCheckpoint }) {
+  const tokenDelta =
+    typeof checkpoint.toolWorkspaceTokensBefore === "number" && typeof checkpoint.toolWorkspaceTokensAfter === "number"
+      ? `${checkpoint.toolWorkspaceTokensBefore} -> ${checkpoint.toolWorkspaceTokensAfter}`
+      : null;
+  const channel = checkpoint.serializationChannel ? ` via ${checkpoint.serializationChannel}` : "";
+  const footprint =
+    typeof checkpoint.compactedPromptFootprint === "number"
+      ? `footprint ${checkpoint.compactedPromptFootprint}`
+      : null;
+
+  return (
+    <div
+      data-tool-timeline-checkpoint="true"
+      className="flex min-w-0 items-center gap-2 rounded-md border border-[rgba(56,189,248,0.28)] bg-[rgba(56,189,248,0.08)] px-3 py-2 text-[12px] text-[var(--text-secondary)]"
+    >
+      <CheckCircle2 className="h-3.5 w-3.5 flex-none text-[var(--accent-cyan)]" aria-hidden="true" />
+      <span className="min-w-0 flex-1 truncate">
+        Checkpointed {checkpoint.collapsedPairs} completed {checkpoint.collapsedPairs === 1 ? "tool pair" : "tool pairs"}
+        {checkpoint.retainedPairs > 0 ? `; retained ${checkpoint.retainedPairs}` : ""}
+        {channel}
+      </span>
+      {footprint ? <span className="flex-none tabular-nums text-[var(--text-muted)]">{footprint}</span> : null}
+      {tokenDelta ? <span className="flex-none tabular-nums text-[var(--text-muted)]">{tokenDelta}</span> : null}
+    </div>
+  );
+}
+
 export function ToolTimelineBlock({ timeline, streaming = false }: { timeline?: ToolTimeline; streaming?: boolean }) {
   if (!timeline || timeline.items.length === 0) return null;
 
-  const lastIndex = timeline.items.length - 1;
+  let lastToolGroupIndex = -1;
+  timeline.items.forEach((item, index) => {
+    if (item.kind === "toolGroup") lastToolGroupIndex = index;
+  });
 
   return (
     <div data-tool-timeline-block="true" className="mb-3 flex min-w-0 flex-col gap-2">
@@ -311,7 +343,11 @@ export function ToolTimelineBlock({ timeline, streaming = false }: { timeline?: 
           );
         }
 
-        return <ToolGroup key={item.id} item={item} isLast={index === lastIndex} streaming={streaming} />;
+        if (item.kind === "checkpoint") {
+          return <CheckpointRow key={item.id} checkpoint={item.checkpoint} />;
+        }
+
+        return <ToolGroup key={item.id} item={item} isLast={index === lastToolGroupIndex} streaming={streaming} />;
       })}
     </div>
   );

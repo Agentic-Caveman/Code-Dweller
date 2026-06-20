@@ -34,4 +34,23 @@ describe("streamingMessageStore provider", () => {
     unsubscribeOther();
     store.clearStream();
   });
+
+  test("provider exposes only unflushed content after a progress flush", () => {
+    const store = useStreamingMessageStore.getState();
+    store.clearStream();
+    store.startStream("assistant-1");
+    const provider = getStreamingMessageProvider("assistant-1");
+
+    store.appendContent("Let me inspect the files first.");
+    expect(store.commitProgressFlush()).toBe("Let me inspect the files first.");
+
+    expect(provider.getContent()).toBe("");
+    expect(provider.getSnapshot()).toBe("");
+
+    store.appendContent("The answer is ready.");
+    expect(provider.getContent()).toBe("The answer is ready.");
+    expect(provider.getSnapshot()).toBe("The answer is ready.");
+
+    store.clearStream();
+  });
 });

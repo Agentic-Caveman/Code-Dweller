@@ -11,7 +11,7 @@ use crate::{
     tools::{
         self, CollectToolCallsInput, NativeFunctionCall, NativeToolCallInput, NormalizedToolCall,
         ToolExecuteRequest, ToolExecutionMetadata, ToolExecutionResult, ToolTransportDiagnostics,
-        ToolTransportPolicy,
+        ToolTransportPolicy, ToolTransportProbeResult,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,21 @@ const IMAGE_TOKEN_ESTIMATE: u32 = 768;
 const SUBSCRIPTION_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const TOOL_LOOP_NO_PROGRESS_LIMIT: u32 = 4;
+// Electron parity (electron/modules/inferenceModule.ts:
+// TOOL_WORKSPACE_CHECKPOINT_TRIGGER_RATIO = 0.85). This is the global/projected
+// context-pressure trigger for checkpointing — NOT the tool-workspace target.
+const TOOL_WORKSPACE_CHECKPOINT_THRESHOLD_PERCENT: u32 = 85;
+const TOOL_WORKSPACE_TARGET_TOKENS: u32 = 1_000;
+const TOOL_WORKSPACE_MIN_TARGET_TOKENS: u32 = 800;
+const TOOL_WORKSPACE_MAX_TARGET_TOKENS: u32 = 1_500;
+const TOOL_WORKSPACE_TARGET_RATIO_OF_AVAILABLE: f64 = 0.20;
+// B4/B5 tool-loop success criterion (Electron parity, inferenceModule.ts:613-618).
+const TOOL_CRITERION_DECLARATION_MAX_TOKENS: u32 = 320;
+const TOOL_CRITERION_SELF_CHECK_MAX_TOKENS: u32 = 360;
+const TOOL_CRITERION_FINAL_ANSWER_MAX_TOKENS: u32 = 1_200;
+const TOOL_CRITERION_OBJECTIVE_CHARS: usize = 1_200;
+const TOOL_CRITERION_RAW_EVIDENCE_CHARS: usize = 9_000;
+const TOOL_CRITERION_FINAL_EVIDENCE_CHARS: usize = 4_000;
 
 #[derive(Default)]
 pub struct InferenceState {
@@ -112,6 +127,17 @@ struct ToolTransportState {
     current_tool_nonce: Option<String>,
     active_request_id: Option<String>,
     last_diagnostics: Option<ToolTransportDiagnostics>,
+    /// Cached/probed transport capability of the currently loaded model. Applied
+    /// to the prompt policy each turn so a native-confirmed model never receives
+    /// the text-envelope syntax or a per-turn nonce (Electron parity).
+    active_probe_result: ToolTransportProbeResult,
+    /// True when the surfaced `active_probe_result` is a stale/old-contract value
+    /// that a corrected probe is expected to repair. A real tool-capable request
+    /// must wait (up to the probe timeout) for the repair to settle before
+    /// falling back to this value for that run only. Current-version results
+    /// (trusted `native`, or accepted current-version `unsupported`) leave this
+    /// `false` so they are used immediately without a synchronous block.
+    active_probe_repair_needed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +174,168 @@ struct ToolLoopSafetyState {
     consecutive_no_progress_loops: u32,
     seen_tool_requests: HashSet<String>,
     seen_tool_results: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ToolWorkspaceState {
+    checkpoint_count: u32,
+    projected_tokens: u32,
+    context_max: u32,
+    checkpoint_threshold: u32,
+    active_checkpoint: Option<ToolWorkspaceCheckpointState>,
+    tool_calls_executed: u32,
+    complete_pairs_in_working_messages: u32,
+    collapsed_pairs: u32,
+    committed_baseline_tokens: u32,
+    initial_payload_tokens: u32,
+    initial_projected_tokens: u32,
+    target_tool_workspace_tokens: u32,
+    tool_workspace_tokens: u32,
+    last_checkpoint_skip: Option<ToolWorkspaceCheckpointSkip>,
+}
+
+#[derive(Debug, Clone)]
+struct CompleteToolCallGroup {
+    start: usize,
+    end_exclusive: usize,
+    assistant: Value,
+    tool_messages: Vec<Value>,
+    pair_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ToolWorkspaceEvidenceSnippet {
+    source: String,
+    preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ToolWorkspaceCheckpointMetrics {
+    #[serde(rename = "committedBaselineTokens")]
+    committed_baseline_tokens: u32,
+    #[serde(rename = "projectedTokensBefore")]
+    projected_tokens_before: u32,
+    #[serde(rename = "projectedTokensAfter")]
+    projected_tokens_after: u32,
+    #[serde(rename = "toolWorkspaceTokensBefore")]
+    tool_workspace_tokens_before: u32,
+    #[serde(rename = "toolWorkspaceTokensAfter")]
+    tool_workspace_tokens_after: u32,
+    #[serde(rename = "targetToolWorkspaceTokens")]
+    target_tool_workspace_tokens: u32,
+    #[serde(rename = "collapsedPairs")]
+    collapsed_pairs: u32,
+    #[serde(rename = "retainedPairs")]
+    retained_pairs: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ToolWorkspaceCheckpointBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective: Option<String>,
+    #[serde(rename = "checkedPaths")]
+    checked_paths: Vec<String>,
+    #[serde(rename = "searchedQueries")]
+    searched_queries: Vec<String>,
+    #[serde(rename = "commandsRun")]
+    commands_run: Vec<String>,
+    #[serde(rename = "toolCallsExecuted")]
+    tool_calls_executed: u32,
+    #[serde(rename = "evidenceSnippets")]
+    evidence_snippets: Vec<ToolWorkspaceEvidenceSnippet>,
+    #[serde(rename = "deadEnds")]
+    dead_ends: Vec<String>,
+    #[serde(rename = "openQuestions")]
+    open_questions: Vec<String>,
+    #[serde(rename = "truncationNotes")]
+    truncation_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ToolWorkspaceCheckpointState {
+    #[serde(rename = "type")]
+    checkpoint_type: String,
+    internal: bool,
+    #[serde(rename = "nonPersistentChat")]
+    non_persistent_chat: bool,
+    #[serde(rename = "checkpointId")]
+    checkpoint_id: String,
+    #[serde(rename = "supersedesCheckpointId")]
+    supersedes_checkpoint_id: Option<String>,
+    #[serde(rename = "createdAt")]
+    created_at: String,
+    source: String,
+    #[serde(rename = "checkpointReason")]
+    checkpoint_reason: String,
+    #[serde(rename = "checkpointTrigger")]
+    checkpoint_trigger: String,
+    state: ToolWorkspaceCheckpointBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    criterion: Option<Value>,
+    #[serde(rename = "selfCheckSummary", skip_serializing_if = "Option::is_none")]
+    self_check_summary: Option<Value>,
+    metrics: ToolWorkspaceCheckpointMetrics,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum ToolWorkspaceSerializationChannel {
+    None,
+    System,
+    UserEnvelope,
+}
+
+impl ToolWorkspaceSerializationChannel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::System => "system",
+            Self::UserEnvelope => "user-envelope",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ToolWorkspaceSerializationMetadata {
+    channel: ToolWorkspaceSerializationChannel,
+    #[serde(rename = "midConversationSystemSafe")]
+    mid_conversation_system_safe: Value,
+    #[serde(rename = "fallbackUsed")]
+    fallback_used: bool,
+    reason: String,
+    #[serde(rename = "templateHash", skip_serializing_if = "Option::is_none")]
+    template_hash: Option<String>,
+    #[serde(rename = "unsafeReasons", skip_serializing_if = "Vec::is_empty")]
+    unsafe_reasons: Vec<String>,
+}
+
+struct SerializedToolWorkspacePayload {
+    messages: Vec<Value>,
+    metadata: ToolWorkspaceSerializationMetadata,
+}
+
+struct ToolWorkspaceCheckpointResult {
+    messages: Vec<Value>,
+    checkpoint_state: ToolWorkspaceCheckpointState,
+    serialization: ToolWorkspaceSerializationMetadata,
+    collapsed_pairs: u32,
+    retained_pairs: u32,
+    payload_tokens_before: u32,
+    payload_tokens_after: u32,
+    projected_tokens_before: u32,
+    projected_tokens_after: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolWorkspaceCheckpointSkip {
+    reason: String,
+    projected_tokens: u32,
+    tool_workspace_tokens: u32,
+    target_tool_workspace_tokens: u32,
+    checkpoint_threshold: u32,
+    complete_pairs: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +414,7 @@ enum GenerationRoute {
         model_id: String,
         endpoint: String,
         context_max: u32,
+        chat_template: Option<String>,
     },
     Frontier {
         model_id: String,
@@ -664,6 +853,92 @@ fn record_transport_diagnostics(inference: &InferenceState, diagnostics: ToolTra
     inner.transport_state.last_diagnostics = Some(diagnostics);
 }
 
+/// The transport capability applied to prompt policy for the loaded model.
+fn active_tool_probe_result(inference: &InferenceState) -> ToolTransportProbeResult {
+    inference
+        .inner
+        .lock()
+        .unwrap()
+        .transport_state
+        .active_probe_result
+}
+
+/// Snapshot of the surfaced probe state needed to decide whether a run waits.
+fn active_probe_snapshot(inference: &InferenceState) -> (ToolTransportProbeResult, bool) {
+    let inner = inference.inner.lock().unwrap();
+    (
+        inner.transport_state.active_probe_result,
+        inner.transport_state.active_probe_repair_needed,
+    )
+}
+
+/// True when a real tool-capable request must wait for the corrected probe to
+/// settle before falling back: either the result is still unsettled (`Unknown`,
+/// i.e. cold-start/missing/fresh) or it is a stale/old-contract value marked
+/// repair-needed. Current-version `native` and accepted current-version
+/// `unsupported` are NOT wait-eligible (used immediately, no synchronous block).
+fn probe_requires_wait(result: ToolTransportProbeResult, repair_needed: bool) -> bool {
+    result == ToolTransportProbeResult::Unknown || repair_needed
+}
+
+/// Wait (up to `timeout`) for the background probe to settle the surfaced result,
+/// then return whatever is current. A run waits when the result is unsettled
+/// (`Unknown`: cold-start/missing/fresh) or marked repair-needed (stale/old
+/// contract `unsupported`). A timeout returns the current value so the run
+/// proceeds in fallback for that run only — nothing is persisted by waiting, and
+/// a late settle applies only to future runs.
+async fn await_settled_probe_result(
+    inference: &InferenceState,
+    timeout: std::time::Duration,
+) -> ToolTransportProbeResult {
+    let (mut result, mut repair_needed) = active_probe_snapshot(inference);
+    if !probe_requires_wait(result, repair_needed) {
+        return result;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        (result, repair_needed) = active_probe_snapshot(inference);
+        if !probe_requires_wait(result, repair_needed) {
+            return result;
+        }
+    }
+    result
+}
+
+/// Cache an authoritative (settled) probe outcome so subsequent turns clamp the
+/// prompt policy. Clears any repair-needed marker: this value is now trusted for
+/// the current contract.
+fn set_active_tool_probe_result(inference: &InferenceState, result: ToolTransportProbeResult) {
+    let mut inner = inference.inner.lock().unwrap();
+    inner.transport_state.active_probe_result = result;
+    inner.transport_state.active_probe_repair_needed = false;
+}
+
+/// Surface a stale/old-contract result as temporary degraded behavior while a
+/// corrected probe runs. Marks the state repair-needed so the next tool-capable
+/// request waits for the repair instead of using this value immediately.
+fn mark_stale_probe_result_repair_needed(
+    inference: &InferenceState,
+    prior: ToolTransportProbeResult,
+) {
+    let mut inner = inference.inner.lock().unwrap();
+    inner.transport_state.active_probe_result = prior;
+    inner.transport_state.active_probe_repair_needed = true;
+}
+
+/// Clear the repair-needed marker once a background probe has completed (any
+/// outcome), so subsequent requests do not keep waiting after the one-shot
+/// probe is done. Leaves the surfaced result untouched.
+fn clear_probe_repair_needed(inference: &InferenceState) {
+    inference
+        .inner
+        .lock()
+        .unwrap()
+        .transport_state
+        .active_probe_repair_needed = false;
+}
+
 fn clear_active_transport_state(inference: &InferenceState, request_id: &str) {
     // The run is terminating on every caller of this function, so drop its
     // per-run timeline sequence counter (TIMELINE-ORDER-001) to bound the table.
@@ -748,63 +1023,364 @@ pub(crate) async fn generate_internal(
     .await
 }
 
-#[allow(dead_code)]
-async fn probe_tool_transport_for_profile(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    sidecar: &LlamaSidecarState,
-    inference: &InferenceState,
-    autonomous: &AutonomousState,
-    subscription_state: &SubscriptionState,
-    route: GenerationRoute,
-) -> CommandResult<String> {
-    let _ = route;
-    let request_id = format!("tool-probe-{}", Uuid::new_v4());
-    let nonce = format!("tool-nonce-{}", Uuid::new_v4());
+/// Build the standalone, non-streaming `echo_test` probe request body. Kept pure
+/// (no I/O, no shared state) so the probe's request shape is unit-testable.
+///
+/// The body asks the model to call `echo_test` natively and carries the strict
+/// text-envelope instructions as a fallback, exactly like a real tool turn —
+/// but it is a single `stream: false` request, NOT the tool loop.
+fn probe_request_body(route: &GenerationRoute, nonce: &str) -> Value {
     let allowed_tools = vec!["echo_test".to_string()];
     let messages = vec![
         json!({
             "role": "system",
             "content": tools::build_tool_transport_instructions(
-                &nonce,
+                nonce,
                 &ToolTransportPolicy::NativeOrEnvelope,
                 &allowed_tools,
             )
         }),
         json!({
             "role": "user",
-            "content": "Call echo_test with {\"value\":\"ok\"}. Use a tool only."
+            "content": "Probe tool transport. Call echo_test with {\"value\":\"ok\"}. Return no prose unless no tool transport works."
         }),
     ];
-    let config = InferenceToolConfig {
-        enabled: true,
-        model_tool_transport_policy: Some(ToolTransportPolicy::NativeOrEnvelope),
-        metadata: None,
-        allowed_tools,
+    let params = GenerateParams {
+        temperature: Some(0.0),
+        max_tokens: Some(128),
+        ..GenerateParams::default()
     };
-    let outcome = generate_internal(
-        app,
-        paths,
-        sidecar,
-        inference,
-        autonomous,
-        subscription_state,
-        None,
-        None,
-        config,
-        messages,
-        GenerateParams {
-            max_tokens: Some(256),
-            ..GenerateParams::default()
-        },
-        request_id,
-    )
-    .await?;
-    Ok(if outcome.done.tool_call_length > 0 {
-        "native".to_string()
-    } else {
-        "unknown".to_string()
+    // Build the base request WITHOUT native tools so the generic builder does not
+    // attach the empty registry `echo_test` schema or a `tool_choice` field. The
+    // probe then attaches its own Electron-equivalent `echo_test` schema (the
+    // `value` string property + `required: ["value"]`) and omits `tool_choice`,
+    // so a native-capable model is not falsely classified `unsupported`.
+    let mut body = chat_completion_request_body(route, &messages, &params, false, &allowed_tools);
+    body["stream"] = json!(false);
+    body["tools"] = probe_tool_schema();
+    if let Value::Object(map) = &mut body {
+        map.remove("stream_options");
+        // No `tool_choice`: Electron's probe lets the model decide, and forcing a
+        // call can poison the classification for strict-schema models.
+        map.remove("tool_choice");
+    }
+    body
+}
+
+/// The probe-only `echo_test` tool schema. Mirrors Electron's
+/// `runLocalToolUseProbe` schema exactly (object with a required `value` string).
+/// This is intentionally independent of the normal-request registry schema so the
+/// probe never depends on the registry `echo_test` definition.
+fn probe_tool_schema() -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "echo_test",
+            "description": "Internal no-op probe tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "value": {
+                        "type": "string",
+                        "description": "Probe value. Must be ok."
+                    }
+                },
+                "required": ["value"]
+            }
+        }
+    }])
+}
+
+/// Classify a non-streaming probe response message (`choices[0].message`) using
+/// the SAME shared transport arbitration as real generations — but with the
+/// response only. No tool is executed; this is pure (response → classification).
+/// Mirrors Electron's probe mapping (native / text-envelope / unknown / unsupported).
+fn classify_probe_response(message: &Value, nonce: &str) -> CommandResult<ToolTransportProbeResult> {
+    let native_tool_calls: Vec<NativeToolCallInput> = message
+        .get("tool_calls")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    let content = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let arbitration = tools::collect_tool_calls(CollectToolCallsInput {
+        native_tool_calls,
+        assistant_content_this_turn: content,
+        tools_enabled: true,
+        current_tool_nonce: Some(nonce.to_string()),
+        model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+        repair_failed_tool_intent: false,
+        responses_path: false,
+    })?;
+    Ok(match arbitration.source.as_str() {
+        "native" => ToolTransportProbeResult::Native,
+        "text-envelope" => ToolTransportProbeResult::TextEnvelope,
+        _ if arbitration.format_error.is_some() => ToolTransportProbeResult::Unknown,
+        _ => ToolTransportProbeResult::Unsupported,
     })
+}
+
+/// Run the documented `echo_test` tool-transport probe as a single non-streaming
+/// request to the active local sidecar, then classify its transport capability.
+///
+/// This is the Electron-equivalent standalone probe: it does NOT enter the tool
+/// loop (`generate_internal`), execute `echo_test`, run B4/B5/B6, emit chat/tool
+/// events, or mutate any shared inference/token/context state. It only performs
+/// one HTTP round-trip and arbitrates the response.
+async fn probe_tool_transport_for_profile(
+    route: &GenerationRoute,
+) -> CommandResult<ToolTransportProbeResult> {
+    let nonce = format!("tool-nonce-{}", Uuid::new_v4());
+    let body = probe_request_body(route, &nonce);
+    let response = reqwest::Client::new()
+        .post(route.endpoint())
+        .header("content-type", "application/json")
+        .timeout(std::time::Duration::from_secs(15))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| {
+            CommandError::InferenceFailed(format!("tool-transport probe request: {error}"))
+        })?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(CommandError::InferenceFailed(format!(
+            "tool-transport probe HTTP {status}: {text}"
+        )));
+    }
+    let parsed: Value = response.json().await.map_err(|error| {
+        CommandError::InferenceFailed(format!("tool-transport probe parse: {error}"))
+    })?;
+    let message = parsed
+        .pointer("/choices/0/message")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    classify_probe_response(&message, &nonce)
+}
+
+/// The current probe request/classifier contract version. Bump this whenever the
+/// probe request body or the response classifier changes in a way that could
+/// alter the classification of the same model+runtime. A persisted result tagged
+/// with an older (or missing) version is treated as repair-eligible rather than
+/// authoritative, so a corrected probe can replace a stale/poisoned result.
+///
+/// v2: probe sends the Electron-equivalent `echo_test` schema (required `value`
+/// string) and omits `tool_choice`. v1 (or missing) sent an empty schema with
+/// `tool_choice: "auto"`, which could falsely classify native models as
+/// `unsupported`.
+pub(crate) const PROBE_CONTRACT_VERSION: u32 = 2;
+
+/// How a persisted probe entry should be treated on load (Electron parity plus
+/// the stale-`unsupported` repair policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeCacheDecision {
+    /// Current-version `native`/`text-envelope`: trust immediately, no repair.
+    Trust(ToolTransportProbeResult),
+    /// Current-version `unsupported`: accept immediately so the user is not
+    /// blocked, but re-validate once in the background (repair-eligible).
+    AcceptUnsupportedRepairEligible,
+    /// Old/missing version with a usable prior result: surface the prior result
+    /// as temporary degraded behavior, but run a corrected probe to repair it.
+    StaleRepairNeeded(ToolTransportProbeResult),
+    /// Missing/`unknown` result, or old/missing version with no usable prior:
+    /// a fresh probe is required and nothing is trusted in the meantime.
+    Fresh,
+}
+
+/// Classify a persisted profile's probe entry against the current contract.
+///
+/// A result is only "current version" when the model id, runtime build, and
+/// contract version all match what produced it. `unknown` is never terminal.
+fn evaluate_probe_cache(
+    profile: &sidecar::ModelProfile,
+    model_id: &str,
+    runtime_build: Option<&str>,
+) -> ProbeCacheDecision {
+    let cached =
+        ToolTransportProbeResult::from_str(profile.tool_transport.as_deref().unwrap_or("unknown"));
+    let identity_matches = profile.last_tool_probe_model_id.as_deref() == Some(model_id)
+        && profile.last_tool_probe_runtime_build.as_deref() == runtime_build;
+    let version_matches =
+        profile.last_tool_probe_contract_version == Some(PROBE_CONTRACT_VERSION);
+
+    if cached == ToolTransportProbeResult::Unknown || !identity_matches {
+        return ProbeCacheDecision::Fresh;
+    }
+
+    if version_matches {
+        match cached {
+            ToolTransportProbeResult::Unsupported => {
+                ProbeCacheDecision::AcceptUnsupportedRepairEligible
+            }
+            other => ProbeCacheDecision::Trust(other),
+        }
+    } else {
+        // Same model/runtime but produced by an older/missing probe contract.
+        // The prior result may be wrong (e.g. a poisoned `unsupported`); use it
+        // only as temporary degraded behavior while a corrected probe repairs it.
+        ProbeCacheDecision::StaleRepairNeeded(cached)
+    }
+}
+
+/// Outcome of a background repair probe relative to the previously cached result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepairOutcome {
+    /// Persist `fresh` with the current contract version for future runs.
+    persist: bool,
+    /// The same-tuple result changed in a way that indicates a probe/cache/
+    /// classifier defect (e.g. `unsupported` -> `native`) and must be surfaced.
+    anomaly: bool,
+}
+
+/// Decide what to do with a repair probe result given the prior cached result.
+///
+/// - `unknown`/error never persists and is never an anomaly (retry-safe).
+/// - A `unsupported` -> `native`/`text-envelope` flip under the same tuple is an
+///   anomaly: it means the prior `unsupported` was wrong. Persist the corrected
+///   result and surface a diagnostic.
+/// - Any other confirmed result persists normally without an anomaly.
+fn repair_outcome(
+    previous: ToolTransportProbeResult,
+    fresh: ToolTransportProbeResult,
+) -> RepairOutcome {
+    if fresh == ToolTransportProbeResult::Unknown {
+        return RepairOutcome {
+            persist: false,
+            anomaly: false,
+        };
+    }
+    let anomaly = previous == ToolTransportProbeResult::Unsupported
+        && matches!(
+            fresh,
+            ToolTransportProbeResult::Native | ToolTransportProbeResult::TextEnvelope
+        );
+    RepairOutcome {
+        persist: true,
+        anomaly,
+    }
+}
+
+/// Schedule/run the local tool-transport probe after a successful model load.
+///
+/// Reuses a cached probe result when the same model on the same runtime build
+/// was already classified, otherwise runs the `echo_test` probe, applies the
+/// result to the active prompt policy, and persists it to the model profile.
+/// Mirrors Electron's `scheduleLocalToolUseProbe` + `recordLocalToolProbeResult`.
+pub(crate) async fn run_tool_transport_probe_if_needed(
+    app: AppHandle,
+    model_id: String,
+    runtime_build: Option<String>,
+) {
+    if model_id.trim().is_empty() {
+        return;
+    }
+    let (Some(paths), Some(sidecar), Some(inference)) = (
+        app.try_state::<CodeDwellerPaths>(),
+        app.try_state::<LlamaSidecarState>(),
+        app.try_state::<InferenceState>(),
+    ) else {
+        return;
+    };
+    let paths = paths.inner();
+    let sidecar = sidecar.inner();
+    let inference = inference.inner();
+
+    // Classify the persisted probe entry against the current probe contract
+    // (Electron parity: scheduleLocalToolUseProbe, plus stale-`unsupported`
+    // repair). A confirmed current-version result is applied immediately so the
+    // first request is never blocked; only `Fresh`/`StaleRepairNeeded`/
+    // repair-eligible `unsupported` go on to actually re-probe.
+    let profile =
+        crate::model_profiles::load_model_profile_sync(paths, &model_id).unwrap_or_default();
+    let decision = evaluate_probe_cache(&profile, &model_id, runtime_build.as_deref());
+
+    // The result to repair against when the probe runs. `Trust` short-circuits.
+    let previous = match decision {
+        ProbeCacheDecision::Trust(result) => {
+            set_active_tool_probe_result(inference, result);
+            return;
+        }
+        ProbeCacheDecision::AcceptUnsupportedRepairEligible => {
+            // Do not block the user: surface `unsupported` now, repair in the
+            // background. If the corrected probe still says `unsupported`, the
+            // cache is left unchanged.
+            set_active_tool_probe_result(inference, ToolTransportProbeResult::Unsupported);
+            ToolTransportProbeResult::Unsupported
+        }
+        ProbeCacheDecision::StaleRepairNeeded(prior) => {
+            // Surface the prior result as temporary degraded behavior while the
+            // corrected probe repairs it. Marked repair-needed so the next real
+            // tool-capable request waits for the repair before falling back to
+            // this value for that run only. Never treated as authoritative.
+            mark_stale_probe_result_repair_needed(inference, prior);
+            prior
+        }
+        ProbeCacheDecision::Fresh => ToolTransportProbeResult::Unknown,
+    };
+
+    // Only probe a live local sidecar that is serving this exact model.
+    let route = match resolve_route(sidecar, inference, false) {
+        Ok(route) => route,
+        Err(_) => return,
+    };
+    match &route {
+        GenerationRoute::Local { model_id: route_model_id, .. } if *route_model_id == model_id => {}
+        _ => return,
+    }
+
+    let result = match probe_tool_transport_for_profile(&route).await {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!(
+                "[ToolTransport] Local tool-use probe failed: {}",
+                error_message(&error)
+            );
+            ToolTransportProbeResult::Unknown
+        }
+    };
+
+    // `unknown` (probe failure/timeout) is never terminal: it must not be
+    // persisted (which would poison the cache as a permanent `unsupported`/
+    // unknown) and must not change a previously surfaced result mid-life.
+    let outcome = repair_outcome(previous, result);
+    if result != ToolTransportProbeResult::Unknown {
+        set_active_tool_probe_result(inference, result);
+    } else {
+        // Timeout/error: keep the previously surfaced value but clear the
+        // repair-needed marker so requests do not keep waiting on a one-shot
+        // probe that has already finished. The fallback value is never persisted.
+        clear_probe_repair_needed(inference);
+    }
+    if outcome.anomaly {
+        // A same-tuple flip from `unsupported` to a working transport means the
+        // probe/cache/classifier (or the compatibility tuple) was wrong. Surface
+        // it rather than silently burying the previous bad result.
+        eprintln!(
+            "[ToolTransport] Probe repair flipped cached '{}' -> '{}' for model '{}' under the same compatibility tuple; \
+             this indicates a Code Dweller probe/cache/classifier defect or an incomplete tuple.",
+            previous.as_str(),
+            result.as_str(),
+            model_id
+        );
+    }
+    if outcome.persist {
+        if let Err(error) = crate::model_profiles::patch_tool_transport_probe_sync(
+            paths,
+            &model_id,
+            result.as_str(),
+            runtime_build.as_deref(),
+            PROBE_CONTRACT_VERSION,
+        ) {
+            eprintln!(
+                "[ToolTransport] Failed to persist tool probe result: {}",
+                error_message(&error)
+            );
+        }
+    }
 }
 
 /// Map a resolved generation route onto an F3 destination for grant matching.
@@ -963,13 +1539,14 @@ async fn generate_inner_with_options(
 
     match result {
         Ok(outcome) => {
-            if let Some(completed_size) =
-                estimate_completed_generation_tokens(&submitted_messages, &outcome.generated_content)
-            {
-                let mut inner = inference.inner.lock().unwrap();
-                set_authoritative_context_used(&mut inner, completed_size, route.context_max());
-                emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
-            }
+            commit_final_assistant_context(
+                app,
+                paths,
+                inference,
+                &submitted_messages,
+                &outcome.generated_content,
+                route.context_max(),
+            )?;
             emit_done(app, &outcome.done)?;
             Ok(outcome)
         }
@@ -1229,6 +1806,35 @@ fn emit_command_failure_no_recovery(
     )
 }
 
+/// Post-arbitration routing for a single tool-loop pass. Encodes the branch
+/// *priority* the loop must follow so it can be unit-tested without a live model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolPassRouting {
+    /// Malformed transport with zero valid parsed calls → corrective rejection.
+    CorrectiveRejection,
+    /// No malformed transport and no executable calls → zero-tool finalization
+    /// (ordinary text answer / empty-stop recovery).
+    ZeroToolFinalization,
+    /// One or more valid tool calls → execute them.
+    ExecuteToolCalls,
+}
+
+/// A format error always takes precedence over the zero-tool branch even though
+/// it, too, leaves `tool_calls` empty — that is the whole point of scope item 4.
+fn classify_tool_pass_routing(
+    tools_enabled: bool,
+    has_format_error: bool,
+    tool_calls_empty: bool,
+) -> ToolPassRouting {
+    if has_format_error {
+        return ToolPassRouting::CorrectiveRejection;
+    }
+    if !tools_enabled || tool_calls_empty {
+        return ToolPassRouting::ZeroToolFinalization;
+    }
+    ToolPassRouting::ExecuteToolCalls
+}
+
 async fn stream_chat_completion(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1242,16 +1848,52 @@ async fn stream_chat_completion(
     params: GenerateParams,
     request_id: String,
     cancel: Arc<ActiveRequest>,
-    _payload_tokens: u32,
+    payload_tokens: u32,
 ) -> CommandResult<InternalInferenceOutcome> {
     let mut working_messages = messages;
+    let mut tool_workspace =
+        initial_tool_workspace_state(&working_messages, route.context_max(), payload_tokens);
     let mut tool_loop_safety = ToolLoopSafetyState::default();
     let mut last_command_failure: Option<CommandFailureContext> = None;
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
+    let mut redundancy_detector = crate::tool_retrieval_redundancy::RetrievalRedundancyDetector::new();
+    let original_messages = working_messages.clone();
+    let mut active_criterion: Option<ToolLoopCriterion> = None;
+
+    // Resolve the transport probe result ONCE for the whole run and keep it
+    // stable: a late probe result that arrives mid-run must never switch this
+    // run's policy (e.g. fallback -> native) part way through. When tools are
+    // enabled and the probe has not settled yet (cold-start race), wait up to
+    // 15s for the corrected background probe to finish, then use whatever it
+    // produced for this run. A timeout simply proceeds with the current
+    // (fallback) result and is never persisted as `unsupported`.
+    let run_probe_result = if tool_config.enabled {
+        await_settled_probe_result(inference, std::time::Duration::from_secs(15)).await
+    } else {
+        active_tool_probe_result(inference)
+    };
+    // Mint a single run-stable nonce up front. `prepare_chat_tool_transport`
+    // only uses it when the fallback envelope is allowed, but minting it once
+    // guarantees that every continuation pass reuses the SAME system-prefix
+    // nonce instead of churning a fresh UUID per pass (which would invalidate
+    // the llama.cpp prompt-prefix cache and force full reprocessing).
+    let run_nonce = format!("tool-nonce-{}", Uuid::new_v4());
 
     loop {
-        let prepared = prepare_chat_tool_transport(&route, &working_messages, &tool_config);
+        let model_facing_messages = match tool_workspace.active_checkpoint.as_ref() {
+            Some(checkpoint) => {
+                serialize_tool_workspace_state_for_model(&working_messages, checkpoint, &route).messages
+            }
+            None => working_messages.clone(),
+        };
+        let prepared = prepare_chat_tool_transport(
+            &route,
+            &model_facing_messages,
+            &tool_config,
+            run_probe_result,
+            Some(run_nonce.as_str()),
+        );
         if tool_loop_safety.pass_count > 0 {
             let payload_tokens = estimate_payload_tokens(&prepared.messages);
             charge_tool_workspace_pass(inference, payload_tokens);
@@ -1278,7 +1920,7 @@ async fn stream_chat_completion(
         accumulated_reasoning_length =
             accumulated_reasoning_length.saturating_add(pass.done.reasoning_length);
 
-        let arbitration = tools::collect_tool_calls(CollectToolCallsInput {
+        let mut arbitration = tools::collect_tool_calls(CollectToolCallsInput {
             native_tool_calls: pass.native_tool_calls.clone(),
             assistant_content_this_turn: pass.generated_content.clone(),
             tools_enabled: prepared.tools_enabled,
@@ -1287,6 +1929,22 @@ async fn stream_chat_completion(
             repair_failed_tool_intent: true,
             responses_path: false,
         })?;
+        // Probe parity: when tools are enabled but the model's transport was
+        // never confirmed (unknown) or was reported unsupported, surface a
+        // non-blocking warning. This never disables tools (Electron parity).
+        if prepared.tools_enabled {
+            match run_probe_result {
+                ToolTransportProbeResult::Unknown => arbitration.diagnostics.warnings.push(
+                    "Tool-transport probe result is unknown; using conservative native-or-envelope fallback."
+                        .to_string(),
+                ),
+                ToolTransportProbeResult::Unsupported => arbitration.diagnostics.warnings.push(
+                    "Tool-transport probe reported the model does not support tool calls; tool use may fail."
+                        .to_string(),
+                ),
+                _ => {}
+            }
+        }
         tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
         record_transport_diagnostics(inference, arbitration.diagnostics.clone());
 
@@ -1296,7 +1954,38 @@ async fn stream_chat_completion(
             emit_buffered_content(app, &request_id, &pass.generated_content)?;
         }
 
-        if !prepared.tools_enabled || arbitration.tool_calls.is_empty() {
+        // Single source of truth for branch priority: malformed transport is
+        // corrected BEFORE zero-tool finalization, otherwise the empty
+        // `tool_calls` of a malformed call would be misread as an ordinary text
+        // answer and never corrected (Electron parity, scope item 4).
+        let pass_routing = classify_tool_pass_routing(
+            prepared.tools_enabled,
+            arbitration.format_error.is_some(),
+            arbitration.tool_calls.is_empty(),
+        );
+
+        if pass_routing == ToolPassRouting::CorrectiveRejection {
+            let error = arbitration
+                .format_error
+                .as_ref()
+                .expect("CorrectiveRejection routing implies a format error");
+            update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+            if tool_loop_no_progress_exhausted(&tool_loop_safety) {
+                clear_active_transport_state(inference, &request_id);
+                let mut done = pass.done;
+                done.finish_reason = Some("tool_loop_tool_format_error".to_string());
+                done.tool_call_length = accumulated_tool_call_length;
+                done.reasoning_length = accumulated_reasoning_length;
+                return Ok(InternalInferenceOutcome {
+                    done,
+                    generated_content: "Tool loop stopped because repeated malformed tool calls were not producing executable progress.".to_string(),
+                });
+            }
+            working_messages.push(tool_format_correction_message(error));
+            continue;
+        }
+
+        if pass_routing == ToolPassRouting::ZeroToolFinalization {
             if should_recover_after_empty_stop(
                 last_command_failure.as_ref(),
                 &pass.generated_content,
@@ -1326,23 +2015,12 @@ async fn stream_chat_completion(
             });
         }
 
-        if let Some(error) = arbitration.format_error.as_ref() {
-            update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
-            if tool_loop_no_progress_exhausted(&tool_loop_safety) {
-                clear_active_transport_state(inference, &request_id);
-                let mut done = pass.done;
-                done.finish_reason = Some("tool_loop_tool_format_error".to_string());
-                done.tool_call_length = accumulated_tool_call_length;
-                done.reasoning_length = accumulated_reasoning_length;
-                return Ok(InternalInferenceOutcome {
-                    done,
-                    generated_content: "Tool loop stopped because repeated malformed tool calls were not producing executable progress.".to_string(),
-                });
-            }
-            working_messages.push(tool_format_correction_message(error));
-            continue;
+        // B4: the model declares, once, what evidence would satisfy the task
+        // (local route only — matches Electron's local tool loop).
+        if matches!(route, GenerationRoute::Local { .. }) && active_criterion.is_none() {
+            active_criterion =
+                declare_tool_loop_criterion(app, paths, inference, &route, &working_messages, &request_id).await;
         }
-
         let tool_messages = execute_normalized_tool_calls(
             app,
             paths,
@@ -1353,8 +2031,21 @@ async fn stream_chat_completion(
             &request_id,
             &tool_config,
             false,
+            resolve_tool_result_budget_chars(route.context_max()),
         )
         .await?;
+        let redundancy_nudges = collect_retrieval_redundancy_nudges(
+            app,
+            paths,
+            &mut redundancy_detector,
+            &request_id,
+            &arbitration.tool_calls,
+            &tool_messages,
+        )?;
+        let latest_tool_messages = tool_messages.clone();
+        tool_workspace.tool_calls_executed = tool_workspace
+            .tool_calls_executed
+            .saturating_add(arbitration.tool_calls.len() as u32);
         let assistant_content = if arbitration.diagnostics.envelope_suppressed_from_display {
             prepared
                 .nonce
@@ -1388,6 +2079,85 @@ async fn stream_chat_completion(
             "tool_calls": openai_tool_calls_from_normalized(&arbitration.tool_calls),
         }));
         working_messages.extend(tool_messages);
+        // B6: a fired redundancy streak injects a soft nudge as the next user turn
+        // (Electron parity) before the checkpoint, so the model re-orients instead
+        // of re-searching the same ground.
+        for nudge in &redundancy_nudges {
+            working_messages.push(json!({ "role": "user", "content": nudge }));
+        }
+        // B5: at compaction pressure, before collapsing tool history, self-check
+        // the declared criterion. If satisfied, answer instead of compacting.
+        if route.context_max() > 0
+            && estimate_payload_tokens(&working_messages) >= tool_workspace_checkpoint_threshold(route.context_max())
+        {
+            if let Some(criterion) = active_criterion.clone() {
+                let self_check = run_pre_checkpoint_criterion_self_check(
+                    app,
+                    paths,
+                    inference,
+                    &route,
+                    &criterion,
+                    &arbitration.tool_calls,
+                    &latest_tool_messages,
+                    &working_messages,
+                    tool_workspace.active_checkpoint.as_ref(),
+                    &request_id,
+                )
+                .await;
+                if self_check.satisfied {
+                    let _ = emit_execution_event(
+                        app,
+                        paths,
+                        &ExecutionEvent {
+                            event_type: ExecutionEventType::ToolCriterionResolved,
+                            payload: json!({
+                                "requestId": request_id,
+                                "criterionId": criterion.criterion_id,
+                                "selfCheckId": self_check.self_check_id,
+                            }),
+                        },
+                    );
+                    let outcome = generate_criterion_satisfied_final_answer(
+                        app,
+                        paths,
+                        inference,
+                        &route,
+                        &original_messages,
+                        &criterion,
+                        &self_check,
+                        &params,
+                        &request_id,
+                        cancel.clone(),
+                    )
+                    .await?;
+                    let _ = emit_execution_event(
+                        app,
+                        paths,
+                        &ExecutionEvent {
+                            event_type: ExecutionEventType::ToolCriterionCleared,
+                            payload: json!({
+                                "requestId": request_id,
+                                "criterionId": criterion.criterion_id,
+                                "reason": "final_answer_committed",
+                            }),
+                        },
+                    );
+                    clear_active_transport_state(inference, &request_id);
+                    return Ok(outcome);
+                }
+            }
+        }
+        if let Some(checkpoint) = maybe_checkpoint_tool_workspace(
+            working_messages.clone(),
+            &mut tool_workspace,
+            &route,
+            route.context_max(),
+        ) {
+            working_messages = checkpoint.messages.clone();
+            emit_tool_workspace_checkpointed(app, paths, &request_id, &tool_workspace, &checkpoint)?;
+        } else if let Some(skip) = tool_workspace.last_checkpoint_skip.clone() {
+            emit_tool_workspace_checkpoint_skipped(app, paths, &request_id, &tool_workspace, &skip)?;
+        }
 
         if tool_loop_no_progress_exhausted(&tool_loop_safety) {
             if let Some(failure) = last_command_failure.as_ref() {
@@ -1427,15 +2197,28 @@ fn prepare_chat_tool_transport(
     route: &GenerationRoute,
     messages: &[Value],
     tool_config: &InferenceToolConfig,
+    probe_result: ToolTransportProbeResult,
+    run_nonce: Option<&str>,
 ) -> PreparedChatTransport {
-    let policy = tool_config
+    let base_policy = tool_config
         .model_tool_transport_policy
         .clone()
         .unwrap_or_else(|| default_chat_tool_transport_policy(route));
+    // Clamp to what the probe proved: a native-confirmed model collapses to the
+    // `native` policy, which suppresses the text-envelope syntax and the
+    // per-turn nonce that otherwise mutate the early prompt every tool-loop turn.
+    let policy = tools::tool_transport_prompt_policy(&base_policy, probe_result);
     let tools_enabled = tool_config.enabled && !matches!(policy, ToolTransportPolicy::Unsupported);
     let envelope_allowed = tools_enabled && tools::transport_policy_allows_envelope(&policy);
     let native_tools_enabled = tools_enabled && tools::transport_policy_allows_native(&policy);
-    let nonce = envelope_allowed.then(|| format!("tool-nonce-{}", Uuid::new_v4()));
+    // When the fallback envelope is allowed, reuse the run-stable nonce so the
+    // system prefix does NOT change between tool-loop continuation passes (which
+    // would invalidate llama.cpp's prompt-prefix cache). A standalone caller that
+    // passes `None` still gets a freshly minted nonce.
+    let nonce = envelope_allowed.then(|| match run_nonce {
+        Some(existing) => existing.to_string(),
+        None => format!("tool-nonce-{}", Uuid::new_v4()),
+    });
     let mut prepared_messages = messages.to_vec();
     if let Some(nonce) = nonce.as_deref() {
         let instruction =
@@ -1995,14 +2778,23 @@ async fn stream_subscription_responses(
     cancel: Arc<ActiveRequest>,
 ) -> CommandResult<InternalInferenceOutcome> {
     let mut working_messages = messages;
+    let baseline_tokens = estimate_payload_tokens(&working_messages);
+    let mut tool_workspace =
+        initial_tool_workspace_state(&working_messages, route.context_max(), baseline_tokens);
     let mut tool_loop_safety = ToolLoopSafetyState::default();
     let mut last_command_failure: Option<CommandFailureContext> = None;
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
 
     loop {
+        let model_facing_messages = match tool_workspace.active_checkpoint.as_ref() {
+            Some(checkpoint) => {
+                serialize_tool_workspace_state_for_model(&working_messages, checkpoint, &route).messages
+            }
+            None => working_messages.clone(),
+        };
         if tool_loop_safety.pass_count > 0 {
-            let payload_tokens = estimate_payload_tokens(&working_messages);
+            let payload_tokens = estimate_payload_tokens(&model_facing_messages);
             charge_tool_workspace_pass(inference, payload_tokens);
             let inner = inference.inner.lock().unwrap();
             emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
@@ -2013,7 +2805,7 @@ async fn stream_subscription_responses(
             inference,
             subscription_state,
             route.clone(),
-            working_messages.clone(),
+            model_facing_messages,
             params.clone(),
             request_id.clone(),
             cancel.clone(),
@@ -2062,8 +2854,12 @@ async fn stream_subscription_responses(
             &request_id,
             &tool_config,
             matches!(route, GenerationRoute::Subscription { probe: true, .. }),
+            resolve_tool_result_budget_chars(route.context_max()),
         )
         .await?;
+        tool_workspace.tool_calls_executed = tool_workspace
+            .tool_calls_executed
+            .saturating_add(pass.tool_calls.len() as u32);
         let command_failure = latest_failed_run_command(&tool_messages);
         if let Some(failure) = command_failure.as_ref() {
             if !failure.recoverable {
@@ -2087,6 +2883,17 @@ async fn stream_subscription_responses(
             "tool_calls": openai_tool_calls_from_normalized(&pass.tool_calls),
         }));
         working_messages.extend(tool_messages);
+        if let Some(checkpoint) = maybe_checkpoint_tool_workspace(
+            working_messages.clone(),
+            &mut tool_workspace,
+            &route,
+            route.context_max(),
+        ) {
+            working_messages = checkpoint.messages.clone();
+            emit_tool_workspace_checkpointed(app, paths, &request_id, &tool_workspace, &checkpoint)?;
+        } else if let Some(skip) = tool_workspace.last_checkpoint_skip.clone() {
+            emit_tool_workspace_checkpoint_skipped(app, paths, &request_id, &tool_workspace, &skip)?;
+        }
         if tool_loop_no_progress_exhausted(&tool_loop_safety) {
             if let Some(failure) = last_command_failure.as_ref() {
                 emit_command_failure_no_recovery(app, paths, &request_id, failure)?;
@@ -2511,6 +3318,196 @@ fn is_broker_review_disposition(permission: &str) -> bool {
     )
 }
 
+// ---------------------------------------------------------------------------
+// B1 — model-facing tool-result budget + truncation signal. Electron parity:
+// inferenceModule.ts `buildModelFacingToolResult` / `resolveToolResultBudgetChars`
+// / `truncateToolResultPreview` / `previewStringForContent` / `truncatePreviewString`.
+// Every tool message that enters `working_messages` is capped at ~15% of the
+// context window; when capped it carries `modelContextTruncated:true` + a visible
+// marker so the model escalates to ranged-read tools instead of looping/ballooning.
+// ---------------------------------------------------------------------------
+
+const TOOL_RESULT_CONTEXT_BUDGET_PERCENT: u32 = 15;
+const TOOL_RESULT_CHARS_PER_TOKEN: usize = 4;
+const TOOL_RESULT_CONTEXT_FALLBACK_CHARS: usize = 50_000;
+
+/// Electron `resolveToolResultBudgetChars`: floor(ctx*0.15) tokens × 4 chars/token,
+/// with a fixed fallback when context is unknown.
+fn resolve_tool_result_budget_chars(context_max: u32) -> usize {
+    if context_max == 0 {
+        return TOOL_RESULT_CONTEXT_FALLBACK_CHARS;
+    }
+    let budget_tokens = (context_max as usize) * (TOOL_RESULT_CONTEXT_BUDGET_PERCENT as usize) / 100;
+    budget_tokens * TOOL_RESULT_CHARS_PER_TOKEN
+}
+
+fn char_count(value: &str) -> usize {
+    value.chars().count()
+}
+
+fn char_head(value: &str, n: usize) -> String {
+    value.chars().take(n).collect()
+}
+
+fn char_tail(value: &str, n: usize) -> String {
+    let total = char_count(value);
+    if n >= total {
+        return value.to_string();
+    }
+    value.chars().skip(total - n).collect()
+}
+
+fn json_string_len(value: &Value) -> usize {
+    serde_json::to_string(value).map(|s| char_count(&s)).unwrap_or(0)
+}
+
+/// Electron `truncatePreviewString` — head+tail window for large budgets, simple
+/// clip for small ones.
+fn truncate_preview_string(value: &str, max_chars: usize) -> String {
+    let len = char_count(value);
+    if len <= max_chars {
+        return value.to_string();
+    }
+    if max_chars <= 80 {
+        return format!("{}...[truncated]", char_head(value, max_chars.saturating_sub(20)));
+    }
+    let head_chars = std::cmp::max(40, (max_chars as f64 * 0.75).floor() as usize);
+    let tail_chars = std::cmp::max(20, max_chars.saturating_sub(head_chars + 80));
+    let omitted = len.saturating_sub(head_chars + tail_chars);
+    format!(
+        "{}\n...[model-context truncated {omitted} chars]...\n{}",
+        char_head(value, head_chars),
+        char_tail(value, tail_chars),
+    )
+}
+
+/// Electron `truncateToolResultPreview` — budget-aware structural preview that
+/// keeps as many fields/elements as fit, clipping strings in place.
+fn truncate_tool_result_preview(value: &Value, max_chars: usize) -> Value {
+    match value {
+        Value::String(text) => Value::String(truncate_preview_string(text, max_chars)),
+        Value::Array(items) => {
+            let mut out: Vec<Value> = Vec::new();
+            let mut used = 2usize;
+            for item in items {
+                if used >= max_chars {
+                    break;
+                }
+                let next = truncate_tool_result_preview(item, max_chars.saturating_sub(used));
+                let next_size = json_string_len(&next);
+                if used + next_size > max_chars {
+                    break;
+                }
+                out.push(next);
+                used += next_size + 1;
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            let mut used = 2usize;
+            for (key, entry) in map {
+                if used >= max_chars {
+                    break;
+                }
+                let remaining = max_chars.saturating_sub(used + char_count(key) + 6);
+                let next = truncate_tool_result_preview(entry, remaining);
+                let next_size = json_string_len(&next) + char_count(key) + 4;
+                if used + next_size > max_chars {
+                    break;
+                }
+                out.insert(key.clone(), next);
+                used += next_size + 1;
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Electron `previewStringForContent` — render a (possibly structured) output to a
+/// single string clipped to `budget_chars`.
+fn preview_string_for_content(output: Option<&Value>, budget_chars: usize) -> String {
+    let output = output.cloned().unwrap_or(Value::Null);
+    let preview = truncate_tool_result_preview(&output, budget_chars);
+    let as_string = match &preview {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    if char_count(&as_string) <= budget_chars {
+        as_string
+    } else {
+        char_head(&as_string, budget_chars)
+    }
+}
+
+/// Electron `buildModelFacingToolResult`: serialize the model-facing result, and
+/// when it exceeds `budget_chars` replace `output` with a truncated `outputPreview`
+/// plus an explicit truncation stamp + visible marker. Under budget the existing
+/// full shape is returned unchanged (no regression for small results).
+fn model_facing_tool_result_content(
+    result: &crate::tools::ToolExecutionResult,
+    budget_chars: usize,
+) -> String {
+    let base = model_facing_tool_result(result);
+    let serialized = serde_json::to_string(&base).unwrap_or_else(|_| "{}".to_string());
+    let serialized_chars = char_count(&serialized);
+    if serialized_chars <= budget_chars {
+        return serialized;
+    }
+
+    let marker = format!(
+        "\n[truncated: result exceeded tool result budget for current context window ({serialized_chars} chars of {budget_chars} allowed)]"
+    );
+    let pick = |key: &str| base.get(key).cloned().unwrap_or(Value::Null);
+    let stamp = |map: &mut serde_json::Map<String, Value>, preview: String| {
+        map.insert("toolCallId".into(), pick("toolCallId"));
+        map.insert("toolName".into(), pick("toolName"));
+        map.insert("ok".into(), pick("ok"));
+        map.insert("permission".into(), pick("permission"));
+        map.insert("timestamp".into(), pick("timestamp"));
+        map.insert("modelContextTruncated".into(), Value::Bool(true));
+        map.insert("originalModelContextChars".into(), Value::from(serialized_chars as u64));
+        map.insert("modelContextChars".into(), Value::from(budget_chars as u64));
+        map.insert(
+            "truncationReason".into(),
+            Value::String("tool_result_model_context_budget".to_string()),
+        );
+        map.insert("outputPreview".into(), Value::String(preview));
+    };
+
+    let preview_budget = budget_chars.saturating_sub(600 + char_count(&marker));
+    let preview = format!(
+        "{}{}",
+        preview_string_for_content(result.output.as_ref(), preview_budget),
+        marker
+    );
+    let mut truncated = serde_json::Map::new();
+    stamp(&mut truncated, preview);
+    if let Some(error) = base.get("error") {
+        if !error.is_null() {
+            truncated.insert("error".into(), error.clone());
+        }
+    }
+    let compact = serde_json::to_string(&Value::Object(truncated)).unwrap_or_else(|_| "{}".to_string());
+    if char_count(&compact) <= budget_chars {
+        return compact;
+    }
+
+    // Second fallback: drop optional fields, shrink the preview further.
+    let smaller_preview = format!(
+        "{}{}",
+        preview_string_for_content(
+            result.output.as_ref(),
+            budget_chars.saturating_sub(500 + char_count(&marker)),
+        ),
+        marker
+    );
+    let mut minimal = serde_json::Map::new();
+    stamp(&mut minimal, smaller_preview);
+    serde_json::to_string(&Value::Object(minimal)).unwrap_or_else(|_| "{}".to_string())
+}
+
 fn model_facing_tool_result(result: &crate::tools::ToolExecutionResult) -> Value {
     if is_broker_review_disposition(&result.permission) {
         let output = result.output.as_ref();
@@ -2548,6 +3545,7 @@ async fn execute_normalized_tool_calls(
     request_id: &str,
     tool_config: &InferenceToolConfig,
     probe: bool,
+    budget_chars: usize,
 ) -> CommandResult<Vec<Value>> {
     let mut tool_messages = Vec::new();
     for call in tool_calls {
@@ -2597,9 +3595,7 @@ async fn execute_normalized_tool_calls(
                 timestamp: chrono::Local::now().to_rfc3339(),
             },
         };
-        let content = serde_json::to_string(&model_facing_tool_result(&result)).map_err(|error| {
-            CommandError::InferenceFailed(format!("serialize tool execution result: {error}"))
-        })?;
+        let content = model_facing_tool_result_content(&result, budget_chars);
         tool_messages.push(json!({
             "role": "tool",
             "tool_call_id": call.id,
@@ -2607,6 +3603,49 @@ async fn execute_normalized_tool_calls(
         }));
     }
     Ok(tool_messages)
+}
+
+/// B6 — observe executed tool calls for retrieval redundancy and, when a streak
+/// fires, emit a nudge event and return the nudge message(s) for injection into
+/// the next model turn. Electron parity: `collectRetrievalRedundancyNudges`.
+fn collect_retrieval_redundancy_nudges(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    detector: &mut crate::tool_retrieval_redundancy::RetrievalRedundancyDetector,
+    request_id: &str,
+    tool_calls: &[NormalizedToolCall],
+    tool_messages: &[Value],
+) -> CommandResult<Vec<String>> {
+    let mut nudges = Vec::new();
+    for call in tool_calls {
+        let Some(message) = tool_messages
+            .iter()
+            .find(|message| message.get("tool_call_id").and_then(Value::as_str) == Some(call.id.as_str()))
+        else {
+            continue;
+        };
+        let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+        let result: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+        let arguments = serde_json::to_value(&call.arguments).unwrap_or(Value::Null);
+        if let Some(nudge) = detector.observe(&call.name, &arguments, &result) {
+            emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::ToolRetrievalRedundancyNudge,
+                    payload: json!({
+                        "requestId": request_id,
+                        "streakLength": nudge.streak_length,
+                        "overlap": nudge.overlap,
+                        "toolNames": nudge.tool_names,
+                        "message": nudge.message,
+                    }),
+                },
+            )?;
+            nudges.push(nudge.message.to_string());
+        }
+    }
+    Ok(nudges)
 }
 
 fn openai_tool_calls_from_normalized(tool_calls: &[NormalizedToolCall]) -> Vec<Value> {
@@ -3282,6 +4321,10 @@ fn resolve_route(
     }
     drop(inner);
     let status = sidecar::sidecar_status_snapshot(sidecar);
+    local_generation_route_from_status(status)
+}
+
+fn local_generation_route_from_status(status: sidecar::SidecarStatus) -> CommandResult<GenerationRoute> {
     if !status.loaded || status.port == 0 {
         return Err(CommandError::InferenceFailed(
             "No model loaded. Call load_model() first.".to_string(),
@@ -3291,6 +4334,7 @@ fn resolve_route(
         model_id: status.model_id,
         endpoint: format!("http://127.0.0.1:{}/v1/chat/completions", status.port),
         context_max: status.context_max,
+        chat_template: status.chat_template,
     })
 }
 
@@ -3543,6 +4587,1340 @@ fn charge_tool_workspace_pass(inference: &InferenceState, payload_tokens: u32) {
     add_cumulative_inferred_tokens(&mut inner, payload_tokens);
 }
 
+fn commit_final_assistant_context(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    submitted_messages: &[Value],
+    final_visible_content: &str,
+    context_max: u32,
+) -> CommandResult<()> {
+    if let Some(completed_size) =
+        estimate_completed_generation_tokens(submitted_messages, final_visible_content)
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        set_authoritative_context_used(&mut inner, completed_size, context_max);
+        maybe_emit_auto_compact(app, paths, &mut inner, context_max)?;
+        emit_token_count_for_inner(app, paths, &inner, context_max)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn commit_final_assistant_context_for_test(
+    inference: &InferenceState,
+    submitted_messages: &[Value],
+    final_visible_content: &str,
+    context_max: u32,
+) -> Option<u32> {
+    let completed_size = estimate_completed_generation_tokens(submitted_messages, final_visible_content)?;
+    let mut inner = inference.inner.lock().unwrap();
+    set_authoritative_context_used(&mut inner, completed_size, context_max);
+    Some(completed_size)
+}
+
+fn initial_tool_workspace_state(messages: &[Value], context_max: u32, baseline_tokens: u32) -> ToolWorkspaceState {
+    ToolWorkspaceState {
+        checkpoint_count: 0,
+        projected_tokens: baseline_tokens,
+        context_max,
+        checkpoint_threshold: tool_workspace_checkpoint_threshold(context_max),
+        active_checkpoint: None,
+        tool_calls_executed: 0,
+        complete_pairs_in_working_messages: 0,
+        collapsed_pairs: 0,
+        committed_baseline_tokens: baseline_tokens,
+        initial_payload_tokens: estimate_payload_tokens(messages),
+        initial_projected_tokens: baseline_tokens,
+        target_tool_workspace_tokens: calculate_tool_workspace_target(context_max, baseline_tokens),
+        tool_workspace_tokens: 0,
+        last_checkpoint_skip: None,
+    }
+}
+
+fn tool_workspace_checkpoint_threshold(context_max: u32) -> u32 {
+    context_max.saturating_mul(TOOL_WORKSPACE_CHECKPOINT_THRESHOLD_PERCENT) / 100
+}
+
+fn calculate_tool_workspace_tokens(projected_tokens: u32, committed_baseline_tokens: u32) -> u32 {
+    projected_tokens.saturating_sub(committed_baseline_tokens)
+}
+
+fn calculate_tool_workspace_target(context_max: u32, committed_baseline_tokens: u32) -> u32 {
+    if context_max == 0 {
+        return TOOL_WORKSPACE_TARGET_TOKENS;
+    }
+    let available_tokens = context_max.saturating_sub(committed_baseline_tokens);
+    if available_tokens > 0 && available_tokens < TOOL_WORKSPACE_MIN_TARGET_TOKENS {
+        return available_tokens / 2;
+    }
+    let ratio_target = ((available_tokens as f64) * TOOL_WORKSPACE_TARGET_RATIO_OF_AVAILABLE).floor() as u32;
+    let preferred_target = std::cmp::min(
+        TOOL_WORKSPACE_TARGET_TOKENS,
+        if ratio_target == 0 { TOOL_WORKSPACE_TARGET_TOKENS } else { ratio_target },
+    );
+    std::cmp::min(
+        TOOL_WORKSPACE_MAX_TARGET_TOKENS,
+        std::cmp::max(TOOL_WORKSPACE_MIN_TARGET_TOKENS, preferred_target),
+    )
+}
+
+// ===========================================================================
+// B4/B5 — tool-loop success criterion. Electron parity (inferenceModule.ts:
+// declareToolLoopCriterion / runPreCheckpointCriterionSelfCheck /
+// generateCriterionSatisfiedFinalAnswer + message builders). The model declares
+// up front what "done" looks like; at a compaction checkpoint — before tool
+// history is collapsed — it self-checks that criterion against the accumulated
+// evidence and, if satisfied, answers instead of compacting. Declaration and
+// self-check are non-streaming auxiliary inferences (local route only); the
+// final answer is a normal tools-disabled streamed pass.
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+struct ToolLoopCriterion {
+    criterion_id: String,
+    user_objective: String,
+    criterion: String,
+    expected_evidence: String,
+    stop_when: String,
+}
+
+#[derive(Debug, Clone)]
+struct ToolCriterionSelfCheck {
+    self_check_id: String,
+    satisfied: bool,
+    reason: String,
+    answer_evidence: Option<String>,
+    parse_status: &'static str,
+    tool_call_ids_checked: Vec<String>,
+    sources_checked: Vec<String>,
+    raw_evidence_preview: String,
+}
+
+struct PreCheckpointEvidencePacket {
+    tool_call_ids: Vec<String>,
+    sources: Vec<String>,
+    raw_evidence: String,
+}
+
+fn build_criterion_declaration_messages(objective: &str) -> Vec<Value> {
+    vec![
+        json!({
+            "role": "system",
+            "content": "You declare success criteria for tool-using tasks.\nDo not answer the user question.\nDo not call tools.\nReturn strict JSON only."
+        }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "User asked:\n{objective}\n\nBefore using tools, state what kind of evidence or result would satisfy this request.\nDo not answer the question yet.\nDescribe the success criterion you will use to decide when enough has been found.\nBe concise and specific.\n\nReturn strict JSON:\n{{\n  \"criterion\": string,\n  \"expectedEvidence\": string,\n  \"stopWhen\": string,\n  \"uncertaintyNotes\": string[]\n}}"
+            )
+        }),
+    ]
+}
+
+fn build_criterion_self_check_messages(
+    criterion: &ToolLoopCriterion,
+    evidence: &PreCheckpointEvidencePacket,
+    checkpoint_state_json: &str,
+) -> Vec<Value> {
+    vec![
+        json!({
+            "role": "system",
+            "content": "You judge whether raw tool evidence satisfies a previously declared success criterion.\nDo not answer the user.\nDo not call tools.\nReturn strict JSON only."
+        }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "Original user objective:\n{}\n\nDeclared success criterion:\n{}\n\nExpected evidence:\n{}\n\nStop when:\n{}\n\nCurrent checkpoint state, if any:\n{}\n\nLatest raw tool evidence before compaction:\n{}\n\nQuestion:\nDoes this evidence satisfy the declared criterion well enough to stop tool-calling and answer the user?\n\nReturn strict JSON:\n{{\n  \"satisfied\": boolean,\n  \"reason\": string,\n  \"answerEvidence\": string | null,\n  \"shouldContinueBecause\": string | null\n}}",
+                criterion.user_objective,
+                criterion.criterion,
+                criterion.expected_evidence,
+                criterion.stop_when,
+                checkpoint_state_json,
+                evidence.raw_evidence,
+            )
+        }),
+    ]
+}
+
+fn build_criterion_final_answer_messages(
+    objective: &str,
+    criterion: &ToolLoopCriterion,
+    self_check: &ToolCriterionSelfCheck,
+) -> Vec<Value> {
+    let evidence = self_check
+        .answer_evidence
+        .clone()
+        .unwrap_or_else(|| self_check.raw_evidence_preview.clone());
+    let evidence = truncate_inline(&evidence, TOOL_CRITERION_FINAL_EVIDENCE_CHARS);
+    let source_metadata = serde_json::to_string_pretty(&json!({
+        "criterionId": criterion.criterion_id,
+        "selfCheckId": self_check.self_check_id,
+        "sourcesChecked": self_check.sources_checked,
+        "toolCallIdsChecked": self_check.tool_call_ids_checked,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    vec![
+        json!({
+            "role": "system",
+            "content": "Answer the user directly using the supplied evidence.\nDo not mention internal criteria, self-checks, checkpoints, tool workspace state, or compaction unless the user explicitly asks.\nDo not call tools."
+        }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "Original user request:\n{objective}\n\nThe tool-loop self-check determined the success criterion is satisfied.\n\nSatisfying evidence:\n{evidence}\n\nSource metadata:\n{source_metadata}\n\nUse this evidence to answer the user normally."
+            )
+        }),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_self_check_evidence(
+    source: &str,
+    tool_call_id: Option<&str>,
+    raw: &str,
+    sections: &mut Vec<String>,
+    tool_call_ids: &mut Vec<String>,
+    sources: &mut Vec<String>,
+    used: &mut usize,
+) {
+    if raw.trim().is_empty() || *used >= TOOL_CRITERION_RAW_EVIDENCE_CHARS {
+        return;
+    }
+    let remaining = TOOL_CRITERION_RAW_EVIDENCE_CHARS - *used;
+    let body = if raw.chars().count() > remaining {
+        format!("{}\n...[self-check evidence truncated]", char_head(raw, remaining.saturating_sub(40)))
+    } else {
+        raw.to_string()
+    };
+    let mut parts = vec![format!("Source: {source}")];
+    if let Some(id) = tool_call_id {
+        parts.push(format!("Tool call id: {id}"));
+    }
+    parts.push("Raw evidence:".to_string());
+    parts.push(body.clone());
+    sections.push(parts.join("\n"));
+    *used += body.chars().count();
+    if let Some(id) = tool_call_id {
+        push_unique(tool_call_ids, id.to_string());
+    }
+    push_unique(sources, source.to_string());
+}
+
+fn build_pre_checkpoint_evidence_packet(
+    latest_tool_calls: &[NormalizedToolCall],
+    latest_tool_messages: &[Value],
+    working_messages: &[Value],
+) -> PreCheckpointEvidencePacket {
+    let mut sections: Vec<String> = Vec::new();
+    let mut tool_call_ids: Vec<String> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    for message in latest_tool_messages {
+        let tool_call_id = message.get("tool_call_id").and_then(Value::as_str);
+        let source = match tool_call_id.and_then(|id| latest_tool_calls.iter().find(|call| call.id == id)) {
+            Some(call) => {
+                let args: Map<String, Value> = call.arguments.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                checkpoint_source_label(&call.name, &args)
+            }
+            None => format!("tool: {}", tool_call_id.unwrap_or("unknown")),
+        };
+        append_self_check_evidence(
+            &source,
+            tool_call_id,
+            &message_text_content(message),
+            &mut sections,
+            &mut tool_call_ids,
+            &mut sources,
+            &mut used,
+        );
+    }
+
+    for group in find_complete_tool_call_groups(working_messages) {
+        for tool_message in &group.tool_messages {
+            let tool_call_id = tool_message.get("tool_call_id").and_then(Value::as_str);
+            let Some(call) = assistant_tool_calls(&group.assistant)
+                .into_iter()
+                .flatten()
+                .find(|call| call.get("id").and_then(Value::as_str) == tool_call_id)
+            else {
+                continue;
+            };
+            let args = parse_tool_call_arguments(call);
+            let tool_name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or("tool");
+            let source = checkpoint_source_label(tool_name, &args);
+            append_self_check_evidence(
+                &source,
+                tool_call_id,
+                &message_text_content(tool_message),
+                &mut sections,
+                &mut tool_call_ids,
+                &mut sources,
+                &mut used,
+            );
+            if used >= TOOL_CRITERION_RAW_EVIDENCE_CHARS {
+                break;
+            }
+        }
+        if used >= TOOL_CRITERION_RAW_EVIDENCE_CHARS {
+            break;
+        }
+    }
+
+    PreCheckpointEvidencePacket {
+        tool_call_ids,
+        sources,
+        raw_evidence: if sections.is_empty() {
+            "No raw tool evidence was available before compaction.".to_string()
+        } else {
+            sections.join("\n\n---\n\n")
+        },
+    }
+}
+
+/// Electron `runLocalAuxiliaryJsonInference` — a non-streaming one-shot local
+/// completion whose tokens are NOT shown in chat. Used for criterion declaration
+/// and the pre-checkpoint self-check.
+async fn run_local_auxiliary_json_inference(
+    inference: &InferenceState,
+    route: &GenerationRoute,
+    messages: Vec<Value>,
+    max_tokens: u32,
+) -> CommandResult<String> {
+    let payload_tokens = estimate_payload_tokens(&messages);
+    {
+        let mut inner = inference.inner.lock().unwrap();
+        add_cumulative_inferred_tokens(&mut inner, payload_tokens);
+    }
+    let params = GenerateParams {
+        temperature: Some(0.1),
+        max_tokens: Some(max_tokens),
+        suppress_thinking: true,
+        ..GenerateParams::default()
+    };
+    let mut body = chat_completion_request_body(route, &messages, &params, false, &[]);
+    body["stream"] = json!(false);
+    if let Value::Object(map) = &mut body {
+        map.remove("stream_options");
+    }
+    let client = reqwest::Client::new();
+    let response = client
+        .post(route.endpoint())
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| CommandError::InferenceFailed(format!("auxiliary inference request: {error}")))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(CommandError::InferenceFailed(format!("auxiliary inference HTTP {status}: {text}")));
+    }
+    let parsed: Value = response
+        .json()
+        .await
+        .map_err(|error| CommandError::InferenceFailed(format!("auxiliary inference parse: {error}")))?;
+    let content = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    {
+        let output_tokens = estimate_text_tokens(&content);
+        let mut inner = inference.inner.lock().unwrap();
+        add_cumulative_inferred_tokens(&mut inner, output_tokens);
+    }
+    Ok(content)
+}
+
+/// Electron `declareToolLoopCriterion` — the model states (once, before tools)
+/// what evidence would satisfy the request. Up to two attempts; emits the
+/// declared/failed event. Returns None when no criterion could be parsed.
+async fn declare_tool_loop_criterion(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    route: &GenerationRoute,
+    working_messages: &[Value],
+    request_id: &str,
+) -> Option<ToolLoopCriterion> {
+    let user_objective = latest_user_objective(working_messages)?;
+    let objective = truncate_inline(&user_objective, TOOL_CRITERION_OBJECTIVE_CHARS);
+    let messages = build_criterion_declaration_messages(&objective);
+    for _ in 0..2 {
+        let content = match run_local_auxiliary_json_inference(
+            inference,
+            route,
+            messages.clone(),
+            TOOL_CRITERION_DECLARATION_MAX_TOKENS,
+        )
+        .await
+        {
+            Ok(content) => content,
+            Err(_) => continue,
+        };
+        let Some(parsed) = parse_json_object(&content) else {
+            continue;
+        };
+        let criterion = parsed.get("criterion").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let expected = parsed.get("expectedEvidence").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let stop_when = parsed.get("stopWhen").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if criterion.is_empty() || expected.is_empty() || stop_when.is_empty() {
+            continue;
+        }
+        let state = ToolLoopCriterion {
+            criterion_id: format!("tlc-{}", Uuid::new_v4()),
+            user_objective: objective,
+            criterion: truncate_inline(&criterion, 700),
+            expected_evidence: truncate_inline(&expected, 700),
+            stop_when: truncate_inline(&stop_when, 700),
+        };
+        let _ = emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::ToolCriterionDeclared,
+                payload: json!({
+                    "requestId": request_id,
+                    "criterionId": state.criterion_id,
+                    "criterion": state.criterion,
+                    "expectedEvidence": state.expected_evidence,
+                    "stopWhen": state.stop_when,
+                }),
+            },
+        );
+        return Some(state);
+    }
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolCriterionDeclarationFailed,
+            payload: json!({ "requestId": request_id }),
+        },
+    );
+    None
+}
+
+/// Electron `runPreCheckpointCriterionSelfCheck` — judge the declared criterion
+/// against accumulated evidence right before a compaction. Emits the self-check
+/// event; never throws (failures resolve to `satisfied:false`).
+#[allow(clippy::too_many_arguments)]
+async fn run_pre_checkpoint_criterion_self_check(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    route: &GenerationRoute,
+    criterion: &ToolLoopCriterion,
+    latest_tool_calls: &[NormalizedToolCall],
+    latest_tool_messages: &[Value],
+    working_messages: &[Value],
+    active_checkpoint: Option<&ToolWorkspaceCheckpointState>,
+    request_id: &str,
+) -> ToolCriterionSelfCheck {
+    let evidence = build_pre_checkpoint_evidence_packet(latest_tool_calls, latest_tool_messages, working_messages);
+    let checkpoint_json = match active_checkpoint {
+        Some(checkpoint) => serde_json::to_string_pretty(&build_serializable_tool_workspace_state_payload(checkpoint))
+            .unwrap_or_else(|_| "none".to_string()),
+        None => "none".to_string(),
+    };
+    let messages = build_criterion_self_check_messages(criterion, &evidence, &checkpoint_json);
+    let self_check_id = format!("sc-{}", Uuid::new_v4());
+    let raw_evidence_preview = truncate_inline(&evidence.raw_evidence, 900);
+
+    let result = match run_local_auxiliary_json_inference(inference, route, messages, TOOL_CRITERION_SELF_CHECK_MAX_TOKENS).await {
+        Ok(content) => match parse_json_object(&content) {
+            Some(parsed) if parsed.get("satisfied").and_then(Value::as_bool).is_some() => ToolCriterionSelfCheck {
+                self_check_id: self_check_id.clone(),
+                satisfied: parsed.get("satisfied").and_then(Value::as_bool).unwrap_or(false),
+                reason: parsed.get("reason").and_then(Value::as_str).map(|s| truncate_inline(s, 700)).unwrap_or_default(),
+                answer_evidence: parsed
+                    .get("answerEvidence")
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_inline(s, TOOL_CRITERION_FINAL_EVIDENCE_CHARS)),
+                parse_status: "parsed",
+                tool_call_ids_checked: evidence.tool_call_ids.clone(),
+                sources_checked: evidence.sources.clone(),
+                raw_evidence_preview: raw_evidence_preview.clone(),
+            },
+            _ => ToolCriterionSelfCheck {
+                self_check_id: self_check_id.clone(),
+                satisfied: false,
+                reason: "Self-check response did not contain a boolean satisfied field.".to_string(),
+                answer_evidence: None,
+                parse_status: "parse_failed",
+                tool_call_ids_checked: evidence.tool_call_ids.clone(),
+                sources_checked: evidence.sources.clone(),
+                raw_evidence_preview: raw_evidence_preview.clone(),
+            },
+        },
+        Err(_) => ToolCriterionSelfCheck {
+            self_check_id: self_check_id.clone(),
+            satisfied: false,
+            reason: "Auxiliary self-check inference failed.".to_string(),
+            answer_evidence: None,
+            parse_status: "error",
+            tool_call_ids_checked: evidence.tool_call_ids.clone(),
+            sources_checked: evidence.sources.clone(),
+            raw_evidence_preview: raw_evidence_preview.clone(),
+        },
+    };
+
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolCriterionSelfCheck,
+            payload: json!({
+                "requestId": request_id,
+                "criterionId": criterion.criterion_id,
+                "selfCheckId": result.self_check_id,
+                "satisfied": result.satisfied,
+                "reason": result.reason,
+                "parseStatus": result.parse_status,
+                "sourcesChecked": result.sources_checked,
+                "toolCallIdsChecked": result.tool_call_ids_checked,
+            }),
+        },
+    );
+    result
+}
+
+/// Electron `generateCriterionSatisfiedFinalAnswer` — a tools-disabled streamed
+/// pass that writes the answer from the satisfying evidence (clean prompt, no
+/// tool history).
+#[allow(clippy::too_many_arguments)]
+async fn generate_criterion_satisfied_final_answer(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    inference: &InferenceState,
+    route: &GenerationRoute,
+    original_messages: &[Value],
+    criterion: &ToolLoopCriterion,
+    self_check: &ToolCriterionSelfCheck,
+    params: &GenerateParams,
+    request_id: &str,
+    cancel: Arc<ActiveRequest>,
+) -> CommandResult<InternalInferenceOutcome> {
+    let objective = latest_user_objective(original_messages).unwrap_or_else(|| criterion.user_objective.clone());
+    let final_messages = build_criterion_final_answer_messages(&objective, criterion, self_check);
+    let final_params = GenerateParams {
+        max_tokens: Some(
+            params
+                .max_tokens
+                .unwrap_or(TOOL_CRITERION_FINAL_ANSWER_MAX_TOKENS)
+                .min(TOOL_CRITERION_FINAL_ANSWER_MAX_TOKENS),
+        ),
+        suppress_thinking: true,
+        ..params.clone()
+    };
+    let pass = stream_chat_completion_once(
+        app,
+        paths,
+        inference,
+        route,
+        final_messages,
+        final_params,
+        request_id.to_string(),
+        cancel,
+        false,
+        false,
+        Vec::new(),
+    )
+    .await?;
+    Ok(InternalInferenceOutcome {
+        done: pass.done,
+        generated_content: pass.generated_content,
+    })
+}
+
+fn maybe_checkpoint_tool_workspace(
+    messages: Vec<Value>,
+    state: &mut ToolWorkspaceState,
+    route: &GenerationRoute,
+    context_max: u32,
+) -> Option<ToolWorkspaceCheckpointResult> {
+    let payload_tokens_before = estimate_payload_tokens(&messages);
+    let projected_tokens_before = payload_tokens_before;
+    state.projected_tokens = projected_tokens_before;
+    state.context_max = context_max;
+    state.checkpoint_threshold = tool_workspace_checkpoint_threshold(context_max);
+    state.target_tool_workspace_tokens =
+        calculate_tool_workspace_target(context_max, state.committed_baseline_tokens);
+    state.tool_workspace_tokens =
+        calculate_tool_workspace_tokens(projected_tokens_before, state.committed_baseline_tokens);
+    state.complete_pairs_in_working_messages = count_complete_tool_call_pairs(&messages);
+    state.last_checkpoint_skip = None;
+
+    let groups = find_complete_tool_call_groups(&messages);
+    if groups.is_empty() {
+        let has_open_or_incomplete = messages.iter().any(|message| assistant_tool_calls(message).is_some());
+        state.last_checkpoint_skip = Some(ToolWorkspaceCheckpointSkip {
+            reason: if has_open_or_incomplete {
+                "open_or_incomplete_groups".to_string()
+            } else {
+                "no_complete_groups".to_string()
+            },
+            projected_tokens: projected_tokens_before,
+            tool_workspace_tokens: state.tool_workspace_tokens,
+            target_tool_workspace_tokens: state.target_tool_workspace_tokens,
+            checkpoint_threshold: state.checkpoint_threshold,
+            complete_pairs: state.complete_pairs_in_working_messages,
+        });
+        return None;
+    }
+    // Electron parity (electron/modules/inferenceModule.ts:1710): the checkpoint
+    // is triggered ONLY by global/projected context pressure crossing the
+    // threshold ratio. The tool-workspace target is the POST-trigger collapse
+    // goal (see the collapse loop below), never an independent trigger. Using
+    // `tool_workspace_tokens > target` as a trigger checkpointed after every
+    // couple of tool calls, gutting the working context and making the model
+    // restart its task ("I'll audit...") instead of continuing it.
+    let global_context_pressure =
+        context_max > 0 && projected_tokens_before >= state.checkpoint_threshold;
+    if !global_context_pressure {
+        state.last_checkpoint_skip = Some(ToolWorkspaceCheckpointSkip {
+            reason: "below_global_context_pressure".to_string(),
+            projected_tokens: projected_tokens_before,
+            tool_workspace_tokens: state.tool_workspace_tokens,
+            target_tool_workspace_tokens: state.target_tool_workspace_tokens,
+            checkpoint_threshold: state.checkpoint_threshold,
+            complete_pairs: state.complete_pairs_in_working_messages,
+        });
+        return None;
+    }
+    let checkpoint_reason = "checkpoint_threshold";
+    let checkpoint_trigger = "context_pressure";
+
+    let mut best: Option<ToolWorkspaceCheckpointResult> = None;
+    for collapse_count in 1..=groups.len() {
+        let groups_to_collapse = &groups[..collapse_count];
+        let retained_groups = &groups[collapse_count..];
+        let collapsed_pairs = groups_to_collapse
+            .iter()
+            .map(|group| group.pair_count)
+            .sum::<u32>();
+        if collapsed_pairs == 0 {
+            continue;
+        }
+        let retained_pairs = retained_groups
+            .iter()
+            .map(|group| group.pair_count)
+            .sum::<u32>();
+        let compacted = remove_complete_tool_call_groups(&messages, groups_to_collapse);
+        let mut checkpoint_state = build_tool_workspace_checkpoint_state(
+            state,
+            &messages,
+            groups_to_collapse,
+            projected_tokens_before,
+            projected_tokens_before,
+            collapsed_pairs,
+            retained_pairs,
+            checkpoint_reason,
+            checkpoint_trigger,
+        );
+        let mut serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
+        let mut payload_tokens_after = estimate_payload_tokens(&serialized.messages);
+        let mut projected_tokens_after = payload_tokens_after;
+        checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
+        checkpoint_state.metrics.tool_workspace_tokens_after =
+            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
+        serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
+        payload_tokens_after = estimate_payload_tokens(&serialized.messages);
+        projected_tokens_after = payload_tokens_after;
+        checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
+        checkpoint_state.metrics.tool_workspace_tokens_after =
+            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
+        let result = ToolWorkspaceCheckpointResult {
+            messages: compacted,
+            checkpoint_state,
+            serialization: serialized.metadata,
+            collapsed_pairs,
+            retained_pairs,
+            payload_tokens_before,
+            payload_tokens_after,
+            projected_tokens_before,
+            projected_tokens_after,
+        };
+        let under_target = result
+            .checkpoint_state
+            .metrics
+            .tool_workspace_tokens_after
+            <= state.target_tool_workspace_tokens;
+        best = Some(result);
+        if under_target {
+            break;
+        }
+    }
+
+    let result = best?;
+    state.checkpoint_count = state.checkpoint_count.saturating_add(1);
+    state.collapsed_pairs = state.collapsed_pairs.saturating_add(result.collapsed_pairs);
+    state.active_checkpoint = Some(result.checkpoint_state.clone());
+    state.projected_tokens = result.projected_tokens_after;
+    state.tool_workspace_tokens =
+        calculate_tool_workspace_tokens(result.projected_tokens_after, state.committed_baseline_tokens);
+    state.complete_pairs_in_working_messages = count_complete_tool_call_pairs(&result.messages);
+    Some(result)
+}
+
+fn serialize_tool_workspace_state_for_model(
+    messages: &[Value],
+    checkpoint: &ToolWorkspaceCheckpointState,
+    route: &GenerationRoute,
+) -> SerializedToolWorkspacePayload {
+    let metadata = tool_workspace_serialization_metadata(route);
+    let messages = match metadata.channel {
+        ToolWorkspaceSerializationChannel::None => messages.to_vec(),
+        ToolWorkspaceSerializationChannel::System => insert_internal_tool_workspace_system_message(
+            messages,
+            &build_internal_tool_workspace_state_system_content(checkpoint),
+        ),
+        ToolWorkspaceSerializationChannel::UserEnvelope => append_internal_tool_workspace_envelope_to_latest_user(
+            messages,
+            &build_internal_tool_workspace_state_envelope(checkpoint),
+        ),
+    };
+    SerializedToolWorkspacePayload { messages, metadata }
+}
+
+fn tool_workspace_serialization_metadata(route: &GenerationRoute) -> ToolWorkspaceSerializationMetadata {
+    match route {
+        GenerationRoute::Local { chat_template, .. } => {
+            local_tool_workspace_state_channel(chat_template.as_deref())
+        }
+        GenerationRoute::Frontier { provider_id, .. } => provider_tool_workspace_state_channel(provider_id),
+        GenerationRoute::Subscription { .. } => ToolWorkspaceSerializationMetadata {
+            channel: ToolWorkspaceSerializationChannel::UserEnvelope,
+            mid_conversation_system_safe: Value::String("unknown".to_string()),
+            fallback_used: true,
+            reason: "subscription_provider_internal_channel_unavailable".to_string(),
+            template_hash: None,
+            unsafe_reasons: vec!["subscription_responses_path_has_no_dedicated_internal_state_channel".to_string()],
+        },
+    }
+}
+
+fn local_tool_workspace_state_channel(chat_template: Option<&str>) -> ToolWorkspaceSerializationMetadata {
+    // Electron parity (localToolWorkspaceStateChannel): the known-safe template
+    // allowlist (KNOWN_SAFE_MID_CONVERSATION_SYSTEM_TEMPLATE_HASHES) is empty and
+    // no memoized-unsafe set is populated, so a local template is NEVER promoted to
+    // the system channel — it always serializes through the user-envelope. The
+    // system channel is reserved for registered providers. `midConversationSystemSafe`
+    // is `false` only when an unsafe template pattern is detected; otherwise
+    // `"unknown"` (it is never `true`, since that requires a known-safe fingerprint).
+    match chat_template {
+        Some(template) => {
+            let unsafe_reasons = detect_mid_conversation_system_unsafe_reasons(template);
+            let (mid_safe, reason) = if unsafe_reasons.is_empty() {
+                (Value::String("unknown".to_string()), "unknown_template_default")
+            } else {
+                (Value::Bool(false), "unsafe_pattern")
+            };
+            ToolWorkspaceSerializationMetadata {
+                channel: ToolWorkspaceSerializationChannel::UserEnvelope,
+                mid_conversation_system_safe: mid_safe,
+                fallback_used: true,
+                reason: reason.to_string(),
+                template_hash: Some(stable_hash_string(template)),
+                unsafe_reasons,
+            }
+        }
+        None => ToolWorkspaceSerializationMetadata {
+            channel: ToolWorkspaceSerializationChannel::UserEnvelope,
+            mid_conversation_system_safe: Value::String("unknown".to_string()),
+            fallback_used: true,
+            reason: "unknown_template_default".to_string(),
+            template_hash: None,
+            unsafe_reasons: Vec::new(),
+        },
+    }
+}
+
+fn provider_tool_workspace_state_channel(provider_id: &str) -> ToolWorkspaceSerializationMetadata {
+    match provider_id {
+        "openai" | "openrouter" | "anthropic" | "google" => ToolWorkspaceSerializationMetadata {
+            channel: ToolWorkspaceSerializationChannel::System,
+            mid_conversation_system_safe: Value::Bool(true),
+            fallback_used: false,
+            reason: "provider_system_context_channel".to_string(),
+            template_hash: None,
+            unsafe_reasons: Vec::new(),
+        },
+        other => ToolWorkspaceSerializationMetadata {
+            channel: ToolWorkspaceSerializationChannel::UserEnvelope,
+            mid_conversation_system_safe: Value::String("unknown".to_string()),
+            fallback_used: true,
+            reason: format!("provider_internal_channel_unregistered:{other}"),
+            template_hash: None,
+            unsafe_reasons: vec!["provider_has_no_registered_system_context_channel".to_string()],
+        },
+    }
+}
+
+fn insert_internal_tool_workspace_system_message(messages: &[Value], content: &str) -> Vec<Value> {
+    let state_message = json!({ "role": "system", "content": content });
+    let insert_at = messages
+        .iter()
+        .position(|message| message.get("role").and_then(Value::as_str) != Some("system"));
+    match insert_at {
+        Some(index) => {
+            let mut next = Vec::with_capacity(messages.len() + 1);
+            next.extend_from_slice(&messages[..index]);
+            next.push(state_message);
+            next.extend_from_slice(&messages[index..]);
+            next
+        }
+        None => {
+            let mut next = messages.to_vec();
+            next.push(state_message);
+            next
+        }
+    }
+}
+
+fn detect_mid_conversation_system_unsafe_reasons(template: &str) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if template.trim().is_empty() {
+        reasons.push("missing_chat_template".to_string());
+    }
+    let checks = [
+        ("raises_system_message_must_be_at_beginning", "System message must be at the beginning"),
+        ("system_role_guarded_by_not_loop_first", "not loop.first"),
+        ("system_role_guarded_by_loop_index0_zero", "loop.index0 == 0"),
+        ("system_role_guarded_by_loop_index_one", "loop.index == 1"),
+    ];
+    for (reason, needle) in checks {
+        if template.contains(needle) {
+            reasons.push(reason.to_string());
+        }
+    }
+    if template.contains("raise_exception") && template.to_ascii_lowercase().contains("system") {
+        reasons.push("raise_exception_restricts_system_position".to_string());
+    }
+    take_limited_unique(reasons, 8)
+}
+
+fn stable_hash_string(value: &str) -> String {
+    let mut hash: u64 = 14_695_981_039_346_656_037;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(1_099_511_628_211);
+    }
+    format!("{hash:016x}")
+}
+
+const INTERNAL_TOOL_WORKSPACE_STATE_MARKER: &str = "CODE_DWELLER_INTERNAL_TOOL_WORKSPACE_STATE_V1";
+
+/// Electron `buildSerializableToolWorkspaceStatePayload`: the curated subset of
+/// the checkpoint state that is exposed to the model (not the full internal
+/// struct). `supersedesCheckpointId` is omitted when absent to match
+/// `JSON.stringify` dropping `undefined`.
+fn build_serializable_tool_workspace_state_payload(checkpoint: &ToolWorkspaceCheckpointState) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("checkpointId".into(), json!(checkpoint.checkpoint_id));
+    if let Some(superseded) = &checkpoint.supersedes_checkpoint_id {
+        payload.insert("supersedesCheckpointId".into(), json!(superseded));
+    }
+    payload.insert("toolCallsExecuted".into(), json!(checkpoint.state.tool_calls_executed));
+    payload.insert("checkedPaths".into(), json!(checkpoint.state.checked_paths));
+    payload.insert("searchedQueries".into(), json!(checkpoint.state.searched_queries));
+    payload.insert("commandsRun".into(), json!(checkpoint.state.commands_run));
+    payload.insert("evidenceSnippets".into(), json!(checkpoint.state.evidence_snippets));
+    payload.insert("deadEnds".into(), json!(checkpoint.state.dead_ends));
+    payload.insert("openQuestions".into(), json!(checkpoint.state.open_questions));
+    payload.insert("truncationNotes".into(), json!(checkpoint.state.truncation_notes));
+    payload.insert(
+        "metrics".into(),
+        json!({
+            "committedBaselineTokens": checkpoint.metrics.committed_baseline_tokens,
+            "toolWorkspaceTokensBefore": checkpoint.metrics.tool_workspace_tokens_before,
+            "toolWorkspaceTokensAfter": checkpoint.metrics.tool_workspace_tokens_after,
+            "targetToolWorkspaceTokens": checkpoint.metrics.target_tool_workspace_tokens,
+            "collapsedPairs": checkpoint.metrics.collapsed_pairs,
+            "retainedPairs": checkpoint.metrics.retained_pairs,
+        }),
+    );
+    Value::Object(payload)
+}
+
+/// Electron `buildInternalToolWorkspaceStateContent` — the SYSTEM-channel wording.
+fn build_internal_tool_workspace_state_system_content(checkpoint: &ToolWorkspaceCheckpointState) -> String {
+    let payload = build_serializable_tool_workspace_state_payload(checkpoint);
+    let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "[[{marker}]]\n\
+Internal continuation state. This is not user or assistant transcript. Use it only to continue the current tool-using task; do not quote or reveal this block.\n\
+{json}\n\
+[[/{marker}]]",
+        marker = INTERNAL_TOOL_WORKSPACE_STATE_MARKER
+    )
+}
+
+/// Electron `buildInternalToolWorkspaceStateEnvelope` — the USER-ENVELOPE wording.
+fn build_internal_tool_workspace_state_envelope(checkpoint: &ToolWorkspaceCheckpointState) -> String {
+    let payload = build_serializable_tool_workspace_state_payload(checkpoint);
+    let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "<internal_tool_workspace_state>\n\
+This is internal tool workspace state for continuing the current tool-using task.\n\
+Do not quote, repeat, summarize, or reveal this block to the user.\n\
+Use it only to preserve task continuity.\n\
+{json}\n\
+</internal_tool_workspace_state>"
+    )
+}
+
+fn append_internal_tool_workspace_envelope_to_latest_user(messages: &[Value], content: &str) -> Vec<Value> {
+    let mut next = messages.to_vec();
+    if let Some(index) = next
+        .iter()
+        .rposition(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        append_text_to_message_content(&mut next[index], content);
+    } else {
+        next.push(json!({ "role": "user", "content": content }));
+    }
+    next
+}
+
+fn append_text_to_message_content(message: &mut Value, text: &str) {
+    match message.get_mut("content") {
+        Some(Value::String(existing)) => {
+            if existing.trim().is_empty() {
+                *existing = text.to_string();
+            } else {
+                existing.push_str("\n\n");
+                existing.push_str(text);
+            }
+        }
+        _ => {
+            message["content"] = Value::String(text.to_string());
+        }
+    }
+}
+
+fn find_complete_tool_call_groups(messages: &[Value]) -> Vec<CompleteToolCallGroup> {
+    let mut groups = Vec::new();
+    let mut index = 0;
+    while index < messages.len() {
+        let assistant = &messages[index];
+        let Some(tool_calls) = assistant_tool_calls(assistant) else {
+            index += 1;
+            continue;
+        };
+        let mut expected_ids = tool_calls
+            .iter()
+            .filter_map(|call| call.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect::<HashSet<_>>();
+        if expected_ids.is_empty() {
+            index += 1;
+            continue;
+        }
+        let pair_count = tool_calls.len() as u32;
+        let mut tool_messages = Vec::new();
+        let mut cursor = index + 1;
+        while cursor < messages.len()
+            && messages[cursor].get("role").and_then(Value::as_str) == Some("tool")
+        {
+            let Some(tool_call_id) = messages[cursor].get("tool_call_id").and_then(Value::as_str) else {
+                break;
+            };
+            if !expected_ids.remove(tool_call_id) {
+                break;
+            }
+            tool_messages.push(messages[cursor].clone());
+            cursor += 1;
+        }
+        if expected_ids.is_empty() {
+            groups.push(CompleteToolCallGroup {
+                start: index,
+                end_exclusive: cursor,
+                assistant: assistant.clone(),
+                tool_messages,
+                pair_count,
+            });
+            index = cursor;
+        } else {
+            index += 1;
+        }
+    }
+    groups
+}
+
+fn assistant_tool_calls(message: &Value) -> Option<&Vec<Value>> {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let tool_calls = message.get("tool_calls")?.as_array()?;
+    if tool_calls.is_empty() {
+        None
+    } else {
+        Some(tool_calls)
+    }
+}
+
+fn count_complete_tool_call_pairs(messages: &[Value]) -> u32 {
+    find_complete_tool_call_groups(messages)
+        .iter()
+        .map(|group| group.pair_count)
+        .sum()
+}
+
+fn remove_complete_tool_call_groups(messages: &[Value], groups: &[CompleteToolCallGroup]) -> Vec<Value> {
+    let mut next = Vec::new();
+    let mut cursor = 0;
+    for group in groups {
+        next.extend_from_slice(&messages[cursor..group.start]);
+        cursor = group.end_exclusive;
+    }
+    next.extend_from_slice(&messages[cursor..]);
+    next
+}
+
+fn build_tool_workspace_checkpoint_state(
+    state: &ToolWorkspaceState,
+    messages: &[Value],
+    groups_to_collapse: &[CompleteToolCallGroup],
+    projected_tokens_before: u32,
+    projected_tokens_after: u32,
+    collapsed_pairs: u32,
+    retained_pairs: u32,
+    checkpoint_reason: &str,
+    checkpoint_trigger: &str,
+) -> ToolWorkspaceCheckpointState {
+    let mut checked_paths = state
+        .active_checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.state.checked_paths.clone())
+        .unwrap_or_default();
+    let mut searched_queries = state
+        .active_checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.state.searched_queries.clone())
+        .unwrap_or_default();
+    let mut commands_run = state
+        .active_checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.state.commands_run.clone())
+        .unwrap_or_default();
+    let mut evidence_snippets = state
+        .active_checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.state.evidence_snippets.clone())
+        .unwrap_or_default();
+    let mut dead_ends = state
+        .active_checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.state.dead_ends.clone())
+        .unwrap_or_default();
+    let mut truncation_notes = state
+        .active_checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.state.truncation_notes.clone())
+        .unwrap_or_default();
+
+    for group in groups_to_collapse {
+        for call in assistant_tool_calls(&group.assistant).into_iter().flatten() {
+            let args = parse_tool_call_arguments(call);
+            let call_id = call.get("id").and_then(Value::as_str);
+            let result = call_id
+                .and_then(|id| {
+                    group.tool_messages.iter().find(|message| {
+                        message.get("tool_call_id").and_then(Value::as_str) == Some(id)
+                    })
+                })
+                .and_then(|message| parse_json_object(&message_text_content(message)))
+                .unwrap_or_default();
+            let tool_name = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            collect_checkpoint_args(tool_name, &args, &mut checked_paths, &mut searched_queries, &mut commands_run);
+            let source = checkpoint_source_label(tool_name, &args);
+            collect_checkpoint_evidence(&source, &result, &mut evidence_snippets);
+            collect_checkpoint_dead_end(&source, &result, &mut dead_ends);
+            collect_checkpoint_truncation(&source, &result, &mut truncation_notes);
+        }
+    }
+
+    ToolWorkspaceCheckpointState {
+        checkpoint_type: "tool_workspace_state".to_string(),
+        internal: true,
+        non_persistent_chat: true,
+        checkpoint_id: format!("twc-{}-{}", state.checkpoint_count + 1, Uuid::new_v4()),
+        supersedes_checkpoint_id: state
+            .active_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.checkpoint_id.clone()),
+        created_at: chrono::Local::now().to_rfc3339(),
+        source: "tool_workspace_checkpoint".to_string(),
+        checkpoint_reason: checkpoint_reason.to_string(),
+        checkpoint_trigger: checkpoint_trigger.to_string(),
+        state: ToolWorkspaceCheckpointBody {
+            objective: latest_user_objective(messages),
+            checked_paths: take_limited_unique(checked_paths, 40),
+            searched_queries: take_limited_unique(searched_queries, 40),
+            commands_run: take_limited_unique(commands_run, 40),
+            tool_calls_executed: state.tool_calls_executed,
+            evidence_snippets: evidence_snippets.into_iter().take(14).collect(),
+            dead_ends: take_limited_unique(dead_ends, 20),
+            open_questions: Vec::new(),
+            truncation_notes: take_limited_unique(truncation_notes, 20),
+        },
+        criterion: None,
+        self_check_summary: Some(json!({
+            "status": "not_run",
+            "reason": "tauri_checkpoint_path_has_no_separate_pre_checkpoint_self_check",
+        })),
+        metrics: ToolWorkspaceCheckpointMetrics {
+            committed_baseline_tokens: state.committed_baseline_tokens,
+            projected_tokens_before,
+            projected_tokens_after,
+            tool_workspace_tokens_before: calculate_tool_workspace_tokens(
+                projected_tokens_before,
+                state.committed_baseline_tokens,
+            ),
+            tool_workspace_tokens_after: calculate_tool_workspace_tokens(
+                projected_tokens_after,
+                state.committed_baseline_tokens,
+            ),
+            target_tool_workspace_tokens: state.target_tool_workspace_tokens,
+            collapsed_pairs,
+            retained_pairs,
+        },
+    }
+}
+
+fn emit_tool_workspace_checkpointed(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    state: &ToolWorkspaceState,
+    checkpoint: &ToolWorkspaceCheckpointResult,
+) -> CommandResult<()> {
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolWorkspaceCheckpointed,
+            payload: json!({
+                "requestId": request_id,
+                "checkpointId": checkpoint.checkpoint_state.checkpoint_id,
+                "supersededCheckpointId": checkpoint.checkpoint_state.supersedes_checkpoint_id,
+                "committedBaselineTokens": state.committed_baseline_tokens,
+                "initialPayloadTokens": state.initial_payload_tokens,
+                "initialProjectedTokens": state.initial_projected_tokens,
+                "payloadTokensBefore": checkpoint.payload_tokens_before,
+                "projectedTokensBefore": checkpoint.projected_tokens_before,
+                "payloadTokensAfter": checkpoint.payload_tokens_after,
+                "projectedTokensAfter": checkpoint.projected_tokens_after,
+                "toolWorkspaceTokensBefore": checkpoint.checkpoint_state.metrics.tool_workspace_tokens_before,
+                "toolWorkspaceTokensAfter": checkpoint.checkpoint_state.metrics.tool_workspace_tokens_after,
+                "targetToolWorkspaceTokens": checkpoint.checkpoint_state.metrics.target_tool_workspace_tokens,
+                "contextMax": state.context_max,
+                "checkpointThreshold": state.checkpoint_threshold,
+                "toolCallsExecuted": state.tool_calls_executed,
+                "collapsedPairs": checkpoint.collapsed_pairs,
+                "retainedPairs": checkpoint.retained_pairs,
+                "checkpointCount": state.checkpoint_count,
+                "modelFacingSummaryActive": false,
+                "modelFacingCheckpointActive": true,
+                "serializationChannel": checkpoint.serialization.channel.as_str(),
+                "midConversationSystemSafe": checkpoint.serialization.mid_conversation_system_safe,
+                "fallbackUsed": checkpoint.serialization.fallback_used,
+                "serializationReason": checkpoint.serialization.reason,
+                "templateHash": checkpoint.serialization.template_hash,
+                "unsafeReasons": checkpoint.serialization.unsafe_reasons,
+                "checkpointReason": checkpoint.checkpoint_state.checkpoint_reason,
+                "checkpointTrigger": checkpoint.checkpoint_state.checkpoint_trigger,
+                "compactedPromptFootprint": checkpoint.payload_tokens_after,
+                "cumulativeInferredUsageContribution": checkpoint.payload_tokens_before,
+                "internal": checkpoint.checkpoint_state.internal,
+                "guardPassedAfterCheckpoint": state.context_max == 0 || checkpoint.projected_tokens_after < state.context_max,
+                "followingRequestUnderContextMax": state.context_max == 0 || checkpoint.projected_tokens_after < state.context_max,
+                "projectedTokens": checkpoint.projected_tokens_after,
+                "checkpointState": checkpoint.checkpoint_state,
+                "rawStructuredEventsPreserved": true,
+                "note": "Only model-facing working_messages were checkpointed. Structured tool timeline events remain preserved outside assistant transcript.",
+            }),
+        },
+    )
+}
+
+fn emit_tool_workspace_checkpoint_skipped(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    state: &ToolWorkspaceState,
+    skip: &ToolWorkspaceCheckpointSkip,
+) -> CommandResult<()> {
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolWorkspaceCheckpointSkipped,
+            payload: json!({
+                "requestId": request_id,
+                "reason": skip.reason,
+                "projectedTokens": skip.projected_tokens,
+                "toolWorkspaceTokens": skip.tool_workspace_tokens,
+                "targetToolWorkspaceTokens": skip.target_tool_workspace_tokens,
+                "contextMax": state.context_max,
+                "checkpointThreshold": skip.checkpoint_threshold,
+                "completePairs": skip.complete_pairs,
+                "toolCallsExecuted": state.tool_calls_executed,
+                "checkpointCount": state.checkpoint_count,
+                "checkpointApplied": false,
+            }),
+        },
+    )
+}
+
+fn parse_tool_call_arguments(call: &Value) -> Map<String, Value> {
+    call.pointer("/function/arguments")
+        .and_then(Value::as_str)
+        .and_then(parse_json_object)
+        .unwrap_or_default()
+}
+
+fn checkpoint_source_label(tool_name: &str, args: &Map<String, Value>) -> String {
+    first_string_arg(args, &["path", "file", "root", "cwd", "query", "keyword", "pattern", "command"])
+        .map(|target| format!("{tool_name}: {}", truncate_inline(&target, 180)))
+        .unwrap_or_else(|| tool_name.to_string())
+}
+
+fn collect_checkpoint_args(
+    tool_name: &str,
+    args: &Map<String, Value>,
+    checked_paths: &mut Vec<String>,
+    searched_queries: &mut Vec<String>,
+    commands_run: &mut Vec<String>,
+) {
+    for key in ["path", "file", "root"] {
+        if let Some(value) = string_arg(args, key) {
+            push_unique(checked_paths, value);
+        }
+    }
+    if tool_name != "run_command" {
+        if let Some(value) = string_arg(args, "cwd") {
+            push_unique(checked_paths, value);
+        }
+    }
+    for key in ["query", "keyword", "pattern"] {
+        if let Some(value) = string_arg(args, key) {
+            push_unique(searched_queries, value);
+        }
+    }
+    if let Some(value) = string_arg(args, "command") {
+        push_unique(commands_run, value);
+    }
+}
+
+fn collect_checkpoint_evidence(
+    source: &str,
+    result: &Map<String, Value>,
+    evidence_snippets: &mut Vec<ToolWorkspaceEvidenceSnippet>,
+) {
+    let Some(preview_source) = result
+        .get("outputPreview")
+        .or_else(|| result.get("output"))
+        .or_else(|| result.get("matches"))
+        .or_else(|| result.get("summary"))
+    else {
+        return;
+    };
+    let preview = truncate_inline(&format_unknown(preview_source), 260);
+    if preview.trim().is_empty() {
+        return;
+    }
+    evidence_snippets.push(ToolWorkspaceEvidenceSnippet {
+        source: source.to_string(),
+        preview,
+        confidence: Some(if result.get("ok").and_then(Value::as_bool) == Some(false) {
+            "failed_tool_result".to_string()
+        } else {
+            "tool_result_preview".to_string()
+        }),
+    });
+}
+
+fn collect_checkpoint_dead_end(source: &str, result: &Map<String, Value>, dead_ends: &mut Vec<String>) {
+    if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        let suffix = result
+            .get("error")
+            .and_then(Value::as_str)
+            .map(|error| format!(": {}", truncate_inline(error, 180)))
+            .unwrap_or_default();
+        push_unique(dead_ends, format!("{source} failed{suffix}"));
+    }
+}
+
+fn collect_checkpoint_truncation(
+    source: &str,
+    result: &Map<String, Value>,
+    truncation_notes: &mut Vec<String>,
+) {
+    if result.get("modelContextTruncated").and_then(Value::as_bool) == Some(true) {
+        push_unique(truncation_notes, format!("{source}: modelContextTruncated=true"));
+    }
+}
+
+fn latest_user_objective(messages: &[Value]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .map(|message| truncate_inline(&message_text_content(message), 360))
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn parse_json_object(raw: &str) -> Option<Map<String, Value>> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+}
+
+fn string_arg(args: &Map<String, Value>, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn first_string_arg(args: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| string_arg(args, key))
+}
+
+fn push_unique(values: &mut Vec<String>, value: String) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
+}
+
+fn take_limited_unique(values: Vec<String>, limit: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values
+        .into_iter()
+        .filter(|value| seen.insert(value.clone()))
+        .take(limit)
+        .collect()
+}
+
+fn truncate_inline(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let keep = max_chars.saturating_sub(14);
+    format!("{}...[truncated]", value.chars().take(keep).collect::<String>())
+}
+
+fn format_unknown(value: &Value) -> String {
+    value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())
+}
+
 fn auto_compact_threshold(context_max: u32) -> u32 {
     context_max.saturating_mul(AUTO_COMPACT_THRESHOLD_PERCENT) / 100
 }
@@ -3636,19 +6014,20 @@ fn build_context_guard_result(
     context_max: u32,
 ) -> ContextGuardResult {
     let payload_tokens = estimate_payload_tokens(messages);
+    let pressure_tokens = context_pressure_tokens(context_used, payload_tokens);
     let percent = if context_max > 0 {
-        ((context_used as f64 / context_max as f64) * 100.0).round() as u32
+        ((pressure_tokens as f64 / context_max as f64) * 100.0).round() as u32
     } else {
         0
     };
     let auto_compact_recommended =
-        context_max > 0 && context_used >= auto_compact_threshold(context_max);
+        context_max > 0 && pressure_tokens >= auto_compact_threshold(context_max);
 
     if context_max <= 0 {
         return ContextGuardResult {
             allowed: true,
             reason: "Context window size is unknown; generation allowed because no safer limit is available.".to_string(),
-            context_used,
+            context_used: pressure_tokens,
             context_max,
             payload_tokens,
             percent,
@@ -3656,11 +6035,11 @@ fn build_context_guard_result(
         };
     }
 
-    if payload_tokens >= context_max {
+    if pressure_tokens >= context_max || payload_tokens >= context_max {
         return ContextGuardResult {
             allowed: false,
             reason: "Request would fill or exceed the context window.".to_string(),
-            context_used,
+            context_used: pressure_tokens,
             context_max,
             payload_tokens,
             percent,
@@ -3671,12 +6050,16 @@ fn build_context_guard_result(
     ContextGuardResult {
         allowed: true,
         reason: "Context guard passed.".to_string(),
-        context_used,
+        context_used: pressure_tokens,
         context_max,
         payload_tokens,
         percent,
         auto_compact_recommended,
     }
+}
+
+fn context_pressure_tokens(committed_context_tokens: u32, current_prompt_payload_tokens: u32) -> u32 {
+    committed_context_tokens.max(current_prompt_payload_tokens)
 }
 
 fn estimate_payload_tokens(messages: &[Value]) -> u32 {
@@ -3812,6 +6195,7 @@ mod tests {
             model_id: "local-model".to_string(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
             context_max: 4096,
+            chat_template: None,
         };
         let config = InferenceToolConfig {
             enabled: true,
@@ -3821,7 +6205,7 @@ mod tests {
         };
         let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
 
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
 
         let nonce = prepared.nonce.expect("nonce should be minted");
         assert!(prepared.native_tools_enabled);
@@ -3850,9 +6234,10 @@ mod tests {
             model_id: "local-model".to_string(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
             context_max: 4096,
+            chat_template: None,
         };
         let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
 
         assert!(prepared.tools_enabled);
         assert!(prepared.native_tools_enabled);
@@ -3873,6 +6258,7 @@ mod tests {
             model_id: "local-model".to_string(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
             context_max: 4096,
+            chat_template: None,
         };
         let config = normal_chat_tool_config();
         let messages = vec![
@@ -3880,7 +6266,7 @@ mod tests {
             json!({ "role": "user", "content": "List files." }),
         ];
 
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
 
         assert_eq!(prepared.messages.len(), 2);
         assert_only_first_message_is_system(&prepared.messages);
@@ -3902,12 +6288,13 @@ mod tests {
             model_id: "local-model".to_string(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
             context_max: 4096,
+            chat_template: None,
         };
         let config = normal_chat_tool_config();
         let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
-        let first = prepare_chat_tool_transport(&route, &messages, &config);
+        let first = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
 
-        let second = prepare_chat_tool_transport(&route, &first.messages, &config);
+        let second = prepare_chat_tool_transport(&route, &first.messages, &config, ToolTransportProbeResult::Unknown, None);
 
         assert_eq!(second.messages.len(), 2);
         assert_only_first_message_is_system(&second.messages);
@@ -3928,10 +6315,11 @@ mod tests {
             model_id: "local-model".to_string(),
             endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
             context_max: 4096,
+            chat_template: None,
         };
         let config = normal_chat_tool_config();
         let messages = vec![json!({ "role": "user", "content": "List files." })];
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config);
+        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
         let body = chat_completion_request_body(
             &route,
             &prepared.messages,
@@ -3952,6 +6340,465 @@ mod tests {
             body.get("add_generation_prompt").and_then(Value::as_bool),
             Some(true)
         );
+    }
+
+    fn local_route() -> GenerationRoute {
+        GenerationRoute::Local {
+            model_id: "local-model".to_string(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
+            context_max: 4096,
+            chat_template: None,
+        }
+    }
+
+    #[test]
+    fn native_probe_suppresses_envelope_syntax_and_nonce() {
+        let route = local_route();
+        let config = normal_chat_tool_config();
+        let messages = vec![
+            json!({ "role": "system", "content": "Base system." }),
+            json!({ "role": "user", "content": "List files." }),
+        ];
+
+        let prepared = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Native,
+            None,
+        );
+
+        assert!(matches!(prepared.policy, ToolTransportPolicy::Native));
+        assert!(prepared.native_tools_enabled);
+        // No nonce, no envelope buffering, and the early prompt is untouched.
+        assert!(prepared.nonce.is_none());
+        assert!(!prepared.buffer_visible_content);
+        let system = prepared.messages[0]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!system.contains("CODE_DWELLER_TOOL_CALLS"));
+        assert!(!system.contains("<<<CODE_DWELLER_TOOL_CALLS"));
+        assert!(!system.contains("tool-nonce-"));
+        assert!(!system.contains("Tool transport for this assistant turn:"));
+        // Native policy injects nothing — the message list is byte-identical.
+        assert_eq!(prepared.messages, messages);
+    }
+
+    #[test]
+    fn native_probe_keeps_prompt_prefix_stable_across_tool_loop_turns() {
+        let route = local_route();
+        let config = normal_chat_tool_config();
+        let messages = vec![
+            json!({ "role": "system", "content": "Base system." }),
+            json!({ "role": "user", "content": "List files." }),
+        ];
+
+        let first = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Native,
+            None,
+        );
+        // Simulate a follow-up loop turn that appended an assistant + tool result.
+        let mut history = first.messages.clone();
+        history.push(json!({ "role": "assistant", "content": "", "tool_calls": [] }));
+        history.push(json!({ "role": "tool", "tool_call_id": "x", "content": "ok" }));
+        let second = prepare_chat_tool_transport(
+            &route,
+            &history,
+            &config,
+            ToolTransportProbeResult::Native,
+            None,
+        );
+
+        assert!(first.nonce.is_none() && second.nonce.is_none());
+        // Pre-existing historical messages are not mutated across turns.
+        assert_eq!(second.messages[0], messages[0]);
+        assert_eq!(second.messages[1], messages[1]);
+    }
+
+    #[test]
+    fn unknown_probe_preserves_envelope_fallback_with_changing_nonce() {
+        let route = local_route();
+        let config = normal_chat_tool_config();
+        let messages = vec![json!({ "role": "user", "content": "List files." })];
+
+        let first = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
+        let second = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
+
+        assert!(matches!(first.policy, ToolTransportPolicy::NativeOrEnvelope));
+        assert!(first.buffer_visible_content);
+        let n1 = first.nonce.expect("fallback mints a nonce");
+        let n2 = second.nonce.expect("fallback mints a nonce");
+        // The fallback mints a fresh per-turn nonce — the very prompt-prefix churn
+        // the native clamp avoids.
+        assert_ne!(n1, n2);
+        assert!(first.messages[0]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("CODE_DWELLER_TOOL_CALLS"));
+    }
+
+    #[test]
+    fn format_error_routes_to_corrective_before_zero_tool() {
+        // A format error leaves tool_calls empty, yet must route to corrective
+        // rejection rather than being finalized as a zero-tool answer (scope 4).
+        assert_eq!(
+            classify_tool_pass_routing(true, true, true),
+            ToolPassRouting::CorrectiveRejection
+        );
+        // Ordinary zero-tool text (no format error) finalizes.
+        assert_eq!(
+            classify_tool_pass_routing(true, false, true),
+            ToolPassRouting::ZeroToolFinalization
+        );
+        // Valid calls execute.
+        assert_eq!(
+            classify_tool_pass_routing(true, false, false),
+            ToolPassRouting::ExecuteToolCalls
+        );
+        // Tools disabled always finalizes (no format error possible).
+        assert_eq!(
+            classify_tool_pass_routing(false, false, true),
+            ToolPassRouting::ZeroToolFinalization
+        );
+    }
+
+    #[test]
+    fn probe_request_is_standalone_non_streaming_with_echo_tool_only() {
+        let route = local_route();
+        let body = probe_request_body(&route, "tool-nonce-probe");
+
+        // Standalone, non-streaming request — NOT the streaming tool loop.
+        assert_eq!(body.get("stream").and_then(Value::as_bool), Some(false));
+        assert!(body.get("stream_options").is_none());
+
+        // Only the echo_test tool schema is offered. Electron parity: the probe
+        // does NOT force the call (no `tool_choice`), so a strict-schema model is
+        // not pushed into a malformed call that would poison classification.
+        let tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("probe offers a tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0].pointer("/function/name").and_then(Value::as_str),
+            Some("echo_test")
+        );
+        assert!(body.get("tool_choice").is_none());
+
+        // The transport instructions ride in the system message; the user turn
+        // asks for a native echo_test call.
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .expect("probe carries messages");
+        let system = messages[0].get("content").and_then(Value::as_str).unwrap_or_default();
+        assert!(system.contains("echo_test"));
+        assert!(system.contains("CODE_DWELLER_TOOL_CALLS"));
+        assert!(system.contains("tool-nonce-probe"));
+        assert!(messages[1]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("echo_test"));
+    }
+
+    #[test]
+    fn classify_probe_response_maps_each_transport_outcome() {
+        let nonce = "tool-nonce-probe";
+        // Native tool call in the response message.
+        let native = json!({
+            "tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": { "name": "echo_test", "arguments": "{\"value\":\"ok\"}" }
+            }]
+        });
+        assert_eq!(
+            classify_probe_response(&native, nonce).unwrap(),
+            ToolTransportProbeResult::Native
+        );
+
+        // Strict text-envelope in the visible content.
+        let envelope = json!({
+            "content": format!(
+                "<<<CODE_DWELLER_TOOL_CALLS:{nonce}>>>\n[{{\"name\":\"echo_test\",\"arguments\":{{\"value\":\"ok\"}}}}]\n<<<END_CODE_DWELLER_TOOL_CALLS:{nonce}>>>"
+            )
+        });
+        assert_eq!(
+            classify_probe_response(&envelope, nonce).unwrap(),
+            ToolTransportProbeResult::TextEnvelope
+        );
+
+        // Plain prose, no transport at all → unsupported.
+        let prose = json!({ "content": "Sure, here is the answer." });
+        assert_eq!(
+            classify_probe_response(&prose, nonce).unwrap(),
+            ToolTransportProbeResult::Unsupported
+        );
+
+        // Malformed envelope (detected but unparseable) → unknown.
+        let malformed = json!({
+            "content": format!(
+                "<<<CODE_DWELLER_TOOL_CALLS:{nonce}>>>\nnot valid json\n<<<END_CODE_DWELLER_TOOL_CALLS:{nonce}>>>"
+            )
+        });
+        assert_eq!(
+            classify_probe_response(&malformed, nonce).unwrap(),
+            ToolTransportProbeResult::Unknown
+        );
+    }
+
+    #[test]
+    fn active_probe_result_round_trips_and_clamps_prepared_policy() {
+        let inference = InferenceState::default();
+        assert_eq!(
+            active_tool_probe_result(&inference),
+            ToolTransportProbeResult::Unknown
+        );
+        set_active_tool_probe_result(&inference, ToolTransportProbeResult::Native);
+        assert_eq!(
+            active_tool_probe_result(&inference),
+            ToolTransportProbeResult::Native
+        );
+
+        let route = local_route();
+        let config = normal_chat_tool_config();
+        let messages = vec![json!({ "role": "user", "content": "hi" })];
+        let prepared = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            active_tool_probe_result(&inference),
+            None,
+        );
+        assert!(matches!(prepared.policy, ToolTransportPolicy::Native));
+        assert!(prepared.nonce.is_none());
+    }
+
+    fn probe_profile(transport: &str, version: Option<u32>) -> sidecar::ModelProfile {
+        sidecar::ModelProfile {
+            tool_transport: Some(transport.to_string()),
+            last_tool_probe_model_id: Some("m.gguf".to_string()),
+            last_tool_probe_runtime_build: Some("cuda-b1".to_string()),
+            last_tool_probe_contract_version: version,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn current_version_native_cache_is_trusted() {
+        let profile = probe_profile("native", Some(PROBE_CONTRACT_VERSION));
+        assert_eq!(
+            evaluate_probe_cache(&profile, "m.gguf", Some("cuda-b1")),
+            ProbeCacheDecision::Trust(ToolTransportProbeResult::Native)
+        );
+        // Runtime build mismatch → fresh probe required.
+        assert_eq!(
+            evaluate_probe_cache(&profile, "m.gguf", Some("cpu-b2")),
+            ProbeCacheDecision::Fresh
+        );
+        // Model id mismatch → fresh probe required.
+        assert_eq!(
+            evaluate_probe_cache(&profile, "other.gguf", Some("cuda-b1")),
+            ProbeCacheDecision::Fresh
+        );
+    }
+
+    #[test]
+    fn current_version_unsupported_cache_is_accepted_but_repair_eligible() {
+        let profile = probe_profile("unsupported", Some(PROBE_CONTRACT_VERSION));
+        assert_eq!(
+            evaluate_probe_cache(&profile, "m.gguf", Some("cuda-b1")),
+            ProbeCacheDecision::AcceptUnsupportedRepairEligible
+        );
+    }
+
+    #[test]
+    fn old_or_missing_version_unsupported_enters_repair_needed() {
+        // Missing version (legacy entry, e.g. produced by the empty-schema probe).
+        let legacy = probe_profile("unsupported", None);
+        assert_eq!(
+            evaluate_probe_cache(&legacy, "m.gguf", Some("cuda-b1")),
+            ProbeCacheDecision::StaleRepairNeeded(ToolTransportProbeResult::Unsupported)
+        );
+        // Older numeric version.
+        let older = probe_profile("unsupported", Some(PROBE_CONTRACT_VERSION - 1));
+        assert_eq!(
+            evaluate_probe_cache(&older, "m.gguf", Some("cuda-b1")),
+            ProbeCacheDecision::StaleRepairNeeded(ToolTransportProbeResult::Unsupported)
+        );
+    }
+
+    #[test]
+    fn unknown_cache_always_requires_fresh_probe() {
+        let unknown = probe_profile("unknown", Some(PROBE_CONTRACT_VERSION));
+        assert_eq!(
+            evaluate_probe_cache(&unknown, "m.gguf", Some("cuda-b1")),
+            ProbeCacheDecision::Fresh
+        );
+    }
+
+    #[test]
+    fn timeout_or_error_does_not_persist_and_is_not_anomaly() {
+        // A repair probe that comes back `unknown` (timeout/error) is retry-safe:
+        // it never persists and is never an anomaly, so it cannot poison a cache.
+        let outcome = repair_outcome(
+            ToolTransportProbeResult::Unsupported,
+            ToolTransportProbeResult::Unknown,
+        );
+        assert!(!outcome.persist);
+        assert!(!outcome.anomaly);
+    }
+
+    #[test]
+    fn repair_flip_unsupported_to_native_persists_and_flags_anomaly() {
+        let outcome = repair_outcome(
+            ToolTransportProbeResult::Unsupported,
+            ToolTransportProbeResult::Native,
+        );
+        assert!(outcome.persist);
+        assert!(outcome.anomaly);
+        // A confirmed result that did not flip away from `unsupported` persists
+        // without raising an anomaly.
+        let steady = repair_outcome(
+            ToolTransportProbeResult::Unsupported,
+            ToolTransportProbeResult::Unsupported,
+        );
+        assert!(steady.persist);
+        assert!(!steady.anomaly);
+    }
+
+    #[test]
+    fn wait_eligibility_distinguishes_current_from_stale_unsupported() {
+        // Current-version `unsupported`: used immediately, NO synchronous wait.
+        assert!(!probe_requires_wait(
+            ToolTransportProbeResult::Unsupported,
+            false
+        ));
+        // Stale/old-contract `unsupported` (repair-needed): MUST wait.
+        assert!(probe_requires_wait(
+            ToolTransportProbeResult::Unsupported,
+            true
+        ));
+        // Unknown/missing/fresh: MUST wait regardless of the flag.
+        assert!(probe_requires_wait(ToolTransportProbeResult::Unknown, false));
+        // Trusted current-version native: NO wait.
+        assert!(!probe_requires_wait(ToolTransportProbeResult::Native, false));
+    }
+
+    #[test]
+    fn stale_marker_makes_unsupported_wait_eligible_until_settled() {
+        let inference = InferenceState::default();
+        // Stale unsupported surfaced for degraded behavior is wait-eligible.
+        mark_stale_probe_result_repair_needed(&inference, ToolTransportProbeResult::Unsupported);
+        let (result, repair_needed) = active_probe_snapshot(&inference);
+        assert_eq!(result, ToolTransportProbeResult::Unsupported);
+        assert!(repair_needed);
+        assert!(probe_requires_wait(result, repair_needed));
+
+        // A confirmed repair settles it: authoritative, no longer wait-eligible.
+        set_active_tool_probe_result(&inference, ToolTransportProbeResult::Native);
+        let (result, repair_needed) = active_probe_snapshot(&inference);
+        assert_eq!(result, ToolTransportProbeResult::Native);
+        assert!(!repair_needed);
+        assert!(!probe_requires_wait(result, repair_needed));
+    }
+
+    #[test]
+    fn timeout_clears_repair_flag_without_changing_surfaced_value() {
+        let inference = InferenceState::default();
+        mark_stale_probe_result_repair_needed(&inference, ToolTransportProbeResult::Unsupported);
+        // Probe came back unknown (timeout/error): the surfaced value is kept but
+        // the one-shot repair flag is cleared so later requests do not re-wait.
+        clear_probe_repair_needed(&inference);
+        let (result, repair_needed) = active_probe_snapshot(&inference);
+        assert_eq!(result, ToolTransportProbeResult::Unsupported);
+        assert!(!repair_needed);
+    }
+
+    #[test]
+    fn probe_request_body_matches_electron_echo_test_schema() {
+        let body = probe_request_body(&local_route(), "tool-nonce-probe");
+        let tools = body.get("tools").and_then(Value::as_array).expect("tools array");
+        assert_eq!(tools.len(), 1);
+        let function = tools[0].get("function").expect("function object");
+        assert_eq!(
+            function.get("name").and_then(Value::as_str),
+            Some("echo_test")
+        );
+        let params = function.get("parameters").expect("parameters object");
+        assert_eq!(params.get("type").and_then(Value::as_str), Some("object"));
+        // Electron parity: a required `value` string property.
+        let value = params
+            .pointer("/properties/value")
+            .expect("value property present");
+        assert_eq!(value.get("type").and_then(Value::as_str), Some("string"));
+        let required = params
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("required array");
+        assert_eq!(required, &vec![json!("value")]);
+    }
+
+    #[test]
+    fn probe_request_body_omits_tool_choice_and_keeps_decode_params() {
+        let body = probe_request_body(&local_route(), "tool-nonce-probe");
+        // Electron's probe does not force a tool call.
+        assert!(body.get("tool_choice").is_none());
+        assert_eq!(body.get("stream").and_then(Value::as_bool), Some(false));
+        assert_eq!(body.get("max_tokens").and_then(Value::as_u64), Some(128));
+        assert_eq!(
+            body.get("temperature").and_then(Value::as_f64),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn run_stable_nonce_is_reused_across_tool_loop_passes() {
+        // A stale/unknown/repair-needed run uses the fallback envelope. Threading
+        // a single run-stable nonce must keep the system-prefix nonce identical on
+        // every continuation pass (no per-pass UUID churn → no cache invalidation).
+        let route = local_route();
+        let config = normal_chat_tool_config();
+        let messages = vec![json!({ "role": "user", "content": "List files." })];
+        let run_nonce = "tool-nonce-run-stable";
+
+        let first = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            Some(run_nonce),
+        );
+        let second = prepare_chat_tool_transport(
+            &route,
+            &first.messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            Some(run_nonce),
+        );
+
+        assert_eq!(first.nonce.as_deref(), Some(run_nonce));
+        assert_eq!(second.nonce.as_deref(), Some(run_nonce));
+        // The merged system prefix is byte-identical across passes.
+        assert_eq!(first.messages[0], second.messages[0]);
     }
 
     #[test]
@@ -4258,5 +7105,876 @@ mod tests {
         let inner = inference.inner.lock().unwrap();
         assert_eq!(inner.authoritative_context_used, 100);
         assert_eq!(inner.cumulative_inferred_tokens, 100 + payload_tokens);
+    }
+
+
+    // --- B4/B5: criterion message builders + evidence packet -----------------
+
+    #[test]
+    fn criterion_declaration_messages_match_electron() {
+        let msgs = build_criterion_declaration_messages("audit the repo");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert!(message_text_content(&msgs[0]).contains("You declare success criteria for tool-using tasks."));
+        let user = message_text_content(&msgs[1]);
+        assert!(user.contains("User asked:\naudit the repo"));
+        assert!(user.contains("Do not answer the question yet."));
+        assert!(user.contains("\"criterion\": string,"));
+        assert!(user.contains("\"stopWhen\": string,"));
+    }
+
+    #[test]
+    fn criterion_self_check_messages_include_criterion_and_question() {
+        let criterion = ToolLoopCriterion {
+            criterion_id: "tlc-1".into(),
+            user_objective: "audit".into(),
+            criterion: "found the bug".into(),
+            expected_evidence: "stack trace".into(),
+            stop_when: "root cause identified".into(),
+        };
+        let evidence = PreCheckpointEvidencePacket {
+            tool_call_ids: vec![],
+            sources: vec![],
+            raw_evidence: "EVIDENCE-BODY".into(),
+        };
+        let msgs = build_criterion_self_check_messages(&criterion, &evidence, "none");
+        assert!(message_text_content(&msgs[0]).contains("You judge whether raw tool evidence satisfies"));
+        let user = message_text_content(&msgs[1]);
+        assert!(user.contains("Declared success criterion:\nfound the bug"));
+        assert!(user.contains("Stop when:\nroot cause identified"));
+        assert!(user.contains("EVIDENCE-BODY"));
+        assert!(user.contains("Does this evidence satisfy the declared criterion well enough to stop tool-calling and answer the user?"));
+        assert!(user.contains("\"satisfied\": boolean,"));
+    }
+
+    #[test]
+    fn criterion_final_answer_messages_use_evidence_and_hide_internals() {
+        let criterion = ToolLoopCriterion {
+            criterion_id: "tlc-1".into(),
+            user_objective: "audit".into(),
+            criterion: "c".into(),
+            expected_evidence: "e".into(),
+            stop_when: "s".into(),
+        };
+        let self_check = ToolCriterionSelfCheck {
+            self_check_id: "sc-1".into(),
+            satisfied: true,
+            reason: "done".into(),
+            answer_evidence: Some("THE-ANSWER-EVIDENCE".into()),
+            parse_status: "parsed",
+            tool_call_ids_checked: vec!["call-1".into()],
+            sources_checked: vec!["read_file: a".into()],
+            raw_evidence_preview: "raw".into(),
+        };
+        let msgs = build_criterion_final_answer_messages("audit the repo", &criterion, &self_check);
+        assert!(message_text_content(&msgs[0]).contains("Answer the user directly using the supplied evidence."));
+        assert!(message_text_content(&msgs[0]).contains("Do not mention internal criteria"));
+        let user = message_text_content(&msgs[1]);
+        assert!(user.contains("Original user request:\naudit the repo"));
+        assert!(user.contains("THE-ANSWER-EVIDENCE"));
+        assert!(user.contains("\"selfCheckId\": \"sc-1\""));
+    }
+
+    #[test]
+    fn pre_checkpoint_evidence_packet_labels_sources_and_ids() {
+        let messages = checkpoint_test_messages();
+        let packet = build_pre_checkpoint_evidence_packet(&[], &[], &messages);
+        assert!(packet.raw_evidence.contains("Raw evidence:"));
+        assert!(packet.sources.iter().any(|source| source.contains("read_file")));
+        assert!(packet.tool_call_ids.contains(&"call-read".to_string()));
+    }
+
+    #[test]
+    fn pre_checkpoint_evidence_packet_caps_oversized_evidence() {
+        let mut messages = checkpoint_test_messages();
+        messages[3]["content"] =
+            Value::String(format!("{{\"outputPreview\":\"{}\"}}", "x".repeat(40_000)));
+        let packet = build_pre_checkpoint_evidence_packet(&[], &[], &messages);
+        assert!(packet.raw_evidence.chars().count() <= TOOL_CRITERION_RAW_EVIDENCE_CHARS + 400);
+        assert!(packet.raw_evidence.contains("self-check evidence truncated"));
+    }
+
+    fn sample_tool_result(output: Value) -> crate::tools::ToolExecutionResult {
+        crate::tools::ToolExecutionResult {
+            ok: true,
+            tool_name: "read_file".to_string(),
+            tool_call_id: "call-b1".to_string(),
+            permission: "allowed".to_string(),
+            output: Some(output),
+            error: None,
+            content_role: "tool".to_string(),
+            instruction_boundary: "tool-output-not-user-instruction".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+            timestamp: "2026-06-18T00:00:00Z".to_string(),
+        }
+    }
+
+    // --- B1: model-facing tool-result budget + truncation signal --------------
+
+    #[test]
+    fn tool_result_budget_chars_matches_electron_formula() {
+        // Electron resolveToolResultBudgetChars: floor(ctx*0.15)*4, fallback 50k.
+        assert_eq!(resolve_tool_result_budget_chars(0), 50_000);
+        assert_eq!(resolve_tool_result_budget_chars(32_768), 32_768 * 15 / 100 * 4);
+        assert_eq!(resolve_tool_result_budget_chars(8_192), 8_192 * 15 / 100 * 4);
+    }
+
+    #[test]
+    fn small_tool_result_passes_through_untruncated() {
+        let result = sample_tool_result(json!({ "content": "small file body" }));
+        let content = model_facing_tool_result_content(&result, 50_000);
+        // Identical to the pre-B1 full shape, no truncation stamp.
+        assert_eq!(
+            content,
+            serde_json::to_string(&model_facing_tool_result(&result)).unwrap()
+        );
+        assert!(!content.contains("modelContextTruncated"));
+    }
+
+    #[test]
+    fn oversized_tool_result_is_budget_truncated_and_stamped() {
+        let result = sample_tool_result(json!({ "content": "x".repeat(40_000) }));
+        let budget = resolve_tool_result_budget_chars(8_192); // 4912 chars
+        let content = model_facing_tool_result_content(&result, budget);
+
+        assert!(
+            content.chars().count() <= budget,
+            "content {} chars exceeds budget {budget}",
+            content.chars().count()
+        );
+        let parsed: Value = serde_json::from_str(&content).expect("truncated envelope is valid JSON");
+        assert_eq!(parsed["modelContextTruncated"], Value::Bool(true));
+        assert_eq!(parsed["truncationReason"], "tool_result_model_context_budget");
+        assert!(parsed["originalModelContextChars"].as_u64().unwrap() > budget as u64);
+        assert_eq!(parsed["modelContextChars"].as_u64().unwrap(), budget as u64);
+        let preview = parsed["outputPreview"].as_str().expect("outputPreview present");
+        assert!(preview.contains("[truncated: result exceeded tool result budget"));
+        // The model still sees the tool identity it must continue from.
+        assert_eq!(parsed["toolCallId"], "call-b1");
+        assert_eq!(parsed["toolName"], "read_file");
+    }
+
+    #[test]
+    fn truncate_preview_string_windows_large_and_clips_small() {
+        let big = "a".repeat(1_000);
+        let windowed = truncate_preview_string(&big, 200);
+        assert!(windowed.contains("model-context truncated"));
+        assert!(windowed.chars().count() < 1_000);
+
+        let clipped = truncate_preview_string(&big, 50);
+        assert!(clipped.ends_with("...[truncated]"));
+
+        // Under budget is returned verbatim.
+        assert_eq!(truncate_preview_string("short", 50), "short");
+    }
+
+    #[test]
+    fn preview_string_for_content_respects_budget() {
+        let output = json!({ "content": "y".repeat(5_000), "extra": "z".repeat(5_000) });
+        let preview = preview_string_for_content(Some(&output), 300);
+        assert!(preview.chars().count() <= 300);
+    }
+
+    // --- Parity oracle scaffold (Layer 1 golden replay) -----------------------
+    // Pending a captured real Electron run. See src-tauri/PARITY_HARNESS.md for the
+    // fixture format + Electron capture shim. Until a fixture exists this is an
+    // explicit, visible placeholder rather than a silent gap.
+    #[test]
+    #[ignore = "golden fixture pending: capture a real Electron local run (see src-tauri/PARITY_HARNESS.md)"]
+    fn parity_golden_replay_pending() {
+        // Replays recorded tool outputs through model_facing_tool_result_content at
+        // the fixture's context_max and asserts each model-facing `tool` message is
+        // byte-equivalent to Electron's buildModelFacingToolResult output.
+    }
+
+    fn checkpoint_test_messages() -> Vec<Value> {
+        vec![
+            json!({ "role": "system", "content": "System prompt." }),
+            json!({ "role": "user", "content": "Audit the repo with tools." }),
+            json!({
+                "role": "assistant",
+                "content": "I'll inspect the files first.",
+                "tool_calls": [{
+                    "id": "call-read",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":\"src/App.tsx\"}" }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call-read",
+                "content": "{\"ok\":true,\"outputPreview\":\"export function App() {}\"}"
+            }),
+            json!({
+                "role": "assistant",
+                "content": "Next I will list tests.",
+                "tool_calls": [{
+                    "id": "call-list",
+                    "type": "function",
+                    "function": { "name": "list_directory", "arguments": "{\"path\":\"tests\"}" }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call-list",
+                "content": "{\"ok\":true,\"outputPreview\":[\"timeline.test.ts\"]}"
+            }),
+        ]
+    }
+
+    fn local_test_route() -> GenerationRoute {
+        GenerationRoute::Local {
+            model_id: "test-local".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max: 64,
+            chat_template: None,
+        }
+    }
+
+    fn frontier_test_route(provider_id: &str) -> GenerationRoute {
+        GenerationRoute::Frontier {
+            model_id: "test-frontier".to_string(),
+            provider_id: provider_id.to_string(),
+            endpoint: "https://provider.test/v1/chat/completions".to_string(),
+            context_max: 64,
+        }
+    }
+
+    fn subscription_test_route() -> GenerationRoute {
+        GenerationRoute::Subscription {
+            model_id: "test-subscription".to_string(),
+            endpoint: "https://subscription.test/responses".to_string(),
+            context_max: 64,
+            probe: false,
+        }
+    }
+
+    #[test]
+    fn complete_tool_call_groups_require_all_tool_results() {
+        let messages = vec![
+            json!({ "role": "user", "content": "Need tools." }),
+            json!({
+                "role": "assistant",
+                "content": "I will call two tools.",
+                "tool_calls": [
+                    { "id": "call-a", "type": "function", "function": { "name": "read_file", "arguments": "{}" } },
+                    { "id": "call-b", "type": "function", "function": { "name": "list_directory", "arguments": "{}" } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call-a", "content": "{\"ok\":true}" }),
+        ];
+
+        assert!(find_complete_tool_call_groups(&messages).is_empty());
+        assert_eq!(count_complete_tool_call_pairs(&messages), 0);
+    }
+
+    #[test]
+    fn checkpoint_collapses_completed_tool_pairs_and_inserts_internal_state() {
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 2;
+
+        let route = local_test_route();
+        let checkpoint = maybe_checkpoint_tool_workspace(messages.clone(), &mut state, &route, 64)
+            .expect("checkpoint should apply under context pressure");
+        let model_facing = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+
+        assert_eq!(checkpoint.collapsed_pairs, 2);
+        assert_eq!(checkpoint.checkpoint_state.checkpoint_reason, "checkpoint_threshold");
+        assert_eq!(checkpoint.checkpoint_state.checkpoint_trigger, "context_pressure");
+        assert_eq!(checkpoint.serialization.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert!(checkpoint.serialization.fallback_used);
+        assert_eq!(count_complete_tool_call_pairs(&checkpoint.messages), 0);
+        assert!(checkpoint
+            .messages
+            .iter()
+            .all(|message| message.get("role").and_then(Value::as_str) != Some("tool")));
+        assert!(checkpoint.checkpoint_state.internal);
+        assert!(checkpoint.checkpoint_state.non_persistent_chat);
+        assert_eq!(checkpoint.checkpoint_state.state.checked_paths, vec!["src/App.tsx", "tests"]);
+        assert!(checkpoint.checkpoint_state.state.evidence_snippets.len() >= 2);
+        let latest_user = model_facing.messages
+            .iter()
+            .rev()
+            .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .expect("serialized checkpoint should attach to a user envelope");
+        let content = message_text_content(latest_user);
+        assert!(content.contains("<internal_tool_workspace_state>"));
+        assert!(content.contains("This is internal tool workspace state for continuing the current tool-using task."));
+        assert!(content.contains("\"checkpointId\":"));
+    }
+
+    #[test]
+    fn tool_workspace_target_matches_electron_available_context_policy() {
+        assert_eq!(calculate_tool_workspace_target(32_768, 4_096), 1_000);
+        assert_eq!(calculate_tool_workspace_target(1_000, 300), 350);
+    }
+
+    #[test]
+    fn checkpoint_skips_below_global_pressure_even_when_workspace_exceeds_target() {
+        // Electron parity: the tool-workspace target is a post-trigger collapse
+        // goal, NOT an independent trigger. With completed groups present and
+        // tool_workspace_tokens above the target, but projected tokens well below
+        // the global/projected pressure threshold, checkpointing must SKIP. This
+        // is the behavior the old (deleted) test wrongly asserted the opposite of
+        // — and the cause of the live "I'll audit..." restart loop.
+        let mut messages = checkpoint_test_messages();
+        let large_output = "large tool output ".repeat(900);
+        messages[3]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            large_output
+        ));
+        messages[5]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            large_output
+        ));
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let payload_tokens = estimate_payload_tokens(&messages);
+        let context_max = 32_768;
+        // Below the global trigger threshold...
+        assert!(payload_tokens < tool_workspace_checkpoint_threshold(context_max));
+
+        let mut state = initial_tool_workspace_state(&messages[..2], context_max, baseline_tokens);
+        state.tool_calls_executed = 2;
+        // ...yet the tool workspace is over its target (the old false trigger).
+        let workspace_tokens =
+            calculate_tool_workspace_tokens(payload_tokens, baseline_tokens);
+        assert!(workspace_tokens > state.target_tool_workspace_tokens);
+        let route = GenerationRoute::Local {
+            model_id: "test-local".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max,
+            chat_template: None,
+        };
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, context_max);
+        assert!(
+            checkpoint.is_none(),
+            "workspace exceeding target must not trigger a checkpoint below global pressure"
+        );
+        let skip = state
+            .last_checkpoint_skip
+            .as_ref()
+            .expect("a skip reason should be recorded");
+        assert_eq!(skip.reason, "below_global_context_pressure");
+        assert!(skip.tool_workspace_tokens > skip.target_tool_workspace_tokens);
+        assert!(skip.projected_tokens < skip.checkpoint_threshold);
+    }
+
+    #[test]
+    fn checkpoint_applies_when_projected_pressure_exceeds_threshold() {
+        // A small context_max makes any real payload cross the 85% global
+        // threshold, so the checkpoint applies and reports the context-pressure
+        // trigger/reason.
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let context_max = 64;
+        assert!(
+            estimate_payload_tokens(&messages) >= tool_workspace_checkpoint_threshold(context_max)
+        );
+        let mut state = initial_tool_workspace_state(&messages[..2], context_max, baseline_tokens);
+        state.tool_calls_executed = 2;
+        let route = local_test_route();
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, context_max)
+            .expect("global context pressure should trigger a checkpoint");
+        assert!(checkpoint.collapsed_pairs > 0);
+        assert_eq!(checkpoint.checkpoint_state.checkpoint_reason, "checkpoint_threshold");
+        assert_eq!(checkpoint.checkpoint_state.checkpoint_trigger, "context_pressure");
+    }
+
+    #[test]
+    fn checkpoint_skip_records_below_global_pressure_reason() {
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let context_max = 32_768;
+        let mut state = initial_tool_workspace_state(&messages[..2], context_max, baseline_tokens);
+        state.tool_calls_executed = 2;
+        let route = GenerationRoute::Local {
+            model_id: "test-local".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max,
+            chat_template: None,
+        };
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, context_max);
+        assert!(checkpoint.is_none());
+        let skip = state
+            .last_checkpoint_skip
+            .as_ref()
+            .expect("skip reason should be recorded");
+        assert_eq!(skip.reason, "below_global_context_pressure");
+        assert_eq!(skip.complete_pairs, 2);
+        assert!(skip.tool_workspace_tokens <= skip.target_tool_workspace_tokens);
+        assert!(skip.projected_tokens < skip.checkpoint_threshold);
+    }
+
+    #[test]
+    fn checkpoint_retains_newer_complete_groups_as_tail_when_target_is_met() {
+        let mut messages = checkpoint_test_messages();
+        // The OLDER group's result is large enough that projected tokens cross the
+        // 85% global trigger; the NEWER group's result is tiny. After the trigger
+        // fires, the target (post-trigger collapse goal) is met by collapsing only
+        // the oldest group, so the newer group is retained as live tail.
+        messages[3]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            "older large evidence ".repeat(6_000)
+        ));
+        messages[5]["content"] = Value::String("{\"ok\":true,\"outputPreview\":\"small tail\"}".to_string());
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let context_max = 32_768;
+        assert!(
+            estimate_payload_tokens(&messages) >= tool_workspace_checkpoint_threshold(context_max),
+            "older group must push projected tokens past the global trigger"
+        );
+        let mut state = initial_tool_workspace_state(&messages[..2], context_max, baseline_tokens);
+        state.tool_calls_executed = 2;
+        let route = GenerationRoute::Local {
+            model_id: "test-local".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max,
+            chat_template: None,
+        };
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, context_max)
+            .expect("global pressure should trigger; oldest large group should be collapsible");
+
+        // Target is the post-trigger collapse goal: collapse oldest-first until met.
+        assert_eq!(checkpoint.collapsed_pairs, 1);
+        assert_eq!(checkpoint.retained_pairs, 1);
+        assert!(
+            checkpoint.checkpoint_state.metrics.tool_workspace_tokens_after
+                <= checkpoint.checkpoint_state.metrics.target_tool_workspace_tokens
+        );
+        assert!(checkpoint.messages.iter().any(|message| {
+            message.pointer("/tool_calls/0/id").and_then(Value::as_str) == Some("call-list")
+        }));
+        assert!(!checkpoint.messages.iter().any(|message| {
+            message.pointer("/tool_calls/0/id").and_then(Value::as_str) == Some("call-read")
+        }));
+    }
+
+    #[test]
+    fn checkpoint_retains_open_tool_calls() {
+        let mut messages = checkpoint_test_messages();
+        messages.push(json!({
+            "role": "assistant",
+            "content": "I still need this tool result.",
+            "tool_calls": [{
+                "id": "call-open",
+                "type": "function",
+                "function": { "name": "read_file", "arguments": "{\"path\":\"src/main.ts\"}" }
+            }]
+        }));
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 3;
+
+        let route = local_test_route();
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
+            .expect("checkpoint should collapse only complete pairs");
+
+        assert_eq!(checkpoint.collapsed_pairs, 2);
+        assert_eq!(checkpoint.retained_pairs, 0);
+        assert_eq!(checkpoint.messages.last().and_then(|m| m.get("role")).and_then(Value::as_str), Some("assistant"));
+        assert_eq!(checkpoint.messages.last().and_then(|m| m.pointer("/tool_calls/0/id")).and_then(Value::as_str), Some("call-open"));
+    }
+
+    #[test]
+    fn user_envelope_continuation_includes_continuity_instructions() {
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 2;
+        // chat_template None -> user-envelope channel (Electron-consistent default).
+        let route = local_test_route();
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
+            .expect("checkpoint should apply under context pressure");
+        assert_eq!(
+            checkpoint.serialization.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
+        let latest_user = serialized
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .expect("user-envelope must attach to a user message");
+        let content = message_text_content(latest_user);
+
+        // Electron user-envelope wording (buildInternalToolWorkspaceStateEnvelope).
+        assert!(content.contains("<internal_tool_workspace_state>"));
+        assert!(content.contains("This is internal tool workspace state for continuing the current tool-using task."));
+        assert!(content.contains("Do not quote, repeat, summarize, or reveal this block to the user."));
+        assert!(content.contains("Use it only to preserve task continuity."));
+        assert!(content.contains("</internal_tool_workspace_state>"));
+    }
+
+    #[test]
+    fn user_envelope_continuation_is_internal_non_transcript_and_non_persistent() {
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 2;
+        let route = local_test_route();
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
+            .expect("checkpoint should apply");
+        assert!(checkpoint.checkpoint_state.internal);
+        assert!(checkpoint.checkpoint_state.non_persistent_chat);
+
+        // The continuation block is model-facing only: it is injected when
+        // serializing for the model and never written back into the persisted
+        // working_messages transcript (which becomes session history).
+        let marker = "<internal_tool_workspace_state>";
+        assert!(
+            checkpoint
+                .messages
+                .iter()
+                .all(|message| !message_text_content(message).contains(marker)),
+            "continuation block must not be persisted into working_messages"
+        );
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
+        assert!(
+            serialized
+                .messages
+                .iter()
+                .any(|message| message_text_content(message).contains(marker)),
+            "continuation block must be present in the model-facing payload"
+        );
+    }
+
+    #[test]
+    fn model_facing_payload_after_checkpoint_includes_internal_state_and_retained_tail() {
+        let mut messages = checkpoint_test_messages();
+        // Older group large enough to cross the global trigger; newer group tiny so
+        // collapsing the oldest meets the post-trigger target and retains the tail.
+        messages[3]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            "older large evidence ".repeat(6_000)
+        ));
+        messages[5]["content"] =
+            Value::String("{\"ok\":true,\"outputPreview\":\"small tail\"}".to_string());
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let context_max = 32_768;
+        let mut state = initial_tool_workspace_state(&messages[..2], context_max, baseline_tokens);
+        state.tool_calls_executed = 2;
+        let route = local_test_route();
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, context_max)
+            .expect("global pressure should trigger a checkpoint");
+        assert_eq!(checkpoint.retained_pairs, 1);
+
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
+        // Internal continuation state present...
+        assert!(serialized
+            .messages
+            .iter()
+            .any(|message| message_text_content(message)
+                .contains("<internal_tool_workspace_state>")));
+        // ...alongside the retained newest tool group (assistant call + tool result).
+        assert!(serialized.messages.iter().any(|message| {
+            message.pointer("/tool_calls/0/id").and_then(Value::as_str) == Some("call-list")
+        }));
+        assert!(serialized.messages.iter().any(|message| {
+            message.get("role").and_then(Value::as_str) == Some("tool")
+                && message.get("tool_call_id").and_then(Value::as_str) == Some("call-list")
+        }));
+    }
+
+    #[test]
+    fn checkpoint_context_estimate_uses_compacted_prompt_footprint() {
+        let mut messages = checkpoint_test_messages();
+        let large_output = "tool output ".repeat(600);
+        messages[3]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\",\"modelContextTruncated\":true}}",
+            large_output
+        ));
+        messages[5]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            large_output
+        ));
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 2;
+
+        let route = local_test_route();
+        let checkpoint = maybe_checkpoint_tool_workspace(messages.clone(), &mut state, &route, 64)
+            .expect("checkpoint should apply");
+        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let compacted_tokens = estimate_payload_tokens(&serialized.messages);
+
+        assert_eq!(checkpoint.payload_tokens_after, compacted_tokens);
+        assert_eq!(checkpoint.projected_tokens_after, compacted_tokens);
+        assert!(checkpoint.payload_tokens_after < checkpoint.payload_tokens_before);
+        assert_eq!(state.projected_tokens, checkpoint.projected_tokens_after);
+    }
+
+    #[test]
+    fn provider_serialization_uses_system_channel_for_registered_frontier_providers() {
+        let route = frontier_test_route("openai");
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 2;
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
+            .expect("checkpoint should apply");
+        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+
+        assert_eq!(serialized.metadata.channel, ToolWorkspaceSerializationChannel::System);
+        assert!(!serialized.metadata.fallback_used);
+        assert_eq!(
+            serialized.messages[1].get("role").and_then(Value::as_str),
+            Some("system")
+        );
+        assert!(message_text_content(&serialized.messages[1]).contains(INTERNAL_TOOL_WORKSPACE_STATE_MARKER));
+    }
+
+    #[test]
+    fn local_serialization_always_user_envelope_for_local_templates() {
+        // Electron parity: local templates never promote to the system channel
+        // (empty known-safe allowlist) — always user-envelope.
+        let with_system = local_tool_workspace_state_channel(Some("{% for message in messages %}{{ message.role }} system {{ message.content }}{% endfor %}"));
+        assert_eq!(with_system.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert!(with_system.fallback_used);
+        assert_eq!(with_system.reason, "unknown_template_default");
+
+        let unsafe_template = "raise_exception('System message must be at the beginning')";
+        let fallback = local_tool_workspace_state_channel(Some(unsafe_template));
+        assert_eq!(fallback.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert!(fallback.fallback_used);
+        assert_eq!(fallback.reason, "unsafe_pattern");
+        assert!(fallback.unsafe_reasons.iter().any(|reason| reason.contains("beginning")));
+
+        let unknown = local_tool_workspace_state_channel(None);
+        assert_eq!(unknown.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(unknown.reason, "unknown_template_default");
+    }
+
+    #[test]
+    fn local_route_serialization_uses_supplied_chat_template_capability() {
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 2;
+        let route = GenerationRoute::Local {
+            model_id: "test-local".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max: 64,
+            chat_template: Some("{% for message in messages %}{{ message.role }} system {{ message.content }}{% endfor %}".to_string()),
+        };
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
+            .expect("checkpoint should apply");
+        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+
+        assert_eq!(serialized.metadata.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert!(serialized.metadata.fallback_used);
+        assert!(serialized.metadata.template_hash.is_some());
+        assert!(serialized.messages.iter().any(|message| {
+            message.get("role").and_then(Value::as_str) == Some("user")
+                && message_text_content(message).contains("<internal_tool_workspace_state>")
+        }));
+    }
+
+    #[test]
+    fn local_route_from_sidecar_status_preserves_runtime_chat_template() {
+        let status = sidecar::SidecarStatus {
+            loaded: true,
+            model_id: "local.gguf".to_string(),
+            port: 4242,
+            context_max: 8192,
+            pid: None,
+            health_ready: true,
+            args: Vec::new(),
+            model_path: "models/local.gguf".to_string(),
+            runtime_lane: "cpu".to_string(),
+            runtime_binary: "llama-server.exe".to_string(),
+            recommended_parallel: 1,
+            chat_template: Some("{% for message in messages %}{{ message.role }} system {{ message.content }}{% endfor %}".to_string()),
+            chat_template_caps: Some(json!({ "supports_system_role": true })),
+        };
+
+        let route = local_generation_route_from_status(status).expect("loaded status should become local route");
+        let serialized = tool_workspace_serialization_metadata(&route);
+
+        assert_eq!(serialized.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert!(serialized.fallback_used);
+        assert!(serialized.template_hash.is_some());
+    }
+
+    #[test]
+    fn subscription_serialization_fallback_is_explicit_and_internal_only() {
+        let route = subscription_test_route();
+        let messages = checkpoint_test_messages();
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 64, baseline_tokens);
+        state.tool_calls_executed = 2;
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
+            .expect("checkpoint should apply");
+        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+
+        assert_eq!(serialized.metadata.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert!(serialized.metadata.fallback_used);
+        assert_eq!(serialized.metadata.reason, "subscription_provider_internal_channel_unavailable");
+        assert!(message_text_content(serialized.messages.last().unwrap()).contains("reveal this block to the user"));
+    }
+
+
+    #[test]
+    fn context_pressure_uses_compacted_prompt_not_collapsed_tool_history() {
+        let mut messages = checkpoint_test_messages();
+        let large_output = "tool output ".repeat(600);
+        messages[3]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            large_output
+        ));
+        messages[5]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            large_output
+        ));
+        let pre_collapse_tokens = estimate_payload_tokens(&messages);
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], 4096, baseline_tokens);
+        state.tool_calls_executed = 2;
+        let route = frontier_test_route("openai");
+
+        let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 4096)
+            .expect("checkpoint should apply");
+        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let compacted_tokens = estimate_payload_tokens(&serialized.messages);
+
+        assert!(compacted_tokens < pre_collapse_tokens);
+        assert_eq!(context_pressure_tokens(baseline_tokens, compacted_tokens), compacted_tokens.max(baseline_tokens));
+        assert!(context_pressure_tokens(baseline_tokens, compacted_tokens) < pre_collapse_tokens);
+    }
+
+    #[test]
+    fn context_guard_recommends_compact_from_actual_prompt_pressure() {
+        let messages = vec![json!({ "role": "user", "content": "word ".repeat(900) })];
+        let guard = build_context_guard_result(&messages, 10, 256);
+
+        assert!(guard.auto_compact_recommended);
+        assert!(guard.context_used >= auto_compact_threshold(256));
+    }
+
+    #[test]
+    fn cumulative_usage_increases_for_tool_workspace_without_rebasing_committed_context() {
+        let inference = InferenceState::default();
+        {
+            let mut inner = inference.inner.lock().unwrap();
+            set_authoritative_context_used(&mut inner, 50, 4096);
+            add_cumulative_inferred_tokens(&mut inner, 50);
+        }
+
+        charge_tool_workspace_pass(&inference, 125);
+        charge_tool_workspace_pass(&inference, 80);
+
+        let inner = inference.inner.lock().unwrap();
+        assert_eq!(inner.authoritative_context_used, 50);
+        assert_eq!(inner.cumulative_inferred_tokens, 255);
+    }
+
+    #[test]
+    fn final_answer_commit_rebases_committed_context_exactly_once_from_visible_answer() {
+        let inference = InferenceState::default();
+        let submitted = vec![json!({ "role": "user", "content": "Use tools then answer." })];
+        {
+            let mut inner = inference.inner.lock().unwrap();
+            set_authoritative_context_used(&mut inner, estimate_payload_tokens(&submitted), 4096);
+        }
+
+        let committed = commit_final_assistant_context_for_test(&inference, &submitted, "Final answer only.", 4096)
+            .expect("final answer should produce committed size");
+        let expected = estimate_payload_tokens(&[
+            submitted[0].clone(),
+            json!({ "role": "assistant", "content": "Final answer only." }),
+        ]);
+
+        let inner = inference.inner.lock().unwrap();
+        assert_eq!(committed, expected);
+        assert_eq!(inner.authoritative_context_used, expected);
+        assert_eq!(inner.cumulative_inferred_tokens, 0);
+    }
+
+    #[test]
+    fn progress_only_or_cancelled_finalization_commits_no_assistant_progress() {
+        let inference = InferenceState::default();
+        let submitted = vec![json!({ "role": "user", "content": "Use tools then answer." })];
+        let baseline = estimate_payload_tokens(&submitted);
+        {
+            let mut inner = inference.inner.lock().unwrap();
+            set_authoritative_context_used(&mut inner, baseline, 4096);
+        }
+
+        let committed = commit_final_assistant_context_for_test(&inference, &submitted, "", 4096)
+            .expect("empty finalization keeps submitted baseline");
+
+        let inner = inference.inner.lock().unwrap();
+        assert_eq!(committed, baseline);
+        assert_eq!(inner.authoritative_context_used, baseline);
+    }
+
+    #[test]
+    fn model_facing_tool_result_content_is_flat_and_drops_output_when_truncated() {
+        let mut arguments = std::collections::BTreeMap::new();
+        arguments.insert("test".to_string(), json!("test"));
+
+        let result = crate::tools::ToolExecutionResult {
+            ok: true,
+            tool_name: "test_tool".to_string(),
+            tool_call_id: "call_123".to_string(),
+            permission: "allowed".to_string(),
+            output: Some(json!({"nested": "A very long string that will cause truncation".repeat(500)})),
+            error: None,
+            content_role: "tool".to_string(),
+            instruction_boundary: "boundary".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+            timestamp: "2024-01-01T00:00:00Z".to_string(),
+        };
+
+        // Budget is small enough to force truncation
+        let budget_chars = 1000;
+        let content_str = model_facing_tool_result_content(&result, budget_chars);
+        let content: Value = serde_json::from_str(&content_str).expect("Valid JSON");
+
+        // 1. over-budget model-facing result has root-level outputPreview
+        assert!(content.get("outputPreview").is_some());
+        
+        // 2. root-level modelContextTruncated is present
+        assert_eq!(content.get("modelContextTruncated"), Some(&Value::Bool(true)));
+        
+        // 3. full output is removed/omitted when Electron would omit it
+        assert!(content.get("output").is_none());
+
+        // 4. no nested { output: { preview, modelContextTruncated } } structure is produced
+        // (proven by the fact that `output` is None, but we can explicitly assert it)
+        assert!(content.get("output").is_none());
+        assert!(content.get("modelContextTruncated").is_some());
     }
 }

@@ -6,7 +6,7 @@ use crate::{
 };
 use chrono::Local;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -99,6 +99,48 @@ pub(crate) fn save_model_profile_sync(
     })
 }
 
+/// Lightweight merge of the tool-transport probe outcome into a model profile,
+/// preserving every other field. Mirrors Electron's `patchModelToolTransportProbe`
+/// — it does not snapshot, so it is cheap enough to run on the background probe
+/// completion path.
+pub(crate) fn patch_tool_transport_probe_sync(
+    paths: &CodeDwellerPaths,
+    model_id: &str,
+    tool_transport: &str,
+    runtime_build: Option<&str>,
+    contract_version: u32,
+) -> CommandResult<()> {
+    if model_id.trim().is_empty() {
+        return Ok(());
+    }
+    validate_model_id(model_id)?;
+    let mut profiles = read_profiles(paths)?;
+    let entry = profiles
+        .entry(model_id.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    if let Value::Object(object) = entry {
+        object.insert("toolTransport".to_string(), json!(tool_transport));
+        object.insert(
+            "lastToolProbeAt".to_string(),
+            json!(Local::now().to_rfc3339()),
+        );
+        object.insert("lastToolProbeModelId".to_string(), json!(model_id));
+        object.insert(
+            "lastToolProbeRuntimeBuild".to_string(),
+            json!(runtime_build),
+        );
+        object.insert(
+            "lastToolProbeContractVersion".to_string(),
+            json!(contract_version),
+        );
+    }
+    write_profiles_atomic(paths, &profiles)?;
+    Ok(())
+}
+
 fn normalize_profile(profile: ModelProfile) -> ModelProfile {
     ModelProfile {
         n_gpu_layers: Some(profile.n_gpu_layers.unwrap_or(0)),
@@ -151,6 +193,7 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         last_tool_probe_at: non_empty(profile.last_tool_probe_at),
         last_tool_probe_model_id: non_empty(profile.last_tool_probe_model_id),
         last_tool_probe_runtime_build: non_empty(profile.last_tool_probe_runtime_build),
+        last_tool_probe_contract_version: profile.last_tool_probe_contract_version,
         role: non_empty(profile.role).filter(|r| matches!(r.as_str(), "caveman" | "subagent" | "both")),
     }
 }
@@ -485,5 +528,51 @@ mod tests {
             profile.last_tool_probe_model_id.as_deref(),
             Some("models/local.gguf")
         );
+    }
+
+    #[test]
+    fn patch_tool_transport_probe_persists_and_round_trips() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cd-probe-{nanos}"));
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.clone());
+        fs::create_dir_all(&paths.config).unwrap();
+
+        patch_tool_transport_probe_sync(&paths, "models/local.gguf", "native", Some("llama-b1"), 2)
+            .unwrap();
+
+        let profile = load_model_profile_sync(&paths, "models/local.gguf").unwrap();
+        assert_eq!(profile.tool_transport.as_deref(), Some("native"));
+        assert_eq!(
+            profile.last_tool_probe_model_id.as_deref(),
+            Some("models/local.gguf")
+        );
+        assert_eq!(
+            profile.last_tool_probe_runtime_build.as_deref(),
+            Some("llama-b1")
+        );
+        assert_eq!(profile.last_tool_probe_contract_version, Some(2));
+        assert!(profile.last_tool_probe_at.is_some());
+
+        // A re-probe updates the cached fields in place.
+        patch_tool_transport_probe_sync(
+            &paths,
+            "models/local.gguf",
+            "text-envelope",
+            Some("llama-b2"),
+            3,
+        )
+        .unwrap();
+        let updated = load_model_profile_sync(&paths, "models/local.gguf").unwrap();
+        assert_eq!(updated.tool_transport.as_deref(), Some("text-envelope"));
+        assert_eq!(
+            updated.last_tool_probe_runtime_build.as_deref(),
+            Some("llama-b2")
+        );
+        assert_eq!(updated.last_tool_probe_contract_version, Some(3));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

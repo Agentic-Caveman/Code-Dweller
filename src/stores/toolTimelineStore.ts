@@ -39,8 +39,15 @@ const hostByToolCall = new Map<string, string>();
 function resolveHostMessageId(event: NormalizedToolEvent): string | null {
   const fromEvent = event.correlation.hostMessageId;
   if (fromEvent) {
-    hostByToolCall.set(event.toolCallId, fromEvent);
+    if (event.kind !== "checkpoint") hostByToolCall.set(event.toolCallId, fromEvent);
     return fromEvent;
+  }
+  if (event.kind === "checkpoint") {
+    const state = useChatHistoryStore.getState();
+    if (event.correlation.requestId && event.correlation.requestId === state.activeRequestId) {
+      return state.activeAssistantMessageId ?? null;
+    }
+    return null;
   }
   return hostByToolCall.get(event.toolCallId) ?? null;
 }
@@ -59,11 +66,15 @@ function hostFor(messageId: string, event: NormalizedToolEvent): ToolTimelineHos
 // store, which moves it OUT of the model-facing content (advancing its flush
 // watermark) so the same prose can never be both timeline narration and
 // next-turn model context. Tool I/O never flows through here.
-function pendingProseFor(hostMessageId: string, isNewRow: boolean): string {
-  if (!isNewRow) return "";
+function pendingProseFor(hostMessageId: string, isNewRow: boolean): { prose: string; modelFacingContent: string | null } {
+  if (!isNewRow) return { prose: "", modelFacingContent: null };
   const streaming = useStreamingMessageStore.getState();
-  if (streaming.activeMessageId !== hostMessageId) return "";
-  return streaming.commitProgressFlush();
+  if (streaming.activeMessageId !== hostMessageId) return { prose: "", modelFacingContent: null };
+  const prose = streaming.commitProgressFlush();
+  return {
+    prose,
+    modelFacingContent: prose ? streaming.modelFacingContent() : null,
+  };
 }
 
 function applyEvent(event: NormalizedToolEvent): void {
@@ -74,12 +85,16 @@ function applyEvent(event: NormalizedToolEvent): void {
     if (index < 0) return {};
     const message = state.messages[index];
     const existing = message.toolTimeline;
-    const isNewRow = !existing || !findToolCall(existing, event.toolCallId);
-    const prose = pendingProseFor(hostMessageId, isNewRow);
+    const isNewRow = event.kind === "checkpoint" ? true : !existing || !findToolCall(existing, event.toolCallId);
+    const flush = pendingProseFor(hostMessageId, isNewRow);
     const base = ensureTimeline(existing, hostFor(hostMessageId, event));
-    const nextTimeline = applyToolEvent(base, event, prose);
+    const nextTimeline = applyToolEvent(base, event, flush.prose);
     const messages = state.messages.slice();
-    messages[index] = { ...message, toolTimeline: nextTimeline };
+    messages[index] = {
+      ...message,
+      ...(flush.modelFacingContent !== null ? { content: flush.modelFacingContent } : {}),
+      toolTimeline: nextTimeline,
+    };
     return { messages };
   });
 }

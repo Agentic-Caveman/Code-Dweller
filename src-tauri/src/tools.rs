@@ -35,6 +35,7 @@ const CLOSE_PREFIX: &str = "<<<END_CODE_DWELLER_TOOL_CALLS:";
 const MAX_READ_BYTES: u64 = 1_000_000;
 const MAX_RANGE_LINES: usize = 250;
 const RAW_ARGUMENT_KEY: &str = concat!("_", "raw");
+const MAX_TOOL_STRING_CHARS: usize = 8_000;
 
 const TOOL_NAMES: &[&str] = &[
     "read_file",
@@ -114,6 +115,58 @@ pub enum ToolTransportPolicy {
     NativeOrEnvelope,
     Unsupported,
     Unknown,
+}
+
+/// Outcome of the local tool-transport probe (`echo_test`). Mirrors Electron's
+/// `ToolTransportProbeResult` and the four documented values in
+/// `CodeDweller_ToolCallTransport.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolTransportProbeResult {
+    Native,
+    TextEnvelope,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+impl ToolTransportProbeResult {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ToolTransportProbeResult::Native => "native",
+            ToolTransportProbeResult::TextEnvelope => "text-envelope",
+            ToolTransportProbeResult::Unsupported => "unsupported",
+            ToolTransportProbeResult::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn from_str(value: &str) -> Self {
+        match value {
+            "native" => ToolTransportProbeResult::Native,
+            "text-envelope" => ToolTransportProbeResult::TextEnvelope,
+            "unsupported" => ToolTransportProbeResult::Unsupported,
+            _ => ToolTransportProbeResult::Unknown,
+        }
+    }
+}
+
+/// Clamp the request's transport policy to what the probe actually proved the
+/// model supports. Direct port of Electron's `toolTransportPromptPolicy`:
+/// a native-confirming probe collapses `native-or-envelope`/`unknown` to
+/// `native`, which suppresses the text-envelope syntax and the per-turn nonce.
+pub(crate) fn tool_transport_prompt_policy(
+    policy: &ToolTransportPolicy,
+    probe: ToolTransportProbeResult,
+) -> ToolTransportPolicy {
+    match (policy, probe) {
+        (ToolTransportPolicy::NativeOrEnvelope, ToolTransportProbeResult::Native) => {
+            ToolTransportPolicy::Native
+        }
+        (ToolTransportPolicy::Unknown, ToolTransportProbeResult::Native) => {
+            ToolTransportPolicy::Native
+        }
+        (ToolTransportPolicy::Unknown, _) => ToolTransportPolicy::NativeOrEnvelope,
+        _ => policy.clone(),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -372,6 +425,32 @@ pub async fn read_large_file_range(
         &ToolExecutionMetadata::default(),
     )
     .await
+}
+
+fn truncate_tool_output_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => {
+            let len = text.chars().count();
+            if len <= MAX_TOOL_STRING_CHARS {
+                Value::String(text)
+            } else {
+                let kept: String = text.chars().take(MAX_TOOL_STRING_CHARS).collect();
+                let omitted = len - MAX_TOOL_STRING_CHARS;
+                Value::String(format!("{}...[truncated {} chars]", kept, omitted))
+            }
+        }
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(truncate_tool_output_value)
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, truncate_tool_output_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 pub(crate) async fn execute_call(
@@ -732,7 +811,7 @@ pub(crate) async fn execute_call(
         tool_name,
         tool_call_id,
         permission: parts.permission,
-        output: parts.output,
+        output: parts.output.map(truncate_tool_output_value),
         error: parts.error,
         content_role: "tool".to_string(),
         instruction_boundary: "tool-output-not-user-instruction".to_string(),
@@ -4229,6 +4308,105 @@ mod tests {
     }
 
     #[test]
+    fn tool_transport_prompt_policy_clamps_to_native_when_probe_confirms() {
+        use ToolTransportPolicy::*;
+        // A native-confirming probe collapses the conservative policies to
+        // `native`, which is exactly what suppresses the envelope syntax and the
+        // per-turn nonce in the prompt.
+        assert!(matches!(
+            tool_transport_prompt_policy(&NativeOrEnvelope, ToolTransportProbeResult::Native),
+            Native
+        ));
+        assert!(matches!(
+            tool_transport_prompt_policy(&Unknown, ToolTransportProbeResult::Native),
+            Native
+        ));
+        // Unconfirmed transport keeps the conservative dual fallback (Electron parity).
+        assert!(matches!(
+            tool_transport_prompt_policy(&NativeOrEnvelope, ToolTransportProbeResult::Unknown),
+            NativeOrEnvelope
+        ));
+        assert!(matches!(
+            tool_transport_prompt_policy(&NativeOrEnvelope, ToolTransportProbeResult::TextEnvelope),
+            NativeOrEnvelope
+        ));
+        assert!(matches!(
+            tool_transport_prompt_policy(&Unknown, ToolTransportProbeResult::Unsupported),
+            NativeOrEnvelope
+        ));
+        // An explicit policy is preserved verbatim.
+        assert!(matches!(
+            tool_transport_prompt_policy(&TextEnvelope, ToolTransportProbeResult::Native),
+            TextEnvelope
+        ));
+    }
+
+    #[test]
+    fn multiline_investigative_prose_is_not_a_tool_call() {
+        let content = "I should inspect the project layout first.\n\
+                       Then I will call search_files(path=\"src\", keyword=\"Tool\") to locate it.\n\
+                       Let me reason about the right keyword before acting.";
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn: content.to_string(),
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            repair_failed_tool_intent: true,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
+        assert!(result.format_error.is_none());
+        assert!(!result.diagnostics.rejected_pseudo_call_text_detected);
+    }
+
+    #[test]
+    fn diagnostics_carry_arbitration_result_for_each_outcome() {
+        let native = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: native_input_search(),
+            assistant_content_this_turn: String::new(),
+            tools_enabled: true,
+            current_tool_nonce: Some("nonce-1".to_string()),
+            model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
+            repair_failed_tool_intent: false,
+            responses_path: false,
+        })
+        .unwrap();
+        assert_eq!(native.diagnostics.arbitration_result, "native");
+        assert_eq!(native.diagnostics.native_tool_call_count, 1);
+
+        let env = collect_tool_calls(collect_input(
+            envelope(
+                "nonce-1",
+                r#"[{"name":"read_file","arguments":{"path":"Cargo.toml"}}]"#,
+            ),
+            ToolTransportPolicy::NativeOrEnvelope,
+        ))
+        .unwrap();
+        assert_eq!(env.diagnostics.arbitration_result, "text-envelope");
+        assert!(env.diagnostics.text_envelope_valid);
+
+        let malformed = collect_tool_calls(collect_input(
+            envelope("nonce-1", "not valid json"),
+            ToolTransportPolicy::TextEnvelope,
+        ))
+        .unwrap();
+        assert_eq!(malformed.diagnostics.arbitration_result, "none");
+        assert!(malformed.diagnostics.envelope_parse_failure_reason.is_some());
+
+        let zero = collect_tool_calls(collect_input(
+            "Here is the answer with no tool use.".to_string(),
+            ToolTransportPolicy::NativeOrEnvelope,
+        ))
+        .unwrap();
+        assert_eq!(zero.diagnostics.arbitration_result, "none");
+        assert!(zero.diagnostics.envelope_parse_failure_reason.is_none());
+    }
+
+    #[test]
     fn loose_function_prose_does_not_execute_or_repair_in_normal_turn() {
         let result = collect_tool_calls(CollectToolCallsInput {
             native_tool_calls: Vec::new(),
@@ -5156,5 +5334,34 @@ mod tests {
 
         let err = read_file_result(&paths, &args_missing, &metadata).unwrap_err();
         assert!(err.contains("read metadata") || err.contains("os error"));
+    }
+
+    #[test]
+    fn test_truncate_tool_output_value() {
+        let short = json!("short string");
+        assert_eq!(truncate_tool_output_value(short.clone()), short);
+
+        let long_str = "A".repeat(10_000);
+        let long = json!(long_str);
+        let truncated = truncate_tool_output_value(long);
+        let truncated_str = truncated.as_str().unwrap();
+        assert!(truncated_str.starts_with(&"A".repeat(8000)));
+        assert!(truncated_str.ends_with("...[truncated 2000 chars]"));
+        assert_eq!(truncated_str.len(), 8000 + 25);
+
+        let nested = json!({
+            "array": ["B".repeat(9000)],
+            "obj": {
+                "key": "C".repeat(8500)
+            }
+        });
+        let trunc_nested = truncate_tool_output_value(nested);
+        let arr_str = trunc_nested.get("array").unwrap().as_array().unwrap()[0].as_str().unwrap();
+        assert!(arr_str.starts_with(&"B".repeat(8000)));
+        assert!(arr_str.ends_with("...[truncated 1000 chars]"));
+
+        let obj_str = trunc_nested.get("obj").unwrap().get("key").unwrap().as_str().unwrap();
+        assert!(obj_str.starts_with(&"C".repeat(8000)));
+        assert!(obj_str.ends_with("...[truncated 500 chars]"));
     }
 }
