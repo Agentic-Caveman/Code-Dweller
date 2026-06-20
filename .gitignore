@@ -29,3 +29,9 @@ Code Dweller/
 src-tauri/binaries/*.dll
 src-tauri/binaries/llama/
 src-tauri/binaries/chrome-headless-shell-win64/
+
+# Runtime sidecars / third-party binary payloads are not source Git
+src-tauri/binaries/**
+!src-tauri/binaries/
+!src-tauri/binaries/.gitkeep
+!src-tauri/binaries/README.md
