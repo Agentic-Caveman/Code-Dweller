@@ -38,6 +38,6 @@
     "puppeteer": "^25.1.0",
     "tailwindcss": "^4.3.0",
     "typescript": "~5.8.3",
-    "vite": "^7.0.4"
+    "vite": "^7.3.5"
   }
 }
