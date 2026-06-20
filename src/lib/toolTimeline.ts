@@ -91,9 +91,30 @@ export interface ToolCall {
   lastEventSeq?: number;
 }
 
+export interface ToolWorkspaceCheckpoint {
+  checkpointId: string;
+  supersededCheckpointId?: string;
+  collapsedPairs: number;
+  retainedPairs: number;
+  toolWorkspaceTokensBefore?: number;
+  toolWorkspaceTokensAfter?: number;
+  targetToolWorkspaceTokens?: number;
+  projectedTokensBefore?: number;
+  projectedTokensAfter?: number;
+  serializationChannel?: string;
+  fallbackUsed?: boolean;
+  serializationReason?: string;
+  checkpointReason?: string;
+  checkpointTrigger?: string;
+  compactedPromptFootprint?: number;
+  cumulativeInferredUsageContribution?: number;
+  internal?: boolean;
+}
+
 export type ToolTimelineItem =
   | { kind: "progress"; id: string; content: string }
-  | { kind: "toolGroup"; id: string; title: string; tools: ToolCall[] };
+  | { kind: "toolGroup"; id: string; title: string; tools: ToolCall[] }
+  | { kind: "checkpoint"; id: string; checkpoint: ToolWorkspaceCheckpoint };
 
 export interface ToolTimeline {
   schemaVersion: number;
@@ -166,6 +187,12 @@ function makeId(prefix: string): string {
 
 type NormalizedToolEventBody =
   | {
+      kind: "checkpoint";
+      checkpoint: ToolWorkspaceCheckpoint;
+      correlation: ToolCorrelation;
+      timestamp?: string;
+    }
+  | {
       kind: "started";
       toolCallId: string;
       toolName: string;
@@ -209,6 +236,7 @@ type NormalizedToolEventBody =
 
 // Every normalized event carries the backend per-run `seq` (TIMELINE-ORDER-001).
 export type NormalizedToolEvent = NormalizedToolEventBody & { seq?: number };
+type NormalizedToolLifecycleEvent = Exclude<NormalizedToolEvent, { kind: "checkpoint" }>;
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -257,12 +285,41 @@ function correlationFrom(event: ExecutionEvent, toolCallId: string): ToolCorrela
  *  if the event is not part of the tool lifecycle. */
 export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEvent | null {
   const type = str(event.type);
-  const toolCallId = str(event.toolCallId);
-  if (!type || !toolCallId) return null;
-  const correlation = correlationFrom(event, toolCallId);
-  const timestamp = str(event.timestamp);
+  if (!type) return null;
   const seq = typeof event.seq === "number" ? event.seq : undefined;
   const withSeq = (body: NormalizedToolEventBody): NormalizedToolEvent => ({ ...body, seq });
+  const timestamp = str(event.timestamp);
+  if (type === "toolWorkspaceCheckpointed") {
+    const checkpointId = str(event.checkpointId);
+    if (!checkpointId) return null;
+    return withSeq({
+      kind: "checkpoint",
+      checkpoint: {
+        checkpointId,
+        supersededCheckpointId: str(event.supersededCheckpointId),
+        collapsedPairs: typeof event.collapsedPairs === "number" ? event.collapsedPairs : 0,
+        retainedPairs: typeof event.retainedPairs === "number" ? event.retainedPairs : 0,
+        toolWorkspaceTokensBefore: typeof event.toolWorkspaceTokensBefore === "number" ? event.toolWorkspaceTokensBefore : undefined,
+        toolWorkspaceTokensAfter: typeof event.toolWorkspaceTokensAfter === "number" ? event.toolWorkspaceTokensAfter : undefined,
+        targetToolWorkspaceTokens: typeof event.targetToolWorkspaceTokens === "number" ? event.targetToolWorkspaceTokens : undefined,
+        projectedTokensBefore: typeof event.projectedTokensBefore === "number" ? event.projectedTokensBefore : undefined,
+        projectedTokensAfter: typeof event.projectedTokensAfter === "number" ? event.projectedTokensAfter : undefined,
+        serializationChannel: str(event.serializationChannel),
+        fallbackUsed: event.fallbackUsed === true,
+        serializationReason: str(event.serializationReason),
+        checkpointReason: str(event.checkpointReason),
+        checkpointTrigger: str(event.checkpointTrigger),
+        compactedPromptFootprint: typeof event.compactedPromptFootprint === "number" ? event.compactedPromptFootprint : undefined,
+        cumulativeInferredUsageContribution: typeof event.cumulativeInferredUsageContribution === "number" ? event.cumulativeInferredUsageContribution : undefined,
+        internal: event.internal === true,
+      },
+      correlation: correlationFrom(event, checkpointId),
+      timestamp,
+    });
+  }
+  const toolCallId = str(event.toolCallId);
+  if (!toolCallId) return null;
+  const correlation = correlationFrom(event, toolCallId);
 
   switch (type) {
     case "toolCallStarted": {
@@ -368,7 +425,7 @@ export function flushProgress(timeline: ToolTimeline, prose: string): ToolTimeli
   };
 }
 
-function statusForEvent(event: NormalizedToolEvent): ToolCallStatus {
+function statusForEvent(event: NormalizedToolLifecycleEvent): ToolCallStatus {
   switch (event.kind) {
     case "started":
       return event.status;
@@ -401,7 +458,7 @@ function nextStatus(
   return candidate;
 }
 
-function createRowFromEvent(event: NormalizedToolEvent): ToolCall {
+function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
   const toolName =
     "toolName" in event && event.toolName ? event.toolName : "tool";
   const target =
@@ -422,7 +479,7 @@ function createRowFromEvent(event: NormalizedToolEvent): ToolCall {
   };
 }
 
-function mergeRow(row: ToolCall, event: NormalizedToolEvent): ToolCall {
+function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall {
   // Stale-event guard (TIMELINE-ORDER-001): a lower-seq event arriving after a
   // higher-seq one must not mutate the row. This protects a terminal state
   // (denied/cancelled/success/failed) from being overwritten by a late earlier
@@ -488,6 +545,16 @@ export function applyToolEvent(
   event: NormalizedToolEvent,
   pendingProse = "",
 ): ToolTimeline {
+  if (event.kind === "checkpoint") {
+    const flushed = flushProgress(timeline, pendingProse);
+    return {
+      ...flushed,
+      items: [
+        ...flushed.items,
+        { kind: "checkpoint", id: makeId("checkpoint"), checkpoint: event.checkpoint },
+      ],
+    };
+  }
   const located = findToolIndex(timeline, event.toolCallId);
   if (!located) {
     const flushed = flushProgress(timeline, pendingProse);

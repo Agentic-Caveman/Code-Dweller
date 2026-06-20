@@ -103,6 +103,8 @@ struct SidecarInner {
     last_runtime_lane: String,
     last_runtime_binary: String,
     last_recommended_parallel: u32,
+    last_chat_template: Option<String>,
+    last_chat_template_caps: Option<Value>,
     last_placement: Option<MeasuredPlacement>,
     pending_devices: Vec<PlacementDevice>,
     // Ring buffer of recent llama-server error/failure stderr lines, used to
@@ -160,6 +162,12 @@ pub struct ModelProfile {
     pub last_tool_probe_model_id: Option<String>,
     #[serde(alias = "last_tool_probe_runtime_build")]
     pub last_tool_probe_runtime_build: Option<String>,
+    /// Probe request/classifier contract version that produced `tool_transport`.
+    /// A cached result is only trustworthy when this matches the current
+    /// `PROBE_CONTRACT_VERSION`; an older/missing version marks the entry
+    /// repair-eligible so a corrected probe can replace a stale result.
+    #[serde(alias = "last_tool_probe_contract_version")]
+    pub last_tool_probe_contract_version: Option<u32>,
     /// Which agent(s) this model serves: "caveman" (main chat), "subagent", or "both".
     pub role: Option<String>,
 }
@@ -178,6 +186,8 @@ pub struct SidecarStatus {
     pub runtime_lane: String,
     pub runtime_binary: String,
     pub recommended_parallel: u32,
+    pub chat_template: Option<String>,
+    pub chat_template_caps: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -239,6 +249,12 @@ struct RuntimeCommandPlan {
     path_prepend: PathBuf,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct SidecarProps {
+    chat_template: Option<String>,
+    chat_template_caps: Option<Value>,
+}
+
 #[tauri::command]
 pub async fn load_model(
     app: AppHandle,
@@ -256,7 +272,8 @@ pub async fn load_model(
         embedding_model_id: None,
         ..profile
     };
-    load_model_inner(
+    let is_repair_load = profile.repair_load == Some(true);
+    let status = load_model_inner(
         &app,
         paths.inner(),
         sidecar.inner(),
@@ -264,7 +281,30 @@ pub async fn load_model(
         profile,
         SidecarKind::Inference,
     )
-    .await
+    .await?;
+    // After a successful, non-repair inference load, classify the model's
+    // tool-call transport in the background (Electron parity). A native result
+    // clamps the prompt policy so the per-turn text-envelope nonce is never
+    // injected into the early prompt — preserving llama.cpp's append-only
+    // prompt prefix / cache.
+    if status.loaded && !is_repair_load {
+        let app_for_probe = app.clone();
+        let probe_model_id = status.model_id.clone();
+        let runtime_build = if status.runtime_binary.trim().is_empty() {
+            None
+        } else {
+            Some(status.runtime_binary.clone())
+        };
+        tauri::async_runtime::spawn(async move {
+            crate::inference::run_tool_transport_probe_if_needed(
+                app_for_probe,
+                probe_model_id,
+                runtime_build,
+            )
+            .await;
+        });
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -622,6 +662,8 @@ async fn load_model_inner(
         inner.last_runtime_lane = resolved.runtime_lane.clone();
         inner.last_runtime_binary = resolved.runtime_binary.clone();
         inner.last_recommended_parallel = resolved.recommended_parallel;
+        inner.last_chat_template = None;
+        inner.last_chat_template_caps = None;
         inner.pending_devices = Vec::new();
         inner.recent_error_lines = Vec::new();
     }
@@ -656,6 +698,12 @@ async fn load_model_inner(
         inner.loaded = true;
         inner.health_ready = true;
         inner.context_max = resolved.ctx_size;
+    }
+
+    if let Some(props) = capture_sidecar_props(port).await {
+        let mut inner = sidecar.inner.lock().unwrap();
+        inner.last_chat_template = props.chat_template;
+        inner.last_chat_template_caps = props.chat_template_caps;
     }
 
     let post_load_vram = query_vram_snapshots();
@@ -748,6 +796,8 @@ async fn unload_model_inner(
         inner.last_runtime_lane.clear();
         inner.last_runtime_binary.clear();
         inner.last_recommended_parallel = 0;
+        inner.last_chat_template = None;
+        inner.last_chat_template_caps = None;
         (child, model_id, pid)
     };
 
@@ -1305,6 +1355,22 @@ async fn wait_for_ready(
     Err(CommandError::ModelLoadFailed(format!(
         "llama-server did not become ready within {timeout_ms}ms"
     )))
+}
+
+async fn capture_sidecar_props(port: u16) -> Option<SidecarProps> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/props"))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<SidecarProps>().await.ok()
 }
 
 fn health_is_ready(port: u16) -> bool {
@@ -2029,6 +2095,8 @@ fn sidecar_status(sidecar: &LlamaSidecarState) -> SidecarStatus {
         runtime_lane: inner.last_runtime_lane.clone(),
         runtime_binary: inner.last_runtime_binary.clone(),
         recommended_parallel: inner.last_recommended_parallel,
+        chat_template: inner.last_chat_template.clone(),
+        chat_template_caps: inner.last_chat_template_caps.clone(),
     }
 }
 
@@ -2190,6 +2258,26 @@ mod tests {
             .expect("cpu lane tensor split should be ignored");
 
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn sidecar_status_exposes_runtime_chat_template_props() {
+        let sidecar = LlamaSidecarState::default();
+        {
+            let mut inner = sidecar.inner.lock().unwrap();
+            inner.loaded = true;
+            inner.model_id = "local.gguf".to_string();
+            inner.port = 4321;
+            inner.context_max = 8192;
+            inner.last_chat_template = Some("{{ system }} {{ user }}".to_string());
+            inner.last_chat_template_caps = Some(json!({ "supports_system_role": true }));
+        }
+
+        let status = sidecar_status(&sidecar);
+        let serialized = serde_json::to_value(status).expect("status serializes");
+
+        assert_eq!(serialized["chatTemplate"], "{{ system }} {{ user }}");
+        assert_eq!(serialized["chatTemplateCaps"]["supports_system_role"], true);
     }
 
     #[test]

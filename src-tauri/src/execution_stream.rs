@@ -367,6 +367,8 @@ pub enum ExecutionEventType {
     ToolCoverageIncomplete,
     #[serde(rename = "toolWorkspaceCheckpointed")]
     ToolWorkspaceCheckpointed,
+    #[serde(rename = "toolWorkspaceCheckpointSkipped")]
+    ToolWorkspaceCheckpointSkipped,
     #[serde(rename = "userRejectedTask")]
     UserRejectedTask,
     #[serde(rename = "visionStateChanged")]

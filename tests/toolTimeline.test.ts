@@ -90,6 +90,30 @@ function executed(
   };
 }
 
+function checkpoint(extra: Record<string, unknown> = {}): ExecutionEvent {
+  return {
+    type: "toolWorkspaceCheckpointed",
+    requestId: "chat-req-1",
+    checkpointId: "twc-1",
+    collapsedPairs: 2,
+    retainedPairs: 1,
+    toolWorkspaceTokensBefore: 3000,
+    toolWorkspaceTokensAfter: 1200,
+    targetToolWorkspaceTokens: 2048,
+    projectedTokensBefore: 3600,
+    projectedTokensAfter: 1800,
+    serializationChannel: "user-envelope",
+    fallbackUsed: true,
+    serializationReason: "subscription_provider_internal_channel_unavailable",
+    checkpointReason: "checkpoint_threshold",
+    checkpointTrigger: "context_pressure",
+    compactedPromptFootprint: 1800,
+    cumulativeInferredUsageContribution: 3600,
+    internal: true,
+    ...extra,
+  };
+}
+
 // --- 4. Direct chat: one tool row by toolCallId ----------------------------
 
 describe("direct-chat single tool row", () => {
@@ -259,6 +283,18 @@ describe("correlation", () => {
     expect(normalizeExecutionEvent({ type: "toolExecuted" })).toBeNull(); // no toolCallId
   });
 
+  test("toolWorkspaceCheckpointed normalizes without a toolCallId", () => {
+    const event = normalizeExecutionEvent(checkpoint({ hostMessageId: "assistant-1" }));
+    expect(event?.kind).toBe("checkpoint");
+    if (event?.kind !== "checkpoint") throw new Error("expected checkpoint");
+    expect(event.checkpoint.collapsedPairs).toBe(2);
+    expect(event.checkpoint.toolWorkspaceTokensAfter).toBe(1200);
+    expect(event.checkpoint.checkpointReason).toBe("checkpoint_threshold");
+    expect(event.checkpoint.compactedPromptFootprint).toBe(1800);
+    expect(event.checkpoint.internal).toBe(true);
+    expect(event.correlation.hostMessageId).toBe("assistant-1");
+  });
+
   test("permission prompt correlation uses hostRequestId, not permission requestId", () => {
     const event = normalizeExecutionEvent({
       type: "permissionRequested",
@@ -270,6 +306,36 @@ describe("correlation", () => {
       targetView: { summary: "Read file" },
     });
     expect(event?.correlation.requestId).toBe("chat-req-1");
+  });
+});
+
+describe("tool workspace checkpoints", () => {
+  test("checkpoint item flushes pending prose and does not create a tool row", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, checkpoint({ hostMessageId: "assistant-1" }), "I compacted the tool workspace.");
+
+    expect(timeline.items[0].kind).toBe("progress");
+    expect(timeline.items[1].kind).toBe("checkpoint");
+    expect(progressItems(timeline)[0].content).toBe("I compacted the tool workspace.");
+    expect(countToolRows(timeline, "twc-1")).toBe(0);
+  });
+
+  test("live checkpoint attaches only to matching active request host", () => {
+    resetToolTimelineAssemblerState();
+    useChatHistoryStore.setState({
+      activeRequestId: "chat-req-1",
+      activeAssistantMessageId: "assistant-1",
+      messages: [{ id: "assistant-1", role: "assistant", content: "", status: "streaming", createdAt: 1 }],
+      interactionMode: "caveman",
+    });
+
+    ingestExecutionEvent(checkpoint());
+    let message = useChatHistoryStore.getState().messages[0];
+    expect(message.toolTimeline?.items.some((item) => item.kind === "checkpoint")).toBe(true);
+
+    ingestExecutionEvent(checkpoint({ requestId: "newer-req", checkpointId: "twc-late" }));
+    message = useChatHistoryStore.getState().messages[0];
+    expect(message.toolTimeline?.items.filter((item) => item.kind === "checkpoint")).toHaveLength(1);
   });
 });
 
@@ -420,6 +486,33 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
     // ...but they are present on the tool row
     expect(findToolCall(timeline, "live-call-2")!.output?.stdout).toBe("a.ts b.ts c.ts");
     expect(findToolCall(timeline, "live-call-2")!.runtime).toBe("powershell");
+  });
+
+  test("late progress flush after finalization removes prose from persisted assistant content", () => {
+    const hostId = "assistant-live-race";
+    setupHost(hostId);
+    const prose = "Let me inspect before answering.";
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    streaming.appendContent(prose);
+
+    finalizeHost(hostId, prose);
+    expect(hostMessage(hostId).content).toBe(prose);
+
+    ingestExecutionEvent({
+      type: "toolCallStarted",
+      toolCallId: "live-call-race",
+      toolName: "read_file",
+      status: "pending",
+      requestId: "live-req-race",
+      hostMessageId: hostId,
+      targetView: { path: "src/App.tsx", summary: "Read src/App.tsx" },
+    });
+
+    const finalized = hostMessage(hostId);
+    expect(progressItems(finalized.toolTimeline!).map((item) => item.content)).toEqual([prose]);
+    expect(finalized.content).toBe("");
+    expect(JSON.stringify(toModelHistory([finalized]))).not.toContain(prose);
   });
 });
 

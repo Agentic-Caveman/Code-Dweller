@@ -2591,7 +2591,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   // bubble so raw JSON never flashes; the final routed content replaces it.
   const liveContent =
     streamingActiveMessageId === message.id
-      ? stripPlanDelimitedRegion(streamingContent) || message.content
+      ? stripPlanDelimitedRegion(streamingContent)
       : message.content;
   const liveReasoningContent =
     streamingActiveMessageId === message.id
