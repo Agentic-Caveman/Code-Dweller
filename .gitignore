@@ -57,3 +57,6 @@ audit/
 /BOOTSTRAP_PARITY_PLAN.md
 /code-dweller-logo.png
 /head_inference.rs
+
+# Local stable/runtime folder
+/Stable/
