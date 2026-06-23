@@ -683,6 +683,8 @@ I am talking to {{userName}}.
 
 <<WHERE_SECTION>>
 ## Tools available
+Use native tools first for repository inspection: search_files / search_large_file to locate text, read_around_match / read_file_range / read_large_file_range to read, list_directory for directory listings. Do not use run_command for basic file reading, directory listing, or text search when a native tool can do it; use run_command only for shell-specific operations that native tools cannot express.
+
 - **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
 - **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
 - **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
@@ -693,8 +695,8 @@ I am talking to {{userName}}.
 - **write_file** — Write UTF-8 text to guarded paths
 - **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
 - **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
-- **run_command** — Run shell commands via PowerShell/CMD
 - **list_directory** — List files and folders in a directory
+- **run_command** — Run shell commands via PowerShell/CMD. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.
 - **watch_file** — Monitor a file for changes and return new content since last check
 - **watch_directory** — Monitor a directory for new or modified files since last check
 - **run_process_check** — Check if a process is running by name, returns PID if found
@@ -788,6 +790,8 @@ When every phase in a delegated plan is complete, I produce a plain-language sum
 
 <<WHERE_SECTION>>
 ## Tools available
+Use native tools first for repository inspection: search_files / search_large_file to locate text, read_around_match / read_file_range / read_large_file_range to read, list_directory for directory listings. Do not use run_command for basic file reading, directory listing, or text search when a native tool can do it; use run_command only for shell-specific operations that native tools cannot express.
+
 - **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
 - **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
 - **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
@@ -798,8 +802,8 @@ When every phase in a delegated plan is complete, I produce a plain-language sum
 - **write_file** — Write UTF-8 text to guarded paths
 - **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
 - **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
-- **run_command** — Run shell commands via PowerShell/CMD
 - **list_directory** — List files and folders in a directory
+- **run_command** — Run shell commands via PowerShell/CMD. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.
 - **watch_file** — Monitor a file for changes and return new content since last check
 - **watch_directory** — Monitor a directory for new or modified files since last check
 - **run_process_check** — Check if a process is running by name, returns PID if found
@@ -882,6 +886,8 @@ When every phase in a delegated plan is complete, I produce a plain-language sum
 
 <<WHERE_SECTION>>
 ## Tools available
+Use native tools first for repository inspection: search_files / search_large_file to locate text, read_around_match / read_file_range / read_large_file_range to read, list_directory for directory listings. Do not use run_command for basic file reading, directory listing, or text search when a native tool can do it; use run_command only for shell-specific operations that native tools cannot express.
+
 - **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
 - **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
 - **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
@@ -892,8 +898,8 @@ When every phase in a delegated plan is complete, I produce a plain-language sum
 - **write_file** — Write UTF-8 text to guarded paths
 - **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
 - **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
-- **run_command** — Run shell commands via PowerShell/CMD
 - **list_directory** — List files and folders in a directory
+- **run_command** — Run shell commands via PowerShell/CMD. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.
 - **watch_file** — Monitor a file for changes and return new content since last check
 - **watch_directory** — Monitor a directory for new or modified files since last check
 - **run_process_check** — Check if a process is running by name, returns PID if found
@@ -1074,6 +1080,17 @@ mod tests {
         assert!(caveman.contains("## Tools available"));
         assert!(caveman.contains("search_files"));
         assert!(caveman.contains("run_command"));
+
+        // Native inspection tools must be presented before run_command, and the
+        // run_command entry must mark itself last-resort for basic read/list/search.
+        let list_at = caveman.find("- **list_directory**").expect("list_directory listed");
+        let run_at = caveman.find("- **run_command**").expect("run_command listed");
+        assert!(
+            list_at < run_at,
+            "list_directory must appear before run_command in the seeded tool list"
+        );
+        assert!(caveman.contains("LAST RESORT only"));
+        assert!(caveman.contains("Use native tools first for repository inspection"));
 
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);

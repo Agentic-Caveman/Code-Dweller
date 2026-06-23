@@ -44,6 +44,13 @@
 
 use std::path::{Path, PathBuf};
 
+/// Host path separator. Windows containment is `\`-anchored and case-insensitive;
+/// Unix is `/`-anchored and case-sensitive.
+#[cfg(windows)]
+const SEP: char = '\\';
+#[cfg(not(windows))]
+const SEP: char = '/';
+
 /// Normalize path text for FS-free protected-boundary classification:
 /// slash-normalize + ASCII case-fold first, then strip Windows verbatim
 /// prefixes using lowercase literals, then lexically collapse `.` and `..`
@@ -52,6 +59,13 @@ use std::path::{Path, PathBuf};
 /// The fold-first order is deliberate and load-bearing: the verbatim stripper
 /// below matches the lowercase literal `\\?\unc\` precisely because it only ever
 /// runs on already-folded input. See `strips_verbatim_unc_prefix`.
+///
+/// SEC-PATHSAFE-002: normalization is platform-aware. Windows is case-insensitive,
+/// `\`-separated, with drive/UNC roots and verbatim prefixes. Unix is
+/// case-SENSITIVE and `/`-separated with no drive/UNC/verbatim concepts — folding
+/// case there made `/tmp/App` match `/tmp/app`, and rewriting `/` to `\` turned
+/// real Unix paths into single un-canonicalizable components (Codex P1 findings).
+#[cfg(windows)]
 pub(crate) fn normalize(path: &str) -> String {
     let lowered = path.replace('/', "\\").to_ascii_lowercase();
     let trimmed = lowered.trim_end_matches('\\');
@@ -67,6 +81,30 @@ pub(crate) fn normalize(path: &str) -> String {
     collapse_dot_segments(&stripped)
 }
 
+#[cfg(not(windows))]
+pub(crate) fn normalize(path: &str) -> String {
+    // Unix: case-sensitive, `/`-separated, no drive/UNC/verbatim. Lexically collapse
+    // `.`/`..` without escaping the filesystem root, and preserve separators so the
+    // result is a valid native path that `PathBuf::canonicalize` can resolve.
+    let absolute = path.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    let body = out.join("/");
+    if absolute {
+        format!("/{body}")
+    } else {
+        body
+    }
+}
+
 /// True when `target` is the root itself or sits beneath it. Both arguments must
 /// already be `normalize`d. The comparison is separator-anchored so a sibling
 /// whose name merely starts with the root (`…\boot-notes` vs `…\boot`) is not
@@ -75,7 +113,7 @@ pub(crate) fn is_within(target: &str, root: &str) -> bool {
     if root.is_empty() {
         return false;
     }
-    target == root || target.starts_with(&format!("{root}\\"))
+    target == root || target.starts_with(&format!("{root}{SEP}"))
 }
 
 /// Resolve a path for containment comparison against a *real* filesystem root,
@@ -113,7 +151,7 @@ pub(crate) fn resolve_for_containment(path: &Path) -> String {
         if let Ok(canonical) = probe.canonicalize() {
             let mut base = normalize(&canonical.to_string_lossy());
             for name in remainder.iter().rev() {
-                base.push('\\');
+                base.push(SEP);
                 base.push_str(name);
             }
             return normalize(&base);
@@ -152,7 +190,8 @@ pub(crate) fn contains(root: &Path, target: &Path) -> bool {
 /// Collapse `.` / `..` path segments on an already slash-unified, case-folded,
 /// verbatim-stripped string. `..` can never pop above the path root (a drive
 /// like `c:` or a UNC `\\server\share` prefix), so a target cannot escape its
-/// volume by stacking `..`.
+/// volume by stacking `..`. Windows-only: Unix `normalize` collapses `/` inline.
+#[cfg(windows)]
 fn collapse_dot_segments(path: &str) -> String {
     let (root, rest) = split_root(path);
     let mut out: Vec<&str> = Vec::new();
@@ -179,6 +218,7 @@ fn collapse_dot_segments(path: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 enum Root<'a> {
     /// No recognizable absolute root (relative path); `..` may collapse freely.
     None,
@@ -191,7 +231,8 @@ enum Root<'a> {
 }
 
 /// Split a normalized path into the volume root that `..` may not escape and the
-/// remainder to be collapsed.
+/// remainder to be collapsed. Windows-only.
+#[cfg(windows)]
 fn split_root(path: &str) -> (Root<'_>, &str) {
     if let Some(rest) = path.strip_prefix("\\\\") {
         // UNC: preserve the leading `\\`; server/share collapse as normal
@@ -211,7 +252,12 @@ fn split_root(path: &str) -> (Root<'_>, &str) {
 mod tests {
     use super::*;
 
-    // --- normalize: separators, case, verbatim, trailing ---------------------
+    // --- Windows normalization: case-fold, `\`-separators, drive/UNC roots ----
+    // SEC-PATHSAFE-002: these assert Windows-specific normalization and run only on
+    // Windows. Unix normalization is case-sensitive and `/`-separated (see unix_norm).
+    #[cfg(windows)]
+    mod windows_norm {
+        use super::super::*;
 
     #[test]
     fn unifies_slashes_and_case() {
@@ -336,6 +382,29 @@ mod tests {
         assert!(is_within(&normalize("\\\\server\\share\\app\\sub\\f"), &root));
         assert!(!is_within(&normalize("\\\\server\\share\\other"), &root));
     }
+    } // mod windows_norm
+
+    // --- Unix normalization: case-SENSITIVE, `/`-separated (SEC-PATHSAFE-002) --
+    #[cfg(unix)]
+    mod unix_norm {
+        use super::super::*;
+
+        #[test]
+        fn unix_is_case_sensitive() {
+            // `/tmp/App` and `/tmp/app` are distinct on a case-sensitive FS and must
+            // not be treated as the same path (Codex P1 finding 1).
+            assert_ne!(normalize("/tmp/App"), normalize("/tmp/app"));
+            assert!(!is_within(&normalize("/tmp/App/file"), &normalize("/tmp/app")));
+            assert!(is_within(&normalize("/tmp/app/file"), &normalize("/tmp/app")));
+        }
+
+        #[test]
+        fn unix_preserves_slashes_and_collapses_dot_segments() {
+            assert_eq!(normalize("/tmp/app/"), "/tmp/app");
+            assert_eq!(normalize("/tmp/app/../boot/x"), "/tmp/boot/x");
+            assert_eq!(normalize("/../../etc"), "/etc"); // cannot escape root
+        }
+    }
 
     // --- contains: real-filesystem containment (import/export/clear gates) ----
 
@@ -414,6 +483,30 @@ mod tests {
             .join("outside")
             .join("new.zip");
         assert!(!contains(&root, &escape));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // SEC-PATHSAFE-002 (Codex P1 finding 2): on Unix a symlink inside the root that
+    // points outside it must be rejected. resolve_for_containment now canonicalizes
+    // native paths, so the symlink ancestor is resolved instead of silently falling
+    // back to lexical containment (which the old `/`->`\` mangling forced).
+    #[cfg(unix)]
+    #[test]
+    fn contains_rejects_unix_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let tmp = temp_root("symlink");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"x").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        // root/link/secret.txt resolves through the symlink to outside/secret.txt.
+        let escape = root.join("link").join("secret.txt");
+        assert!(
+            !contains(&root, &escape),
+            "a symlink escaping the root must be rejected"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

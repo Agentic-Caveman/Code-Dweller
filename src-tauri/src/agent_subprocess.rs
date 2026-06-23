@@ -1399,10 +1399,13 @@ mod tests {
             assert_eq!(redirect.use_tool, expected_tool);
         }
 
-        assert_eq!(
-            decision("Get-ChildItem . | ForEach-Object { $_.Name }"),
-            ContainmentDecision::AllowContained(ContainmentProfile::AgentDefault)
-        );
+        // SEC-REDIRECT-002: the exact name-projection listing now redirects.
+        let ContainmentDecision::Redirect(projection) =
+            decision("Get-ChildItem . | ForEach-Object { $_.Name }")
+        else {
+            panic!("name-projection listing must redirect to list_directory");
+        };
+        assert_eq!(projection.use_tool, "list_directory");
 
         let ContainmentDecision::Deny(_) =
             decision("Get-ChildItem .; Start-Process powershell -Verb RunAs")
@@ -1438,7 +1441,7 @@ mod tests {
             ("Get-ChildItem src", Expected::Redirect("list_directory")),
             (
                 "Get-ChildItem . | ForEach-Object { $_.Name }",
-                Expected::AllowContained,
+                Expected::Redirect("list_directory"),
             ),
             ("ls src", Expected::Redirect("list_directory")),
             ("ls -la", Expected::AllowContained),

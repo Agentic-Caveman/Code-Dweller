@@ -911,6 +911,14 @@ impl AutonomousState {
         };
 
         if write_log {
+            // SEC-LEDGER-001: the action-log entry is written at evaluation time for
+            // an action that is being allowed or routed to a prompt. Requiring a
+            // prompt is NOT a cancellation — a prompted action is pending and, once
+            // approved, executes successfully. Stamping `cancelled = prompt_required`
+            // (the previous behavior) corrupted the audit trail by marking every
+            // prompt-gated-but-executed action as cancelled. The evaluated action has
+            // not been cancelled here, so it is recorded `cancelled = false`; a real
+            // cancellation/denial is a distinct outcome owned by the permission layer.
             self.append_action_log(
                 app,
                 paths,
@@ -918,7 +926,7 @@ impl AutonomousState {
                 &input.description,
                 input.target.as_deref().unwrap_or(&input.action_type),
                 mode,
-                prompt_required,
+                false,
                 &action_class,
                 input.snapshot_id.as_deref(),
             )?;
@@ -1893,6 +1901,66 @@ mod tests {
         restart.init_for_test(&paths).unwrap();
         assert!(!restart.tamper_active_for_test());
         assert!(restart.incident_for_test().is_none());
+    }
+
+    // SEC-LEDGER-001 regression: the action ledger records the cancellation flag
+    // faithfully and never invents a cancellation for an executed/prompted action.
+    // The evaluation path previously stamped `cancelled = prompt_required`, marking
+    // every prompt-gated-but-executed action as cancelled; it now passes `false`.
+    #[test]
+    fn ledger_records_cancellation_flag_without_inventing_one() {
+        let store = MemoryKeyStore::default();
+        let paths = temp_paths("cancel-flag");
+        let state = AutonomousState::with_store(&paths, store);
+
+        // Executed/prompted action: the fixed caller passes cancelled = false.
+        state
+            .append_internal(
+                None,
+                &paths,
+                "action:write-file",
+                "executed",
+                "target",
+                AutonomousMode::Manual,
+                false,
+                "action:write-file",
+                None,
+            )
+            .unwrap();
+        // A genuinely cancelled action remains distinguishable.
+        state
+            .append_internal(
+                None,
+                &paths,
+                "action:write-file",
+                "really-cancelled",
+                "target",
+                AutonomousMode::Manual,
+                true,
+                "action:write-file",
+                None,
+            )
+            .unwrap();
+
+        let entries = state.read_entries(&paths).unwrap();
+        let executed = entries
+            .iter()
+            .find(|e| e.description.as_deref() == Some("executed"))
+            .expect("executed entry present");
+        let cancelled = entries
+            .iter()
+            .find(|e| e.description.as_deref() == Some("really-cancelled"))
+            .expect("cancelled entry present");
+        assert_eq!(
+            executed.cancelled,
+            Some(false),
+            "an executed/prompted action must not be stamped cancelled"
+        );
+        assert_eq!(
+            cancelled.cancelled,
+            Some(true),
+            "a genuine cancellation must remain recorded as cancelled"
+        );
     }
 
     // When both a scoped target and a legacy target exist, the scoped target wins.
