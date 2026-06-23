@@ -2801,6 +2801,33 @@ fn rehydrate_json(value: &mut Value, vault: &crate::secret_vault::SecretVault) {
     }
 }
 
+fn resolve_redirect_cwd(redirect: &mut crate::router_redirect::ToolRedirect, args: &BTreeMap<String, Value>, source_root: &std::path::Path) -> bool {
+    if let Some(cwd_str) = args.get("cwd").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) {
+        if let Some(path_val) = redirect.example.get("args").and_then(|a| a.get("path")).and_then(Value::as_str) {
+            let path = std::path::Path::new(path_val);
+            if !path.is_absolute() {
+                let cwd_path = std::path::Path::new(cwd_str);
+                let abs_cwd = if cwd_path.is_absolute() {
+                    cwd_path.to_path_buf()
+                } else {
+                    source_root.join(cwd_path)
+                };
+                let joined = abs_cwd.join(path);
+                if joined.is_absolute() {
+                    if let Some(joined_str) = joined.to_str() {
+                        if let Some(args_map) = redirect.example.get_mut("args").and_then(Value::as_object_mut) {
+                            args_map.insert("path".to_string(), serde_json::Value::String(joined_str.to_string()));
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn run_allowed_tool_parts(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2833,30 +2860,34 @@ async fn run_allowed_tool_parts(
                     }
                 }
                 crate::agent_subprocess::ContainmentDecision::AllowTrusted => {}
-                crate::agent_subprocess::ContainmentDecision::Redirect(redirect) => {
-                    let agent_id = metadata.agent_id.as_deref().unwrap_or("unbound-agent");
-                    let normalized = crate::agent_subprocess::normalize_command(command);
-                    let occurrence = redirect_tracker
-                        .map(|tracker| tracker.observe(agent_id, normalized))
-                        .unwrap_or(RedirectOccurrence::First);
-                    let decision = match occurrence {
-                        RedirectOccurrence::First => "redirect",
-                        RedirectOccurrence::Repeated => "redirect_blocked",
-                    };
-                    let _ = emit_redirect_event(
-                        app,
-                        paths,
-                        command,
-                        &redirect,
-                        decision,
-                        metadata,
-                    );
-                    return match occurrence {
-                        RedirectOccurrence::First => redirect_tool_result_parts(&redirect),
-                        RedirectOccurrence::Repeated => {
-                            redirect_blocked_tool_result_parts(&redirect)
-                        }
-                    };
+                crate::agent_subprocess::ContainmentDecision::Redirect(mut redirect) => {
+                    if !resolve_redirect_cwd(&mut redirect, args, &paths.source_root) {
+                        // Fall through to shell execution if path joining fails or results in unsafe format
+                    } else {
+                        let agent_id = metadata.agent_id.as_deref().unwrap_or("unbound-agent");
+                        let normalized = crate::agent_subprocess::normalize_command(command);
+                        let occurrence = redirect_tracker
+                            .map(|tracker| tracker.observe(agent_id, normalized))
+                            .unwrap_or(RedirectOccurrence::First);
+                        let decision = match occurrence {
+                            RedirectOccurrence::First => "redirect",
+                            RedirectOccurrence::Repeated => "redirect_blocked",
+                        };
+                        let _ = emit_redirect_event(
+                            app,
+                            paths,
+                            command,
+                            &redirect,
+                            decision,
+                            metadata,
+                        );
+                        return match occurrence {
+                            RedirectOccurrence::First => redirect_tool_result_parts(&redirect),
+                            RedirectOccurrence::Repeated => {
+                                redirect_blocked_tool_result_parts(&redirect)
+                            }
+                        };
+                    }
                 }
             }
         }
@@ -6129,5 +6160,61 @@ mod tests {
         // Authorized command that failed at the OS/runtime layer (the `date` case).
         assert_eq!(terminal_tool_status(&parts_with("granted", false)), "failed");
         assert_eq!(terminal_tool_status(&parts_with("granted", true)), "success");
+    }
+
+    #[test]
+    fn test_resolve_redirect_cwd() {
+        use crate::router_redirect::ToolRedirect;
+        
+        let source_root = std::path::Path::new(r"C:\work\project");
+        
+        // Case 1: no cwd in args
+        let mut redirect = ToolRedirect {
+            matched_command: "ls".to_string(),
+            use_tool: "list_directory",
+            reason: "test",
+            example: json!({ "tool": "list_directory", "args": { "path": "src" } }),
+        };
+        let args = BTreeMap::new();
+        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
+        assert_eq!(redirect.example["args"]["path"], "src");
+
+        // Case 2: relative path and absolute cwd
+        let mut redirect = ToolRedirect {
+            matched_command: "ls".to_string(),
+            use_tool: "list_directory",
+            reason: "test",
+            example: json!({ "tool": "list_directory", "args": { "path": "src" } }),
+        };
+        let mut args = BTreeMap::new();
+        args.insert("cwd".to_string(), Value::String(r"C:\work\project\sub".to_string()));
+        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
+        let expected_path = std::path::Path::new(r"C:\work\project\sub").join("src").to_str().unwrap().to_string();
+        assert_eq!(redirect.example["args"]["path"], expected_path);
+
+        // Case 3: relative path and relative cwd
+        let mut redirect = ToolRedirect {
+            matched_command: "ls".to_string(),
+            use_tool: "list_directory",
+            reason: "test",
+            example: json!({ "tool": "list_directory", "args": { "path": "src" } }),
+        };
+        let mut args = BTreeMap::new();
+        args.insert("cwd".to_string(), Value::String("sub".to_string()));
+        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
+        let expected_path = source_root.join("sub").join("src").to_str().unwrap().to_string();
+        assert_eq!(redirect.example["args"]["path"], expected_path);
+
+        // Case 4: already absolute path
+        let mut redirect = ToolRedirect {
+            matched_command: "ls".to_string(),
+            use_tool: "list_directory",
+            reason: "test",
+            example: json!({ "tool": "list_directory", "args": { "path": r"C:\other\src" } }),
+        };
+        let mut args = BTreeMap::new();
+        args.insert("cwd".to_string(), Value::String(r"C:\work\project\sub".to_string()));
+        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
+        assert_eq!(redirect.example["args"]["path"], r"C:\other\src");
     }
 }
