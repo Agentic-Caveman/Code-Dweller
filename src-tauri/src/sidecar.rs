@@ -2285,6 +2285,7 @@ mod tests {
     }
 
     // Backslash separators in the model id resolve to the same file.
+    #[cfg(windows)]
     #[test]
     fn resolve_model_file_accepts_mixed_separators() {
         let (data_root, paths) = temp_paths_with_models("sep");
@@ -2297,6 +2298,7 @@ mod tests {
     }
 
     // Case-insensitive model id still resolves (NTFS) and passes containment.
+    #[cfg(windows)]
     #[test]
     fn resolve_model_file_accepts_case_mismatch() {
         let (data_root, paths) = temp_paths_with_models("case");
@@ -2328,6 +2330,16 @@ mod tests {
     #[test]
     fn resolve_model_file_rejects_parent_traversal() {
         let (data_root, paths) = temp_paths_with_models("escape");
+        let err = resolve_model_file(&paths, "../secret.gguf").unwrap_err();
+        assert!(matches!(err, CommandError::ModelLoadFailed(_)));
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    // A `..` hop with backslash in the model id is rejected before filesystem resolution (Windows-only).
+    #[cfg(windows)]
+    #[test]
+    fn resolve_model_file_rejects_parent_traversal_windows() {
+        let (data_root, paths) = temp_paths_with_models("escape_win");
         let err = resolve_model_file(&paths, "..\\secret.gguf").unwrap_err();
         assert!(matches!(err, CommandError::ModelLoadFailed(_)));
         let _ = std::fs::remove_dir_all(&data_root);

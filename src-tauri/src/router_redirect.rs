@@ -136,13 +136,6 @@ fn classify_list(matched: &str, normalized: &str, args: &[String]) -> RedirectCl
             expecting_path_value = false;
         } else if arg.eq_ignore_ascii_case("-Path") {
             expecting_path_value = true;
-        } else if arg.eq_ignore_ascii_case("-Directory") || arg.eq_ignore_ascii_case("-File") {
-            // SEC-REDIRECT-002: `-Directory` / `-File` are listing filters. The
-            // redirect points at list_directory (which lists entries); the model
-            // re-issues the recoverable redirect, so a dropped filter is a safe
-            // suggestion, not a silent behavior change. Accepted exactly; any other
-            // flag (e.g. -Recurse/-Filter/-Include/-Exclude) is rejected below and
-            // falls through to shell.
         } else if arg.eq_ignore_ascii_case("-Name") && normalized != "ls" {
             if name_flag {
                 return rejected(matched, "duplicate-flag", args.join(" "));
@@ -195,27 +188,22 @@ fn classify_read(matched: &str, args: &[String]) -> RedirectClassification {
     })
 }
 
-fn looks_like_file(path_str: &str) -> bool {
-    let path = std::path::Path::new(path_str);
-    if path.is_file() {
+fn is_directory_equivalent(path_str: &str) -> bool {
+    if path_str == "." || path_str == "./" || path_str == ".\\" {
         return true;
     }
-    if path.is_dir() {
-        return false;
+    let path = std::path::Path::new(path_str);
+    if path.is_absolute() && path.is_dir() {
+        return true;
     }
-    if let Some(ext) = path.extension() {
-        let ext_str = ext.to_string_lossy();
-        ext_str.len() > 0 && ext_str.len() <= 5 && ext_str.chars().all(|c| c.is_ascii_alphanumeric())
-    } else {
-        false
-    }
+    false
 }
 
 fn classify_search(matched: &str, args: &[String]) -> RedirectClassification {
     if args.len() != 2 || args.iter().any(|arg| arg.starts_with('-')) {
         return rejected(matched, "unsupported-search-shape", args.join(" "));
     }
-    if looks_like_file(&args[1]) {
+    if !is_directory_equivalent(&args[1]) {
         return RedirectClassification::NotCandidate;
     }
     RedirectClassification::Redirect(ToolRedirect {
@@ -328,12 +316,20 @@ mod tests {
         assert_eq!(ranged.example["args"]["startLine"], 1);
         assert_eq!(ranged.example["args"]["endLine"], 25);
         for command in [
-            r#"Select-String "needle" src"#,
-            "grep needle src",
             "grep needle .",
+            "grep needle ./",
+            "grep needle .\\",
+            "Select-String needle .",
+            "findstr needle .",
         ] {
             redirect(command, "search_files");
         }
+
+        // Test absolute existing directory redirect
+        let temp_dir = std::env::temp_dir();
+        let abs_dir_str = temp_dir.to_string_lossy().replace('\\', "/");
+        let cmd = format!("grep needle \"{}\"", abs_dir_str);
+        redirect(&cmd, "search_files");
 
         for command in [
             "grep needle file.txt",
@@ -343,6 +339,10 @@ mod tests {
             "grep needle file.txt | head",
             "grep needle $file",
             "grep needle *.rs",
+            "grep needle src",
+            "grep needle docs",
+            "grep needle Makefile",
+            "grep needle README",
         ] {
             assert!(matches!(
                 classify(command),
@@ -358,9 +358,9 @@ mod tests {
         assert_eq!(list.example["tool"], "list_directory");
         assert_eq!(list.example["args"]["path"], r"C:\work tree");
 
-        let search = redirect(r#"Select-String "needle" src"#, "search_files");
+        let search = redirect(r#"Select-String "needle" ."#, "search_files");
         assert_eq!(search.example["args"]["keyword"], "needle");
-        assert_eq!(search.example["args"]["path"], "src");
+        assert_eq!(search.example["args"]["path"], ".");
     }
 
     #[test]
@@ -387,17 +387,14 @@ mod tests {
         }
     }
 
-    // SEC-REDIRECT-002: exact-safe grammar expansion — `-Path`/`-Directory`/`-File`
-    // listing flags and the two canonical name projections redirect to list_directory.
+    // SEC-REDIRECT-002: exact-safe grammar expansion — `-Path` listing flag
+    // and the two canonical name projections redirect to list_directory.
     #[test]
     fn name_projection_and_path_flag_listings_redirect() {
         for command in [
             "Get-ChildItem -Path .",
-            "Get-ChildItem -Path src -Directory",
-            "Get-ChildItem -Path src -File",
             "Get-ChildItem . | ForEach-Object { $_.Name }",
             "Get-ChildItem -Path . | ForEach-Object { $_.Name }",
-            "Get-ChildItem -Path . -Directory | ForEach-Object { $_.Name }",
             "Get-ChildItem . | Select-Object -ExpandProperty Name",
             "gci -Path src | Select-Object -ExpandProperty Name",
             "dir . | ForEach-Object { $_.Name }",
@@ -418,6 +415,15 @@ mod tests {
             "Get-ChildItem -Path . -Recurse",                     // recursion
             "Get-ChildItem . | ForEach-Object { $_.FullName }",   // non-name script block
             "Get-ChildItem . | ForEach-Object { $_.Name } | Sort-Object", // double pipe
+            "Get-ChildItem -File",
+            "Get-ChildItem -Directory",
+            "Get-ChildItem -Path src -File",
+            "Get-ChildItem -Path src -Directory",
+            "Get-ChildItem -Path src -Recurse",
+            "Get-ChildItem -Path src -Filter *.rs",
+            "Get-ChildItem -Path src -Hidden",
+            "Get-ChildItem -Path src -File | ForEach-Object { $_.Name }",
+            "Get-ChildItem -Path src -Directory | Select-Object -ExpandProperty Name",
         ] {
             rejected(command);
         }
@@ -430,7 +436,7 @@ mod tests {
 
     #[test]
     fn quoted_metacharacters_are_literals_but_effectful_and_unknown_commands_are_not_candidates() {
-        redirect(r#"Select-String "a;b" src"#, "search_files");
+        redirect(r#"Select-String "a;b" ."#, "search_files");
         for command in [
             "Test-Path src",
             "Get-Item src",
