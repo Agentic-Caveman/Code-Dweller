@@ -188,6 +188,11 @@ pub struct NormalizedToolCall {
     pub source: ToolTransportSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
+    /// Transparent record of any schema-guided input repair applied to this
+    /// call at collection time. Rides with the call to execution so the result
+    /// can surface relational notes and emit bounded repair telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<crate::tool_input_repair::ToolInputRepairReport>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -591,7 +596,14 @@ pub(crate) async fn execute_call(
     let vault = app.state::<std::sync::Arc<crate::secret_vault::SecretVault>>();
     let vault: &crate::secret_vault::SecretVault = &vault;
     let timestamp = Local::now().to_rfc3339();
-    let call = request.call;
+    let mut call = request.call;
+    // Defensive validate-then-repair for any call that reaches execution without
+    // having been through collection-time repair (e.g. a direct command
+    // invocation). Idempotent: a call already repaired at collection carries
+    // `call.repair` and is left untouched; a valid call is never mutated.
+    if call.repair.is_none() {
+        let _ = validate_or_repair_call(&mut call);
+    }
     let tool_name = call.name.clone();
     let tool_call_id = call.id.clone();
     let metadata = request.metadata.unwrap_or_default();
@@ -614,7 +626,7 @@ pub(crate) async fn execute_call(
         &target_view,
         "pending",
     )?;
-    let parts = match validate_call(&call) {
+    let mut parts = match validate_call(&call) {
         Ok(()) => {
             if let Err(error) = ensure_scoped_tool_allowed(&call, &metadata) {
                 tool_result_parts_from_run_tool_result(&tool_name, Err(error), vault)
@@ -865,6 +877,46 @@ pub(crate) async fn execute_call(
         }
         Err(error) => tool_result_parts_from_run_tool_result(&tool_name, Err(error.message), vault),
     };
+
+    // Surface transparent, schema-guided input repair to the model and telemetry.
+    // Relational read-range defaults attach a non-error note to a successful
+    // result; bounded redacted metrics are emitted regardless of outcome.
+    if let Some(report) = &call.repair {
+        if parts.ok {
+            attach_repair_notes(&mut parts, &report.notes);
+        }
+        emit_tool_input_repaired_event(
+            app,
+            paths,
+            &tool_call_id,
+            report,
+            metadata.agent_id.as_deref(),
+        )?;
+    }
+
+    // Tool failure recovery: a blocked/denied/waiting shell command is not a dead
+    // end when native tools can continue. Add model-readable recovery guidance
+    // (guidance only — never auto-executes a native replacement).
+    if tool_name == "run_command" && shell_was_blocked_by_policy(&parts) {
+        let command = call.arguments.get("command").and_then(Value::as_str);
+        let guidance = crate::tool_input_repair::shell_blocked_recovery_guidance(command);
+        attach_shell_recovery_guidance(&mut parts, &guidance);
+        emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::ToolInputRepaired,
+                payload: json!({
+                    "event": "tool_recovery_shell_blocked_native_suggested",
+                    "toolName": tool_name,
+                    "toolCallId": tool_call_id,
+                    "permission": parts.permission,
+                    "errorKind": parts.error_kind,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            },
+        )?;
+    }
 
     if let Some(task_id) = &metadata.task_id {
         if tool_name == "run_command" {
@@ -2602,7 +2654,7 @@ fn normalize_native(
                 Some(name),
             )
         })?;
-        let normalized_call = NormalizedToolCall {
+        let mut normalized_call = NormalizedToolCall {
             id: call
                 .id
                 .unwrap_or_else(|| format!("native-tool-call-{index}")),
@@ -2610,8 +2662,9 @@ fn normalize_native(
             arguments: parsed,
             source: ToolTransportSource::Native,
             raw: None,
+            repair: None,
         };
-        validate_call(&normalized_call)?;
+        validate_or_repair_call(&mut normalized_call)?;
         normalized.push(normalized_call);
     }
     Ok(normalized)
@@ -2743,13 +2796,127 @@ fn parse_envelope(content: &str, nonce: &str) -> Result<Vec<NormalizedToolCall>,
                 .collect(),
             source: ToolTransportSource::TextEnvelope,
             raw: None,
+            repair: None,
         };
-        if let Err(error) = validate_call(&call) {
+        let mut call = call;
+        if let Err(error) = validate_or_repair_call(&mut call) {
             return Err(error);
         }
         calls.push(call);
     }
     Ok(calls)
+}
+
+/// True when a `run_command` result is a permission block/denial/timeout rather
+/// than a real command failure. These are the recoverable cases where native
+/// tools can continue the task instead of stopping.
+fn shell_was_blocked_by_policy(parts: &ToolResultParts) -> bool {
+    parts
+        .error_kind
+        .as_deref()
+        .is_some_and(|kind| kind.starts_with("permission-"))
+}
+
+/// Attach model-readable relational repair notes to a successful tool result,
+/// without an error-styled prefix.
+fn attach_repair_notes(parts: &mut ToolResultParts, notes: &[String]) {
+    if notes.is_empty() {
+        return;
+    }
+    match parts.output.take() {
+        Some(Value::Object(mut map)) => {
+            map.insert("repairNotes".to_string(), json!(notes));
+            parts.output = Some(Value::Object(map));
+        }
+        Some(other) => {
+            parts.output = Some(json!({ "result": other, "repairNotes": notes }));
+        }
+        None => {
+            parts.output = Some(json!({ "repairNotes": notes }));
+        }
+    }
+}
+
+/// Append native-tool recovery guidance to a blocked-shell result. Guidance is
+/// informational, surfaced in both the structured output and the model-facing
+/// error text; it never auto-executes a native replacement.
+fn attach_shell_recovery_guidance(parts: &mut ToolResultParts, guidance: &str) {
+    if let Some(Value::Object(map)) = parts.output.as_mut() {
+        map.insert("recoveryGuidance".to_string(), json!(guidance));
+    }
+    parts.error = Some(match parts.error.take() {
+        Some(existing) => format!("{existing}\n\n{guidance}"),
+        None => guidance.to_string(),
+    });
+}
+
+/// Emit bounded, redacted telemetry for an applied tool-input repair.
+fn emit_tool_input_repaired_event(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    tool_call_id: &str,
+    report: &crate::tool_input_repair::ToolInputRepairReport,
+    agent_id: Option<&str>,
+) -> CommandResult<()> {
+    let mut payload = report.redacted_telemetry();
+    if let Value::Object(object) = &mut payload {
+        object.insert("event".to_string(), json!("tool_input_repaired"));
+        object.insert("toolCallId".to_string(), json!(tool_call_id));
+        object.insert("agentId".to_string(), json!(agent_id));
+        object.insert("timestamp".to_string(), json!(Local::now().to_rfc3339()));
+    }
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ToolInputRepaired,
+            payload,
+        },
+    )?;
+    Ok(())
+}
+
+/// Collection-time validate-then-repair chokepoint. The call is first validated
+/// exactly as received (via [`validate_call`]); a valid call is left completely
+/// untouched. Only when validation fails are narrow, schema-guided structural
+/// repairs applied — and only at validator-reported issue paths — before
+/// re-validating. On success the transparent repair metadata is attached to the
+/// call (so execution can surface relational notes and emit telemetry); on
+/// failure a model-readable retry message is returned instead of a raw blob.
+fn validate_or_repair_call(call: &mut NormalizedToolCall) -> Result<(), ToolFormatError> {
+    // Raw-argument bypass is forbidden and is never "repaired" around.
+    if call.arguments.contains_key(RAW_ARGUMENT_KEY) {
+        return Err(format_error(
+            "raw_execution_forbidden",
+            "Execution-time raw argument bypass is forbidden.",
+            Some(&call.name),
+        ));
+    }
+    let Some(definition) = registry().into_iter().find(|tool| tool.name == call.name) else {
+        return Err(format_error(
+            "unknown_tool",
+            &format!("Unknown tool '{}'.", call.name),
+            Some(&call.name),
+        ));
+    };
+    // The harness's own validator (`collect_issues`) is the authority here: it is a
+    // strict superset of `validate_call` (it additionally reports degenerate
+    // markdown auto-links in path fields). `repair_tool_call` runs the first
+    // validation pass on the raw args and only mutates when that pass fails (or a
+    // read-range relational invariant is incomplete).
+    match crate::tool_input_repair::repair_tool_call(&call.name, &mut call.arguments, &definition) {
+        crate::tool_input_repair::RepairOutcome::Valid => Ok(()),
+        crate::tool_input_repair::RepairOutcome::Repaired(report) => {
+            call.repair = Some(report);
+            // Defensive: the repaired call must satisfy the authoritative validator.
+            validate_call(call)
+        }
+        crate::tool_input_repair::RepairOutcome::Unrepairable { issues } => Err(format_error(
+            "schema_invalid_unrepairable",
+            &crate::tool_input_repair::model_readable_failure(&call.name, &issues),
+            Some(&call.name),
+        )),
+    }
 }
 
 fn validate_call(call: &NormalizedToolCall) -> Result<(), ToolFormatError> {
@@ -4423,7 +4590,7 @@ fn parse_argument_object(raw: &str) -> Result<BTreeMap<String, Value>, String> {
         .collect())
 }
 
-fn matches_json_type(value: &Value, property_type: &str) -> bool {
+pub(crate) fn matches_json_type(value: &Value, property_type: &str) -> bool {
     match property_type {
         "string" => value.is_string(),
         "number" => value.as_f64().is_some_and(f64::is_finite),
@@ -5026,6 +5193,7 @@ mod tests {
             arguments: BTreeMap::new(),
             source: ToolTransportSource::Native,
             raw: None,
+            repair: None,
         };
         let metadata = ToolExecutionMetadata {
             allowed_tools: Some(vec!["read_file".to_string()]),

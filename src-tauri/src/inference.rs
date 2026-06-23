@@ -7182,6 +7182,7 @@ mod tests {
             arguments,
             source: tools::ToolTransportSource::Native,
             raw: None,
+            repair: None,
         }
     }
 
