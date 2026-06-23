@@ -746,6 +746,7 @@ mod tests {
     // still contains a relative path under it (the old raw `starts_with` relied on
     // both sides being identically canonicalized). The relative uses backslashes
     // because verbatim `\\?\` paths reject `/` as a separator at the OS level.
+    #[cfg(windows)]
     #[test]
     fn path_inside_root_handles_case_and_verbatim_spelling() {
         let root = temp_dir("inside-spelling");

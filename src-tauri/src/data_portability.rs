@@ -1689,6 +1689,7 @@ mod tests {
 
     // Case mismatch + verbatim `\\?\` prefix + mixed separators on the same target
     // are all handled: a differently-spelled path under the root is still accepted.
+    #[cfg(windows)]
     #[test]
     fn assert_under_root_handles_case_verbatim_and_mixed_separators() {
         let (data_root, paths) = temp_paths();

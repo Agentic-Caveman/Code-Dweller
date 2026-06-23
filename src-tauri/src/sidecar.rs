@@ -2310,6 +2310,7 @@ mod tests {
     // A models root spelled in uppercase still contains the resolved model file
     // (the old raw `starts_with` relied on both sides being identically spelled
     // by canonicalize).
+    #[cfg(windows)]
     #[test]
     fn resolve_model_file_tolerates_uppercase_root_spelling() {
         let (data_root, _paths) = temp_paths_with_models("rootcase");
