@@ -322,6 +322,7 @@ mod tests {
 
     // SEC-PATHSAFE-001 wiring: an approved root spelled with a different case and
     // a Windows verbatim `\\?\` prefix still contains a path under it.
+    #[cfg(windows)]
     #[test]
     fn approved_root_case_and_verbatim_spelling_still_contains() {
         let root = temp_dir();

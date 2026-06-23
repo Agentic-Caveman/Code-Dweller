@@ -141,31 +141,67 @@ pub(crate) fn resolve_for_containment(path: &Path) -> String {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    // Lexical collapse up front: after this there are no `..` components left to
-    // confuse the ancestor walk or to escape a canonicalized prefix.
-    let lexical = normalize(&absolute.to_string_lossy());
-    let mut probe = PathBuf::from(&lexical);
-    let mut remainder: Vec<String> = Vec::new();
 
-    loop {
-        if let Ok(canonical) = probe.canonicalize() {
-            let mut base = normalize(&canonical.to_string_lossy());
-            for name in remainder.iter().rev() {
-                base.push(SEP);
-                base.push_str(name);
-            }
-            return normalize(&base);
-        }
-        match probe.parent() {
-            Some(parent) => {
-                if let Some(name) = probe.file_name() {
-                    remainder.push(name.to_string_lossy().into_owned());
+    let mut resolved = PathBuf::new();
+    let mut nonexistent_stack: Vec<String> = Vec::new();
+
+    for component in absolute.components() {
+        if nonexistent_stack.is_empty() {
+            resolved.push(component.as_os_str());
+            match resolved.canonicalize() {
+                Ok(canon) => {
+                    resolved = canon;
                 }
-                probe = parent.to_path_buf();
+                Err(_) => {
+                    match component {
+                        std::path::Component::Normal(name) => {
+                            resolved.pop();
+                            nonexistent_stack.push(name.to_string_lossy().into_owned());
+                        }
+                        std::path::Component::ParentDir => {
+                            resolved.pop();
+                            nonexistent_stack.push("..".to_string());
+                        }
+                        _ => {}
+                    }
+                }
             }
-            None => return lexical,
+        } else {
+            match component {
+                std::path::Component::Normal(name) => {
+                    nonexistent_stack.push(name.to_string_lossy().into_owned());
+                }
+                std::path::Component::ParentDir => {
+                    if !nonexistent_stack.is_empty() {
+                        nonexistent_stack.pop();
+                    } else {
+                        resolved.push("..");
+                        match resolved.canonicalize() {
+                            Ok(canon) => {
+                                resolved = canon;
+                            }
+                            Err(_) => {
+                                resolved.pop();
+                                nonexistent_stack.push("..".to_string());
+                            }
+                        }
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    resolved = PathBuf::from(component.as_os_str());
+                    nonexistent_stack.clear();
+                }
+            }
         }
     }
+
+    let mut final_path = resolved;
+    for segment in nonexistent_stack {
+        final_path.push(segment);
+    }
+
+    normalize(&final_path.to_string_lossy())
 }
 
 /// True when `target` is the same as, or nested under, `root`, resolving the
@@ -508,5 +544,63 @@ mod tests {
             "a symlink escaping the root must be rejected"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contains_rejects_unix_symlink_dot_dot_escape() {
+        use std::os::unix::fs::symlink;
+        let tmp = temp_root("symlink-dotdot");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"x").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        // root/link/../outside/secret.txt resolves to outside/secret.txt which is outside root.
+        let escape = root.join("link").join("..").join("outside").join("secret.txt");
+        assert!(
+            !contains(&root, &escape),
+            "a symlink escape via parent traversal must be rejected"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contains_rejects_windows_junction_dot_dot_escape() {
+        let tmp = temp_root("junction-dotdot");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"x").unwrap();
+
+        let junction_path = root.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(&[
+                "/c",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status();
+
+        match status {
+            Ok(stat) if stat.success() => {
+                let escape = root.join("link").join("..").join("outside").join("secret.txt");
+                let is_under = contains(&root, &escape);
+                let _ = fs::remove_dir_all(&tmp);
+                assert!(
+                    !is_under,
+                    "a junction escape via parent traversal must be rejected"
+                );
+            }
+            _ => {
+                println!("Windows junction creation failed or unavailable, skipping test.");
+                let _ = fs::remove_dir_all(&tmp);
+            }
+        }
     }
 }

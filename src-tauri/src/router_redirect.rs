@@ -195,9 +195,28 @@ fn classify_read(matched: &str, args: &[String]) -> RedirectClassification {
     })
 }
 
+fn looks_like_file(path_str: &str) -> bool {
+    let path = std::path::Path::new(path_str);
+    if path.is_file() {
+        return true;
+    }
+    if path.is_dir() {
+        return false;
+    }
+    if let Some(ext) = path.extension() {
+        let ext_str = ext.to_string_lossy();
+        ext_str.len() > 0 && ext_str.len() <= 5 && ext_str.chars().all(|c| c.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
 fn classify_search(matched: &str, args: &[String]) -> RedirectClassification {
     if args.len() != 2 || args.iter().any(|arg| arg.starts_with('-')) {
         return rejected(matched, "unsupported-search-shape", args.join(" "));
+    }
+    if looks_like_file(&args[1]) {
+        return RedirectClassification::NotCandidate;
     }
     RedirectClassification::Redirect(ToolRedirect {
         matched_command: matched.to_string(),
@@ -310,10 +329,25 @@ mod tests {
         assert_eq!(ranged.example["args"]["endLine"], 25);
         for command in [
             r#"Select-String "needle" src"#,
-            "grep needle file.txt",
-            "findstr needle file.txt",
+            "grep needle src",
+            "grep needle .",
         ] {
             redirect(command, "search_files");
+        }
+
+        for command in [
+            "grep needle file.txt",
+            "grep needle src/main.rs",
+            "findstr needle file.txt",
+            "findstr needle src\\main.rs",
+            "grep needle file.txt | head",
+            "grep needle $file",
+            "grep needle *.rs",
+        ] {
+            assert!(matches!(
+                classify(command),
+                RedirectClassification::NotCandidate | RedirectClassification::Rejected(_)
+            ));
         }
     }
 
