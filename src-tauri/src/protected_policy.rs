@@ -336,7 +336,7 @@ fn custom_matches(entry: &CustomProtectedEntry, target: &str, paths: &CodeDwelle
     let entry_path = normalized_entry_path(&entry.path, paths);
     match entry.kind {
         CustomKind::File => target == entry_path,
-        CustomKind::Folder => protected_boundary::is_under(target, &entry_path),
+        CustomKind::Folder => crate::path_safety::is_within(target, &entry_path),
     }
 }
 

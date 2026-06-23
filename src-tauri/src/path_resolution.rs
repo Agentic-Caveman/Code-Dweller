@@ -68,32 +68,20 @@ impl PathResolutionError {
     }
 }
 
-fn normalize_prefix(path: &Path) -> String {
-    let normalized = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    if let Some(stripped) = normalized.strip_prefix("\\\\?\\unc\\") {
-        return format!("\\\\{stripped}");
-    }
-    normalized
-        .strip_prefix("\\\\?\\")
-        .unwrap_or(&normalized)
-        .to_string()
-}
-
 /// True when `path` is the same as, or nested under, any approved root.
-/// Canonicalizes both sides where possible so symlinks / `..` cannot escape.
+///
+/// Containment is resolved by the shared path-safety primitive
+/// (SEC-PATHSAFE-001): for each approved root it canonicalizes the root and the
+/// existing portion of `path` (symlink/junction-safe), lexically collapses `..`
+/// in any non-existent remainder, and compares separator-anchored — so case
+/// mismatches, Windows verbatim `\\?\` prefixes, mixed separators, and `..`
+/// traversal are handled identically everywhere. `contains` fails closed if an
+/// approved root cannot be canonicalized, which is stricter than the previous
+/// raw-path fallback.
 fn inside_approved_root(path: &Path, approved_roots: &[PathBuf]) -> bool {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let resolved_prefix = normalize_prefix(&resolved);
-    approved_roots.iter().any(|root| {
-        let root = root.canonicalize().unwrap_or_else(|_| root.clone());
-        let root_prefix = normalize_prefix(&root);
-        resolved_prefix == root_prefix
-            || resolved_prefix.starts_with(&format!("{root_prefix}\\"))
-    })
+    approved_roots
+        .iter()
+        .any(|root| crate::path_safety::contains(root, path))
 }
 
 /// Resolve a model-named source input into a validated record. `path` inputs
@@ -330,6 +318,63 @@ mod tests {
         let err = resolve_output_root(Some(&output), None, &[root.clone()]).unwrap_err();
         assert_eq!(err.code(), "output_parent_missing");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // SEC-PATHSAFE-001 wiring: an approved root spelled with a different case and
+    // a Windows verbatim `\\?\` prefix still contains a path under it.
+    #[cfg(windows)]
+    #[test]
+    fn approved_root_case_and_verbatim_spelling_still_contains() {
+        let root = temp_dir();
+        let file = root.join("input.json");
+        std::fs::write(&file, "{}").unwrap();
+        let weird_root =
+            PathBuf::from(format!("\\\\?\\{}", root.to_string_lossy().to_uppercase()));
+        let input = SourceInputName::Path {
+            named: file.to_string_lossy().to_string(),
+        };
+        let resolved =
+            resolve_source_input(&input, &[weird_root]).expect("resolves under root spelling");
+        assert!(resolved.approved_root);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Mixed separators in the approved root spelling are handled.
+    #[test]
+    fn approved_root_mixed_separators_still_contains() {
+        let root = temp_dir();
+        let file = root.join("input.json");
+        std::fs::write(&file, "{}").unwrap();
+        let fwd_root = PathBuf::from(root.to_string_lossy().replace('\\', "/"));
+        let input = SourceInputName::Path {
+            named: file.to_string_lossy().to_string(),
+        };
+        let resolved =
+            resolve_source_input(&input, &[fwd_root]).expect("resolves under forward-slash root");
+        assert!(resolved.approved_root);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // A `..` hop that resolves out of the approved root is rejected, even though
+    // the target file exists on disk.
+    #[test]
+    fn source_parent_traversal_escaping_approved_root_fails() {
+        let root = temp_dir();
+        let other = temp_dir();
+        let file = other.join("input.json");
+        std::fs::write(&file, "{}").unwrap();
+        // Reference the out-of-root file by hopping `..` out of the approved root.
+        let traversed = root
+            .join("..")
+            .join(other.file_name().unwrap())
+            .join("input.json");
+        let input = SourceInputName::Path {
+            named: traversed.to_string_lossy().to_string(),
+        };
+        let err = resolve_source_input(&input, &[root.clone()]).unwrap_err();
+        assert_eq!(err.code(), "source_outside_approved_root");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(other);
     }
 
     #[test]

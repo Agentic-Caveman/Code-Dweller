@@ -309,6 +309,33 @@ describe("correlation", () => {
   });
 });
 
+describe("recoverable redirect trace", () => {
+  test("tool redirect is terminal steering with native-tool guidance", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(
+      timeline,
+      startedPending("redirect-call-1", "run_command", {
+        commandPreview: "Get-ChildItem src",
+      }),
+    );
+    timeline = applyRawEvent(
+      timeline,
+      executed("redirect-call-1", "run_command", "redirect", {
+        permission: "tool-redirect",
+        outputView: {
+          useTool: "list_directory",
+          instruction: "Call list_directory instead of run_command.",
+        },
+      }),
+    );
+
+    const row = findToolCall(timeline, "redirect-call-1")!;
+    expect(row.status).toBe("redirect");
+    expect(row.output?.useTool).toBe("list_directory");
+    expect(row.output?.instruction).toContain("Call list_directory");
+  });
+});
+
 describe("tool workspace checkpoints", () => {
   test("checkpoint item flushes pending prose and does not create a tool row", () => {
     let timeline = createTimeline(CHAT_HOST);

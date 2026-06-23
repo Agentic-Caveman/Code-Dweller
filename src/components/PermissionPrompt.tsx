@@ -78,11 +78,16 @@ export function PermissionPromptCard({
   queuePosition?: number;
   queueTotal?: number;
 }) {
-  const [scope, setScope] = useState<Exclude<PermissionDecision, "deny">>("allow");
+  // Electron-parity model: a single "Always allow" checkbox promotes the primary
+  // Allow to a persisted (standing) grant; the deny-context field is hidden until
+  // "Deny with Context" is clicked.
+  const [standingChecked, setStandingChecked] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
   const [context, setContext] = useState("");
 
   useEffect(() => {
-    setScope("allow");
+    setStandingChecked(false);
+    setContextOpen(false);
     setContext("");
   }, [activeRequest?.requestId]);
 
@@ -100,8 +105,14 @@ export function PermissionPromptCard({
 
   if (!view) return null;
 
+  const allowDecision: Exclude<PermissionDecision, "deny"> = standingChecked ? "standing" : "allow";
+
   const approve = async () => {
-    await respondToPermission(activeRequest.requestId, permissionAllowDecision(scope));
+    await respondToPermission(activeRequest.requestId, permissionAllowDecision(allowDecision));
+  };
+
+  const approveSession = async () => {
+    await respondToPermission(activeRequest.requestId, permissionAllowDecision("session"));
   };
 
   const deny = async () => {
@@ -162,43 +173,40 @@ export function PermissionPromptCard({
         <PermissionDetailList title="audit" entries={view.auditDetails} />
 
         {!activeRequest.persistenceReview && (
-        <div className="mb-4 grid grid-cols-3 gap-2" data-permission-scope="true">
-          {(["allow", "session", "standing"] as const).map((option) => (
-            <button
-              key={option}
-              type="button"
-              data-permission-scope-option={option}
-              data-active={scope === option}
-              onClick={() => setScope(option)}
-              className="rounded-[8px] border px-3 py-2 text-[11px] font-semibold capitalize"
-              style={{
-                borderColor: scope === option ? "rgba(201,168,76,0.45)" : "var(--border)",
-                color: scope === option ? "var(--accent-gold)" : "var(--text-secondary)",
-                background: scope === option ? "rgba(201,168,76,0.1)" : "rgba(20,34,54,0.42)",
-              }}
-            >
-              {option === "allow" ? "Once" : option}
-            </button>
-          ))}
-        </div>
+          <label
+            className="mb-4 flex cursor-pointer items-start gap-2 text-[12px] leading-[1.45] text-[var(--text-secondary)]"
+            data-permission-standing-toggle="true"
+          >
+            <input
+              type="checkbox"
+              data-permission-standing-checkbox
+              checked={standingChecked}
+              onChange={(event) => setStandingChecked(event.currentTarget.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              <span className="font-semibold text-[var(--text-primary)]">
+                Always allow “{view.title}”?
+              </span>
+              <span className="block text-[11px] text-[var(--text-muted)]">
+                Persisted until revoked in Settings → Permissions.
+              </span>
+            </span>
+          </label>
         )}
 
-        <textarea
-          value={context}
-          onChange={(event) => setContext(event.currentTarget.value)}
-          placeholder="Optional denial context"
-          className="mb-4 min-h-[72px] w-full resize-none rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.46)] px-3 py-2 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-        />
+        {contextOpen && (
+          <textarea
+            value={context}
+            onChange={(event) => setContext(event.currentTarget.value)}
+            placeholder="Why are you denying this? (optional, shared with the model)"
+            data-permission-deny-context
+            autoFocus
+            className="mb-4 min-h-[72px] w-full resize-none rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.46)] px-3 py-2 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          />
+        )}
 
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            data-permission-deny
-            onClick={() => void deny()}
-            className="rounded-[8px] border border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)] px-4 py-2 text-[12px] font-semibold text-[var(--status-red)]"
-          >
-            Deny
-          </button>
+        <div className="flex flex-wrap justify-end gap-2">
           <button
             type="button"
             data-permission-allow
@@ -207,6 +215,32 @@ export function PermissionPromptCard({
           >
             {activeRequest.resolveError ? "Retry" : "Allow"}
           </button>
+          <button
+            type="button"
+            data-permission-allow-session
+            onClick={() => void approveSession()}
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+          >
+            Allow for Session
+          </button>
+          <button
+            type="button"
+            data-permission-deny
+            onClick={() => void deny()}
+            className="rounded-[8px] border border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)] px-4 py-2 text-[12px] font-semibold text-[var(--status-red)]"
+          >
+            Deny
+          </button>
+          {!contextOpen && (
+            <button
+              type="button"
+              data-permission-deny-with-context
+              onClick={() => setContextOpen(true)}
+              className="rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+            >
+              Deny with Context
+            </button>
+          )}
         </div>
       </section>
     </div>

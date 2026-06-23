@@ -5,7 +5,128 @@ import {
   useStreamingMessageStore,
 } from "../src/stores/streamingMessageStore";
 
+function installAnimationFrameHarness() {
+  const target = globalThis as typeof globalThis & {
+    requestAnimationFrame?: (callback: FrameRequestCallback) => number;
+    cancelAnimationFrame?: (handle: number) => void;
+  };
+  const originalRequest = target.requestAnimationFrame;
+  const originalCancel = target.cancelAnimationFrame;
+  let callback: FrameRequestCallback | null = null;
+  let scheduled = 0;
+  let cancelled = 0;
+
+  target.requestAnimationFrame = (next) => {
+    callback = next;
+    scheduled += 1;
+    return scheduled;
+  };
+  target.cancelAnimationFrame = () => {
+    callback = null;
+    cancelled += 1;
+  };
+
+  return {
+    get scheduled() {
+      return scheduled;
+    },
+    get cancelled() {
+      return cancelled;
+    },
+    flush() {
+      const next = callback;
+      callback = null;
+      next?.(performance.now());
+    },
+    restore() {
+      if (originalRequest) target.requestAnimationFrame = originalRequest;
+      else delete target.requestAnimationFrame;
+      if (originalCancel) target.cancelAnimationFrame = originalCancel;
+      else delete target.cancelAnimationFrame;
+    },
+  };
+}
+
 describe("streamingMessageStore provider", () => {
+  test("coalesces visual updates to one animation-frame flush", () => {
+    const frames = installAnimationFrameHarness();
+    const store = useStreamingMessageStore.getState();
+    store.clearStream();
+    store.startStream("assistant-raf");
+    const provider = getStreamingMessageProvider("assistant-raf");
+    let notifications = 0;
+    const unsubscribe = provider.subscribe(() => {
+      notifications += 1;
+    });
+
+    notifyStreamingMessage("assistant-raf", "Hel");
+    notifyStreamingMessage("assistant-raf", "Hello");
+
+    expect(frames.scheduled).toBe(1);
+    expect(store.modelFacingContent()).toBe("Hello");
+    expect(provider.getContent()).toBe("");
+    expect(notifications).toBe(0);
+
+    frames.flush();
+
+    expect(provider.getContent()).toBe("Hello");
+    expect(provider.getTailChunks()).toEqual([
+      expect.objectContaining({ text: "Hello", enter: true }),
+    ]);
+    expect(notifications).toBe(1);
+
+    unsubscribe();
+    store.clearStream();
+    frames.restore();
+  });
+
+  test("stopStream flushes pending visual content before completion", () => {
+    const frames = installAnimationFrameHarness();
+    const store = useStreamingMessageStore.getState();
+    store.clearStream();
+    store.startStream("assistant-stop");
+    const provider = getStreamingMessageProvider("assistant-stop");
+    let notifications = 0;
+    const unsubscribe = provider.subscribe(() => {
+      notifications += 1;
+    });
+
+    notifyStreamingMessage("assistant-stop", "final pending text");
+    expect(provider.getContent()).toBe("");
+
+    store.stopStream();
+
+    expect(provider.getContent()).toBe("final pending text");
+    expect(notifications).toBe(1);
+    expect(frames.cancelled).toBe(1);
+
+    unsubscribe();
+    store.clearStream();
+    frames.restore();
+  });
+
+  test("bounds retained tail chunks across many frames", () => {
+    const frames = installAnimationFrameHarness();
+    const store = useStreamingMessageStore.getState();
+    store.clearStream();
+    store.startStream("assistant-bounded");
+    const provider = getStreamingMessageProvider("assistant-bounded");
+    let content = "";
+
+    for (let index = 0; index < 24; index += 1) {
+      content += String(index % 10);
+      notifyStreamingMessage("assistant-bounded", content);
+      frames.flush();
+    }
+
+    expect(provider.getContent()).toBe(content);
+    expect(provider.getTailChunks().length).toBeLessThanOrEqual(9);
+    expect(provider.getTailChunks().map((chunk) => chunk.text).join("")).toBe(content);
+
+    store.clearStream();
+    frames.restore();
+  });
+
   test("notifies only subscribers for the active streaming message", () => {
     const store = useStreamingMessageStore.getState();
     store.clearStream();

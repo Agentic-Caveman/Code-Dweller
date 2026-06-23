@@ -637,7 +637,11 @@ fn persist_blocked_reason(paths: &CodeDwellerPaths, task_id: &str, reason: &str)
         return;
     }
     metadata.blocked_reason = Some(reason.to_string());
-    let _ = write_tasks(paths, &tasks);
+    if let Err(error) = write_tasks(paths, &tasks) {
+        // Cosmetic best-effort label (see fn doc) — never fatal, and not a
+        // user-visible data-loss event, but no longer silently dropped.
+        eprintln!("[task_executor] persist blocked reason failed (non-fatal): {error:?}");
+    }
 }
 
 pub(crate) fn build_task_messages(

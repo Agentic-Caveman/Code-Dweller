@@ -25,6 +25,7 @@
 //! themselves is denied and is *not configurable*. The agent cannot be allowed
 //! to change the rules that govern whether the agent is allowed to act.
 
+use crate::path_safety::{is_within, normalize};
 use crate::paths::CodeDwellerPaths;
 use serde::Serialize;
 use serde_json::Value;
@@ -226,7 +227,7 @@ fn classify_file_target(
 
     // Ordinary write: distinguish the agent workspace from the project tree for
     // a friendlier label, but neither is protected or host-destructive.
-    if is_under(&target, &normalize(&paths.the_cave.to_string_lossy())) {
+    if is_within(&target, &normalize(&paths.the_cave.to_string_lossy())) {
         return ClassifiedAction::new(
             "action:write-file",
             "Local workspace file write",
@@ -234,7 +235,7 @@ fn classify_file_target(
             "write under the_cave workspace",
         );
     }
-    if is_under(&target, &normalize(&paths.source_root.to_string_lossy())) {
+    if is_within(&target, &normalize(&paths.source_root.to_string_lossy())) {
         return ClassifiedAction::new(
             "action:write-file",
             "Local project file write",
@@ -268,7 +269,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
     }
 
     // Soul / boot: the cavemen souls and boot manifests.
-    if is_under(target, &normalize(&paths.boot.to_string_lossy())) {
+    if is_within(target, &normalize(&paths.boot.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             "action:security-root-mutation",
             "Protected app boot file change",
@@ -277,7 +278,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
             "write under app-data boot/",
         ));
     }
-    if is_under(target, &normalize(&paths.cavemen.to_string_lossy())) {
+    if is_within(target, &normalize(&paths.cavemen.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             "action:security-root-mutation",
             "Protected soul file change",
@@ -288,7 +289,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
     }
     // Session / log: app-state mutation under sessions/ or logs/ (the action-log
     // chain lives under logs/).
-    if is_under(target, &normalize(&paths.sessions.to_string_lossy())) {
+    if is_within(target, &normalize(&paths.sessions.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             "action:security-root-mutation",
             "Protected app session change",
@@ -297,7 +298,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
             "mutation under app-data sessions/",
         ));
     }
-    if is_under(target, &normalize(&paths.logs.to_string_lossy())) {
+    if is_within(target, &normalize(&paths.logs.to_string_lossy())) {
         return Some(ClassifiedAction::protected(
             "action:security-root-mutation",
             "Protected app log / action-log change",
@@ -308,7 +309,7 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
     }
     // Config authority: everything else under config/ (souls config, agent
     // config, etc.) that was not a permission-control file handled above.
-    if is_under(target, &config) {
+    if is_within(target, &config) {
         return Some(ClassifiedAction::protected(
             "action:security-root-mutation",
             "Protected app config change",
@@ -579,17 +580,27 @@ fn unix_path_to_windows(path: &str) -> String {
     path.to_string()
 }
 
+#[cfg(windows)]
+const SEP: char = '\\';
+#[cfg(windows)]
+const SEP_STR: &str = "\\";
+
+#[cfg(not(windows))]
+const SEP: char = '/';
+#[cfg(not(windows))]
+const SEP_STR: &str = "/";
+
 /// If `norm` contains a path segment equal to the data-root directory name,
 /// re-root the remainder onto the actual data root. Returns a normalized path.
 fn reroot_on_marker(norm: &str, leaf: &str, paths: &CodeDwellerPaths) -> Option<String> {
-    let segments: Vec<&str> = norm.split('\\').collect();
+    let segments: Vec<&str> = norm.split(SEP).collect();
     let idx = segments.iter().position(|segment| *segment == leaf)?;
-    let suffix = segments[idx + 1..].join("\\");
+    let suffix = segments[idx + 1..].join(SEP_STR);
     let root = normalize(&paths.data_root.to_string_lossy());
     let joined = if suffix.is_empty() {
         root
     } else {
-        format!("{root}\\{suffix}")
+        format!("{root}{SEP_STR}{suffix}")
     };
     Some(normalize(&joined))
 }
@@ -680,7 +691,7 @@ fn is_opaque_inline_execution(command: &str) -> bool {
 
 /// True when `path` is one of the permission-control files (store or policy).
 fn is_permission_control_path(path: &str, config: &str) -> bool {
-    let under_config = is_under(path, config);
+    let under_config = is_within(path, config);
     let name = file_name(path);
     // The signed permission store, the autonomous pre-approval policy, and the
     // protected-boundary policy itself (SEC-POLICY-001B). The agent cannot be
@@ -878,6 +889,10 @@ fn is_known_ordinary_command(command: &str) -> bool {
 /// Resolve a possibly-relative target path against the project root and
 /// normalize it for prefix comparison. Shared with the protected-policy layer
 /// (SEC-POLICY-001B) so custom path entries canonicalize identically.
+///
+/// Normalization (including lexical `..` collapse) is provided by
+/// [`crate::path_safety::normalize`]; this function only handles the
+/// relative-to-`source_root` join.
 pub(crate) fn resolve_target(raw: &str, paths: &CodeDwellerPaths) -> String {
     let path = std::path::Path::new(raw);
     if path.is_absolute() {
@@ -888,31 +903,9 @@ pub(crate) fn resolve_target(raw: &str, paths: &CodeDwellerPaths) -> String {
     }
 }
 
-/// Lowercase, switch to backslashes, strip a trailing separator and any Windows
-/// verbatim prefix so two spellings of the same path compare equal.
-pub(crate) fn normalize(path: &str) -> String {
-    let lowered = path.replace('/', "\\").to_ascii_lowercase();
-    let trimmed = lowered.trim_end_matches('\\');
-    if let Some(stripped) = trimmed.strip_prefix("\\\\?\\unc\\") {
-        return format!("\\\\{stripped}");
-    }
-    trimmed
-        .strip_prefix("\\\\?\\")
-        .unwrap_or(trimmed)
-        .to_string()
-}
-
-/// True when `target` is the root itself or sits beneath it.
-pub(crate) fn is_under(target: &str, root: &str) -> bool {
-    if root.is_empty() {
-        return false;
-    }
-    target == root || target.starts_with(&format!("{root}\\"))
-}
-
 fn file_name(path: &str) -> String {
     normalize(path)
-        .rsplit('\\')
+        .rsplit(SEP)
         .next()
         .unwrap_or_default()
         .to_string()
@@ -969,6 +962,27 @@ mod tests {
         assert!(!classified.protected_boundary);
         assert!(!classified.hard_deny);
         assert_eq!(classified.action_class, "action:write-file");
+    }
+
+    #[test]
+    fn file_name_platform_awareness_checks() {
+        // 1. Windows-style protected filename detects protected gate source
+        assert!(is_permission_gate_source(r"C:\repo\src-tauri\src\permissions.rs"));
+        assert!(is_permission_gate_source(r"C:/repo/src-tauri/src/permissions.rs"));
+
+        // 2. Unix-style protected filename detects protected gate source
+        assert!(is_permission_gate_source("/repo/src-tauri/src/permissions.rs"));
+        assert!(is_permission_gate_source("/repo/src-tauri/src/protected_boundary.rs"));
+        assert!(is_permission_gate_source("/repo/src-tauri/src/autonomous.rs"));
+
+        // 3. Unix-style non-protected filename does not detect protected gate source
+        assert!(!is_permission_gate_source("/repo/src-tauri/src/ordinary.rs"));
+
+        // 4. Unix case-sensitive filename such as Permissions.rs does not match permissions.rs
+        #[cfg(not(windows))]
+        assert!(!is_permission_gate_source("/repo/src-tauri/src/Permissions.rs"));
+        #[cfg(windows)]
+        assert!(is_permission_gate_source("/repo/src-tauri/src/Permissions.rs"));
     }
 
     #[test]
@@ -1087,6 +1101,70 @@ mod tests {
             assert!(!classified.hard_deny, "should prompt, not hard-deny: {target:?}");
             assert!(classified.matched_boundary.is_some());
         }
+    }
+
+    // SEC-PATHSAFE-001 regression: a `..` traversal from a non-protected sibling
+    // directory into a protected one must be classified by the *resolved*
+    // protected target, not by the ordinary directory the path textually starts
+    // with. Before the lexical `..` collapse, these resolved as ordinary writes
+    // and were allowed; the OS then resolved `..` into the protected directory.
+    #[test]
+    fn parent_traversal_into_protected_dirs_is_caught() {
+        let paths = test_paths();
+        // data_root is the shared parent of the protected app-data dirs.
+        let data_root = paths.boot.parent().unwrap().to_path_buf();
+
+        // scratch\..\boot\CAVEMAN.md  ->  boot/
+        let into_boot = data_root
+            .join("scratch")
+            .join("..")
+            .join("boot")
+            .join("CAVEMAN.md");
+        let c = classify_action("write_file", &write_args(&into_boot.to_string_lossy()), &paths);
+        assert!(c.protected_boundary, "traversal into boot/ must be protected");
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
+
+        // scratch\..\cavemen\alice.soul  ->  cavemen/
+        let into_souls = data_root
+            .join("scratch")
+            .join("..")
+            .join("cavemen")
+            .join("alice.soul");
+        let c = classify_action("write_file", &write_args(&into_souls.to_string_lossy()), &paths);
+        assert!(c.protected_boundary, "traversal into cavemen/ must be protected");
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-soul"));
+
+        // scratch\..\config\permissions.json  ->  hard deny (permission control).
+        let into_perms = data_root
+            .join("scratch")
+            .join("..")
+            .join("config")
+            .join("permissions.json");
+        let c = classify_action("write_file", &write_args(&into_perms.to_string_lossy()), &paths);
+        assert!(c.hard_deny, "traversal into permissions.json must hard-deny");
+        assert_eq!(c.action_class, ACTION_PERMISSION_CONTROL);
+    }
+
+    // SEC-PATHSAFE-001 regression: the same traversal hidden inside a shell
+    // wrapper payload is also caught after lexical collapse of the canonicalized
+    // command target.
+    #[test]
+    fn shell_parent_traversal_into_boot_is_caught() {
+        let paths = shell_paths();
+        let data_root = paths.boot.parent().unwrap().to_path_buf();
+        let into_boot = data_root
+            .join("scratch")
+            .join("..")
+            .join("boot")
+            .join("CAVEMAN.md");
+        let command = format!(
+            "powershell -Command \"Set-Content {} x\"",
+            into_boot.to_string_lossy()
+        );
+        let c = classify_action("run_command", &command_args(&command), &paths);
+        assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
+        assert!(c.protected_boundary);
+        assert!(!c.hard_deny);
     }
 
     // 4. Session/log mutation under app data classifies as protected.

@@ -49,6 +49,9 @@ pub enum ToolCallStatus {
     Success,
     Failed,
     Denied,
+    Blocked,
+    Review,
+    Redirect,
     Cancelled,
 }
 
@@ -60,6 +63,9 @@ impl ToolCallStatus {
             ToolCallStatus::Success
                 | ToolCallStatus::Failed
                 | ToolCallStatus::Denied
+                | ToolCallStatus::Blocked
+                | ToolCallStatus::Review
+                | ToolCallStatus::Redirect
                 | ToolCallStatus::Cancelled
         )
     }
@@ -173,6 +179,10 @@ pub struct ToolOutputView {
     /// shape — so the timeline never needs a raw `Value`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -838,6 +848,91 @@ mod tests {
         let as_json = serde_json::to_value(valid_timeline()).unwrap();
         let parsed = timeline_from_optional_json(Some(&as_json)).unwrap();
         assert!(parsed.is_some());
+    }
+
+    // --- ToolCallStatus: blocked / review / redirect round-trip ---------------
+
+    fn timeline_with_status(status: &str) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "m1", "source": "chat" },
+            "items": [{
+                "kind": "toolGroup",
+                "id": "g1",
+                "title": "x",
+                "tools": [{
+                    "toolCallId": "c1",
+                    "toolName": "run_command",
+                    "status": status,
+                    "target": { "summary": "Ran command" },
+                    "correlation": { "toolCallId": "c1" }
+                }]
+            }]
+        })
+    }
+
+    #[test]
+    fn blocked_status_deserializes_and_is_terminal() {
+        let parsed = timeline_from_json(&timeline_with_status("blocked"))
+            .expect("blocked status must parse");
+        let status = match &parsed.items[0] {
+            ToolTimelineItem::ToolGroup { tools, .. } => tools[0].status,
+            _ => panic!("expected toolGroup"),
+        };
+        assert_eq!(status, ToolCallStatus::Blocked);
+        assert!(status.is_terminal());
+    }
+
+    #[test]
+    fn review_status_deserializes_and_is_terminal() {
+        let parsed = timeline_from_json(&timeline_with_status("review"))
+            .expect("review status must parse");
+        let status = match &parsed.items[0] {
+            ToolTimelineItem::ToolGroup { tools, .. } => tools[0].status,
+            _ => panic!("expected toolGroup"),
+        };
+        assert_eq!(status, ToolCallStatus::Review);
+        assert!(status.is_terminal());
+    }
+
+    #[test]
+    fn redirect_status_deserializes_and_is_terminal() {
+        let parsed = timeline_from_json(&timeline_with_status("redirect"))
+            .expect("redirect status must parse");
+        let status = match &parsed.items[0] {
+            ToolTimelineItem::ToolGroup { tools, .. } => tools[0].status,
+            _ => panic!("expected toolGroup"),
+        };
+        assert_eq!(status, ToolCallStatus::Redirect);
+        assert!(status.is_terminal());
+    }
+
+    #[test]
+    fn new_statuses_serialize_back_to_expected_strings() {
+        assert_eq!(
+            serde_json::to_value(ToolCallStatus::Blocked).unwrap(),
+            json!("blocked")
+        );
+        assert_eq!(
+            serde_json::to_value(ToolCallStatus::Review).unwrap(),
+            json!("review")
+        );
+        assert_eq!(
+            serde_json::to_value(ToolCallStatus::Redirect).unwrap(),
+            json!("redirect")
+        );
+    }
+
+    #[test]
+    fn timeline_with_new_statuses_survives_serde_round_trip() {
+        for status_str in ["blocked", "review", "redirect"] {
+            let parsed = timeline_from_json(&timeline_with_status(status_str))
+                .unwrap_or_else(|_| panic!("status {status_str} must parse"));
+            let reserialized = serde_json::to_value(&parsed).unwrap();
+            let reparsed = timeline_from_json(&reserialized)
+                .unwrap_or_else(|_| panic!("status {status_str} must re-parse after round-trip"));
+            assert_eq!(parsed, reparsed);
+        }
     }
 
     #[test]

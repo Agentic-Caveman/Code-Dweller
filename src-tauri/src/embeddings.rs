@@ -60,10 +60,11 @@ pub(crate) async fn embed_texts(
         "model": status.model_id,
         "input": texts,
     });
-    let response = reqwest::Client::new()
+    let response = crate::http_client::shared_client()
         .post(endpoint)
         .header("content-type", "application/json")
         .json(&body)
+        .timeout(crate::http_client::HTTP_REQUEST_TIMEOUT)
         .send()
         .await
         .map_err(|error| {

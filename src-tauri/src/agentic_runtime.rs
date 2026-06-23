@@ -224,10 +224,13 @@ pub(crate) async fn run_caveman_task_from_app(
             // Carried from the task record (assigned at chat launch) so
             // task-bound tool/permission events attach to the chat bubble.
             host_message_id: task.host_message_id.clone(),
+            // Agent worker path: no chat session — session-scoped grants never apply.
+            session_id: None,
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
             // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
             origin: None,
+            user_explicit_verbatim_shell: None,
             agent_id: Some("CAVEMAN".to_string()),
             binding_id: Some(worker_binding_id("CAVEMAN", task_id)),
             allowed_tools: None,
@@ -335,10 +338,13 @@ pub(crate) async fn run_delegated_worker_from_app(
             // at chat launch, so worker tool/permission events attach to the
             // originating chat bubble.
             host_message_id: task.host_message_id.clone(),
+            // Agent worker path: no chat session — session-scoped grants never apply.
+            session_id: None,
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
             // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
             origin: None,
+            user_explicit_verbatim_shell: None,
             agent_id: Some(agent_id.clone()),
             binding_id: Some(binding_id),
             allowed_tools: Some(context.scoped_tools.clone()),
@@ -854,10 +860,13 @@ pub(crate) async fn run_final_synthesis_from_app(
             // Host correlation carried from the parent task record (assigned at
             // chat launch).
             host_message_id: parent.host_message_id.clone(),
+            // Agent worker path: no chat session — session-scoped grants never apply.
+            session_id: None,
             autonomous_mode: Some(AutonomousMode::Autonomous),
             explicit_permission_granted: None,
             // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
             origin: None,
+            user_explicit_verbatim_shell: None,
             agent_id: Some("CAVEMAN".to_string()),
             binding_id: None,
             allowed_tools: Some(Vec::new()),
@@ -920,7 +929,25 @@ pub(crate) async fn run_final_synthesis_from_app(
                 .find(|candidate| candidate.task_id == parent_task_id)
             {
                 p.error = Some(format!("Final synthesis failed: {}", reason));
-                let _ = crate::task_board::write_tasks(paths.inner(), &mutable_tasks);
+                if let Err(write_error) =
+                    crate::task_board::write_tasks(paths.inner(), &mutable_tasks)
+                {
+                    // Persisting the task error annotation failed: surface the
+                    // board-vs-disk divergence instead of dropping it silently.
+                    let _ = crate::execution_stream::emit_execution_event(
+                        app,
+                        paths.inner(),
+                        &crate::execution_stream::ExecutionEvent {
+                            event_type: crate::execution_stream::ExecutionEventType::ErrorOccurred,
+                            payload: json!({
+                                "module": "taskBoard",
+                                "code": "TASK_WRITE_FAILED",
+                                "taskId": parent_task_id,
+                                "message": command_error_message(&write_error),
+                            }),
+                        },
+                    );
+                }
                 let _ = crate::task_board::emit_board_updated(app, paths.inner());
             }
 

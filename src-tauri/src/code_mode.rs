@@ -391,7 +391,14 @@ fn path_inside_root(root: &Path, relative: &str) -> CommandResult<PathBuf> {
     let canonical_parent = parent
         .canonicalize()
         .map_err(|error| CommandError::ToolFailed(format!("resolve parent: {error}")))?;
-    if !canonical_parent.starts_with(root) {
+    // Containment comparison is owned by the shared path-safety primitive
+    // (SEC-PATHSAFE-001): normalize both canonicalized paths (verbatim-strip,
+    // case-fold, separator-anchor) instead of a raw `Path::starts_with`, which
+    // only matched correctly because both sides happened to be canonicalized.
+    if !crate::path_safety::is_within(
+        &crate::path_safety::normalize(&canonical_parent.to_string_lossy()),
+        &crate::path_safety::normalize(&root.to_string_lossy()),
+    ) {
         return Err(CommandError::ToolFailed("path outside workspace root".to_string()));
     }
     Ok(candidate)
@@ -724,6 +731,70 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // --- SEC-PATHSAFE-001: containment comparison routed through path_safety ---
+
+    #[test]
+    fn path_inside_root_accepts_relative_under_canonical_root() {
+        let root = temp_dir("inside-ok");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let resolved = path_inside_root(&root, "sub/file.txt").expect("inside root");
+        assert_eq!(resolved, root.join("sub/file.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // A root spelled with a Windows verbatim `\\?\` prefix and different case
+    // still contains a relative path under it (the old raw `starts_with` relied on
+    // both sides being identically canonicalized). The relative uses backslashes
+    // because verbatim `\\?\` paths reject `/` as a separator at the OS level.
+    #[cfg(windows)]
+    #[test]
+    fn path_inside_root_handles_case_and_verbatim_spelling() {
+        let root = temp_dir("inside-spelling");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        // `temp_dir` already returns a canonical `\\?\` verbatim path; uppercasing
+        // it exercises both the verbatim prefix and case-folding in one spelling.
+        let weird_root = PathBuf::from(root.to_string_lossy().to_uppercase());
+        let resolved = path_inside_root(&weird_root, "sub\\file.txt")
+            .expect("inside root via verbatim/uppercase spelling");
+        assert!(resolved.to_string_lossy().to_lowercase().contains("sub"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // A `..` hop whose parent resolves outside the workspace root is rejected.
+    #[test]
+    fn path_inside_root_rejects_parent_traversal_escape() {
+        let root = temp_dir("inside-escape");
+        let sibling = temp_dir("inside-escape-out");
+        let rel = format!(
+            "../{}/file.txt",
+            sibling.file_name().unwrap().to_string_lossy()
+        );
+        let err = path_inside_root(&root, &rel).unwrap_err();
+        assert!(format!("{err:?}").contains("outside workspace root"));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sibling);
+    }
+
+    // validate_scope_path: an existing relative file under the root passes the
+    // (now path_safety-routed) containment check and is separator-normalized.
+    #[test]
+    fn validate_scope_path_accepts_existing_relative_file() {
+        let root = temp_dir("scope-ok");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/app.ts"), "x").unwrap();
+        let out = validate_scope_path(&root, "src\\app.ts").expect("valid scope");
+        assert_eq!(out, "src/app.ts");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_scope_path_rejects_parent_traversal() {
+        let root = temp_dir("scope-escape");
+        let err = validate_scope_path(&root, "../secret.txt").unwrap_err();
+        assert!(format!("{err:?}").contains("escapes the project root"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn all_scope_returns_full_working_tree_diff() {
         let root = temp_repo("all-diff");
@@ -914,8 +985,14 @@ fn validate_scope_path(root: &Path, raw: &str) -> CommandResult<String> {
             }
         }
     }
+    // Only checked when the path exists (a deleted file still has a diff); the
+    // canonicalize hardens against symlinks resolving out of the root. The
+    // containment comparison is routed through the shared path-safety primitive.
     if let Ok(canonical) = root.join(&normalized).canonicalize() {
-        if !canonical.starts_with(root) {
+        if !crate::path_safety::is_within(
+            &crate::path_safety::normalize(&canonical.to_string_lossy()),
+            &crate::path_safety::normalize(&root.to_string_lossy()),
+        ) {
             return Err(CommandError::GitFailed(
                 "diff scope path escapes the project root".to_string(),
             ));

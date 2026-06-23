@@ -55,6 +55,10 @@ const ERROR_META: Record<string, ErrorMeta> = {
     message: "The session could not be saved.",
     recovery: "Check disk space under the active data root.",
   },
+  TASK_WRITE_FAILED: {
+    message: "The task board could not be saved.",
+    recovery: "Check disk space under the active data root; recent task changes may not persist.",
+  },
   GRAPH_WRITE_FAILED: {
     message: "Memory could not be updated.",
     recovery: "Check the knowledge graph store under the active data root.",
