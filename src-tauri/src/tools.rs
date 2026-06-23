@@ -443,7 +443,7 @@ pub(crate) enum RedirectOccurrence {
 #[derive(Debug)]
 pub(crate) struct RedirectLoopTracker {
     loop_id: String,
-    seen: HashSet<(String, String, String)>,
+    seen: HashSet<(String, String, String, String)>,
 }
 
 impl RedirectLoopTracker {
@@ -454,9 +454,13 @@ impl RedirectLoopTracker {
         }
     }
 
+    /// Record one redirect occurrence keyed by (loop_id, agent_id, effective_cwd, normalized_command).
+    /// Including the resolved cwd prevents `ls .` in repo-A from colliding with `ls .` in repo-B,
+    /// which would cause the second to be wrongly suppressed as a repeat.
     pub(crate) fn observe(
         &mut self,
         agent_id: impl Into<String>,
+        effective_cwd: impl Into<String>,
         normalized_command: impl Into<String>,
     ) -> RedirectOccurrence {
         if self
@@ -464,6 +468,7 @@ impl RedirectLoopTracker {
             .insert((
                 self.loop_id.clone(),
                 agent_id.into(),
+                effective_cwd.into(),
                 normalized_command.into(),
             ))
         {
@@ -1074,12 +1079,40 @@ fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
     }
 }
 
+/// Canonical working directory for a `run_command` call. Resolution order:
+///   1. `args["cwd"]` non-empty trimmed → absolute: use as-is; relative: join against source_root.
+///   2. No cwd or empty → source_root.
+///
+/// This single helper drives all four cwd-dependent call sites: execution,
+/// redirect path rewriting, permission grant key, and redirect loop key. Using
+/// one source of truth prevents the previously separate calculations from drifting.
+fn effective_run_command_cwd(
+    args: &BTreeMap<String, Value>,
+    paths: &CodeDwellerPaths,
+) -> PathBuf {
+    if let Some(raw) = args.get("cwd").and_then(Value::as_str) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() {
+                p
+            } else {
+                paths.source_root.join(p)
+            };
+        }
+    }
+    paths.source_root.clone()
+}
+
 /// SEC: the key a session/standing grant is stored and matched under for this call.
 /// For `run_command` it is command-scoped — the canonical action class plus the
-/// exact normalized command, its runtime, and its resolved cwd-root — so approving
-/// one shell command (e.g. `git status`) never silently authorizes a different one
-/// (`git log`, `date`, or the same command in another cwd). For every other tool it
-/// is the canonical action class, matching the historical behaviour.
+/// exact normalized command and its resolved cwd-root — so approving one shell
+/// command (e.g. `git status`) never silently authorizes a different one (`git log`,
+/// `date`, or the same command in another cwd). For every other tool it is the
+/// canonical action class, matching the historical behaviour.
+///
+/// `runtime` is display-only metadata; it does not select the shell executor, so it
+/// is not part of the grant key.
 fn permission_grant_key(
     tool_name: &str,
     args: &BTreeMap<String, Value>,
@@ -1100,17 +1133,10 @@ fn permission_grant_key(
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    let runtime = args
-        .get("runtime")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("powershell");
-    let cwd = args
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(|raw| crate::protected_boundary::resolve_target(raw, paths))
-        .unwrap_or_else(|| crate::path_safety::normalize(&paths.source_root.to_string_lossy()));
-    format!("{action_class}|rt:{runtime}|cwd:{cwd}|cmd:{norm}")
+    let cwd = crate::path_safety::normalize(
+        &effective_run_command_cwd(args, paths).to_string_lossy(),
+    );
+    format!("{action_class}|cwd:{cwd}|cmd:{norm}")
 }
 
 /// Shell runtime for a run_command call (display only); `None` for other tools.
@@ -2801,28 +2827,24 @@ fn rehydrate_json(value: &mut Value, vault: &crate::secret_vault::SecretVault) {
     }
 }
 
-fn resolve_redirect_cwd(redirect: &mut crate::router_redirect::ToolRedirect, args: &BTreeMap<String, Value>, source_root: &std::path::Path) -> bool {
-    if let Some(cwd_str) = args.get("cwd").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) {
-        if let Some(path_val) = redirect.example.get("args").and_then(|a| a.get("path")).and_then(Value::as_str) {
-            let path = std::path::Path::new(path_val);
-            if !path.is_absolute() {
-                let cwd_path = std::path::Path::new(cwd_str);
-                let abs_cwd = if cwd_path.is_absolute() {
-                    cwd_path.to_path_buf()
-                } else {
-                    source_root.join(cwd_path)
-                };
-                let joined = abs_cwd.join(path);
-                if joined.is_absolute() {
-                    if let Some(joined_str) = joined.to_str() {
-                        if let Some(args_map) = redirect.example.get_mut("args").and_then(Value::as_object_mut) {
-                            args_map.insert("path".to_string(), serde_json::Value::String(joined_str.to_string()));
-                            return true;
-                        }
+/// Rewrite a redirect's `args.path` to an absolute path using the effective run-command cwd.
+/// Returns `false` only when the path is relative, non-empty, but cannot be represented as
+/// a UTF-8 absolute path after joining — in which case the caller falls through to shell.
+fn resolve_redirect_cwd(redirect: &mut crate::router_redirect::ToolRedirect, args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) -> bool {
+    if let Some(path_val) = redirect.example.get("args").and_then(|a| a.get("path")).and_then(Value::as_str) {
+        let path = std::path::Path::new(path_val);
+        if !path.is_absolute() {
+            let effective_cwd = effective_run_command_cwd(args, paths);
+            let joined = effective_cwd.join(path);
+            if joined.is_absolute() {
+                if let Some(joined_str) = joined.to_str() {
+                    if let Some(args_map) = redirect.example.get_mut("args").and_then(Value::as_object_mut) {
+                        args_map.insert("path".to_string(), serde_json::Value::String(joined_str.to_string()));
+                        return true;
                     }
                 }
-                return false;
             }
+            return false;
         }
     }
     true
@@ -2861,13 +2883,29 @@ async fn run_allowed_tool_parts(
                 }
                 crate::agent_subprocess::ContainmentDecision::AllowTrusted => {}
                 crate::agent_subprocess::ContainmentDecision::Redirect(mut redirect) => {
-                    if !resolve_redirect_cwd(&mut redirect, args, &paths.source_root) {
-                        // Fall through to shell execution if path joining fails or results in unsafe format
+                    let effective_cwd = effective_run_command_cwd(args, paths);
+                    let can_redirect = if resolve_redirect_cwd(&mut redirect, args, paths) {
+                        // For list_directory, prove the resolved path is a directory.
+                        // This catches `ls README.md` and other file/non-existent targets
+                        // that the lexical classifier cannot verify statically.
+                        if redirect.use_tool == "list_directory" {
+                            redirect.example.get("args")
+                                .and_then(|a| a.get("path"))
+                                .and_then(Value::as_str)
+                                .map(|p| std::path::Path::new(p).is_dir())
+                                .unwrap_or(false)
+                        } else {
+                            true
+                        }
                     } else {
+                        false
+                    };
+                    if can_redirect {
                         let agent_id = metadata.agent_id.as_deref().unwrap_or("unbound-agent");
                         let normalized = crate::agent_subprocess::normalize_command(command);
+                        let cwd_str = effective_cwd.to_string_lossy().to_string();
                         let occurrence = redirect_tracker
-                            .map(|tracker| tracker.observe(agent_id, normalized))
+                            .map(|tracker| tracker.observe(agent_id, &cwd_str, normalized))
                             .unwrap_or(RedirectOccurrence::First);
                         let decision = match occurrence {
                             RedirectOccurrence::First => "redirect",
@@ -2922,12 +2960,7 @@ async fn run_command(
     use tauri::Manager;
     let command_line = string_arg(args, "command")
         .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?;
-    let cwd = args
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| PathBuf::from(value.trim()))
-        .unwrap_or_else(|| paths.source_root.clone());
+    let cwd = effective_run_command_cwd(args, paths);
     // F3/18e: route this subprocess's network traffic through the loopback egress
     // checkpoint. The parent environment is inherited as-is; only the proxy vars
     // are added (empty until the proxy has bound a port).
@@ -5558,26 +5591,48 @@ mod tests {
 
     #[test]
     fn redirect_loop_tracker_spans_tool_call_ids_but_not_generations_or_agents() {
+        let cwd = r"E:\repo";
         let mut first_loop = RedirectLoopTracker::new("request-1");
         assert_eq!(
-            first_loop.observe("agent-1", "get-childitem ."),
+            first_loop.observe("agent-1", cwd, "get-childitem ."),
             RedirectOccurrence::First
         );
         assert_eq!(
-            first_loop.observe("agent-1", "get-childitem ."),
+            first_loop.observe("agent-1", cwd, "get-childitem ."),
             RedirectOccurrence::Repeated
         );
+        // Different agent → distinct key.
         assert_eq!(
-            first_loop.observe("agent-2", "get-childitem ."),
+            first_loop.observe("agent-2", cwd, "get-childitem ."),
             RedirectOccurrence::First
         );
 
         let mut next_loop = RedirectLoopTracker::new("request-2");
         assert_eq!(
-            next_loop.observe("agent-1", "get-childitem ."),
+            next_loop.observe("agent-1", cwd, "get-childitem ."),
             RedirectOccurrence::First
         );
         assert_ne!(first_loop.loop_id(), next_loop.loop_id());
+    }
+
+    #[test]
+    fn redirect_loop_tracker_distinguishes_same_command_in_different_cwd() {
+        let mut tracker = RedirectLoopTracker::new("request-1");
+        // Same command in repo-A is First.
+        assert_eq!(
+            tracker.observe("agent-1", r"E:\repoA", "ls ."),
+            RedirectOccurrence::First
+        );
+        // Same command in repo-B must also be First, not Repeated.
+        assert_eq!(
+            tracker.observe("agent-1", r"E:\repoB", "ls ."),
+            RedirectOccurrence::First
+        );
+        // Repeat in repo-A is Repeated.
+        assert_eq!(
+            tracker.observe("agent-1", r"E:\repoA", "ls ."),
+            RedirectOccurrence::Repeated
+        );
     }
 
     #[test]
@@ -6108,9 +6163,9 @@ mod tests {
         args
     }
 
-    // SEC: run_command grant keys are command-scoped — exact command + runtime + cwd
-    // — so approving one shell command never authorizes a different one. Other tools
-    // keep the bare action class.
+    // SEC: run_command grant keys are command-scoped — exact command + cwd —
+    // so approving one shell command never authorizes a different one. Other tools
+    // keep the bare action class. `runtime` is display-only and not in the key.
     #[test]
     fn permission_grant_key_is_command_scoped_for_run_command() {
         let paths = grant_key_paths();
@@ -6129,16 +6184,35 @@ mod tests {
             git_status,
             permission_grant_key("run_command", &run_command_args("GIT   status"), class, &paths)
         );
-        // A different runtime is a different key.
-        let mut ps = run_command_args("git status");
-        ps.insert("runtime".to_string(), json!("bash"));
-        assert_ne!(git_status, permission_grant_key("run_command", &ps, class, &paths));
+        // runtime is display-only metadata and does NOT change the grant key.
+        let mut with_runtime = run_command_args("git status");
+        with_runtime.insert("runtime".to_string(), json!("bash"));
+        assert_eq!(git_status, permission_grant_key("run_command", &with_runtime, class, &paths));
 
         // Non-run_command tools keep the bare action class as the grant key.
         assert_eq!(
             permission_grant_key("read_file", &BTreeMap::new(), "action:read-file", &paths),
             "action:read-file"
         );
+    }
+
+    #[test]
+    fn permission_grant_key_uses_effective_cwd() {
+        let paths = grant_key_paths();
+        let class = "action:reversible-local";
+
+        // No cwd → uses source_root → same key for both.
+        let key_no_cwd = permission_grant_key("run_command", &run_command_args("git status"), class, &paths);
+
+        // Same command with different absolute cwds → different keys.
+        let mut args_a = run_command_args("git status");
+        args_a.insert("cwd".to_string(), json!(r"C:\repoA"));
+        let mut args_b = run_command_args("git status");
+        args_b.insert("cwd".to_string(), json!(r"C:\repoB"));
+        let key_a = permission_grant_key("run_command", &args_a, class, &paths);
+        let key_b = permission_grant_key("run_command", &args_b, class, &paths);
+        assert_ne!(key_a, key_b, "different cwds must produce different grant keys");
+        assert_ne!(key_a, key_no_cwd);
     }
 
     // The terminal status splits authorization outcomes from execution failure:
@@ -6162,13 +6236,19 @@ mod tests {
         assert_eq!(terminal_tool_status(&parts_with("granted", true)), "success");
     }
 
+    fn redirect_paths() -> CodeDwellerPaths {
+        let root = PathBuf::from(r"C:\work\project");
+        CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"))
+    }
+
     #[test]
     fn test_resolve_redirect_cwd() {
         use crate::router_redirect::ToolRedirect;
-        
-        let source_root = std::path::Path::new(r"C:\work\project");
-        
-        // Case 1: no cwd in args
+
+        let paths = redirect_paths();
+
+        // Case 1: no cwd in args — relative path stays as-is (no cwd to join against,
+        // source_root is not applied at this point; execution cwd will be source_root).
         let mut redirect = ToolRedirect {
             matched_command: "ls".to_string(),
             use_tool: "list_directory",
@@ -6176,8 +6256,10 @@ mod tests {
             example: json!({ "tool": "list_directory", "args": { "path": "src" } }),
         };
         let args = BTreeMap::new();
-        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
-        assert_eq!(redirect.example["args"]["path"], "src");
+        // No cwd in args → effective_cwd is source_root, path gets rewritten.
+        assert!(resolve_redirect_cwd(&mut redirect, &args, &paths));
+        let expected = paths.source_root.join("src").to_str().unwrap().to_string();
+        assert_eq!(redirect.example["args"]["path"], expected);
 
         // Case 2: relative path and absolute cwd
         let mut redirect = ToolRedirect {
@@ -6188,11 +6270,11 @@ mod tests {
         };
         let mut args = BTreeMap::new();
         args.insert("cwd".to_string(), Value::String(r"C:\work\project\sub".to_string()));
-        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
-        let expected_path = std::path::Path::new(r"C:\work\project\sub").join("src").to_str().unwrap().to_string();
-        assert_eq!(redirect.example["args"]["path"], expected_path);
+        assert!(resolve_redirect_cwd(&mut redirect, &args, &paths));
+        let expected = PathBuf::from(r"C:\work\project\sub").join("src").to_str().unwrap().to_string();
+        assert_eq!(redirect.example["args"]["path"], expected);
 
-        // Case 3: relative path and relative cwd
+        // Case 3: relative path and relative cwd → joined against source_root
         let mut redirect = ToolRedirect {
             matched_command: "ls".to_string(),
             use_tool: "list_directory",
@@ -6201,11 +6283,11 @@ mod tests {
         };
         let mut args = BTreeMap::new();
         args.insert("cwd".to_string(), Value::String("sub".to_string()));
-        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
-        let expected_path = source_root.join("sub").join("src").to_str().unwrap().to_string();
-        assert_eq!(redirect.example["args"]["path"], expected_path);
+        assert!(resolve_redirect_cwd(&mut redirect, &args, &paths));
+        let expected = paths.source_root.join("sub").join("src").to_str().unwrap().to_string();
+        assert_eq!(redirect.example["args"]["path"], expected);
 
-        // Case 4: already absolute path
+        // Case 4: already absolute path — left unchanged regardless of cwd.
         let mut redirect = ToolRedirect {
             matched_command: "ls".to_string(),
             use_tool: "list_directory",
@@ -6214,7 +6296,42 @@ mod tests {
         };
         let mut args = BTreeMap::new();
         args.insert("cwd".to_string(), Value::String(r"C:\work\project\sub".to_string()));
-        assert!(resolve_redirect_cwd(&mut redirect, &args, source_root));
+        assert!(resolve_redirect_cwd(&mut redirect, &args, &paths));
         assert_eq!(redirect.example["args"]["path"], r"C:\other\src");
+    }
+
+    #[test]
+    fn effective_run_command_cwd_resolution() {
+        let paths = redirect_paths();
+
+        // No cwd → source_root.
+        assert_eq!(
+            effective_run_command_cwd(&BTreeMap::new(), &paths),
+            paths.source_root
+        );
+
+        // Absolute cwd → used as-is.
+        let mut args = BTreeMap::new();
+        args.insert("cwd".to_string(), json!(r"C:\absolute\path"));
+        assert_eq!(
+            effective_run_command_cwd(&args, &paths),
+            PathBuf::from(r"C:\absolute\path")
+        );
+
+        // Relative cwd → joined against source_root.
+        let mut args = BTreeMap::new();
+        args.insert("cwd".to_string(), json!("subdir"));
+        assert_eq!(
+            effective_run_command_cwd(&args, &paths),
+            paths.source_root.join("subdir")
+        );
+
+        // Empty / whitespace-only cwd → source_root.
+        let mut args = BTreeMap::new();
+        args.insert("cwd".to_string(), json!("  "));
+        assert_eq!(
+            effective_run_command_cwd(&args, &paths),
+            paths.source_root
+        );
     }
 }

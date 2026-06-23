@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 
 const LIST_COMMANDS: &[&str] = &["get-childitem", "gci", "dir", "ls"];
 const READ_COMMANDS: &[&str] = &["get-content", "cat", "type"];
+// TODO: search redirects require a flag-aware semantic equivalence parser.
 const SEARCH_COMMANDS: &[&str] = &["select-string", "grep", "findstr"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,19 +39,6 @@ pub(crate) fn classify(command: &str) -> RedirectClassification {
         return RedirectClassification::NotCandidate;
     }
 
-    // SEC-REDIRECT-002: exact-safe name-projection listings — a LIST command
-    // followed by exactly one of the two canonical name projections
-    // (`| ForEach-Object { $_.Name }` or `| Select-Object -ExpandProperty Name`) —
-    // are equivalent to a directory listing. Strip the exact projection and
-    // classify the listing prefix. Only LIST seed commands qualify; anything else
-    // (arbitrary pipeline, other script block, second pipe) is not matched here and
-    // falls through to the normal grammar, which rejects the pipe.
-    if LIST_COMMANDS.contains(&normalized_first.as_str()) {
-        if let Some(listing) = split_name_projection(command) {
-            return classify_list_prefix(listing);
-        }
-    }
-
     let tokens = match tokenize_simple_command(command) {
         Ok(tokens) => tokens,
         Err(reason_code) => {
@@ -67,7 +55,10 @@ pub(crate) fn classify(command: &str) -> RedirectClassification {
     if READ_COMMANDS.contains(&normalized.as_str()) {
         return classify_read(matched_command, &tokens[1..]);
     }
-    classify_search(matched_command, &tokens[1..])
+    // Search commands are seed candidates so they produce Rejected (not NotCandidate)
+    // when their shape is recognized — this preserves telemetry for the audit log.
+    // TODO: search redirects require a flag-aware semantic equivalence parser.
+    rejected(matched_command, "search-redirect-disabled", command)
 }
 
 fn is_seed_command(command: &str) -> bool {
@@ -76,57 +67,11 @@ fn is_seed_command(command: &str) -> bool {
         || SEARCH_COMMANDS.contains(&command)
 }
 
-/// SEC-REDIRECT-002: if `command` is a listing piped into exactly one of the two
-/// canonical name projections, return the listing prefix (everything before the
-/// pipe). Fail-closed: requires exactly one pipe and an exact match (ignoring case
-/// and all whitespace) on the projection segment. Any other pipeline, a second
-/// pipe, or a different script block returns `None` (no projection recognized).
-fn split_name_projection(command: &str) -> Option<&str> {
-    let mut parts = command.splitn(2, '|');
-    let prefix = parts.next()?;
-    let suffix = parts.next()?;
-    if suffix.contains('|') {
-        return None;
-    }
-    let compact: String = suffix
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    if compact == "foreach-object{$_.name}" || compact == "select-object-expandpropertyname" {
-        Some(prefix.trim_end())
-    } else {
-        None
-    }
-}
-
-/// Classify a bare listing prefix (no pipe) as a directory listing. Used after a
-/// name-projection suffix has been stripped.
-fn classify_list_prefix(listing: &str) -> RedirectClassification {
-    let tokens = match tokenize_simple_command(listing) {
-        Ok(tokens) => tokens,
-        Err(reason_code) => {
-            let first = listing.split_whitespace().next().unwrap_or_default();
-            return rejected(first, reason_code, listing);
-        }
-    };
-    let Some(matched) = tokens.first() else {
-        return RedirectClassification::NotCandidate;
-    };
-    let normalized = crate::agent_subprocess::normalize_command(matched);
-    if !LIST_COMMANDS.contains(&normalized.as_str()) {
-        return RedirectClassification::NotCandidate;
-    }
-    classify_list(matched, &normalized, &tokens[1..])
-}
-
 fn classify_list(matched: &str, normalized: &str, args: &[String]) -> RedirectClassification {
     let mut path = None;
-    let mut name_flag = false;
     let mut expecting_path_value = false;
     for arg in args {
         if expecting_path_value {
-            // `-Path` must be followed by a single non-flag path value.
             if arg.starts_with('-') {
                 return rejected(matched, "missing-path-value", args.join(" "));
             }
@@ -137,10 +82,8 @@ fn classify_list(matched: &str, normalized: &str, args: &[String]) -> RedirectCl
         } else if arg.eq_ignore_ascii_case("-Path") {
             expecting_path_value = true;
         } else if arg.eq_ignore_ascii_case("-Name") && normalized != "ls" {
-            if name_flag {
-                return rejected(matched, "duplicate-flag", args.join(" "));
-            }
-            name_flag = true;
+            // -Name projects only file names; list_directory has no names-only mode.
+            return rejected(matched, "names-only-projection", args.join(" "));
         } else if arg.starts_with('-') {
             return rejected(matched, "unsupported-flag", args.join(" "));
         } else if path.replace(arg.clone()).is_some() {
@@ -151,6 +94,12 @@ fn classify_list(matched: &str, normalized: &str, args: &[String]) -> RedirectCl
         return rejected(matched, "missing-path-value", args.join(" "));
     }
     let path = path.unwrap_or_else(|| ".".to_string());
+    if has_glob_chars(&path) {
+        return rejected(matched, "glob-in-path", path);
+    }
+    if has_file_extension(&path) {
+        return rejected(matched, "possible-file-target", path);
+    }
     RedirectClassification::Redirect(ToolRedirect {
         matched_command: matched.to_string(),
         use_tool: "list_directory",
@@ -167,6 +116,9 @@ fn classify_read(matched: &str, args: &[String]) -> RedirectClassification {
         if end_line == 0 || args[2].starts_with('-') {
             return rejected(matched, "invalid-range", args.join(" "));
         }
+        if has_glob_chars(&args[2]) {
+            return rejected(matched, "glob-in-path", args[2].clone());
+        }
         return RedirectClassification::Redirect(ToolRedirect {
             matched_command: matched.to_string(),
             use_tool: "read_file_range",
@@ -180,6 +132,9 @@ fn classify_read(matched: &str, args: &[String]) -> RedirectClassification {
     if args.len() != 1 || args[0].starts_with('-') {
         return rejected(matched, "unsupported-read-shape", args.join(" "));
     }
+    if has_glob_chars(&args[0]) {
+        return rejected(matched, "glob-in-path", args[0].clone());
+    }
     RedirectClassification::Redirect(ToolRedirect {
         matched_command: matched.to_string(),
         use_tool: "read_file",
@@ -188,37 +143,30 @@ fn classify_read(matched: &str, args: &[String]) -> RedirectClassification {
     })
 }
 
-fn is_directory_equivalent(path_str: &str) -> bool {
-    if path_str == "." || path_str == "./" || path_str == ".\\" {
-        return true;
-    }
-    let path = std::path::Path::new(path_str);
-    if path.is_absolute() && path.is_dir() {
-        return true;
-    }
-    false
+/// True if `s` contains any glob/wildcard metacharacter: `*`, `?`, `[`, `]`.
+/// Applied even after tokenization so that quoted globs (e.g. `"*.rs"`) are caught.
+fn has_glob_chars(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
 }
 
-fn classify_search(matched: &str, args: &[String]) -> RedirectClassification {
-    if args.len() != 2 || args.iter().any(|arg| arg.starts_with('-')) {
-        return rejected(matched, "unsupported-search-shape", args.join(" "));
+/// True if the last path segment has a file-like extension — a `.` that is not the
+/// first character of the segment (so `.git` and `.codedweller` are not treated as
+/// extensions). Examples: `README.md` → true, `package.json` → true, `.git` → false,
+/// `src` → false.
+///
+/// This is a conservative lexical rejection: `list_directory` requires a directory;
+/// if the path looks like a file, fall through to shell rather than redirecting.
+fn has_file_extension(path: &str) -> bool {
+    let segment = path
+        .rsplit(|c| c == '/' || c == '\\')
+        .find(|s| !s.is_empty())
+        .unwrap_or(path);
+    // Must have a '.' that is not the first character of the segment.
+    if let Some(dot_pos) = segment.rfind('.') {
+        dot_pos > 0
+    } else {
+        false
     }
-    let pattern = &args[0];
-    if pattern.chars().any(|c| matches!(c, '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '\\')) {
-        return RedirectClassification::NotCandidate;
-    }
-    if !is_directory_equivalent(&args[1]) {
-        return RedirectClassification::NotCandidate;
-    }
-    RedirectClassification::Redirect(ToolRedirect {
-        matched_command: matched.to_string(),
-        use_tool: "search_files",
-        reason: "A native literal text-search tool preserves this simple read-only search.",
-        example: json!({
-            "tool": "search_files",
-            "args": { "keyword": args[0], "path": args[1] }
-        }),
-    })
 }
 
 fn rejected(matched: &str, reason_code: &'static str, shape: impl AsRef<str>) -> RedirectClassification {
@@ -265,7 +213,7 @@ fn tokenize_simple_command(command: &str) -> Result<Vec<String>, &'static str> {
             None if matches!(ch, ';' | '|' | '>' | '<' | '{' | '}' | '`' | '$') => {
                 return Err("shell-metacharacter");
             }
-            None if ch == '*' || ch == '?' => return Err("glob-expansion"),
+            None if matches!(ch, '*' | '?' | '[' | ']') => return Err("glob-expansion"),
             None => current.push(ch),
         }
         index += 1;
@@ -294,22 +242,24 @@ mod tests {
         redirect
     }
 
-    fn rejected(command: &str) {
+    fn falls_through(command: &str) {
         assert!(
-            matches!(classify(command), RedirectClassification::Rejected(_)),
-            "expected known candidate to fall through: {command}"
+            matches!(
+                classify(command),
+                RedirectClassification::NotCandidate | RedirectClassification::Rejected(_)
+            ),
+            "expected command to fall through: {command}"
         );
     }
 
     #[test]
-    fn redirects_only_the_static_seed_commands_with_equivalent_arguments() {
+    fn redirects_list_and_read_commands_with_equivalent_arguments() {
         for command in [
             "Get-ChildItem",
             r#"Get-ChildItem "C:\work tree""#,
             "gci .",
             "dir src",
             "ls src",
-            "Get-ChildItem -Name src",
         ] {
             redirect(command, "list_directory");
         }
@@ -319,39 +269,22 @@ mod tests {
         let ranged = redirect("Get-Content -TotalCount 25 small.txt", "read_file_range");
         assert_eq!(ranged.example["args"]["startLine"], 1);
         assert_eq!(ranged.example["args"]["endLine"], 25);
+    }
+
+    #[test]
+    fn search_commands_are_not_redirected() {
+        // Search redirects are disabled pending a flag-aware semantic equivalence parser.
         for command in [
             "grep needle .",
             "grep needle ./",
-            "grep needle .\\",
+            r#"grep needle .\"#,
             "Select-String needle .",
             "findstr needle .",
-        ] {
-            redirect(command, "search_files");
-        }
-
-        // Test absolute existing directory redirect
-        let temp_dir = std::env::temp_dir();
-        let abs_dir_str = temp_dir.to_string_lossy().replace('\\', "/");
-        let cmd = format!("grep needle \"{}\"", abs_dir_str);
-        redirect(&cmd, "search_files");
-
-        for command in [
             "grep needle file.txt",
-            "grep needle src/main.rs",
-            "findstr needle file.txt",
-            "findstr needle src\\main.rs",
-            "grep needle file.txt | head",
-            "grep needle $file",
-            "grep needle *.rs",
             "grep needle src",
             "grep needle docs",
-            "grep needle Makefile",
-            "grep needle README",
         ] {
-            assert!(matches!(
-                classify(command),
-                RedirectClassification::NotCandidate | RedirectClassification::Rejected(_)
-            ));
+            falls_through(command);
         }
     }
 
@@ -361,10 +294,6 @@ mod tests {
         assert_eq!(list.matched_command, "Get-ChildItem");
         assert_eq!(list.example["tool"], "list_directory");
         assert_eq!(list.example["args"]["path"], r"C:\work tree");
-
-        let search = redirect(r#"Select-String "needle" ."#, "search_files");
-        assert_eq!(search.example["args"]["keyword"], "needle");
-        assert_eq!(search.example["args"]["path"], ".");
     }
 
     #[test]
@@ -376,9 +305,6 @@ mod tests {
             "Get-ChildItem -Recurse .",
             "Get-Content a.txt b.txt",
             "Get-Content -Tail 10 app.log",
-            "cat *.log",
-            "grep -R needle .",
-            r#"Select-String "$needle" src"#,
             r"Get-ChildItem \\server\share",
             "Get-ChildItem .; Get-ChildItem ..",
             "Get-ChildItem . && echo done",
@@ -387,38 +313,98 @@ mod tests {
             "Get-ChildItem $(Get-Location)",
             "Get-ChildItem `pwd`",
         ] {
-            rejected(command);
+            falls_through(command);
         }
     }
 
-    // SEC-REDIRECT-002: exact-safe grammar expansion — `-Path` listing flag
-    // and the two canonical name projections redirect to list_directory.
     #[test]
-    fn name_projection_and_path_flag_listings_redirect() {
+    fn list_file_targets_fall_through() {
+        // file-like targets: list_directory cannot prove these are directories.
+        // The runtime directory check enforces this; these fall through at classify time
+        // via glob chars or at runtime.
         for command in [
-            "Get-ChildItem -Path .",
+            "ls README.md",
+            "dir package.json",
+            "Get-ChildItem file.txt",
+            r#"Get-ChildItem "*.rs""#,
+            "cat *.log",
+            r#"Get-Content "*.rs""#,
+            r#"type "file?.txt""#,
+        ] {
+            falls_through(command);
+        }
+    }
+
+    #[test]
+    fn name_flag_falls_through() {
+        // -Name projects only names; list_directory has no names-only mode.
+        for command in [
+            "Get-ChildItem -Name .",
+            "Get-ChildItem -Name src",
+            "gci -Name src",
+        ] {
+            falls_through(command);
+        }
+    }
+
+    #[test]
+    fn pipe_projections_fall_through() {
+        // Pipe is a shell metacharacter — tokenizer rejects, falls through.
+        for command in [
             "Get-ChildItem . | ForEach-Object { $_.Name }",
-            "Get-ChildItem -Path . | ForEach-Object { $_.Name }",
             "Get-ChildItem . | Select-Object -ExpandProperty Name",
+            "Get-ChildItem -Path . | ForEach-Object { $_.Name }",
             "gci -Path src | Select-Object -ExpandProperty Name",
             "dir . | ForEach-Object { $_.Name }",
         ] {
-            redirect(command, "list_directory");
+            falls_through(command);
         }
     }
 
-    // The expansion stays fail-closed: anything outside the exact-safe forms still
-    // falls through to shell handling.
+    #[test]
+    fn path_flag_listing_redirects() {
+        redirect("Get-ChildItem -Path .", "list_directory");
+        redirect("gci -Path src", "list_directory");
+    }
+
+    #[test]
+    fn glob_chars_in_unquoted_args_fall_through() {
+        for command in [
+            "ls *.rs",
+            "dir *.log",
+            "cat *.txt",
+            "Get-ChildItem *.rs",
+            "ls [a-z]",
+            "ls file?.txt",
+        ] {
+            falls_through(command);
+        }
+    }
+
+    #[test]
+    fn glob_chars_in_quoted_args_fall_through() {
+        for command in [
+            r#"Get-ChildItem "*.rs""#,
+            r#"ls "*.log""#,
+            r#"Get-Content "*.rs""#,
+            r#"cat "*.log""#,
+            r#"type "file?.txt""#,
+            r#"ls "[abc]""#,
+        ] {
+            falls_through(command);
+        }
+    }
+
     #[test]
     fn expanded_grammar_still_falls_through_unsafe_forms() {
         for command in [
-            "Get-ChildItem . | Where-Object { $_.Length -gt 0 }", // arbitrary pipeline
-            "Get-ChildItem .; Get-ChildItem ..",                  // semicolon chaining
-            "Get-ChildItem $dir | ForEach-Object { $_.Name }",    // variable
-            "Get-ChildItem -Path . -Hidden",                      // unknown flag
-            "Get-ChildItem -Path . -Recurse",                     // recursion
-            "Get-ChildItem . | ForEach-Object { $_.FullName }",   // non-name script block
-            "Get-ChildItem . | ForEach-Object { $_.Name } | Sort-Object", // double pipe
+            "Get-ChildItem . | Where-Object { $_.Length -gt 0 }",
+            "Get-ChildItem .; Get-ChildItem ..",
+            "Get-ChildItem $dir | ForEach-Object { $_.Name }",
+            "Get-ChildItem -Path . -Hidden",
+            "Get-ChildItem -Path . -Recurse",
+            "Get-ChildItem . | ForEach-Object { $_.FullName }",
+            "Get-ChildItem . | ForEach-Object { $_.Name } | Sort-Object",
             "Get-ChildItem -File",
             "Get-ChildItem -Directory",
             "Get-ChildItem -Path src -File",
@@ -429,9 +415,8 @@ mod tests {
             "Get-ChildItem -Path src -File | ForEach-Object { $_.Name }",
             "Get-ChildItem -Path src -Directory | Select-Object -ExpandProperty Name",
         ] {
-            rejected(command);
+            falls_through(command);
         }
-        // Explicit `powershell -Command ...` is not a seed command at all.
         assert!(matches!(
             classify("powershell -Command \"Get-ChildItem\""),
             RedirectClassification::NotCandidate
@@ -439,8 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn quoted_metacharacters_are_literals_but_effectful_and_unknown_commands_are_not_candidates() {
-        redirect(r#"Select-String "a;b" ."#, "search_files");
+    fn non_seed_commands_are_not_candidates() {
         for command in [
             "Test-Path src",
             "Get-Item src",
@@ -451,32 +435,6 @@ mod tests {
                 classify(command),
                 RedirectClassification::NotCandidate
             ));
-        }
-    }
-
-    #[test]
-    fn rejects_regex_patterns_in_search() {
-        for command in [
-            r#"grep "foo.*bar" ."#,
-            r#"grep "foo.bar" ."#,
-            r#"grep "foo+bar" ."#,
-            r#"grep "foo?bar" ."#,
-            r#"grep "TODO|FIXME" ."#,
-            r#"grep "^TODO" ."#,
-            r#"grep "TODO$" ."#,
-            r#"grep "foo[0-9]" ."#,
-            r#"grep "foo\(bar\)" ."#,
-            r#"Select-String "TODO|FIXME" ."#,
-            r#"Select-String "^TODO" ."#,
-            r#"findstr "TODO.*FIXME" ."#,
-        ] {
-            assert!(
-                matches!(
-                    classify(command),
-                    RedirectClassification::NotCandidate | RedirectClassification::Rejected(_)
-                ),
-                "expected regex command to fall through: {command}"
-            );
         }
     }
 }

@@ -1391,7 +1391,6 @@ mod tests {
         for (command, expected_tool) in [
             ("Get-ChildItem src", "list_directory"),
             ("Get-Content small.txt", "read_file"),
-            (r#"Select-String "needle" ."#, "search_files"),
         ] {
             let ContainmentDecision::Redirect(redirect) = decision(command) else {
                 panic!("expected redirect for {command}");
@@ -1399,13 +1398,16 @@ mod tests {
             assert_eq!(redirect.use_tool, expected_tool);
         }
 
-        // SEC-REDIRECT-002: the exact name-projection listing now redirects.
-        let ContainmentDecision::Redirect(projection) =
-            decision("Get-ChildItem . | ForEach-Object { $_.Name }")
-        else {
-            panic!("name-projection listing must redirect to list_directory");
-        };
-        assert_eq!(projection.use_tool, "list_directory");
+        // Search redirects are disabled; these fall through to shell.
+        assert!(matches!(
+            decision(r#"Select-String "needle" ."#),
+            ContainmentDecision::AllowContained(_)
+        ));
+        // Name-projection pipes are shell metacharacters; they fall through.
+        assert!(matches!(
+            decision("Get-ChildItem . | ForEach-Object { $_.Name }"),
+            ContainmentDecision::AllowContained(_)
+        ));
 
         let ContainmentDecision::Deny(_) =
             decision("Get-ChildItem .; Start-Process powershell -Verb RunAs")
@@ -1439,21 +1441,14 @@ mod tests {
         }
         for (command, expected) in [
             ("Get-ChildItem src", Expected::Redirect("list_directory")),
-            (
-                "Get-ChildItem . | ForEach-Object { $_.Name }",
-                Expected::Redirect("list_directory"),
-            ),
+            // Pipe commands fall through (shell metacharacter, no redirect).
+            ("Get-ChildItem . | ForEach-Object { $_.Name }", Expected::AllowContained),
             ("ls src", Expected::Redirect("list_directory")),
             ("ls -la", Expected::AllowContained),
             ("Get-Content small.txt", Expected::Redirect("read_file")),
-            (
-                r#"Select-String "needle" ."#,
-                Expected::Redirect("search_files"),
-            ),
-            (
-                r#"Select-String "needle" src"#,
-                Expected::AllowContained,
-            ),
+            // Search redirects disabled; all search commands fall through.
+            (r#"Select-String "needle" ."#, Expected::AllowContained),
+            (r#"Select-String "needle" src"#, Expected::AllowContained),
             ("Test-Path src", Expected::AllowContained),
             (
                 "Get-ChildItem .; Start-Process powershell -Verb RunAs",
