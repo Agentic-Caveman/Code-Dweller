@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createElement, Fragment } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ToolTimelineBlock } from "../src/components/chat/ToolTimelineBlock";
+import {
+  ToolTimelineBlock,
+  resolveToolGroupOpen,
+} from "../src/components/chat/ToolTimelineBlock";
 import type { ChatTimelineMessage } from "../src/stores/chatHistoryStore";
 import type { ToolCallStatus, ToolTimeline } from "../src/lib/toolTimeline";
 import { readFileSync } from "node:fs";
@@ -75,6 +78,44 @@ function timelineFor(status: ToolCallStatus): ToolTimeline {
 }
 
 describe("ToolTimelineBlock rendering", () => {
+  test("redirect rows render recoverable native-tool guidance without denial copy", () => {
+    const timeline = timelineFor("redirect" as ToolCallStatus);
+    const tool = timeline.items.find((item) => item.kind === "toolGroup")!.tools[0];
+    tool.output = {
+      useTool: "list_directory",
+      instruction: "Call list_directory instead of run_command.",
+    };
+    const text = htmlText(
+      renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline, streaming: true })),
+    );
+    expect(text).toContain("Redirected");
+    expect(text).toContain("list_directory");
+    expect(text).not.toContain("Denied");
+    expect(text).not.toContain("Execution failed");
+  });
+
+  test("completion clears live expansion without disabling later manual expansion", () => {
+    expect(resolveToolGroupOpen({ auto: false, override: true, streaming: false, wasStreaming: true })).toBe(false);
+    expect(resolveToolGroupOpen({ auto: false, override: true, streaming: false, wasStreaming: false })).toBe(true);
+
+    // Mid-stream final answer collapses groups even over a manual expand.
+    expect(
+      resolveToolGroupOpen({ auto: true, override: true, streaming: true, wasStreaming: true, answering: true }),
+    ).toBe(false);
+    // Without trailing answer content, a manual expand still wins while streaming.
+    expect(
+      resolveToolGroupOpen({ auto: false, override: true, streaming: true, wasStreaming: true, answering: false }),
+    ).toBe(true);
+
+    const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
+    expect(source).toContain("groupOpenState.delete(item.id)");
+    expect(source).toContain("wasStreamingRef.current = streaming");
+
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    expect(appSource).toContain("} else if (wasStreamingRef.current) {");
+    expect(appSource).toContain("setOpen(false)");
+  });
+
   test("while streaming, the latest group shows its row after the progress line", () => {
     const message: ChatTimelineMessage = {
       id: "assistant-render-1",
@@ -140,6 +181,41 @@ describe("ToolTimelineBlock rendering", () => {
     expect(deniedMarkup.match(/data-tool-call-id="call-render-1"/g)).toHaveLength(1);
   });
 
+  test("status badges distinguish blocked, review, execution-failure, and waiting", () => {
+    // Authorized command that failed to spawn (the `date` case) reads as
+    // "execution failed", not a denial.
+    const failedMarkup = renderToStaticMarkup(
+      createElement(ToolTimelineBlock, { timeline: timelineFor("failed"), streaming: true }),
+    );
+    expect(failedMarkup).toContain('data-tool-status="failed"');
+    expect(failedMarkup).toContain("execution failed");
+
+    // Hard boundary / containment refusal reads as "blocked" (never prompted),
+    // distinct from a user/policy "denied".
+    const blockedMarkup = renderToStaticMarkup(
+      createElement(ToolTimelineBlock, { timeline: timelineFor("blocked"), streaming: true }),
+    );
+    expect(blockedMarkup).toContain('data-tool-status="blocked"');
+    expect(blockedMarkup).toContain("blocked");
+
+    // Persistence broker hand-off reads as "under review".
+    const reviewMarkup = renderToStaticMarkup(
+      createElement(ToolTimelineBlock, { timeline: timelineFor("review"), streaming: true }),
+    );
+    expect(reviewMarkup).toContain('data-tool-status="review"');
+    expect(reviewMarkup).toContain("under review");
+
+    // A pending prompt reads as "waiting".
+    const waitingMarkup = renderToStaticMarkup(
+      createElement(ToolTimelineBlock, {
+        timeline: timelineFor("permission_required"),
+        streaming: true,
+      }),
+    );
+    expect(waitingMarkup).toContain('data-tool-status="permission_required"');
+    expect(waitingMarkup).toContain("waiting");
+  });
+
   test("a superseded group collapses while the latest stays open (mid-stream)", () => {
     const timeline: ToolTimeline = {
       schemaVersion: 1,
@@ -175,8 +251,8 @@ describe("ToolTimelineBlock rendering", () => {
 
   test("assistant messages render ToolTimelineBlock before clean assistant content", () => {
     const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-    const timelineRenderIndex = appSource.indexOf("<ToolTimelineBlock timeline={message.toolTimeline}");
-    const markdownRenderIndex = appSource.indexOf("<StreamingAwareMarkdown content={liveContent}");
+    const timelineRenderIndex = appSource.indexOf("<ToolTimelineBlock");
+    const markdownRenderIndex = appSource.indexOf("<StreamingAwareMarkdown");
 
     expect(timelineRenderIndex).toBeGreaterThan(0);
     expect(markdownRenderIndex).toBeGreaterThan(0);

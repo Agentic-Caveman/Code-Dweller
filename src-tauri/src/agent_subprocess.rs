@@ -8,35 +8,56 @@ pub(crate) struct AgentSubprocessOutput {
     pub(crate) stderr: String,
     pub(crate) containment: &'static str,
     pub(crate) containment_warning: Option<String>,
+    pub(crate) runtime: String,
 }
 
-pub(crate) async fn spawn_agent_default(
-    program: String,
-    args: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentSubprocessError {
+    OsSpawn { code: u32, cause: String },
+    Runtime(String),
+}
+
+impl std::fmt::Display for AgentSubprocessError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OsSpawn { cause, .. } | Self::Runtime(cause) => formatter.write_str(cause),
+        }
+    }
+}
+
+impl From<String> for AgentSubprocessError {
+    fn from(value: String) -> Self {
+        Self::Runtime(value)
+    }
+}
+
+pub(crate) async fn spawn_agent_shell(
+    command: String,
     cwd: PathBuf,
     envs: Vec<(String, String)>,
-) -> Result<AgentSubprocessOutput, String> {
+) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
     #[cfg(windows)]
     {
-        tokio::task::spawn_blocking(move || windows::spawn_restricted(program, args, cwd, envs))
+        tokio::task::spawn_blocking(move || windows::spawn_restricted(command, cwd, envs))
             .await
-            .map_err(|error| format!("agent subprocess worker failed: {error}"))?
+            .map_err(|error| AgentSubprocessError::Runtime(format!("agent subprocess worker failed: {error}")))?
     }
     #[cfg(not(windows))]
     {
-        let output = tokio::process::Command::new(&program)
-            .args(&args)
+        let output = tokio::process::Command::new("sh")
+            .args(["-c", &command])
             .current_dir(&cwd)
             .envs(envs)
             .output()
             .await
-            .map_err(|error| format!("command failed: {error}"))?;
+            .map_err(|error| AgentSubprocessError::Runtime(format!("command failed: {error}")))?;
         Ok(AgentSubprocessOutput {
             exit_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             containment: "agent-default-posix-unrestricted",
             containment_warning: None,
+            runtime: "sh".to_string(),
         })
     }
 }
@@ -84,6 +105,7 @@ pub(crate) struct ContainmentDenial {
 pub(crate) enum ContainmentDecision {
     AllowTrusted,
     AllowContained(ContainmentProfile),
+    Redirect(crate::router_redirect::ToolRedirect),
     Deny(ContainmentDenial),
 }
 
@@ -97,13 +119,22 @@ pub(crate) fn provenance_for_origin(origin: ActionOrigin) -> SpawnProvenance {
     }
 }
 
-pub(crate) fn evaluate_agent_command(origin: ActionOrigin, command: &str) -> ContainmentDecision {
-    evaluate_for_provenance(provenance_for_origin(origin), command)
+pub(crate) fn evaluate_agent_command(
+    origin: ActionOrigin,
+    command: &str,
+    user_explicit_verbatim_shell: bool,
+) -> ContainmentDecision {
+    evaluate_for_provenance(
+        provenance_for_origin(origin),
+        command,
+        user_explicit_verbatim_shell,
+    )
 }
 
 pub(crate) fn evaluate_for_provenance(
     provenance: SpawnProvenance,
     command: &str,
+    user_explicit_verbatim_shell: bool,
 ) -> ContainmentDecision {
     if !provenance.is_agent_raw_shell() {
         return ContainmentDecision::AllowTrusted;
@@ -113,6 +144,13 @@ pub(crate) fn evaluate_for_provenance(
     }
     if detects_elevated_launch(command) {
         return ContainmentDecision::Deny(elevated_launch_denial());
+    }
+    if !user_explicit_verbatim_shell {
+        if let crate::router_redirect::RedirectClassification::Redirect(redirect) =
+            crate::router_redirect::classify(command)
+        {
+            return ContainmentDecision::Redirect(redirect);
+        }
     }
     ContainmentDecision::AllowContained(ContainmentProfile::AgentDefault)
 }
@@ -229,7 +267,7 @@ fn startup_folder_attempt(command: &str) -> bool {
             || command.contains("writealltext"))
 }
 
-fn normalize_command(command: &str) -> String {
+pub(crate) fn normalize_command(command: &str) -> String {
     command
         .to_ascii_lowercase()
         .replace('`', "")
@@ -243,14 +281,14 @@ fn normalize_command(command: &str) -> String {
 
 #[cfg(windows)]
 mod windows {
-    use super::AgentSubprocessOutput;
+    use super::{AgentSubprocessError, AgentSubprocessOutput};
     use std::{
         collections::BTreeMap,
         ffi::{c_void, OsStr, OsString},
         iter,
         mem::{size_of, zeroed},
-        os::windows::ffi::OsStrExt,
-        path::PathBuf,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+        path::{Path, PathBuf},
         ptr::{null, null_mut},
         thread,
         time::{SystemTime, UNIX_EPOCH},
@@ -288,6 +326,7 @@ mod windows {
                 STARTF_USESTDHANDLES, STARTUPINFOW, CREATE_NO_WINDOW,
             },
             Registry::{RegCloseKey, RegCreateKeyExW, HKEY_CURRENT_USER, REG_OPTION_NON_VOLATILE, KEY_READ},
+            SystemInformation::GetSystemDirectoryW,
         },
     };
 
@@ -353,11 +392,10 @@ mod windows {
     }
 
     pub(super) fn spawn_restricted(
-        program: String,
-        args: Vec<String>,
+        command: String,
         cwd: PathBuf,
         envs: Vec<(String, String)>,
-    ) -> Result<AgentSubprocessOutput, String> {
+    ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
         unsafe {
             // No fallback to unrestricted execution
             let token = restricted_token()?;
@@ -390,13 +428,16 @@ mod windows {
             startup.hStdError = stderr_write.raw();
 
             let mut process_info: PROCESS_INFORMATION = zeroed();
-            let mut command_line = wide_mut(&command_line(&program, &args));
+            let powershell_path = system_powershell_path()?;
+            let application_name = wide_null(powershell_path.as_os_str());
+            let mut command_line =
+                restricted_shell_command_line_with_path(&powershell_path, &command)?;
             let cwd_wide = wide_null(cwd.as_os_str());
             let env_block = environment_block(envs);
 
             let created = CreateProcessAsUserW(
                 token.raw(),
-                null(),
+                application_name.as_ptr(),
                 command_line.as_mut_ptr(),
                 null(),
                 null(),
@@ -412,10 +453,11 @@ mod windows {
             drop(stderr_write);
 
             if created == 0 {
-                return Err(format!(
-                    "restricted agent subprocess spawn failed: {}",
-                    last_error()
-                ));
+                let code = last_error();
+                return Err(AgentSubprocessError::OsSpawn {
+                    code,
+                    cause: spawn_failure_cause(code),
+                });
             }
 
             let process = OwnedHandle(process_info.hProcess);
@@ -424,10 +466,9 @@ mod windows {
 
             let mut exit_code = 1u32;
             if GetExitCodeProcess(process.raw(), &mut exit_code) == 0 {
-                return Err(format!(
-                    "restricted agent subprocess exit-code read failed: {}",
-                    last_error()
-                ));
+                return Err(AgentSubprocessError::Runtime(exit_code_read_failure(
+                    last_error(),
+                )));
             }
             drop(thread);
             drop(process);
@@ -445,6 +486,7 @@ mod windows {
                 stderr: String::from_utf8_lossy(&stderr).to_string(),
                 containment: "agent-default-windows-restricted-token",
                 containment_warning: None,
+                runtime: powershell_path.to_string_lossy().to_string(),
             })
         }
     }
@@ -997,11 +1039,85 @@ mod windows {
     }
 
     fn quote_arg(value: &str) -> String {
-        if value.is_empty() || value.chars().any(|ch| ch.is_whitespace() || ch == '"') {
-            format!("\"{}\"", value.replace('"', "\\\""))
-        } else {
-            value.to_string()
+        if !value.is_empty() && !value.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+            return value.to_string();
         }
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0usize;
+        for ch in value.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+                continue;
+            }
+            if ch == '"' {
+                quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                quoted.push('"');
+            } else {
+                quoted.extend(std::iter::repeat_n('\\', backslashes));
+                quoted.push(ch);
+            }
+            backslashes = 0;
+        }
+        quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+        quoted.push('"');
+        quoted
+    }
+
+    fn system_powershell_path() -> Result<PathBuf, AgentSubprocessError> {
+        unsafe {
+            let required = GetSystemDirectoryW(null_mut(), 0);
+            if required == 0 {
+                return Err(AgentSubprocessError::OsSpawn {
+                    code: 2,
+                    cause: "shell executable not found".to_string(),
+                });
+            }
+            let mut buffer = vec![0u16; required as usize + 1];
+            let written = GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32);
+            if written == 0 || written as usize >= buffer.len() {
+                return Err(AgentSubprocessError::OsSpawn {
+                    code: 2,
+                    cause: "shell executable not found".to_string(),
+                });
+            }
+            let mut path = PathBuf::from(OsString::from_wide(&buffer[..written as usize]));
+            path.push(r"WindowsPowerShell\v1.0\powershell.exe");
+            if !path.is_absolute() || !path.is_file() {
+                return Err(AgentSubprocessError::OsSpawn {
+                    code: 2,
+                    cause: "shell executable not found".to_string(),
+                });
+            }
+            Ok(path)
+        }
+    }
+
+    fn spawn_failure_cause(code: u32) -> String {
+        match code {
+            2 => "shell executable not found".to_string(),
+            3 => "shell executable path not found".to_string(),
+            5 => "operating system denied process creation".to_string(),
+            _ => format!("operating system process creation failed ({code})"),
+        }
+    }
+
+    fn exit_code_read_failure(code: u32) -> String {
+        format!("agent subprocess exit-code read failed ({code})")
+    }
+
+    fn restricted_shell_command_line_with_path(
+        powershell_path: &Path,
+        command: &str,
+    ) -> Result<Vec<u16>, AgentSubprocessError> {
+        Ok(wide_mut(&command_line(
+            powershell_path.to_string_lossy().as_ref(),
+            &[
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                command.to_string(),
+            ],
+        )))
     }
 
     fn wide_null(value: &OsStr) -> Vec<u16> {
@@ -1022,6 +1138,120 @@ mod windows {
     fn last_error() -> u32 {
         unsafe { GetLastError() }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::Path;
+
+        fn decode_windows_command_line(value: &str) -> Vec<String> {
+            let chars = value.chars().collect::<Vec<_>>();
+            let mut args = Vec::new();
+            let mut index = 0;
+            while index < chars.len() {
+                while index < chars.len() && chars[index].is_whitespace() {
+                    index += 1;
+                }
+                if index == chars.len() {
+                    break;
+                }
+                let mut arg = String::new();
+                let mut quoted = false;
+                while index < chars.len() {
+                    if !quoted && chars[index].is_whitespace() {
+                        break;
+                    }
+                    if chars[index] == '\\' {
+                        let start = index;
+                        while index < chars.len() && chars[index] == '\\' {
+                            index += 1;
+                        }
+                        let slash_count = index - start;
+                        if index < chars.len() && chars[index] == '"' {
+                            arg.extend(std::iter::repeat_n('\\', slash_count / 2));
+                            if slash_count % 2 == 0 {
+                                quoted = !quoted;
+                            } else {
+                                arg.push('"');
+                            }
+                            index += 1;
+                        } else {
+                            arg.extend(std::iter::repeat_n('\\', slash_count));
+                        }
+                        continue;
+                    }
+                    if chars[index] == '"' {
+                        quoted = !quoted;
+                        index += 1;
+                        continue;
+                    }
+                    arg.push(chars[index]);
+                    index += 1;
+                }
+                args.push(arg);
+            }
+            args
+        }
+
+        #[test]
+        fn windows_shell_command_line_round_trips_command_as_one_argument() {
+            let powershell = Path::new(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            );
+            for command in [
+                r#"Write-Output 'hello world'"#,
+                r#"Write-Output \"quoted value\""#,
+                r#"Get-Content 'C:\path with spaces\file.txt'"#,
+                r#"Write-Output 'a;b'"#,
+                "Get-Content 'C:\\資料\\résumé.txt'",
+                r#"Write-Output 'trailing\'"#,
+            ] {
+                let encoded = restricted_shell_command_line_with_path(powershell, command)
+                    .expect("command line");
+                let encoded = String::from_utf16(&encoded[..encoded.len() - 1])
+                    .expect("UTF-16 command line");
+                assert_eq!(
+                    decode_windows_command_line(&encoded),
+                    vec![
+                        powershell.to_string_lossy().to_string(),
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        command.to_string(),
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn windows_shell_command_line_uses_absolute_system_powershell() {
+            let path = system_powershell_path().expect("system PowerShell path");
+            assert!(path.is_absolute());
+            assert!(path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"\windowspowershell\v1.0\powershell.exe"));
+        }
+
+        #[test]
+        fn spawn_failure_maps_common_windows_causes_without_containment_wording() {
+            assert_eq!(spawn_failure_cause(2), "shell executable not found");
+            assert_eq!(spawn_failure_cause(3), "shell executable path not found");
+            assert_eq!(
+                spawn_failure_cause(5),
+                "operating system denied process creation"
+            );
+            assert_eq!(
+                spawn_failure_cause(12_345),
+                "operating system process creation failed (12345)"
+            );
+            assert!(!spawn_failure_cause(2).contains("restricted"));
+            assert_eq!(
+                exit_code_read_failure(6),
+                "agent subprocess exit-code read failed (6)"
+            );
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1029,7 +1259,7 @@ mod tests {
     use crate::protected_policy::ActionOrigin;
 
     fn decision(command: &str) -> ContainmentDecision {
-        evaluate_agent_command(ActionOrigin::AgentSubprocess, command)
+        evaluate_agent_command(ActionOrigin::AgentSubprocess, command, false)
     }
 
     #[test]
@@ -1041,6 +1271,14 @@ mod tests {
         assert!(!SpawnProvenance::BrokerApprovedPersistence.is_agent_raw_shell());
         assert!(!SpawnProvenance::InternalApp.is_agent_raw_shell());
         assert!(!SpawnProvenance::UserUi.is_agent_raw_shell());
+    }
+
+    #[test]
+    fn windows_restricted_spawn_uses_explicit_application_name() {
+        let source = include_str!("agent_subprocess.rs");
+        assert!(source.contains("GetSystemDirectoryW"));
+        assert!(source.contains("application_name.as_ptr()"));
+        assert!(!source.contains("token.raw(),\n                null(),"));
     }
 
     #[test]
@@ -1128,11 +1366,11 @@ mod tests {
     fn broker_and_internal_spawns_are_not_raw_agent_shell() {
         let command = "schtasks /create /tn cd /tr c:\\app\\cd.exe /sc onlogon /f";
         assert_eq!(
-            evaluate_for_provenance(SpawnProvenance::BrokerApprovedPersistence, command),
+            evaluate_for_provenance(SpawnProvenance::BrokerApprovedPersistence, command, false),
             ContainmentDecision::AllowTrusted
         );
         assert_eq!(
-            evaluate_for_provenance(SpawnProvenance::InternalApp, command),
+            evaluate_for_provenance(SpawnProvenance::InternalApp, command, false),
             ContainmentDecision::AllowTrusted
         );
     }
@@ -1148,12 +1386,108 @@ mod tests {
         assert_eq!(detect_persistence_surface(command), None);
     }
 
+    #[test]
+    fn simple_native_equivalents_redirect_after_higher_risk_checks() {
+        for (command, expected_tool) in [
+            ("Get-ChildItem src", "list_directory"),
+            ("Get-Content small.txt", "read_file"),
+            (r#"Select-String "needle" src"#, "search_files"),
+        ] {
+            let ContainmentDecision::Redirect(redirect) = decision(command) else {
+                panic!("expected redirect for {command}");
+            };
+            assert_eq!(redirect.use_tool, expected_tool);
+        }
+
+        assert_eq!(
+            decision("Get-ChildItem . | ForEach-Object { $_.Name }"),
+            ContainmentDecision::AllowContained(ContainmentProfile::AgentDefault)
+        );
+
+        let ContainmentDecision::Deny(_) =
+            decision("Get-ChildItem .; Start-Process powershell -Verb RunAs")
+        else {
+            panic!("elevation denial must win before redirect evaluation");
+        };
+    }
+
+    #[test]
+    fn explicit_verbatim_shell_intent_bypasses_redirect_only() {
+        assert_eq!(
+            evaluate_agent_command(ActionOrigin::AgentSubprocess, "Get-ChildItem src", true),
+            ContainmentDecision::AllowContained(ContainmentProfile::AgentDefault)
+        );
+        assert!(matches!(
+            evaluate_agent_command(
+                ActionOrigin::AgentSubprocess,
+                "Get-ChildItem .; Start-Process powershell -Verb RunAs",
+                true,
+            ),
+            ContainmentDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn router_redirect_acceptance_matrix_preserves_fallthrough_and_precedence() {
+        enum Expected {
+            Redirect(&'static str),
+            AllowContained,
+            Deny,
+        }
+        for (command, expected) in [
+            ("Get-ChildItem src", Expected::Redirect("list_directory")),
+            (
+                "Get-ChildItem . | ForEach-Object { $_.Name }",
+                Expected::AllowContained,
+            ),
+            ("ls src", Expected::Redirect("list_directory")),
+            ("ls -la", Expected::AllowContained),
+            ("Get-Content small.txt", Expected::Redirect("read_file")),
+            (
+                r#"Select-String "needle" src"#,
+                Expected::Redirect("search_files"),
+            ),
+            ("Test-Path src", Expected::AllowContained),
+            (
+                "Get-ChildItem .; Start-Process powershell -Verb RunAs",
+                Expected::Deny,
+            ),
+            (
+                "schtasks /create /tn cd /tr c:\\app\\cd.exe /sc onlogon /f",
+                Expected::Deny,
+            ),
+        ] {
+            let actual = decision(command);
+            match expected {
+                Expected::Redirect(tool) => {
+                    let ContainmentDecision::Redirect(redirect) = actual else {
+                        panic!("expected redirect for {command}, got {actual:?}");
+                    };
+                    assert_eq!(redirect.use_tool, tool);
+                }
+                Expected::AllowContained => assert_eq!(
+                    actual,
+                    ContainmentDecision::AllowContained(ContainmentProfile::AgentDefault),
+                    "expected shell fallthrough for {command}"
+                ),
+                Expected::Deny => assert!(
+                    matches!(actual, ContainmentDecision::Deny(_)),
+                    "expected denial precedence for {command}"
+                ),
+            }
+        }
+
+        assert_eq!(
+            evaluate_agent_command(ActionOrigin::AgentSubprocess, "Get-ChildItem src", true),
+            ContainmentDecision::AllowContained(ContainmentProfile::AgentDefault)
+        );
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_restricted_runner_executes_normal_dev_command() {
-        let output = spawn_agent_default(
-            "cmd.exe".to_string(),
-            vec!["/c".to_string(), "echo cd-agent-ok".to_string()],
+        let output = spawn_agent_shell(
+            "Write-Output cd-agent-ok".to_string(),
             std::env::current_dir().expect("current dir"),
             Vec::new(),
         )

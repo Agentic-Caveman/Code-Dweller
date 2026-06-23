@@ -1,0 +1,419 @@
+//! SEC-PATHSAFE-001: the single path-containment primitive.
+//!
+//! Every sandbox-escape gate in the backend ultimately asks the same question:
+//! "is this target path the same as, or nested under, this root?" Before this
+//! module that comparison was hand-rolled in several places at three different
+//! safety levels. The protected-boundary classifier in particular normalized
+//! slashes and case but **never collapsed `..`**, so a target like
+//!
+//! ```text
+//! C:\Users\x\.codedweller\the_cave\..\boot\CAVEMAN.md
+//! ```
+//!
+//! string-normalized with the `..` intact, failed the `is_under(boot/)` prefix
+//! test (it starts with `…\the_cave\`), was classified as an ordinary write, and
+//! was allowed — after which the OS resolved `the_cave\..\boot` into the
+//! protected `boot/` directory and wrote the file. This module closes that class
+//! of escape by defining the comparison once.
+//!
+//! ## What `normalize` does (filesystem-free)
+//!
+//!   1. forward slashes -> back slashes
+//!   2. case-fold (Windows paths are case-insensitive)
+//!   3. strip a Windows verbatim prefix (`\\?\`, `\\?\UNC\`)
+//!   4. **collapse `.` and `..` segments lexically**, never escaping the path
+//!      root (drive or UNC share)
+//!   5. trim a trailing separator
+//!
+//! `normalize` is deliberately filesystem-free: it resolves `..` *lexically*, so
+//! it is correct for targets that do not exist yet (new-file writes) and for the
+//! hypothetical / intent targets the protected-boundary classifier reasons about.
+//! It is component-aware, not a naive string prefix — `is_within` anchors on a
+//! separator so `…\boot-notes` is never treated as being under `…\boot`.
+//!
+//! ## What is deliberately NOT done here
+//!
+//! Symlink / junction resolution and any other on-disk metadata check. That
+//! requires `std::fs::canonicalize`, which only works on paths that exist and
+//! costs a syscall. It is meaningful only for gates that execute against real
+//! files (model load in `sidecar`, git-scope in `code_mode`, approved-root
+//! resolution in `path_resolution`). Those gates canonicalize the approved root
+//! and the existing parent *before* calling into this module; the classifier,
+//! which runs on every tool call against possibly-nonexistent intent paths, does
+//! not. See the module tests for the exact lexical guarantees.
+
+use std::path::{Path, PathBuf};
+
+/// Normalize path text for FS-free protected-boundary classification:
+/// slash-normalize + ASCII case-fold first, then strip Windows verbatim
+/// prefixes using lowercase literals, then lexically collapse `.` and `..`
+/// segments without escaping the path root. Filesystem-free.
+///
+/// The fold-first order is deliberate and load-bearing: the verbatim stripper
+/// below matches the lowercase literal `\\?\unc\` precisely because it only ever
+/// runs on already-folded input. See `strips_verbatim_unc_prefix`.
+pub(crate) fn normalize(path: &str) -> String {
+    let lowered = path.replace('/', "\\").to_ascii_lowercase();
+    let trimmed = lowered.trim_end_matches('\\');
+    let stripped = if let Some(rest) = trimmed.strip_prefix("\\\\?\\unc\\") {
+        // Verbatim UNC `\\?\UNC\server\share` -> `\\server\share`.
+        format!("\\\\{rest}")
+    } else {
+        trimmed
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(trimmed)
+            .to_string()
+    };
+    collapse_dot_segments(&stripped)
+}
+
+/// True when `target` is the root itself or sits beneath it. Both arguments must
+/// already be `normalize`d. The comparison is separator-anchored so a sibling
+/// whose name merely starts with the root (`…\boot-notes` vs `…\boot`) is not
+/// considered contained.
+pub(crate) fn is_within(target: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    target == root || target.starts_with(&format!("{root}\\"))
+}
+
+/// Resolve a path for containment comparison against a *real* filesystem root,
+/// for gates that act on actual files (data import/export/clear, model load,
+/// git-scope). Unlike [`normalize`], this performs on-disk resolution:
+///
+///   1. make absolute (relative paths resolve against the process CWD),
+///   2. collapse `.`/`..` lexically first (so the existing-ancestor walk below
+///      never trips over a trailing `..`, which `Path::file_name` reports as
+///      `None`),
+///   3. canonicalize the longest existing ancestor — this resolves symlinks and
+///      junctions in the portion that exists on disk, so a link cannot escape the
+///      root, and
+///   4. lexically append any non-existent remainder (a brand-new export/write
+///      target whose parent exists but whose leaf does not).
+///
+/// The result is a `normalize`d string ready for [`is_within`]. If not even the
+/// path's own volume root exists, it falls back to the pure lexical form so a
+/// non-existent target is still `..`-safe.
+pub(crate) fn resolve_for_containment(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    // Lexical collapse up front: after this there are no `..` components left to
+    // confuse the ancestor walk or to escape a canonicalized prefix.
+    let lexical = normalize(&absolute.to_string_lossy());
+    let mut probe = PathBuf::from(&lexical);
+    let mut remainder: Vec<String> = Vec::new();
+
+    loop {
+        if let Ok(canonical) = probe.canonicalize() {
+            let mut base = normalize(&canonical.to_string_lossy());
+            for name in remainder.iter().rev() {
+                base.push('\\');
+                base.push_str(name);
+            }
+            return normalize(&base);
+        }
+        match probe.parent() {
+            Some(parent) => {
+                if let Some(name) = probe.file_name() {
+                    remainder.push(name.to_string_lossy().into_owned());
+                }
+                probe = parent.to_path_buf();
+            }
+            None => return lexical,
+        }
+    }
+}
+
+/// True when `target` is the same as, or nested under, `root`, resolving the
+/// existing portions of both on disk (symlink/junction-safe) and resolving any
+/// non-existent remainder lexically. Use for gates that act on real files.
+///
+/// **Fails closed on an uncanonicalizable root.** A real-file gate's approved
+/// root is expected to be an existing, readable directory. If it cannot be
+/// canonicalized (missing, unreadable, mid-deletion), containment *cannot be
+/// proven*, so this returns `false` ("deny") rather than silently degrading the
+/// root to a lexical-only string and answering "probably under it." Only the
+/// non-existent *remainder of the target* is allowed to resolve lexically — the
+/// root never is.
+pub(crate) fn contains(root: &Path, target: &Path) -> bool {
+    let Ok(root_canonical) = root.canonicalize() else {
+        return false;
+    };
+    let root_norm = normalize(&root_canonical.to_string_lossy());
+    is_within(&resolve_for_containment(target), &root_norm)
+}
+
+/// Collapse `.` / `..` path segments on an already slash-unified, case-folded,
+/// verbatim-stripped string. `..` can never pop above the path root (a drive
+/// like `c:` or a UNC `\\server\share` prefix), so a target cannot escape its
+/// volume by stacking `..`.
+fn collapse_dot_segments(path: &str) -> String {
+    let (root, rest) = split_root(path);
+    let mut out: Vec<&str> = Vec::new();
+    for segment in rest.split('\\') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    let body = out.join("\\");
+    match root {
+        Root::None => body,
+        Root::Unc(prefix) => format!("{prefix}{body}"),
+        Root::Drive(drive) => {
+            if body.is_empty() {
+                drive.to_string()
+            } else {
+                format!("{drive}\\{body}")
+            }
+        }
+    }
+}
+
+enum Root<'a> {
+    /// No recognizable absolute root (relative path); `..` may collapse freely.
+    None,
+    /// Drive root, e.g. `c:`. The remainder is everything after `c:` with any
+    /// leading separator removed.
+    Drive(&'a str),
+    /// UNC root, e.g. `\\server\share\`. Kept verbatim as the prefix; the
+    /// remainder begins after the leading `\\`.
+    Unc(&'a str),
+}
+
+/// Split a normalized path into the volume root that `..` may not escape and the
+/// remainder to be collapsed.
+fn split_root(path: &str) -> (Root<'_>, &str) {
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        // UNC: preserve the leading `\\`; server/share collapse as normal
+        // segments (a `..` after a share is a pathological input and is allowed
+        // to pop lexically, never above the `\\`).
+        return (Root::Unc("\\\\"), rest);
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = path[2..].trim_start_matches('\\');
+        return (Root::Drive(&path[..2]), rest);
+    }
+    (Root::None, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- normalize: separators, case, verbatim, trailing ---------------------
+
+    #[test]
+    fn unifies_slashes_and_case() {
+        assert_eq!(normalize("C:/Users/X/File.TXT"), "c:\\users\\x\\file.txt");
+    }
+
+    #[test]
+    fn strips_trailing_separator() {
+        assert_eq!(normalize("C:\\Users\\X\\"), "c:\\users\\x");
+    }
+
+    #[test]
+    fn strips_verbatim_prefix() {
+        assert_eq!(normalize("\\\\?\\C:\\Users\\X"), "c:\\users\\x");
+    }
+
+    #[test]
+    fn strips_verbatim_unc_prefix() {
+        assert_eq!(
+            normalize("\\\\?\\UNC\\server\\share\\dir"),
+            "\\\\server\\share\\dir"
+        );
+    }
+
+    // --- normalize: the `..` collapse that closes the escape -----------------
+
+    #[test]
+    fn collapses_parent_traversal() {
+        assert_eq!(
+            normalize("C:\\Users\\x\\.codedweller\\the_cave\\..\\boot\\CAVEMAN.md"),
+            "c:\\users\\x\\.codedweller\\boot\\caveman.md"
+        );
+    }
+
+    #[test]
+    fn collapses_mixed_slash_traversal() {
+        assert_eq!(
+            normalize("C:/Users/x/.codedweller/knowledge/../cavemen/research.md"),
+            "c:\\users\\x\\.codedweller\\cavemen\\research.md"
+        );
+    }
+
+    #[test]
+    fn collapses_current_dir_segments() {
+        assert_eq!(normalize("C:\\a\\.\\b\\.\\c"), "c:\\a\\b\\c");
+    }
+
+    #[test]
+    fn collapses_trailing_parent_segment() {
+        assert_eq!(normalize("C:\\a\\b\\.."), "c:\\a");
+    }
+
+    #[test]
+    fn parent_cannot_escape_drive_root() {
+        // Stacked `..` must never climb above the drive.
+        assert_eq!(normalize("C:\\..\\..\\..\\Windows"), "c:\\windows");
+        assert_eq!(normalize("C:\\a\\..\\..\\..\\b"), "c:\\b");
+    }
+
+    #[test]
+    fn collapses_with_trailing_separator_and_verbatim_together() {
+        // Verbatim prefix + two `..` hops + trailing separator all in one path.
+        assert_eq!(normalize("\\\\?\\C:\\app\\sub\\..\\..\\boot\\"), "c:\\boot");
+    }
+
+    // --- is_within: separator-anchored containment ---------------------------
+
+    #[test]
+    fn within_self_and_nested() {
+        let root = normalize("C:\\Users\\x\\.codedweller\\boot");
+        assert!(is_within(&normalize("C:\\Users\\x\\.codedweller\\boot"), &root));
+        assert!(is_within(
+            &normalize("C:\\Users\\x\\.codedweller\\boot\\CAVEMAN.md"),
+            &root
+        ));
+    }
+
+    #[test]
+    fn sibling_prefix_is_not_within() {
+        let root = normalize("C:\\Users\\x\\.codedweller\\boot");
+        // `boot-notes` starts with `boot` as a string but is a different dir.
+        assert!(!is_within(
+            &normalize("C:\\Users\\x\\.codedweller\\boot-notes\\f.md"),
+            &root
+        ));
+    }
+
+    #[test]
+    fn traversal_target_is_caught_after_collapse() {
+        // The exact escape: an ordinary-looking the_cave path that `..`-hops into
+        // boot/. After collapse it is correctly within boot/.
+        let boot = normalize("C:\\Users\\x\\.codedweller\\boot");
+        let escape = normalize("C:\\Users\\x\\.codedweller\\the_cave\\..\\boot\\CAVEMAN.md");
+        assert!(
+            is_within(&escape, &boot),
+            "collapsed traversal must be recognized as under boot/"
+        );
+    }
+
+    #[test]
+    fn case_mismatch_is_contained() {
+        let root = normalize("c:\\users\\x\\.codedweller\\config");
+        let target = normalize("C:\\Users\\X\\.CodeDweller\\Config\\permissions.json");
+        assert!(is_within(&target, &root));
+    }
+
+    #[test]
+    fn verbatim_vs_plain_are_contained() {
+        let root = normalize("C:\\Users\\X\\.codedweller\\config");
+        let target = normalize("\\\\?\\C:\\Users\\X\\.codedweller\\config\\permissions.json");
+        assert!(is_within(&target, &root));
+    }
+
+    #[test]
+    fn empty_root_never_contains() {
+        assert!(!is_within("c:\\anything", ""));
+    }
+
+    #[test]
+    fn unc_paths_normalize_and_contain() {
+        let root = normalize("\\\\server\\share\\app");
+        assert!(is_within(&normalize("\\\\server\\share\\app\\sub\\f"), &root));
+        assert!(!is_within(&normalize("\\\\server\\share\\other"), &root));
+    }
+
+    // --- contains: real-filesystem containment (import/export/clear gates) ----
+
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cd-pathsafe-{label}-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn contains_existing_nested_file() {
+        let tmp = temp_root("nested");
+        let root = tmp.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let file = root.join("sub").join("f.txt");
+        fs::write(&file, b"x").unwrap();
+        assert!(contains(&root, &file));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn contains_allows_new_nonexistent_target_under_root() {
+        let tmp = temp_root("newtarget");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        // `export/` does not exist yet; the leaf is a brand-new write target.
+        let new_target = root.join("export").join("bundle.zip");
+        assert!(contains(&root, &new_target));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn contains_rejects_existing_path_traversal_escape() {
+        let tmp = temp_root("escape");
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(tmp.join("outside")).unwrap();
+        let secret = tmp.join("outside").join("secret.txt");
+        fs::write(&secret, b"x").unwrap();
+        // root\..\outside\secret.txt escapes root.
+        let escape = root.join("..").join("outside").join("secret.txt");
+        assert!(!contains(&root, &escape));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Fail closed: if the approved root itself cannot be canonicalized (does not
+    // exist), containment cannot be proven and must be denied — even though the
+    // target is lexically "under" the missing root string.
+    #[test]
+    fn contains_fails_closed_when_root_missing() {
+        let tmp = temp_root("missingroot");
+        let root = tmp.join("does-not-exist");
+        let target = root.join("file.txt");
+        assert!(!contains(&root, &target));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn contains_rejects_new_target_escaping_via_traversal() {
+        let tmp = temp_root("newescape");
+        let root = tmp.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(tmp.join("outside")).unwrap();
+        // root\sub\..\..\outside\new.zip resolves outside root (leaf nonexistent).
+        let escape = root
+            .join("sub")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("new.zip");
+        assert!(!contains(&root, &escape));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

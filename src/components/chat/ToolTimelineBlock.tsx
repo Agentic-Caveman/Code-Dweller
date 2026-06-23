@@ -1,15 +1,17 @@
 import {
   Ban,
+  ArrowRightCircle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   LoaderCircle,
   ShieldAlert,
+  ShieldX,
   Terminal,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   ToolCall,
   ToolCallStatus,
@@ -35,6 +37,8 @@ const DETAIL_LABELS: Record<string, string> = {
   permissionRisk: "risk",
   permissionReason: "reason",
   actionClass: "action class",
+  useTool: "use tool",
+  instruction: "next step",
 };
 
 type StatusMeta = {
@@ -50,7 +54,7 @@ const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
     Icon: Clock,
   },
   permission_required: {
-    label: "permission required",
+    label: "waiting",
     className: "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)]",
     Icon: ShieldAlert,
   },
@@ -65,7 +69,7 @@ const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
     Icon: CheckCircle2,
   },
   failed: {
-    label: "failed",
+    label: "execution failed",
     className: "border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] text-[var(--status-red)]",
     Icon: XCircle,
   },
@@ -73,6 +77,21 @@ const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
     label: "denied",
     className: "border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] text-[var(--status-red)]",
     Icon: Ban,
+  },
+  blocked: {
+    label: "blocked",
+    className: "border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] text-[var(--status-red)]",
+    Icon: ShieldX,
+  },
+  review: {
+    label: "under review",
+    className: "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)]",
+    Icon: Clock,
+  },
+  redirect: {
+    label: "Redirected",
+    className: "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.1)] text-[var(--accent-cyan)]",
+    Icon: ArrowRightCircle,
   },
   cancelled: {
     label: "cancelled",
@@ -112,6 +131,8 @@ function outputEntries(output: ToolOutputView | undefined): DetailEntry[] {
     maybeEntry("exitCode", output.exitCode),
     maybeEntry("matchCount", output.matchCount),
     maybeEntry("entryCount", output.entryCount),
+    maybeEntry("useTool", output.useTool),
+    maybeEntry("instruction", output.instruction),
   ].filter((entry): entry is DetailEntry => entry !== null);
 }
 
@@ -215,6 +236,15 @@ function ToolRow({ tool }: { tool: ToolCall }) {
           {status.label}
         </span>
       </button>
+      {tool.status === "redirect" && tool.output?.useTool && (
+        <div
+          data-tool-redirect-guidance="true"
+          className="border-t border-[var(--glass-border)] px-3 py-2 text-[10px] text-[var(--text-secondary)]"
+        >
+          <span className="mono font-semibold text-[var(--accent-cyan)]">{tool.output.useTool}</span>
+          {tool.output.instruction ? <span className="ml-2">{tool.output.instruction}</span> : null}
+        </div>
+      )}
       {open && (
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
           <DetailList entries={targetEntries} />
@@ -239,14 +269,36 @@ function ToolRow({ tool }: { tool: ToolCall }) {
 // its old state at turn end. Absence of an entry means "follow the auto state".
 const groupOpenState = new Map<string, boolean>();
 
+export function resolveToolGroupOpen({
+  auto,
+  override,
+  streaming,
+  wasStreaming,
+  answering = false,
+}: {
+  auto: boolean;
+  override: boolean | undefined;
+  streaming: boolean;
+  wasStreaming: boolean;
+  answering?: boolean;
+}): boolean {
+  // Once the model begins emitting its final visible answer, collapse the tool
+  // groups even mid-stream — and let that win over a user's manual expand, which
+  // otherwise pins a group open through the whole answer (the regression).
+  if (answering) return false;
+  return wasStreaming && !streaming ? false : override ?? auto;
+}
+
 function ToolGroup({
   item,
   isLast,
   streaming,
+  answering,
 }: {
   item: { id: string; title: string; tools: ToolCall[] };
   isLast: boolean;
   streaming: boolean;
+  answering: boolean;
 }) {
   const tools = uniqueTools(item.tools);
   const isLive = tools.some((t) => LIVE_STATUSES.has(t.status));
@@ -260,8 +312,25 @@ function ToolGroup({
   const auto = isLive || (streaming && isLast);
   // A user click overrides the auto state; the choice is remembered at module
   // scope so it survives remounts.
-  const [override, setOverride] = useState<boolean | undefined>(() => groupOpenState.get(item.id));
-  const open = override ?? auto;
+  const [override, setOverride] = useState<boolean | undefined>(() =>
+    streaming ? groupOpenState.get(item.id) : undefined,
+  );
+  const wasStreamingRef = useRef(streaming);
+  const open = resolveToolGroupOpen({
+    auto,
+    override,
+    streaming,
+    wasStreaming: wasStreamingRef.current,
+    answering,
+  });
+
+  useEffect(() => {
+    if (!streaming) {
+      groupOpenState.delete(item.id);
+      if (wasStreamingRef.current) setOverride(undefined);
+    }
+    wasStreamingRef.current = streaming;
+  }, [item.id, streaming]);
 
   const toggle = () => {
     const next = !open;
@@ -320,7 +389,15 @@ function CheckpointRow({ checkpoint }: { checkpoint: ToolWorkspaceCheckpoint }) 
   );
 }
 
-export function ToolTimelineBlock({ timeline, streaming = false }: { timeline?: ToolTimeline; streaming?: boolean }) {
+export function ToolTimelineBlock({
+  timeline,
+  streaming = false,
+  answering = false,
+}: {
+  timeline?: ToolTimeline;
+  streaming?: boolean;
+  answering?: boolean;
+}) {
   if (!timeline || timeline.items.length === 0) return null;
 
   let lastToolGroupIndex = -1;
@@ -332,6 +409,7 @@ export function ToolTimelineBlock({ timeline, streaming = false }: { timeline?: 
     <div data-tool-timeline-block="true" className="mb-3 flex min-w-0 flex-col gap-2">
       {timeline.items.map((item, index) => {
         if (item.kind === "progress") {
+          if (!/[^\s\x00]/.test(item.content)) return null;
           return (
             <div
               key={item.id}
@@ -347,7 +425,7 @@ export function ToolTimelineBlock({ timeline, streaming = false }: { timeline?: 
           return <CheckpointRow key={item.id} checkpoint={item.checkpoint} />;
         }
 
-        return <ToolGroup key={item.id} item={item} isLast={index === lastToolGroupIndex} streaming={streaming} />;
+        return <ToolGroup key={item.id} item={item} isLast={index === lastToolGroupIndex} streaming={streaming} answering={answering} />;
       })}
     </div>
   );

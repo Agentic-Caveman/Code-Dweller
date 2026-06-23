@@ -4,10 +4,13 @@ pub(crate) struct AssistantOutputMarkupChunk {
     pub reasoning: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct AssistantOutputMarkupParser {
     pending: String,
     in_think: bool,
+    open_delimiter: String,
+    close_delimiter: String,
+    assumed_reasoning_prefix: bool,
     in_fence: bool,
     fence_marker: Option<&'static str>,
     line_prefix: String,
@@ -16,7 +19,44 @@ pub(crate) struct AssistantOutputMarkupParser {
     suppress_leading_whitespace: bool,
 }
 
+impl Default for AssistantOutputMarkupParser {
+    fn default() -> Self {
+        Self::with_reasoning_delimiters(
+            "<think>".to_string(),
+            "</think>".to_string(),
+            false,
+        )
+    }
+}
+
 impl AssistantOutputMarkupParser {
+    pub(crate) fn with_reasoning_delimiters(
+        open_delimiter: String,
+        close_delimiter: String,
+        starts_in_reasoning: bool,
+    ) -> Self {
+        Self {
+            pending: String::new(),
+            in_think: starts_in_reasoning,
+            open_delimiter,
+            close_delimiter,
+            assumed_reasoning_prefix: starts_in_reasoning,
+            in_fence: false,
+            fence_marker: None,
+            line_prefix: String::new(),
+            fence_checked_this_line: false,
+            visible_non_whitespace: false,
+            suppress_leading_whitespace: false,
+        }
+    }
+
+    pub(crate) fn observe_structured_reasoning(&mut self) {
+        if self.assumed_reasoning_prefix && self.pending.is_empty() {
+            self.in_think = false;
+        }
+        self.assumed_reasoning_prefix = false;
+    }
+
     pub(crate) fn consume(&mut self, chunk: &str) -> AssistantOutputMarkupChunk {
         if chunk.is_empty() {
             return AssistantOutputMarkupChunk {
@@ -35,20 +75,25 @@ impl AssistantOutputMarkupParser {
     fn drain(&mut self, final_chunk: bool) -> AssistantOutputMarkupChunk {
         let mut visible = String::new();
         let mut reasoning = String::new();
+        let open_delimiter = self.open_delimiter.clone();
+        let close_delimiter = self.close_delimiter.clone();
+        let open_lower = open_delimiter.to_ascii_lowercase();
+        let close_lower = close_delimiter.to_ascii_lowercase();
         while !self.pending.is_empty() {
             if self.in_think {
                 let lower = self.pending.to_ascii_lowercase();
-                if let Some(close_index) = lower.find("</think>") {
+                if let Some(close_index) = lower.find(&close_lower) {
                     reasoning.push_str(&self.pending[..close_index]);
-                    self.pending = self.pending[close_index + "</think>".len()..].to_string();
+                    self.pending = self.pending[close_index + close_delimiter.len()..].to_string();
                     self.in_think = false;
+                    self.assumed_reasoning_prefix = false;
                     self.suppress_leading_whitespace = !self.visible_non_whitespace;
                     continue;
                 }
                 let keep = if final_chunk {
                     0
                 } else {
-                    longest_suffix_prefix_len(&self.pending, "</think>")
+                    longest_suffix_prefix_len(&self.pending, &close_delimiter)
                 };
                 let take_len = self.pending.len().saturating_sub(keep);
                 reasoning.push_str(&self.pending[..take_len]);
@@ -67,22 +112,47 @@ impl AssistantOutputMarkupParser {
             }
 
             let lower = self.pending.to_ascii_lowercase();
-            if let Some(open_index) = lower.find("<think>") {
+            if let Some(open_index) = lower.find(&open_lower) {
                 let before = self.pending[..open_index].to_string();
                 visible.push_str(&self.emit_visible_text(&before));
                 if self.in_fence {
                     self.pending = self.pending[open_index..].to_string();
                     continue;
                 }
-                self.pending = self.pending[open_index + "<think>".len()..].to_string();
+                self.pending = self.pending[open_index + open_delimiter.len()..].to_string();
                 self.in_think = true;
                 continue;
+            }
+
+            // Strip stray </think> that appears outside a think block (model emits it without
+            // a matching open tag, e.g. some models start the visible response with </think>).
+            if !self.in_fence {
+                if let Some(close_index) = lower.find(&close_lower) {
+                    let before = self.pending[..close_index].to_string();
+                    visible.push_str(&self.emit_visible_text(&before));
+                    self.pending = self.pending[close_index + close_delimiter.len()..].to_string();
+                    self.suppress_leading_whitespace = !self.visible_non_whitespace;
+                    continue;
+                }
+                // Hold back a partial </think> suffix so it can be matched on the next chunk.
+                let close_keep = if final_chunk {
+                    0
+                } else {
+                    longest_suffix_prefix_len(&self.pending, &close_delimiter)
+                };
+                if close_keep > 0 {
+                    let take_len = self.pending.len().saturating_sub(close_keep);
+                    let take = self.pending[..take_len].to_string();
+                    visible.push_str(&self.emit_visible_text(&take));
+                    self.pending = self.pending[take_len..].to_string();
+                    break;
+                }
             }
 
             let keep = if final_chunk {
                 0
             } else {
-                longest_suffix_prefix_len(&self.pending, "<think>")
+                longest_suffix_prefix_len(&self.pending, &open_delimiter)
             };
             let take_len = self.pending.len().saturating_sub(keep);
             let take = self.pending[..take_len].to_string();
@@ -237,6 +307,28 @@ mod tests {
     }
 
     #[test]
+    fn stray_close_think_without_open_is_stripped() {
+        assert_eq!(
+            run(&["</think>\nHello"]),
+            AssistantOutputMarkupChunk {
+                visible: "Hello".to_string(),
+                reasoning: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn stray_close_think_split_across_chunks_is_stripped() {
+        assert_eq!(
+            run(&["</thi", "nk>\nHello"]),
+            AssistantOutputMarkupChunk {
+                visible: "Hello".to_string(),
+                reasoning: String::new()
+            }
+        );
+    }
+
+    #[test]
     fn code_block_preserves_literal_think_tags() {
         assert_eq!(
             run(&["```html\n<think></think>\n```\nDone"]),
@@ -245,5 +337,33 @@ mod tests {
                 reasoning: String::new()
             }
         );
+    }
+
+    #[test]
+    fn prefilled_open_routes_prefix_to_reasoning() {
+        let mut parser = AssistantOutputMarkupParser::with_reasoning_delimiters(
+            "<think>".to_string(),
+            "</think>".to_string(),
+            true,
+        );
+        let first = parser.consume("reasoning before close</thi");
+        let second = parser.consume("nk>\n\nVisible answer");
+        let final_chunk = parser.finish();
+        assert_eq!(first.reasoning, "reasoning before close");
+        assert_eq!(second.visible.replace('\0', ""), "Visible answer");
+        assert!(final_chunk.visible.replace('\0', "").is_empty());
+    }
+
+    #[test]
+    fn structured_reasoning_cancels_assumed_prefix() {
+        let mut parser = AssistantOutputMarkupParser::with_reasoning_delimiters(
+            "<think>".to_string(),
+            "</think>".to_string(),
+            true,
+        );
+        parser.observe_structured_reasoning();
+        let parsed = parser.consume("Visible answer");
+        assert_eq!(parsed.visible, "Visible answer");
+        assert!(parsed.reasoning.is_empty());
     }
 }

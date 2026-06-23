@@ -1060,7 +1060,14 @@ fn resolve_model_file(paths: &CodeDwellerPaths, model_id: &str) -> CommandResult
         ))
     })?;
 
-    if !canonical.starts_with(&models_dir) {
+    // Containment comparison is owned by the shared path-safety primitive
+    // (SEC-PATHSAFE-001): normalize both canonicalized paths (verbatim-strip,
+    // case-fold, separator-anchor) instead of a raw `Path::starts_with`, which
+    // matched correctly only because both sides happened to be canonicalized.
+    if !crate::path_safety::is_within(
+        &crate::path_safety::normalize(&canonical.to_string_lossy()),
+        &crate::path_safety::normalize(&models_dir.to_string_lossy()),
+    ) {
         return Err(CommandError::ModelLoadFailed(format!(
             "model path escaped models dir: {model_id}"
         )));
@@ -2250,6 +2257,79 @@ mod tests {
             }
             other => panic!("expected ModelLoadFailed, got {other:?}"),
         }
+    }
+
+    // --- SEC-PATHSAFE-001: models-dir containment routed through path_safety ----
+
+    fn temp_paths_with_models(label: &str) -> (PathBuf, CodeDwellerPaths) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_root = std::env::temp_dir().join(format!("cd-sidecar-{label}-{unique}"));
+        std::fs::create_dir_all(data_root.join("models")).unwrap();
+        let source_root = data_root.join("project");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let paths = CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        (data_root, paths)
+    }
+
+    #[test]
+    fn resolve_model_file_accepts_model_under_models_dir() {
+        let (data_root, paths) = temp_paths_with_models("ok");
+        std::fs::create_dir_all(paths.models.join("sub")).unwrap();
+        std::fs::write(paths.models.join("sub/model.gguf"), b"x").unwrap();
+        let resolved = resolve_model_file(&paths, "sub/model.gguf").expect("resolves under models/");
+        assert!(resolved.is_file());
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    // Backslash separators in the model id resolve to the same file.
+    #[test]
+    fn resolve_model_file_accepts_mixed_separators() {
+        let (data_root, paths) = temp_paths_with_models("sep");
+        std::fs::create_dir_all(paths.models.join("sub")).unwrap();
+        std::fs::write(paths.models.join("sub/model.gguf"), b"x").unwrap();
+        let resolved =
+            resolve_model_file(&paths, "sub\\model.gguf").expect("resolves with backslash sep");
+        assert!(resolved.is_file());
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    // Case-insensitive model id still resolves (NTFS) and passes containment.
+    #[test]
+    fn resolve_model_file_accepts_case_mismatch() {
+        let (data_root, paths) = temp_paths_with_models("case");
+        std::fs::write(paths.models.join("model.gguf"), b"x").unwrap();
+        let resolved =
+            resolve_model_file(&paths, "MODEL.GGUF").expect("case-insensitive resolve");
+        assert!(resolved.is_file());
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    // A models root spelled in uppercase still contains the resolved model file
+    // (the old raw `starts_with` relied on both sides being identically spelled
+    // by canonicalize).
+    #[test]
+    fn resolve_model_file_tolerates_uppercase_root_spelling() {
+        let (data_root, _paths) = temp_paths_with_models("rootcase");
+        std::fs::write(data_root.join("models").join("model.gguf"), b"x").unwrap();
+        let upper_root = PathBuf::from(data_root.to_string_lossy().to_uppercase());
+        let paths =
+            CodeDwellerPaths::from_roots(upper_root, "test".to_string(), data_root.join("project"));
+        let resolved = resolve_model_file(&paths, "model.gguf")
+            .expect("resolves under uppercase-spelled models root");
+        assert!(resolved.is_file());
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    // A `..` hop in the model id is rejected before any filesystem resolution.
+    #[test]
+    fn resolve_model_file_rejects_parent_traversal() {
+        let (data_root, paths) = temp_paths_with_models("escape");
+        let err = resolve_model_file(&paths, "..\\secret.gguf").unwrap_err();
+        assert!(matches!(err, CommandError::ModelLoadFailed(_)));
+        let _ = std::fs::remove_dir_all(&data_root);
     }
 
     #[test]

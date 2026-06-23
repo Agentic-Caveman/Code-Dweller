@@ -28,6 +28,12 @@ export type ToolCallStatus =
   | "success"
   | "failed"
   | "denied"
+  // Hard boundary / containment refusal — never prompted (distinct from `denied`).
+  | "blocked"
+  // Handed to the typed persistence broker for user review.
+  | "review"
+  // Recoverable steering to a first-class native tool.
+  | "redirect"
   | "cancelled";
 
 export type ToolTimelineSource = "chat" | "agentic" | "code";
@@ -71,6 +77,8 @@ export interface ToolOutputView {
   matchCount?: number;
   entryCount?: number;
   text?: string;
+  useTool?: string;
+  instruction?: string;
 }
 
 export interface ToolCall {
@@ -126,6 +134,9 @@ const TERMINAL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
   "success",
   "failed",
   "denied",
+  "blocked",
+  "review",
+  "redirect",
   "cancelled",
 ]);
 
@@ -267,6 +278,8 @@ function asOutputView(value: unknown): ToolOutputView | undefined {
     exitCode: typeof record.exitCode === "number" ? record.exitCode : undefined,
     matchCount: typeof record.matchCount === "number" ? record.matchCount : undefined,
     entryCount: typeof record.entryCount === "number" ? record.entryCount : undefined,
+    useTool: str(record.useTool),
+    instruction: str(record.instruction),
   };
   const hasAny = Object.values(view).some((entry) => entry !== undefined);
   return hasAny ? view : undefined;

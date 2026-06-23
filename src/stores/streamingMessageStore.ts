@@ -2,8 +2,16 @@ import { create } from "zustand";
 
 type StreamingListener = () => void;
 
+export interface StreamTailChunk {
+  id: number;
+  text: string;
+  enter: boolean;
+}
+
 export interface StreamingMessageProvider {
   getContent: () => string;
+  getStableContent: () => string;
+  getTailChunks: () => StreamTailChunk[];
   getReasoningContent: () => string;
   getSnapshot: () => string;
   subscribe: (listener: StreamingListener) => () => void;
@@ -34,7 +42,16 @@ interface StreamingMessageStore {
 
 let activeContent = "";
 let activeReasoningContent = "";
+let displayedContent = "";
+let displayedReasoningContent = "";
+let stableContent = "";
+let tailContent = "";
+let tailChunks: StreamTailChunk[] = [];
+let nextChunkId = 0;
+let visualFramePending = false;
+let visualFrameHandle: number | null = null;
 const listenersByMessage = new Map<string, Set<StreamingListener>>();
+const MAX_RECENT_TAIL_CHUNKS = 8;
 
 function unflushedContent(): string {
   const { flushedContentLength } = useStreamingMessageStore.getState();
@@ -47,6 +64,98 @@ function emitMessage(messageId: string): void {
   for (const listener of [...listeners]) listener();
 }
 
+function cancelVisualFrame(): void {
+  if (
+    visualFramePending &&
+    visualFrameHandle !== null &&
+    typeof globalThis.cancelAnimationFrame === "function"
+  ) {
+    globalThis.cancelAnimationFrame(visualFrameHandle);
+  }
+  visualFramePending = false;
+  visualFrameHandle = null;
+}
+
+function rebuildVisualContent(nextContent: string, animate: boolean): void {
+  const appended = nextContent.startsWith(displayedContent)
+    ? nextContent.slice(displayedContent.length)
+    : null;
+
+  if (appended === null) {
+    stableContent = "";
+    tailContent = nextContent;
+    tailChunks = nextContent
+      ? [{ id: ++nextChunkId, text: nextContent, enter: false }]
+      : [];
+    displayedContent = nextContent;
+    return;
+  }
+  if (!appended) return;
+
+  tailContent += appended;
+  tailChunks = [
+    ...tailChunks,
+    { id: ++nextChunkId, text: appended, enter: animate },
+  ];
+  const boundaryIndex = tailContent.lastIndexOf("\n\n");
+  if (boundaryIndex !== -1) {
+    stableContent += tailContent.slice(0, boundaryIndex + 2);
+    const remainder = tailContent.slice(boundaryIndex + 2);
+    tailContent = remainder;
+    tailChunks = remainder
+      ? [{ id: ++nextChunkId, text: remainder, enter: false }]
+      : [];
+  } else if (tailChunks.length > MAX_RECENT_TAIL_CHUNKS + 1) {
+    const recent = tailChunks.slice(-MAX_RECENT_TAIL_CHUNKS);
+    const settled = tailChunks
+      .slice(0, -MAX_RECENT_TAIL_CHUNKS)
+      .map((chunk) => chunk.text)
+      .join("");
+    tailChunks = [
+      { id: -1, text: settled, enter: false },
+      ...recent,
+    ];
+  }
+  displayedContent = nextContent;
+}
+
+function flushVisualState(animate = true): void {
+  const activeMessageId = useStreamingMessageStore.getState().activeMessageId;
+  if (!activeMessageId) return;
+  const nextContent = unflushedContent();
+  const contentChanged = nextContent !== displayedContent;
+  const reasoningChanged = activeReasoningContent !== displayedReasoningContent;
+  if (!contentChanged && !reasoningChanged) return;
+
+  if (contentChanged) rebuildVisualContent(nextContent, animate);
+  displayedReasoningContent = activeReasoningContent;
+  emitMessage(activeMessageId);
+}
+
+function scheduleVisualFlush(): void {
+  if (visualFramePending) return;
+  if (typeof globalThis.requestAnimationFrame !== "function") {
+    flushVisualState();
+    return;
+  }
+
+  visualFramePending = true;
+  visualFrameHandle = globalThis.requestAnimationFrame(() => {
+    visualFramePending = false;
+    visualFrameHandle = null;
+    flushVisualState();
+  });
+}
+
+function resetVisualState(): void {
+  displayedContent = "";
+  displayedReasoningContent = "";
+  stableContent = "";
+  tailContent = "";
+  tailChunks = [];
+  nextChunkId = 0;
+}
+
 export function notifyStreamingMessage(
   messageId: string,
   content: string,
@@ -56,17 +165,26 @@ export function notifyStreamingMessage(
   if (activeMessageId !== messageId) return;
   activeContent = content;
   activeReasoningContent = reasoningContent;
-  emitMessage(messageId);
+  scheduleVisualFlush();
 }
 
 export function getStreamingMessageProvider(messageId: string): StreamingMessageProvider {
   return {
     getContent: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? unflushedContent() : "",
+      useStreamingMessageStore.getState().activeMessageId === messageId ? displayedContent : "",
+    getStableContent: () =>
+      useStreamingMessageStore.getState().activeMessageId === messageId ? stableContent : "",
+    getTailChunks: () =>
+      useStreamingMessageStore.getState().activeMessageId === messageId ? tailChunks : [],
+    // Reasoning is read live (not via the RAF-lagged display copy): it is plain
+    // text in a collapsible, so it needs no content-animation batching, and the
+    // display copy goes stale whenever the visual frame is cancelled (tool call
+    // with prose) or never scheduled (idle between tool calls). Mirrors the
+    // Electron build, which reads reasoning straight from a ref.
     getReasoningContent: () =>
       useStreamingMessageStore.getState().activeMessageId === messageId ? activeReasoningContent : "",
     getSnapshot: () =>
-      useStreamingMessageStore.getState().activeMessageId === messageId ? unflushedContent() : "",
+      useStreamingMessageStore.getState().activeMessageId === messageId ? displayedContent : "",
     subscribe: (listener) => {
       const listeners = listenersByMessage.get(messageId) ?? new Set<StreamingListener>();
       listeners.add(listener);
@@ -86,8 +204,10 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
   status: "idle",
   flushedContentLength: 0,
   startStream: (messageId) => {
+    cancelVisualFrame();
     activeContent = "";
     activeReasoningContent = "";
+    resetVisualState();
     set({
       activeMessageId: messageId,
       content: "",
@@ -114,22 +234,32 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
     if (activeContent.length <= flushedContentLength) return "";
     const prose = activeContent.slice(flushedContentLength);
     set({ flushedContentLength: activeContent.length });
+    cancelVisualFrame();
+    displayedContent = "";
+    stableContent = "";
+    tailContent = "";
+    tailChunks = [];
     if (activeMessageId) emitMessage(activeMessageId);
     return prose;
   },
   modelFacingContent: () => {
     return unflushedContent();
   },
-  stopStream: () =>
+  stopStream: () => {
+    cancelVisualFrame();
+    flushVisualState();
     set({
       content: unflushedContent(),
       reasoningContent: activeReasoningContent,
       status: "stopped",
-    }),
+    });
+  },
   clearStream: () => {
     const messageId = get().activeMessageId;
+    cancelVisualFrame();
     activeContent = "";
     activeReasoningContent = "";
+    resetVisualState();
     set({
       activeMessageId: null,
       content: "",
