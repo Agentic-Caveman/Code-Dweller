@@ -2371,8 +2371,8 @@ function ActiveCavemanSession() {
       if (node) {
         const elRect = el.getBoundingClientRect();
         const nodeRect = node.getBoundingClientRect();
-        // Land below the 80px top fade mask (matches the Electron build).
-        const delta = nodeRect.top - elRect.top - 96;
+        // Land below the 32px top fade mask (matches the Electron build).
+        const delta = nodeRect.top - elRect.top - 48;
         if (Math.abs(delta) > 1) el.scrollTop += delta;
         else if (frames > 1) return;
       }
