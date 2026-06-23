@@ -1737,6 +1737,33 @@ fn is_normal_stop_finish_reason(finish_reason: Option<&str>) -> bool {
     )
 }
 
+/// SEC-NARRATION-001: append a raw stream chunk to a byte-level SSE line buffer
+/// and return the complete lines it now contains, retaining any trailing partial
+/// line — including a partial multibyte UTF-8 sequence — in `buffer` for the next
+/// chunk.
+///
+/// Decoding each network chunk independently with `String::from_utf8_lossy` (the
+/// previous behavior) corrupted any multibyte character that straddled a chunk
+/// boundary into U+FFFD replacement characters (the `��` narration glitch).
+/// Splitting on the ASCII newline `0x0A` is UTF-8-safe: `0x0A` never appears
+/// inside a multibyte sequence, so each *complete* line is always complete UTF-8
+/// and decodes losslessly; only fully-buffered lines are decoded.
+fn drain_complete_lines(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
+    buffer.extend_from_slice(chunk);
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for index in 0..buffer.len() {
+        if buffer[index] == b'\n' {
+            lines.push(String::from_utf8_lossy(&buffer[start..index]).into_owned());
+            start = index + 1;
+        }
+    }
+    if start > 0 {
+        buffer.drain(..start);
+    }
+    lines
+}
+
 fn command_failure_recovery_directive(failure: &CommandFailureContext) -> String {
     let runtime = failure.runtime.as_deref().unwrap_or("unknown");
     if let Some(executable) = failure.failed_executable.as_deref() {
@@ -1772,6 +1799,47 @@ fn recovery_directive_message(failure: &CommandFailureContext) -> Value {
     json!({
         "role": "system",
         "content": command_failure_recovery_directive(failure),
+    })
+}
+
+/// SEC-LOOP-001: a no-tool turn whose content reads as unfinished work — the model
+/// narrated a next step but emitted no tool call — is a recoverable tool-loop miss,
+/// not a final answer. Detection is deliberately conservative (explicit continuation
+/// cues only) so a genuine final answer is never nudged. Independent of any prior
+/// command failure and of whether the content is empty (the two gates that caused
+/// the original silent finalization).
+fn looks_like_unfinished_continuation(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    const CONTINUATION_CUES: &[&str] = &[
+        "i'll continue",
+        "i will continue",
+        "let me continue",
+        "continuing with",
+        "next step",
+        "i'll now",
+        "i will now",
+        "let me now",
+        "i'll proceed",
+        "i will proceed",
+        "proceeding with",
+        "i'll check",
+        "let me check",
+        "i'll search",
+        "let me search",
+        "i'll read",
+        "let me read",
+        "i still need to",
+        "i need to continue",
+    ];
+    CONTINUATION_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Corrective directive injected for a no-tool turn that looks unfinished
+/// (SEC-LOOP-001). Bounded by the no-progress tool-loop safety counter.
+fn zero_tool_continuation_directive() -> Value {
+    json!({
+        "role": "user",
+        "content": "You did not call a tool. If the task is not complete, emit the next tool call. If it is complete, state the final answer.",
     })
 }
 
@@ -2027,6 +2095,20 @@ async fn stream_chat_completion(
                         ));
                     }
                     working_messages.push(recovery_directive_message(failure));
+                    continue;
+                }
+            }
+            // SEC-LOOP-001: bounded recovery for a no-tool turn that narrates
+            // unfinished work but emits no tool call. Independent of prior_failure
+            // and of empty content (the two conditions that previously forced a
+            // silent finalization); bounded by the no-progress safety counter so a
+            // genuine final answer (no continuation cues) still finalizes.
+            if prepared.tools_enabled
+                && looks_like_unfinished_continuation(&pass.generated_content)
+            {
+                update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+                if !tool_loop_no_progress_exhausted(&tool_loop_safety) {
+                    working_messages.push(zero_tool_continuation_directive());
                     continue;
                 }
             }
@@ -2380,7 +2462,7 @@ async fn stream_chat_completion_once(
         )));
     }
 
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut generated_content = String::new();
     let mut generated_reasoning = String::new();
     let mut generated_tool_calls = String::new();
@@ -2419,10 +2501,7 @@ async fn stream_chat_completion_once(
             break;
         };
 
-        let decoded = String::from_utf8_lossy(&chunk);
-        buffer.push_str(&decoded);
-        let mut lines = buffer.split('\n').map(str::to_string).collect::<Vec<_>>();
-        buffer = lines.pop().unwrap_or_default();
+        let lines = drain_complete_lines(&mut buffer, &chunk);
         for line in lines {
             if process_sse_line(
                 app,
@@ -2861,6 +2940,19 @@ async fn stream_subscription_responses(
                     continue;
                 }
             }
+            // SEC-LOOP-001: same bounded continuation recovery as the local loop —
+            // a no-tool turn narrating unfinished work is re-prompted for the next
+            // tool call instead of being silently finalized, bounded by the
+            // no-progress safety counter.
+            if !tool_config.allowed_tools.is_empty()
+                && looks_like_unfinished_continuation(&pass.generated_content)
+            {
+                update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+                if !tool_loop_no_progress_exhausted(&tool_loop_safety) {
+                    working_messages.push(zero_tool_continuation_directive());
+                    continue;
+                }
+            }
             let mut done = pass.done;
             done.tool_call_length = accumulated_tool_call_length;
             done.reasoning_length = accumulated_reasoning_length;
@@ -2997,7 +3089,7 @@ async fn stream_subscription_responses_once(
         )));
     }
 
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut current_event = String::new();
     let mut generated_content = String::new();
     let mut generated_reasoning = String::new();
@@ -3031,10 +3123,7 @@ async fn stream_subscription_responses_once(
         let Some(chunk) = chunk else {
             break;
         };
-        let decoded = String::from_utf8_lossy(&chunk);
-        buffer.push_str(&decoded);
-        let mut lines = buffer.split('\n').map(str::to_string).collect::<Vec<_>>();
-        buffer = lines.pop().unwrap_or_default();
+        let lines = drain_complete_lines(&mut buffer, &chunk);
         for raw_line in lines {
             let line = raw_line.trim();
             if line.is_empty() {
@@ -6287,6 +6376,74 @@ fn error_message(error: &CommandError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SEC-NARRATION-001: a multibyte UTF-8 character split across stream chunks
+    // must survive intact (no U+FFFD). Feeding one byte at a time is the worst
+    // case — every multibyte character is split — and reproduces the old `��`
+    // corruption if the buffer decoded per-chunk instead of per-complete-line.
+    #[test]
+    fn drain_complete_lines_preserves_multibyte_split_across_chunks() {
+        let full = "café\n日本語\nrésumé\n".as_bytes().to_vec();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut out: Vec<String> = Vec::new();
+        for byte in &full {
+            out.extend(drain_complete_lines(&mut buffer, &[*byte]));
+        }
+        assert_eq!(
+            out,
+            vec![
+                "café".to_string(),
+                "日本語".to_string(),
+                "résumé".to_string()
+            ]
+        );
+        assert!(
+            !out.iter().any(|line| line.contains('\u{FFFD}')),
+            "no replacement characters introduced at chunk boundaries"
+        );
+        assert!(buffer.is_empty(), "no trailing partial after final newline");
+    }
+
+    #[test]
+    fn drain_complete_lines_retains_partial_line_until_newline() {
+        let mut buffer: Vec<u8> = Vec::new();
+        assert!(drain_complete_lines(&mut buffer, b"data: hel").is_empty());
+        assert_eq!(
+            drain_complete_lines(&mut buffer, b"lo\ndata: next\n"),
+            vec!["data: hello".to_string(), "data: next".to_string()]
+        );
+        assert!(buffer.is_empty());
+    }
+
+    // SEC-LOOP-001: continuation prose is recognized as recoverable; a genuine
+    // final answer is not nudged. (The failure-recovery and format-error paths run
+    // earlier in the ZeroToolFinalization branch, so this trigger does not disturb
+    // them — it only fires when neither of those applies.)
+    #[test]
+    fn unfinished_continuation_is_detected_but_final_answers_are_not() {
+        assert!(looks_like_unfinished_continuation(
+            "Step 1 complete. I'll continue with the next mandated sequence."
+        ));
+        assert!(looks_like_unfinished_continuation("Let me check the config next."));
+        assert!(looks_like_unfinished_continuation(
+            "Next step: enumerate the handlers."
+        ));
+        // Genuine final answers carry no continuation cue and must finalize.
+        assert!(!looks_like_unfinished_continuation(
+            "The audit is complete. No findings; here is the summary."
+        ));
+        assert!(!looks_like_unfinished_continuation(
+            "Done. The function returns the active user count."
+        ));
+        assert!(!looks_like_unfinished_continuation(""));
+
+        let directive = zero_tool_continuation_directive();
+        assert_eq!(directive["role"], "user");
+        assert!(directive["content"]
+            .as_str()
+            .unwrap()
+            .contains("emit the next tool call"));
+    }
 
     fn assert_only_first_message_is_system(messages: &[Value]) {
         assert_eq!(

@@ -38,6 +38,19 @@ pub(crate) fn classify(command: &str) -> RedirectClassification {
         return RedirectClassification::NotCandidate;
     }
 
+    // SEC-REDIRECT-002: exact-safe name-projection listings — a LIST command
+    // followed by exactly one of the two canonical name projections
+    // (`| ForEach-Object { $_.Name }` or `| Select-Object -ExpandProperty Name`) —
+    // are equivalent to a directory listing. Strip the exact projection and
+    // classify the listing prefix. Only LIST seed commands qualify; anything else
+    // (arbitrary pipeline, other script block, second pipe) is not matched here and
+    // falls through to the normal grammar, which rejects the pipe.
+    if LIST_COMMANDS.contains(&normalized_first.as_str()) {
+        if let Some(listing) = split_name_projection(command) {
+            return classify_list_prefix(listing);
+        }
+    }
+
     let tokens = match tokenize_simple_command(command) {
         Ok(tokens) => tokens,
         Err(reason_code) => {
@@ -63,11 +76,74 @@ fn is_seed_command(command: &str) -> bool {
         || SEARCH_COMMANDS.contains(&command)
 }
 
+/// SEC-REDIRECT-002: if `command` is a listing piped into exactly one of the two
+/// canonical name projections, return the listing prefix (everything before the
+/// pipe). Fail-closed: requires exactly one pipe and an exact match (ignoring case
+/// and all whitespace) on the projection segment. Any other pipeline, a second
+/// pipe, or a different script block returns `None` (no projection recognized).
+fn split_name_projection(command: &str) -> Option<&str> {
+    let mut parts = command.splitn(2, '|');
+    let prefix = parts.next()?;
+    let suffix = parts.next()?;
+    if suffix.contains('|') {
+        return None;
+    }
+    let compact: String = suffix
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if compact == "foreach-object{$_.name}" || compact == "select-object-expandpropertyname" {
+        Some(prefix.trim_end())
+    } else {
+        None
+    }
+}
+
+/// Classify a bare listing prefix (no pipe) as a directory listing. Used after a
+/// name-projection suffix has been stripped.
+fn classify_list_prefix(listing: &str) -> RedirectClassification {
+    let tokens = match tokenize_simple_command(listing) {
+        Ok(tokens) => tokens,
+        Err(reason_code) => {
+            let first = listing.split_whitespace().next().unwrap_or_default();
+            return rejected(first, reason_code, listing);
+        }
+    };
+    let Some(matched) = tokens.first() else {
+        return RedirectClassification::NotCandidate;
+    };
+    let normalized = crate::agent_subprocess::normalize_command(matched);
+    if !LIST_COMMANDS.contains(&normalized.as_str()) {
+        return RedirectClassification::NotCandidate;
+    }
+    classify_list(matched, &normalized, &tokens[1..])
+}
+
 fn classify_list(matched: &str, normalized: &str, args: &[String]) -> RedirectClassification {
     let mut path = None;
     let mut name_flag = false;
+    let mut expecting_path_value = false;
     for arg in args {
-        if arg.eq_ignore_ascii_case("-Name") && normalized != "ls" {
+        if expecting_path_value {
+            // `-Path` must be followed by a single non-flag path value.
+            if arg.starts_with('-') {
+                return rejected(matched, "missing-path-value", args.join(" "));
+            }
+            if path.replace(arg.clone()).is_some() {
+                return rejected(matched, "unexpected-argument-count", args.join(" "));
+            }
+            expecting_path_value = false;
+        } else if arg.eq_ignore_ascii_case("-Path") {
+            expecting_path_value = true;
+        } else if arg.eq_ignore_ascii_case("-Directory") || arg.eq_ignore_ascii_case("-File") {
+            // SEC-REDIRECT-002: `-Directory` / `-File` are listing filters. The
+            // redirect points at list_directory (which lists entries); the model
+            // re-issues the recoverable redirect, so a dropped filter is a safe
+            // suggestion, not a silent behavior change. Accepted exactly; any other
+            // flag (e.g. -Recurse/-Filter/-Include/-Exclude) is rejected below and
+            // falls through to shell.
+        } else if arg.eq_ignore_ascii_case("-Name") && normalized != "ls" {
             if name_flag {
                 return rejected(matched, "duplicate-flag", args.join(" "));
             }
@@ -77,6 +153,9 @@ fn classify_list(matched: &str, normalized: &str, args: &[String]) -> RedirectCl
         } else if path.replace(arg.clone()).is_some() {
             return rejected(matched, "unexpected-argument-count", args.join(" "));
         }
+    }
+    if expecting_path_value {
+        return rejected(matched, "missing-path-value", args.join(" "));
     }
     let path = path.unwrap_or_else(|| ".".to_string());
     RedirectClassification::Redirect(ToolRedirect {
@@ -253,7 +332,6 @@ mod tests {
     #[test]
     fn known_commands_with_ambiguous_or_unsupported_grammar_fall_through() {
         for command in [
-            "Get-ChildItem . | ForEach-Object { $_.Name }",
             "ls -la",
             "ls -l",
             "Get-ChildItem -Force .",
@@ -273,6 +351,47 @@ mod tests {
         ] {
             rejected(command);
         }
+    }
+
+    // SEC-REDIRECT-002: exact-safe grammar expansion — `-Path`/`-Directory`/`-File`
+    // listing flags and the two canonical name projections redirect to list_directory.
+    #[test]
+    fn name_projection_and_path_flag_listings_redirect() {
+        for command in [
+            "Get-ChildItem -Path .",
+            "Get-ChildItem -Path src -Directory",
+            "Get-ChildItem -Path src -File",
+            "Get-ChildItem . | ForEach-Object { $_.Name }",
+            "Get-ChildItem -Path . | ForEach-Object { $_.Name }",
+            "Get-ChildItem -Path . -Directory | ForEach-Object { $_.Name }",
+            "Get-ChildItem . | Select-Object -ExpandProperty Name",
+            "gci -Path src | Select-Object -ExpandProperty Name",
+            "dir . | ForEach-Object { $_.Name }",
+        ] {
+            redirect(command, "list_directory");
+        }
+    }
+
+    // The expansion stays fail-closed: anything outside the exact-safe forms still
+    // falls through to shell handling.
+    #[test]
+    fn expanded_grammar_still_falls_through_unsafe_forms() {
+        for command in [
+            "Get-ChildItem . | Where-Object { $_.Length -gt 0 }", // arbitrary pipeline
+            "Get-ChildItem .; Get-ChildItem ..",                  // semicolon chaining
+            "Get-ChildItem $dir | ForEach-Object { $_.Name }",    // variable
+            "Get-ChildItem -Path . -Hidden",                      // unknown flag
+            "Get-ChildItem -Path . -Recurse",                     // recursion
+            "Get-ChildItem . | ForEach-Object { $_.FullName }",   // non-name script block
+            "Get-ChildItem . | ForEach-Object { $_.Name } | Sort-Object", // double pipe
+        ] {
+            rejected(command);
+        }
+        // Explicit `powershell -Command ...` is not a seed command at all.
+        assert!(matches!(
+            classify("powershell -Command \"Get-ChildItem\""),
+            RedirectClassification::NotCandidate
+        ));
     }
 
     #[test]
