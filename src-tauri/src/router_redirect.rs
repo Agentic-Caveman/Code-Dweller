@@ -203,6 +203,10 @@ fn classify_search(matched: &str, args: &[String]) -> RedirectClassification {
     if args.len() != 2 || args.iter().any(|arg| arg.starts_with('-')) {
         return rejected(matched, "unsupported-search-shape", args.join(" "));
     }
+    let pattern = &args[0];
+    if pattern.chars().any(|c| matches!(c, '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '\\')) {
+        return RedirectClassification::NotCandidate;
+    }
     if !is_directory_equivalent(&args[1]) {
         return RedirectClassification::NotCandidate;
     }
@@ -447,6 +451,32 @@ mod tests {
                 classify(command),
                 RedirectClassification::NotCandidate
             ));
+        }
+    }
+
+    #[test]
+    fn rejects_regex_patterns_in_search() {
+        for command in [
+            r#"grep "foo.*bar" ."#,
+            r#"grep "foo.bar" ."#,
+            r#"grep "foo+bar" ."#,
+            r#"grep "foo?bar" ."#,
+            r#"grep "TODO|FIXME" ."#,
+            r#"grep "^TODO" ."#,
+            r#"grep "TODO$" ."#,
+            r#"grep "foo[0-9]" ."#,
+            r#"grep "foo\(bar\)" ."#,
+            r#"Select-String "TODO|FIXME" ."#,
+            r#"Select-String "^TODO" ."#,
+            r#"findstr "TODO.*FIXME" ."#,
+        ] {
+            assert!(
+                matches!(
+                    classify(command),
+                    RedirectClassification::NotCandidate | RedirectClassification::Rejected(_)
+                ),
+                "expected regex command to fall through: {command}"
+            );
         }
     }
 }
