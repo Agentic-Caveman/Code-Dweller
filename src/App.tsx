@@ -111,6 +111,8 @@ import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type 
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
 import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
+import { formatGenerationDuration } from "./lib/chatGenerationMetrics";
+import { userMessageDisplay } from "./lib/chatMessageDisplay";
 import {
   closePanel,
   detachPanel,
@@ -132,7 +134,11 @@ import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/tran
 
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
-import { getStreamingMessageProvider, useStreamingMessageStore } from "./stores/streamingMessageStore";
+import {
+  getStreamingMessageProvider,
+  useStreamingMessageStore,
+  type StreamTailChunk,
+} from "./stores/streamingMessageStore";
 
 
 
@@ -200,13 +206,20 @@ function App() {
   useConsoleShortcut(panelRoute);
   useZoomShortcuts();
   useNewSessionShortcut(panelRoute);
+  // Publish the chat reflow insets at the app root so global overlays (e.g. the
+  // permission prompt) share the exact horizontal coordinate system as the
+  // composer — keeping the modal centered on the composer through panel reflow.
+  const reflowStyle = useChatReflowStyle();
 
   if (panelRoute) {
     return <DetachedPanelShell panelId={panelRoute} />;
   }
 
   return (
-    <main className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
+    <main
+      className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
+      style={reflowStyle}
+    >
       <AccessibilityRuntime />
       <ErrorNotification />
       <SecurityTamperBanner />
@@ -2255,6 +2268,8 @@ function ActiveCavemanSession() {
   const messages = useChatHistoryStore((state) => state.messages);
   const isStreaming = useChatHistoryStore((state) => state.isStreaming);
   const activeAssistantMessageId = useChatHistoryStore((state) => state.activeAssistantMessageId);
+  const pendingAnchorUserMessageId = useChatHistoryStore((state) => state.pendingAnchorUserMessageId);
+  const clearPendingAnchor = useChatHistoryStore((state) => state.clearPendingAnchor);
   const visibleMessages = messages;
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -2267,7 +2282,6 @@ function ActiveCavemanSession() {
   // top; normal bottom-snapping is suppressed until the anchor is released.
   const pendingScrollTargetIdRef = useRef<string | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
-  const anchoredAssistantIdRef = useRef<string | null>(null);
   const prevStreamingRef = useRef(false);
   const [scrollSpacerHeight, setScrollSpacerHeight] = useState(0);
   // Stays true while a user message is anchored near the top, including after a
@@ -2341,47 +2355,48 @@ function ActiveCavemanSession() {
     const timelineEl = timelineRef.current;
     if (timelineEl) setScrollSpacerHeight(timelineEl.clientHeight);
     setSpacerActive(true);
-    // Wait two frames so the assistant placeholder + scroll spacer are laid out.
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => {
-        const el = timelineRef.current;
-        if (!el) return;
-        const node = el.querySelector<HTMLElement>(`[data-chat-message-id="${userId}"]`);
-        if (!node) return;
+    // Converge the message to the target offset over several frames rather than a
+    // single 2-frame shot: the slack spacer is committed via React state, so on
+    // the first frame(s) the scroll range may be too short and the message lands
+    // high (inside the top fade). Re-measuring and re-scrolling each frame until
+    // it settles within 1px — or a frame budget elapses — makes the anchor land
+    // correctly from the moment of send instead of only after the response ends.
+    let frames = 0;
+    const settle = () => {
+      const el = timelineRef.current;
+      if (!el) return;
+      // Only keep anchoring while this user message is still the pending target.
+      if (pendingScrollTargetIdRef.current !== userId) return;
+      const node = el.querySelector<HTMLElement>(`[data-chat-message-id="${userId}"]`);
+      if (node) {
         const elRect = el.getBoundingClientRect();
         const nodeRect = node.getBoundingClientRect();
-        el.scrollTop += nodeRect.top - elRect.top - 16;
-      }),
-    );
+        // Land below the 80px top fade mask (matches the Electron build).
+        const delta = nodeRect.top - elRect.top - 96;
+        if (Math.abs(delta) > 1) el.scrollTop += delta;
+        else if (frames > 1) return;
+      }
+      if (frames++ < 12) requestAnimationFrame(settle);
+    };
+    requestAnimationFrame(settle);
   }, []);
 
-  // When a new streaming assistant message becomes active, anchor the user
-  // message that precedes it near the top — by explicit id, never inferred from
-  // "the last message is a user message" (the assistant placeholder is appended
-  // in the same update, so the last message is always the assistant).
-  // anchoredAssistantIdRef guards against re-firing when visibleMessages changes
-  // identity due to toolTimeline mutations on the same assistant message.
+  // Keep the streaming-follow tick's view of the active assistant id current.
   useEffect(() => {
     activeAssistantIdRef.current = activeAssistantMessageId;
-    if (!isStreaming || !activeAssistantMessageId) {
-      anchoredAssistantIdRef.current = null;
-      return;
-    }
-    if (anchoredAssistantIdRef.current === activeAssistantMessageId) return;
-    const index = visibleMessages.findIndex((message) => message.id === activeAssistantMessageId);
-    if (index <= 0) return;
-    let userId: string | null = null;
-    for (let i = index - 1; i >= 0; i -= 1) {
-      if (visibleMessages[i].role === "user") {
-        userId = visibleMessages[i].id;
-        break;
-      }
-    }
-    if (userId) {
-      anchoredAssistantIdRef.current = activeAssistantMessageId;
-      scrollUserMessageToTop(userId);
-    }
-  }, [activeAssistantMessageId, isStreaming, visibleMessages, scrollUserMessageToTop]);
+  }, [activeAssistantMessageId]);
+
+  // Anchor a freshly-sent user message near the top, driven by an explicit
+  // store signal set synchronously at send time (matching the Electron build).
+  // Reading the target off `pendingAnchorUserMessageId` — rather than inferring
+  // it from a reactive effect over `activeAssistantMessageId`/`messages` — means
+  // the anchor fires deterministically on every send (including the second and
+  // beyond) before the streaming-follow tick can scroll the response into view.
+  useEffect(() => {
+    if (!pendingAnchorUserMessageId) return;
+    scrollUserMessageToTop(pendingAnchorUserMessageId);
+    clearPendingAnchor();
+  }, [pendingAnchorUserMessageId, scrollUserMessageToTop, clearPendingAnchor]);
 
   // Streaming tokens live in useStreamingMessageStore, not messages[]; subscribe
   // imperatively so the follow tick runs per token without re-rendering the
@@ -2422,10 +2437,16 @@ function ActiveCavemanSession() {
             if (element) element.scrollTop = element.scrollHeight;
           }),
         );
+      } else if (pendingScrollTargetIdRef.current) {
+        // Short response that never filled the viewport: the send-time anchor
+        // raced layout and may have left the user message drifted up into the
+        // top fade. Re-assert it now that the response has settled so it stays
+        // pinned at the intended offset below the fade.
+        scrollUserMessageToTop(pendingScrollTargetIdRef.current);
       }
     }
     prevStreamingRef.current = isStreaming;
-  }, [isStreaming]);
+  }, [isStreaming, scrollUserMessageToTop]);
 
   if (visibleMessages.length === 0) return null;
 
@@ -2434,7 +2455,7 @@ function ActiveCavemanSession() {
       data-chat-timeline
       className="absolute bottom-[178px] left-[calc(60px+var(--chat-reflow-left))] right-[var(--chat-reflow-right)] top-14 z-10 overflow-hidden pt-6 transition-[left,right] duration-200 ease-in-out"
     >
-      <div ref={timelineRef} onScroll={handleScroll} className="h-full overflow-y-auto overflow-x-hidden px-8 pb-8">
+      <div ref={timelineRef} onScroll={handleScroll} className="chat-timeline-scroll h-full overflow-y-auto overflow-x-hidden px-8 pb-8 pt-24">
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
           {visibleMessages.map((message) => <ChatTimelineBubble key={message.id} message={message} />)}
           {spacerActive && scrollSpacerHeight > 0 && (
@@ -2568,11 +2589,14 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
     streamingProvider.getReasoningContent,
     streamingProvider.getReasoningContent,
   );
+  const streamingStableContent = streamingProvider.getStableContent();
+  const streamingTailChunks = streamingProvider.getTailChunks();
   const copyMessage = useChatHistoryStore((state) => state.copyMessage);
   const editUserMessage = useChatHistoryStore((state) => state.editUserMessage);
   const regenerateAssistantMessage = useChatHistoryStore((state) => state.regenerateAssistantMessage);
   const isStreaming = useChatHistoryStore((state) => state.isStreaming);
   const [editing, setEditing] = useState(false);
+  const [userMessageExpanded, setUserMessageExpanded] = useState(false);
   const [draft, setDraft] = useState(message.content);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copySuccess, setCopySuccess] = useState(false);
@@ -2597,6 +2621,11 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
     streamingActiveMessageId === message.id
       ? streamingReasoningContent || message.reasoningContent || ""
       : message.reasoningContent || "";
+  const useChunkedStreamingContent =
+    streamingActiveMessageId === message.id && liveContent === streamingContent;
+  const userDisplay = isUser
+    ? userMessageDisplay(message.content, userMessageExpanded)
+    : null;
 
   useEffect(() => {
     if (!editing) setDraft(message.content);
@@ -2714,12 +2743,36 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               </button>
             </div>
           </div>
-        ) : isUser || message.noModel ? (
+        ) : isUser && userDisplay ? (
+          <div>
+            <span className="whitespace-pre-wrap break-words">{userDisplay.text}</span>
+            {userDisplay.collapsed ? <span className="text-[var(--text-muted)]">…</span> : null}
+            {userDisplay.collapsible ? (
+              <button
+                type="button"
+                data-chat-user-message-toggle="true"
+                onClick={() => setUserMessageExpanded((value) => !value)}
+                className="mt-1.5 block border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--accent-cyan)] opacity-75 hover:opacity-100"
+              >
+                {userMessageExpanded ? "Show less" : "Show more"}
+              </button>
+            ) : null}
+          </div>
+        ) : message.noModel ? (
           <span className="whitespace-pre-wrap">{liveContent}</span>
         ) : (
           <>
-            <ToolTimelineBlock timeline={message.toolTimeline} streaming={message.status === "streaming"} />
-            <StreamingAwareMarkdown content={liveContent} streaming={message.status === "streaming"} />
+            <ToolTimelineBlock
+              timeline={message.toolTimeline}
+              streaming={message.status === "streaming"}
+              answering={message.status === "streaming" && liveContent.trim().length > 0}
+            />
+            <StreamingAwareMarkdown
+              content={liveContent}
+              streaming={message.status === "streaming"}
+              stableContent={useChunkedStreamingContent ? streamingStableContent : undefined}
+              tailChunks={useChunkedStreamingContent ? streamingTailChunks : undefined}
+            />
           </>
         )}
         {isUser && message.attachments && message.attachments.length > 0 && (
@@ -2736,6 +2789,19 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         )}
         {actionError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{actionError}</div>}
       </div>
+      {!isUser &&
+        (message.status === "ready" || message.status === "stopped") &&
+        message.generationElapsedMs !== undefined && (
+        <div
+          data-chat-turn-metrics="true"
+          className="mono mt-2 text-[10px] font-normal text-[var(--text-muted)]"
+        >
+          {formatGenerationDuration(message.generationElapsedMs)}
+          {message.tokensPerSecond !== undefined && message.tokensPerSecond > 0
+            ? ` · ${message.tokensPerSecond.toFixed(1)} tok/s`
+            : null}
+        </div>
+      )}
       {!editing && !isUser && (
         <div className="mt-2 flex items-center gap-1">
           <button
@@ -2942,8 +3008,35 @@ function splitStreamingMarkdown(content: string): { completedBlocks: string[]; a
   };
 }
 
-function StreamingAwareMarkdown({ content, streaming }: { content: string; streaming: boolean }) {
+function StreamingAwareMarkdown({
+  content,
+  streaming,
+  stableContent,
+  tailChunks,
+}: {
+  content: string;
+  streaming: boolean;
+  stableContent?: string;
+  tailChunks?: StreamTailChunk[];
+}) {
   if (!streaming) return <MemoizedMarkdown content={content} />;
+
+  if (stableContent !== undefined && tailChunks !== undefined) {
+    return (
+      <div className="min-w-0 text-[var(--font-body)] font-normal leading-[1.65] text-[var(--text-primary)]">
+        {stableContent ? <MemoizedMarkdown content={stableContent} /> : null}
+        {tailChunks.map((chunk) => (
+          <span
+            key={chunk.id}
+            className={`chat-stream-chunk${chunk.enter ? " chat-stream-chunk--enter" : ""}`}
+          >
+            {chunk.text}
+          </span>
+        ))}
+        {!stableContent && tailChunks.length === 0 ? <span> </span> : null}
+      </div>
+    );
+  }
 
   const { completedBlocks, activeTail } = splitStreamingMarkdown(content);
   return (

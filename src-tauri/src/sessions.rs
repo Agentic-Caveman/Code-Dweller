@@ -233,6 +233,7 @@ pub fn create_session(
 
 #[tauri::command]
 pub fn save_session(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     vault: State<'_, std::sync::Arc<crate::secret_vault::SecretVault>>,
     session_state: State<'_, crate::secret_session::SecretSessionState>,
@@ -268,7 +269,24 @@ pub fn save_session(
         interaction_mode: normalize_interaction_mode(&session.interaction_mode),
         workspace_root: normalize_workspace_root(session.workspace_root),
     };
-    write_session_atomic(&paths, &data)?;
+    if let Err(error) = write_session_atomic(&paths, &data) {
+        // Session save carries the user's conversation: a write failure must not
+        // be silently swallowed. Surface it through the existing error-notification
+        // plumbing (activates the SESSION_WRITE_FAILED meta) before propagating.
+        let _ = crate::execution_stream::emit_execution_event(
+            &app,
+            paths.inner(),
+            &crate::execution_stream::ExecutionEvent {
+                event_type: crate::execution_stream::ExecutionEventType::ErrorOccurred,
+                payload: json!({
+                    "module": "sessions",
+                    "code": "SESSION_WRITE_FAILED",
+                    "message": format!("{error:?}"),
+                }),
+            },
+        );
+        return Err(error);
+    }
     session_state.note_active_session(&session_id);
     Ok(data)
 }

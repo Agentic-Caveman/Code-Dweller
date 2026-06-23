@@ -48,6 +48,7 @@ import { useTaskBoardStore } from "./taskBoardStore";
 import { ttsSpeak } from "../ipc/tts";
 import { useStreamingMessageStore, finalAssistantContent, notifyStreamingMessage } from "./streamingMessageStore";
 import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
+import { createGenerationMetricsTracker } from "../lib/chatGenerationMetrics";
 import type { ToolTimeline } from "../lib/toolTimeline";
 import { flushTimelineRun, submitOrdered } from "../lib/timelineSequencer";
 
@@ -174,6 +175,9 @@ export interface ChatTimelineMessage {
   // Typed, versioned tool-call timeline assembled from backend execution events
   // (display/session artifact only — never enters model-facing history).
   toolTimeline?: ToolTimeline;
+  generationElapsedMs?: number;
+  outputTokens?: number;
+  tokensPerSecond?: number;
   createdAt: number;
 }
 
@@ -223,6 +227,11 @@ interface ChatHistoryStore {
   messages: ChatTimelineMessage[];
   activeRequestId: string | null;
   activeAssistantMessageId: string | null;
+  // Id of the user message that should be anchored near the top of the timeline.
+  // Set synchronously when a message is sent so the timeline can scroll it into
+  // place imperatively (matching the Electron build), instead of inferring the
+  // target from a reactive effect that races the streaming-follow tick.
+  pendingAnchorUserMessageId: string | null;
   isStreaming: boolean;
   lastPayloadMessages: ChatMessage[];
   lastCavemanPrompt: CavemanPrompt | null;
@@ -271,6 +280,7 @@ interface ChatHistoryStore {
   summarizeSmartPaste: () => Promise<SmartPasteAttachment | null>;
   dismissSmartPasteAttachment: (attachmentId: string) => boolean;
   clearSmartPasteAttachments: () => void;
+  clearPendingAnchor: () => void;
   runCompact: (trigger?: "manual" | "auto", directive?: string, forceValidationFailures?: number) => Promise<CompactRunResult>;
   appendCompactContinuation: (assistantMessageId: string, continuation: string) => string;
 }
@@ -498,6 +508,9 @@ export function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatT
       attachments: message.attachments,
       // Persisted so the tool timeline survives reload (Step 3 typed schema).
       toolTimeline: message.toolTimeline,
+      generationElapsedMs: message.generationElapsedMs,
+      outputTokens: message.outputTokens,
+      tokensPerSecond: message.tokensPerSecond,
       createdAt: message.createdAt }));
 }
 
@@ -538,6 +551,9 @@ export function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelin
     attachments: Array.isArray(message.attachments) ? message.attachments : undefined,
     // Restored as-is; the typed shape is validated on the Rust load boundary.
     toolTimeline: message.toolTimeline,
+    generationElapsedMs: message.generationElapsedMs,
+    outputTokens: message.outputTokens,
+    tokensPerSecond: message.tokensPerSecond,
     createdAt: typeof message.createdAt === "number" ? message.createdAt : Date.now() };
 }
 
@@ -579,6 +595,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   messages: [],
   activeRequestId: null,
   activeAssistantMessageId: null,
+  pendingAnchorUserMessageId: null,
   isStreaming: false,
   lastPayloadMessages: [],
   lastCavemanPrompt: null,
@@ -762,7 +779,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         messages: shouldRecord ? [...messages, notice] : messages };
     });
     if (options.persist !== false) {
-      await get().saveCurrentSession().catch(() => undefined);
+      await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
     }
     return nextMode;
   },
@@ -771,7 +792,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     const workspaceRoot = root?.trim() || null;
     set({ workspaceRoot });
     if (options.persist !== false) {
-      await get().saveCurrentSession().catch(() => undefined);
+      await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
     }
   },
 
@@ -886,7 +911,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: result.compactBoundaryMessageCount,
       contextSize: result.estimatedContextAfter,
       lastError: null }));
-    await get().saveCurrentSession().catch(() => undefined);
+    await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
     return result;
   },
 
@@ -975,7 +1004,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         lastPayloadMessages: [],
         lastCavemanPrompt: null });
       if (options.persist !== false) {
-        await get().saveCurrentSession().catch(() => undefined);
+        await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
       }
       return {
         kind: "noModel",
@@ -1031,6 +1064,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       promotionAttached = true;
     }
 
+    const generationMetricsTracker = createGenerationMetricsTracker(Date.now());
     useStreamingMessageStore.getState().startStream(assistantMessage.id);
     set((state) => {
       const sequence = nextEventSequence(state);
@@ -1038,6 +1072,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         messages: nextMessages,
         activeRequestId: requestId,
         activeAssistantMessageId: assistantMessage.id,
+        pendingAnchorUserMessageId: userMessage.id,
         isStreaming: true,
         smartPasteAttachments: [],
         smartPasteError: null,
@@ -1058,6 +1093,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       // immediately (backward compatible).
       submitOrdered(requestId, payload.seq, () => {
         if (!token) return;
+        generationMetricsTracker.recordToken(payload);
         if (payload.kind === "reasoning") {
           streamingReasoningRef += token;
         } else if (payload.kind !== "toolCall") {
@@ -1091,6 +1127,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           sessionId: get().sessionId ?? undefined });
       flushTimelineRun(requestId);
       const stopped = run.done?.finishReason === "abort";
+      const generationMetrics = generationMetricsTracker.complete(Date.now());
       const streaming = useStreamingMessageStore.getState();
       // Model-facing content is the post-flush slice only: any pre-tool prose was
       // moved into tool-timeline progress items and must not re-enter history.
@@ -1117,7 +1154,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
             ...message,
             status: "ready",
             content: interim,
-            reasoningContent: finalStreamReasoning })),
+            reasoningContent: finalStreamReasoning,
+            ...generationMetrics })),
           activeRequestId: null,
           activeAssistantMessageId: null,
           isStreaming: false }));
@@ -1142,7 +1180,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
             ...message,
             content: merged })) }));
         if (options.persist !== false) {
-          await get().saveCurrentSession().catch(() => undefined);
+          await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
           await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
         }
         return {
@@ -1166,7 +1208,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           ...message,
           status: stopped ? "stopped" : "ready",
           content: finalContent,
-          reasoningContent: finalStreamReasoning })),
+          reasoningContent: finalStreamReasoning,
+          ...generationMetrics })),
         activeRequestId: null,
         activeAssistantMessageId: null,
         isStreaming: false }));
@@ -1175,7 +1218,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         void ttsSpeak(finalMessage.content, "chat").catch(() => undefined);
       }
       if (options.persist !== false) {
-        await get().saveCurrentSession().catch(() => undefined);
+        await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
         if (!stopped) {
           await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
         }
@@ -1204,7 +1251,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         isStreaming: false,
         lastError: message }));
       if (options.persist !== false) {
-        await get().saveCurrentSession().catch(() => undefined);
+        await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
       }
       return {
         kind: "error",
@@ -1433,4 +1484,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
   clearSmartPasteAttachments: () => {
     set({ smartPasteAttachments: [], smartPasteError: null });
+  },
+  clearPendingAnchor: () => {
+    set({ pendingAnchorUserMessageId: null });
   } }));

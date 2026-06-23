@@ -173,6 +173,10 @@ pub struct ToolOutputView {
     /// shape — so the timeline never needs a raw `Value`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

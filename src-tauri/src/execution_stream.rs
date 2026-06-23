@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::Write,
     sync::{Mutex, OnceLock},
 };
@@ -359,6 +359,10 @@ pub enum ExecutionEventType {
     ToolExecutionDenied,
     #[serde(rename = "toolExecutionResumed")]
     ToolExecutionResumed,
+    #[serde(rename = "toolRedirected")]
+    ToolRedirected,
+    #[serde(rename = "toolRedirectCandidateRejected")]
+    ToolRedirectCandidateRejected,
     #[serde(rename = "toolRetrievalRedundancyNudge")]
     ToolRetrievalRedundancyNudge,
     #[serde(rename = "toolTransportDiagnostic")]
@@ -402,7 +406,7 @@ pub fn emit_execution_event<R: tauri::Runtime>(
         }
     }
 
-    append_json_line(&daily_log_path(paths), &value, "execution log")?;
+    append_daily_log_line(paths, &value)?;
 
     if event.event_type == ExecutionEventType::ErrorOccurred {
         append_json_line(&paths.logs.join("errors.log"), &value, "errors log")?;
@@ -425,8 +429,83 @@ pub fn current_daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
         .join(format!("execution-{}.log", Local::now().format("%Y-%m-%d")))
 }
 
-fn daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
-    current_daily_log_path(paths)
+// ---------------------------------------------------------------------------
+// Cached daily-log writer (PERF-EXECLOG-001)
+//
+// The execution log used to be reopened (open → write → close) on *every*
+// execution event, including the per-streamed-token `tokenCount` event, while
+// the inference mutex was held. This caches a single append handle and reuses
+// it, so the per-token path costs one `write` rather than open/write/close, and
+// the inference guard is now released before this is ever called (see
+// `inference::apply_stream_token_accounting`).
+//
+// THROTTLE/BATCH RULE (explicit): disk lines are written 1:1 with events, in
+// production order — no sampling or coalescing. The only batching is the cached
+// handle. The live UI token/count IPC events are independent of this path and
+// remain fully per-token.
+//
+// ORDERING: a single writer mutex serializes appends FIFO by acquisition;
+// `O_APPEND` keeps each `writeln!` an atomic append even alongside the transient
+// append writers in other modules that target the same daily file.
+//
+// ROTATION: when the local date changes, the prior handle is dropped and a new
+// `execution-<date>.log` is opened. SHUTDOWN: every line is written straight to
+// the OS (no in-process buffer), so nothing is lost on exit and no explicit
+// flush is required.
+//
+// POISON POLICY: the writer mutex is recovered with `into_inner()` on poison.
+// The guarded state is only the target path and an append file handle; a thread
+// that panicked mid-write leaves at worst a partial JSON line (which the
+// line-delimited reader tolerates), so recovery is safe and prevents one panic
+// from disabling all further logging. Write/serialize failures are NOT
+// swallowed — they surface as typed `CommandError`s exactly as before.
+// ---------------------------------------------------------------------------
+
+struct DailyLogWriter {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+fn execution_log_writer() -> &'static Mutex<Option<DailyLogWriter>> {
+    static WRITER: OnceLock<Mutex<Option<DailyLogWriter>>> = OnceLock::new();
+    WRITER.get_or_init(|| Mutex::new(None))
+}
+
+/// Append one execution-event line to the cached daily log, reopening when the
+/// target path changes (date rollover, or a different logs directory). Ordered,
+/// and surfaces open/write/serialize failures as typed `CommandError`s (no
+/// silent drops).
+fn append_daily_log_line(paths: &CodeDwellerPaths, value: &Value) -> CommandResult<()> {
+    let target = current_daily_log_path(paths);
+    let mut guard = execution_log_writer()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let needs_open = guard.as_ref().map(|w| w.path != target).unwrap_or(true);
+    if needs_open {
+        // Drop (closing) the previous handle before opening the new target.
+        guard.take();
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&target)
+            .map_err(|error| {
+                CommandError::ExecutionLogWriteFailed(format!("execution log open: {error}"))
+            })?;
+        *guard = Some(DailyLogWriter {
+            path: target,
+            file,
+        });
+    }
+
+    let writer = guard
+        .as_mut()
+        .expect("daily log writer is present after open");
+    let line = serde_json::to_string(value)
+        .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    writeln!(writer.file, "{line}")
+        .map_err(|error| CommandError::ExecutionLogWriteFailed(format!("execution log: {error}")))?;
+    Ok(())
 }
 
 fn append_json_line<T: Serialize>(
@@ -492,5 +571,60 @@ mod seq_tests {
             Some("t1")
         );
         assert_eq!(execution_event_run_id(&serde_json::json!({ "x": 1 })), None);
+    }
+
+    // PERF-EXECLOG-001: the cached daily-log writer appends in order and reopens
+    // when the target path changes, without corrupting a prior file.
+    #[test]
+    fn append_daily_log_line_is_ordered_and_reopens_on_path_change() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_root = std::env::temp_dir().join(format!("cd-execlog-{unique}"));
+        fs::create_dir_all(data_root.join("logs")).unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            data_root.join("project"),
+        );
+
+        append_daily_log_line(&paths, &serde_json::json!({ "n": 1 })).unwrap();
+        append_daily_log_line(&paths, &serde_json::json!({ "n": 2 })).unwrap();
+
+        let log = current_daily_log_path(&paths);
+        let lines: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2, "two appended lines, in order");
+        assert!(lines[0].contains("\"n\":1"));
+        assert!(lines[1].contains("\"n\":2"));
+
+        // A different logs directory (path change) reopens the handle and writes
+        // to the new file, leaving the first untouched.
+        let data_root2 = std::env::temp_dir().join(format!("cd-execlog-{unique}-b"));
+        fs::create_dir_all(data_root2.join("logs")).unwrap();
+        let paths2 = CodeDwellerPaths::from_roots(
+            data_root2.clone(),
+            "test".to_string(),
+            data_root2.join("project"),
+        );
+        append_daily_log_line(&paths2, &serde_json::json!({ "n": 3 })).unwrap();
+        assert!(fs::read_to_string(current_daily_log_path(&paths2))
+            .unwrap()
+            .contains("\"n\":3"));
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "first file unchanged after reopen"
+        );
+
+        let _ = fs::remove_dir_all(&data_root);
+        let _ = fs::remove_dir_all(&data_root2);
     }
 }

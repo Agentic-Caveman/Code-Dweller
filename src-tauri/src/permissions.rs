@@ -209,7 +209,17 @@ pub struct PreApprovalState {
 
 #[derive(Debug, Clone)]
 struct PendingPermission {
+    /// Canonical action class — used for audit/display and allow-count tracking.
     action_type: String,
+    /// SEC: the key a session/standing grant is stored under. For run_command this
+    /// is command-scoped (exact normalized command + runtime + cwd), so approving
+    /// one shell command never silently authorizes a different one. For other tools
+    /// it is the `action_type`.
+    grant_key: String,
+    /// SEC: the chat session this prompt belongs to. A "session" grant is scoped to
+    /// this id, so it never carries into a different conversation. `None` for
+    /// non-chat (agent/autonomous) contexts.
+    session_id: Option<String>,
     description: String,
     suggestion_shown: bool,
 }
@@ -232,7 +242,12 @@ struct PermissionInner {
     /// — doing so links the Wry windowing/webview runtime into the headless
     /// unit-test binary and breaks `cargo test`.
     tamper_notified: bool,
-    session_standing: HashSet<String>,
+    /// SEC: in-memory session grants, keyed by chat session id (outer) → set of
+    /// grant keys (inner). Scoping by session id is what stops a "session" grant
+    /// made in one chat from authorizing actions in another. The empty-string outer
+    /// key holds grants made in non-chat (`session_id == None`) contexts and only
+    /// matches other `None` contexts.
+    session_standing: HashMap<String, HashSet<String>>,
     pending: HashMap<String, PendingPermission>,
     prompt_count: u32,
 }
@@ -248,7 +263,7 @@ impl Default for PermissionInner {
             tamper_reason: None,
             tamper_acknowledged: false,
             tamper_notified: false,
-            session_standing: HashSet::new(),
+            session_standing: HashMap::new(),
             pending: HashMap::new(),
             prompt_count: 0,
         }
@@ -348,6 +363,8 @@ impl PermissionBrokerState {
         &self,
         request_id: String,
         action_type: String,
+        grant_key: String,
+        session_id: Option<String>,
         description: String,
     ) {
         let mut inner = self.inner.lock().unwrap();
@@ -355,6 +372,8 @@ impl PermissionBrokerState {
             request_id,
             PendingPermission {
                 action_type,
+                grant_key,
+                session_id,
                 description,
                 suggestion_shown: false,
             },
@@ -528,8 +547,13 @@ impl PermissionBrokerState {
             BTreeMap::new()
         };
         let inner = self.inner.lock().unwrap();
-        let mut session_standing = inner.session_standing.iter().cloned().collect::<Vec<_>>();
+        let mut session_standing = inner
+            .session_standing
+            .values()
+            .flat_map(|keys| keys.iter().cloned())
+            .collect::<Vec<_>>();
         session_standing.sort();
+        session_standing.dedup();
         let mut pending = inner
             .pending
             .iter()
@@ -556,7 +580,9 @@ impl PermissionBrokerState {
         input: PermissionRequestInput,
     ) -> CommandResult<PermissionRequestOutcome> {
         let request_id = Uuid::new_v4().to_string();
-        if let Some(scope) = self.check_standing(paths, &input.action_type)? {
+        // The typed permission-request command is not the run_command tool path; it
+        // is keyed by action class and has no chat session context.
+        if let Some(scope) = self.check_standing(paths, &input.action_type, None)? {
             let decision = match scope {
                 PermissionStandingScope::Session => "session",
                 PermissionStandingScope::Persistent => "standing",
@@ -598,6 +624,10 @@ impl PermissionBrokerState {
                 request_id.clone(),
                 PendingPermission {
                     action_type: input.action_type.clone(),
+                    // Typed permission-request path: keyed by action class, no chat
+                    // session context.
+                    grant_key: input.action_type.clone(),
+                    session_id: None,
                     description: input.description.clone(),
                     suggestion_shown,
                 },
@@ -673,8 +703,9 @@ impl PermissionBrokerState {
             PermissionResponseDecision::Standing => {
                 self.set_standing(
                     paths,
-                    &pending.action_type,
+                    &pending.grant_key,
                     PermissionStandingScope::Persistent,
+                    None,
                 )?;
                 self.reset_allow_count(paths, &pending.action_type)?;
                 emit_permission_event(
@@ -698,8 +729,9 @@ impl PermissionBrokerState {
             PermissionResponseDecision::Session => {
                 self.set_standing(
                     paths,
-                    &pending.action_type,
+                    &pending.grant_key,
                     PermissionStandingScope::Session,
+                    pending.session_id.as_deref(),
                 )?;
                 emit_permission_event(
                     app,
@@ -767,14 +799,23 @@ impl PermissionBrokerState {
         }
     }
 
+    /// Look up a standing/session grant for `grant_key`. A session grant only
+    /// matches within the same `session_id` (the empty-string bucket holds
+    /// non-chat grants and matches only `session_id == None`).
     pub(crate) fn check_standing(
         &self,
         paths: &CodeDwellerPaths,
-        action_type: &str,
+        grant_key: &str,
+        session_id: Option<&str>,
     ) -> CommandResult<Option<PermissionStandingScope>> {
         {
             let inner = self.inner.lock().unwrap();
-            if inner.session_standing.contains(action_type) {
+            let bucket = session_id.unwrap_or("");
+            if inner
+                .session_standing
+                .get(bucket)
+                .is_some_and(|keys| keys.contains(grant_key))
+            {
                 return Ok(Some(PermissionStandingScope::Session));
             }
             if inner.mode != BrokerMode::Healthy || inner.tamper_active {
@@ -784,7 +825,7 @@ impl PermissionBrokerState {
         if self
             .read_permissions(paths)?
             .standing
-            .contains_key(action_type)
+            .contains_key(grant_key)
         {
             Ok(Some(PermissionStandingScope::Persistent))
         } else {
@@ -795,12 +836,17 @@ impl PermissionBrokerState {
     fn set_standing(
         &self,
         paths: &CodeDwellerPaths,
-        action_type: &str,
+        grant_key: &str,
         scope: PermissionStandingScope,
+        session_id: Option<&str>,
     ) -> CommandResult<()> {
         if matches!(scope, PermissionStandingScope::Session) {
             let mut inner = self.inner.lock().unwrap();
-            inner.session_standing.insert(action_type.to_string());
+            inner
+                .session_standing
+                .entry(session_id.unwrap_or("").to_string())
+                .or_default()
+                .insert(grant_key.to_string());
             return Ok(());
         }
         if self.security_state().mode != BrokerMode::Healthy {
@@ -811,7 +857,7 @@ impl PermissionBrokerState {
         for (action, entry) in current.standing {
             next.insert(action, entry.granted_at);
         }
-        next.insert(action_type.to_string(), Local::now().to_rfc3339());
+        next.insert(grant_key.to_string(), Local::now().to_rfc3339());
         self.persist_standing_change(paths, next, current.allow_counts)
     }
 
@@ -823,7 +869,10 @@ impl PermissionBrokerState {
     ) -> CommandResult<PermissionRespondResult> {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.session_standing.remove(action_type);
+            // Drop the key from every session bucket as well as the persistent store.
+            for keys in inner.session_standing.values_mut() {
+                keys.remove(action_type);
+            }
         }
         if self.security_state().mode == BrokerMode::Healthy {
             let current = self.read_verified_file(paths)?;
@@ -1922,15 +1971,63 @@ mod tests {
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 1);
         // Trusted: the persisted grant is honored.
         assert!(broker
-            .check_standing(&paths, "action:write-file")
+            .check_standing(&paths, "action:write-file", None)
             .unwrap()
             .is_some());
         // Untrusted: the same grant is no longer honored.
         broker.raise_tamper("test", "forced").unwrap();
         assert!(broker
-            .check_standing(&paths, "action:write-file")
+            .check_standing(&paths, "action:write-file", None)
             .unwrap()
             .is_none());
+    }
+
+    // SEC: a "session" grant is scoped to the chat session it was made in. It must
+    // not match a different chat session, nor a non-chat (None) context. This is the
+    // regression guard for session grants leaking across conversations.
+    #[test]
+    fn session_grant_is_scoped_to_its_chat_session() {
+        let paths = temp_paths();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
+        let key = "action:reversible-local|rt:powershell|cwd:c:\\proj|cmd:git status";
+        broker
+            .set_standing(&paths, key, PermissionStandingScope::Session, Some("chat-A"))
+            .unwrap();
+
+        // Same chat: honored.
+        assert!(broker.check_standing(&paths, key, Some("chat-A")).unwrap().is_some());
+        // Different chat: not honored (the original cross-chat bug).
+        assert!(broker.check_standing(&paths, key, Some("chat-B")).unwrap().is_none());
+        // Non-chat (agent/autonomous) context: not honored.
+        assert!(broker.check_standing(&paths, key, None).unwrap().is_none());
+    }
+
+    // SEC: grant keys for run_command are command-scoped, so a grant for one command
+    // never satisfies the check for a different command (or the same command in a
+    // different cwd). Regression guard for `date` riding on a `git status` grant.
+    #[test]
+    fn command_scoped_grant_key_does_not_authorize_other_commands() {
+        let paths = temp_paths();
+        let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
+        let git_status = "action:reversible-local|rt:powershell|cwd:c:\\proj|cmd:git status";
+        broker
+            .set_standing(&paths, git_status, PermissionStandingScope::Session, Some("chat-A"))
+            .unwrap();
+
+        // A different command in the same class/session is not authorized.
+        for other in [
+            "action:reversible-local|rt:powershell|cwd:c:\\proj|cmd:git log",
+            "action:reversible-local|rt:powershell|cwd:c:\\proj|cmd:date",
+            // Same command, different cwd.
+            "action:reversible-local|rt:powershell|cwd:c:\\other|cmd:git status",
+            // The bare class key (the old coarse key) must not match either.
+            "action:reversible-local",
+        ] {
+            assert!(
+                broker.check_standing(&paths, other, Some("chat-A")).unwrap().is_none(),
+                "grant for `git status` must not authorize `{other}`"
+            );
+        }
     }
 
     // Notification: a stable, secret-free reason code is carried on the event.
@@ -1980,7 +2077,7 @@ mod tests {
         assert!(broker.integrity_status().is_trusted());
         assert!(matches!(
             broker
-                .check_standing(&paths, "action:network-access")
+                .check_standing(&paths, "action:network-access", None)
                 .unwrap(),
             None
         ));

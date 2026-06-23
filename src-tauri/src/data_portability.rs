@@ -705,7 +705,7 @@ fn add_tts_voice_reference(
     let Some(ref_path) = ref_path.filter(|path| path.is_file()) else {
         return Ok(());
     };
-    if !path_is_under(&ref_path, &paths.data_root) {
+    if !crate::path_safety::contains(&paths.data_root, &ref_path) {
         return Ok(());
     }
     let name = file_name_string(&ref_path)?;
@@ -1561,7 +1561,12 @@ fn validate_archive_name(name: &str) -> CommandResult<()> {
 }
 
 fn assert_under_root(paths: &CodeDwellerPaths, path: &Path) -> CommandResult<()> {
-    if path_is_under(path, &paths.data_root) {
+    // Containment is resolved by the shared path-safety primitive (SEC-PATHSAFE-001):
+    // it canonicalizes the existing portions of both the data root and the target
+    // (symlink/junction-safe) and lexically collapses `..` in any non-existent
+    // remainder, so case mismatches, verbatim `\\?\` prefixes, mixed separators,
+    // and parent-traversal escapes are all handled consistently.
+    if crate::path_safety::contains(&paths.data_root, path) {
         Ok(())
     } else {
         Err(CommandError::DataPortabilityFailed(format!(
@@ -1569,22 +1574,6 @@ fn assert_under_root(paths: &CodeDwellerPaths, path: &Path) -> CommandResult<()>
             path.display()
         )))
     }
-}
-
-fn path_is_under(path: &Path, root: &Path) -> bool {
-    let absolute_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let absolute_root = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(root)
-    };
-    absolute_path.starts_with(absolute_root)
 }
 
 fn file_name_string(path: &Path) -> CommandResult<String> {
@@ -1652,6 +1641,65 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 fn unique_stamp() -> String {
     Local::now().format("%Y%m%d%H%M%S%3f").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A real on-disk data root (canonicalization in the containment primitive
+    /// requires the existing portions to exist). Returns the temp root for
+    /// cleanup plus the derived `CodeDwellerPaths`.
+    fn temp_paths() -> (PathBuf, CodeDwellerPaths) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_root = std::env::temp_dir().join(format!("cd-dp-{unique}"));
+        fs::create_dir_all(data_root.join("sessions")).unwrap();
+        let source_root = data_root.join("project");
+        fs::create_dir_all(&source_root).unwrap();
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        (data_root, paths)
+    }
+
+    // A brand-new import/export target whose parent exists is accepted.
+    #[test]
+    fn assert_under_root_allows_new_session_target() {
+        let (data_root, paths) = temp_paths();
+        let target = paths.sessions.join("new-session.json");
+        assert!(assert_under_root(&paths, &target).is_ok());
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    // SEC-PATHSAFE-001 regression: a `..` traversal that escapes the data root is
+    // rejected. The old `Path::starts_with` primitive accepted this because it did
+    // not collapse `..` (the component sequence still textually began with the
+    // root).
+    #[test]
+    fn assert_under_root_rejects_parent_traversal_escape() {
+        let (data_root, paths) = temp_paths();
+        let escape = paths.config.join("..").join("..").join("evil.json");
+        assert!(assert_under_root(&paths, &escape).is_err());
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    // Case mismatch + verbatim `\\?\` prefix + mixed separators on the same target
+    // are all handled: a differently-spelled path under the root is still accepted.
+    #[test]
+    fn assert_under_root_handles_case_verbatim_and_mixed_separators() {
+        let (data_root, paths) = temp_paths();
+        let leaf = paths.sessions.join("s.json");
+        let weird = PathBuf::from(format!(
+            "\\\\?\\{}",
+            leaf.to_string_lossy().to_uppercase().replace('\\', "/")
+        ));
+        assert!(assert_under_root(&paths, &weird).is_ok());
+        let _ = fs::remove_dir_all(&data_root);
+    }
 }
 
 

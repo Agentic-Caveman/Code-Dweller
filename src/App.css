@@ -182,6 +182,33 @@ button[aria-disabled="true"] {
   }
 }
 
+.chat-stream-chunk {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: inherit;
+}
+
+.chat-timeline-scroll {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 80px);
+  mask-image: linear-gradient(to bottom, transparent 0%, black 80px);
+}
+
+.chat-stream-chunk--enter {
+  animation: streamChunkIn 100ms ease-out;
+}
+
+@keyframes streamChunkIn {
+  from {
+    opacity: 0;
+    filter: blur(3px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

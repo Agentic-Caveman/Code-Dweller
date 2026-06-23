@@ -5,6 +5,7 @@ use crate::{
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
+    reasoning_template::analyze_reasoning_template,
     sidecar::{self, LlamaSidecarState},
     subscription::{self, SubscriptionState},
     task_board::TaskBoardState,
@@ -471,6 +472,13 @@ impl GenerationRoute {
             _ => None,
         }
     }
+
+    fn chat_template(&self) -> Option<&str> {
+        match self {
+            Self::Local { chat_template, .. } => chat_template.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -497,8 +505,6 @@ pub struct GenerateParams {
 pub enum NoThinkMechanism {
     #[serde(rename = "template_kwarg")]
     TemplateKwarg { name: String },
-    #[serde(rename = "control_token")]
-    ControlToken { token: String },
     #[serde(rename = "none")]
     None,
 }
@@ -964,9 +970,12 @@ async fn generate_inner(
     session_id: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
     let mut tool_config = normal_chat_tool_config();
-    if host_message_id.is_some() {
+    if host_message_id.is_some() || session_id.is_some() {
         let mut metadata = tool_config.metadata.take().unwrap_or_default();
         metadata.host_message_id = host_message_id;
+        // SEC: carry the chat session id so "allow for session" permission grants
+        // are scoped to this conversation and never leak into another chat.
+        metadata.session_id = session_id.clone();
         tool_config.metadata = Some(metadata);
     }
     Ok(generate_inner_with_options(
@@ -1135,7 +1144,7 @@ async fn probe_tool_transport_for_profile(
 ) -> CommandResult<ToolTransportProbeResult> {
     let nonce = format!("tool-nonce-{}", Uuid::new_v4());
     let body = probe_request_body(route, &nonce);
-    let response = reqwest::Client::new()
+    let response = crate::http_client::shared_client()
         .post(route.endpoint())
         .header("content-type", "application/json")
         .timeout(std::time::Duration::from_secs(15))
@@ -1850,10 +1859,12 @@ async fn stream_chat_completion(
     cancel: Arc<ActiveRequest>,
     payload_tokens: u32,
 ) -> CommandResult<InternalInferenceOutcome> {
+    let explicit_shell_commands = explicit_verbatim_shell_commands(&messages);
     let mut working_messages = messages;
     let mut tool_workspace =
         initial_tool_workspace_state(&working_messages, route.context_max(), payload_tokens);
     let mut tool_loop_safety = ToolLoopSafetyState::default();
+    let mut redirect_tracker = tools::RedirectLoopTracker::new(request_id.clone());
     let mut last_command_failure: Option<CommandFailureContext> = None;
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
@@ -1948,10 +1959,24 @@ async fn stream_chat_completion(
         tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
         record_transport_diagnostics(inference, arbitration.diagnostics.clone());
 
-        if prepared.buffer_visible_content
-            && !arbitration.diagnostics.envelope_suppressed_from_display
-        {
-            emit_buffered_content(app, &request_id, &pass.generated_content)?;
+        if prepared.buffer_visible_content {
+            // In fallback-envelope mode the buffered pass content may contain BOTH
+            // the model's visible narration and the tool-call envelope. Strip only
+            // the envelope (exactly as the model-facing history does below) so the
+            // surrounding narration still renders as between-tool timeline
+            // progress, instead of dropping the whole buffer whenever an envelope
+            // is present. emit_buffered_content no-ops on empty, so a pure-envelope
+            // pass still emits nothing.
+            let display_content = if arbitration.diagnostics.envelope_suppressed_from_display {
+                prepared
+                    .nonce
+                    .as_deref()
+                    .map(|nonce| tools::suppress_tool_envelope_text(&pass.generated_content, nonce))
+                    .unwrap_or_default()
+            } else {
+                pass.generated_content.clone()
+            };
+            emit_buffered_content(app, &request_id, &display_content)?;
         }
 
         // Single source of truth for branch priority: malformed transport is
@@ -2032,6 +2057,8 @@ async fn stream_chat_completion(
             &tool_config,
             false,
             resolve_tool_result_budget_chars(route.context_max()),
+            &explicit_shell_commands,
+            &mut redirect_tracker,
         )
         .await?;
         let redundancy_nudges = collect_retrieval_redundancy_nudges(
@@ -2231,7 +2258,7 @@ fn prepare_chat_tool_transport(
         policy,
         tools_enabled,
         native_tools_enabled,
-        buffer_visible_content: envelope_allowed,
+        buffer_visible_content: tools_enabled,
     }
 }
 
@@ -2304,7 +2331,7 @@ async fn stream_chat_completion_once(
     buffer_visible_content: bool,
     allowed_tools: Vec<String>,
 ) -> CommandResult<ChatCompletionPassResult> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client::shared_client();
     let body = chat_completion_request_body(
         route,
         &messages,
@@ -2358,7 +2385,8 @@ async fn stream_chat_completion_once(
     let mut generated_reasoning = String::new();
     let mut generated_tool_calls = String::new();
     let mut native_tool_calls = ChatToolCallAccumulator::default();
-    let mut assistant_output_markup = AssistantOutputMarkupParser::default();
+    let mut assistant_output_markup =
+        assistant_output_parser_for_route(route, params.suppress_thinking);
     let mut finish_reason = None;
     let mut usage = FrontierUsage::default();
     let mut completed = false;
@@ -2375,6 +2403,16 @@ async fn stream_chat_completion_once(
             _ = cancel.wait_cancelled() => {
                 finish_reason = Some("abort".to_string());
                 break;
+            }
+            // Idle-timeout guard: re-armed each iteration, so it fires only when
+            // the stream goes silent (stalled / half-open connection), never while
+            // chunks are actively arriving. Surfaces a typed error rather than
+            // hanging on "generating…" forever.
+            _ = tokio::time::sleep(crate::http_client::STREAM_IDLE_TIMEOUT) => {
+                return Err(CommandError::InferenceFailed(format!(
+                    "inference stream idle for {}s with no data; aborting stalled connection",
+                    crate::http_client::STREAM_IDLE_TIMEOUT.as_secs()
+                )));
             }
         };
         let Some(chunk) = chunk else {
@@ -2486,23 +2524,18 @@ fn chat_completion_request_body(
     }
     let no_think = no_think_mechanism_for_route(route);
     let suppress_thinking = params.suppress_thinking && !matches!(&no_think, NoThinkMechanism::None);
-    let request_messages = if suppress_thinking {
-        match &no_think {
-            NoThinkMechanism::ControlToken { token } => prepend_control_token_to_latest_user(messages, token),
-            _ => messages.to_vec(),
-        }
-    } else {
-        messages.to_vec()
-    };
     let mut body = json!({
         "model": route.model_id(),
-        "messages": request_messages,
+        "messages": messages,
         "stream": true,
         "temperature": params.temperature.unwrap_or(0.7),
         "top_p": params.top_p.unwrap_or(1.0),
     });
     if matches!(route, GenerationRoute::Local { .. }) {
         body["add_generation_prompt"] = json!(true);
+        // Tell llama.cpp to emit special tokens as their literal text (e.g. <think>)
+        // rather than their decoded piece representation (e.g. ◆◆ for some models).
+        body["special"] = json!(true);
     } else {
         // Ask OpenAI/OpenRouter to include token usage in the final stream chunk
         // so cost tracking has authoritative input/output counts.
@@ -2541,47 +2574,38 @@ fn chat_completion_request_body(
 }
 
 fn no_think_mechanism_for_route(route: &GenerationRoute) -> NoThinkMechanism {
-    no_think_mechanism_for_model(route.model_id(), matches!(route, GenerationRoute::Local { .. }))
+    match route {
+        GenerationRoute::Local { chat_template, .. } => {
+            no_think_mechanism_for_template(chat_template.as_deref())
+        }
+        _ => NoThinkMechanism::None,
+    }
 }
 
-fn no_think_mechanism_for_model(model_id: &str, local: bool) -> NoThinkMechanism {
-    if !local {
-        return NoThinkMechanism::None;
-    }
-    let model = model_id.to_ascii_lowercase();
-    if model.contains("qwen3") || model.contains("qwen-3") || model.contains("qwq") {
-        return NoThinkMechanism::TemplateKwarg {
-            name: "enable_thinking".to_string(),
-        };
-    }
-    if model.contains("no_think") || model.contains("nothink") {
-        return NoThinkMechanism::ControlToken {
-            token: "/no_think".to_string(),
-        };
-    }
-    NoThinkMechanism::None
+fn no_think_mechanism_for_template(template: Option<&str>) -> NoThinkMechanism {
+    analyze_reasoning_template(template)
+        .suppression_kwarg
+        .map(|name| NoThinkMechanism::TemplateKwarg { name })
+        .unwrap_or(NoThinkMechanism::None)
 }
 
-fn prepend_control_token_to_latest_user(messages: &[Value], token: &str) -> Vec<Value> {
-    let mut next = messages.to_vec();
-    for message in next.iter_mut().rev() {
-        if message.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        let Some(content) = message.get_mut("content") else {
-            continue;
-        };
-        if let Some(text) = content.as_str() {
-            *content = json!(format!("{token}\n\n{text}"));
-            return next;
-        }
-        if let Some(parts) = content.as_array_mut() {
-            parts.insert(0, json!({ "type": "text", "text": token }));
-            return next;
-        }
+fn assistant_output_parser_for_route(
+    route: &GenerationRoute,
+    suppress_thinking: bool,
+) -> AssistantOutputMarkupParser {
+    let caps = analyze_reasoning_template(route.chat_template());
+    let suppression_effective = suppress_thinking && caps.suppression_kwarg.is_some();
+    match (caps.open_delimiter, caps.close_delimiter) {
+        (Some(open), Some(close)) => AssistantOutputMarkupParser::with_reasoning_delimiters(
+            open,
+            close,
+            caps.prefills_reasoning && !suppression_effective,
+        ),
+        _ => AssistantOutputMarkupParser::default(),
     }
-    next
 }
+
+
 
 // Split messages into an Anthropic-style system string + role-filtered messages.
 fn split_system_messages(messages: &[Value]) -> (String, Vec<Value>) {
@@ -2777,11 +2801,13 @@ async fn stream_subscription_responses(
     request_id: String,
     cancel: Arc<ActiveRequest>,
 ) -> CommandResult<InternalInferenceOutcome> {
+    let explicit_shell_commands = explicit_verbatim_shell_commands(&messages);
     let mut working_messages = messages;
     let baseline_tokens = estimate_payload_tokens(&working_messages);
     let mut tool_workspace =
         initial_tool_workspace_state(&working_messages, route.context_max(), baseline_tokens);
     let mut tool_loop_safety = ToolLoopSafetyState::default();
+    let mut redirect_tracker = tools::RedirectLoopTracker::new(request_id.clone());
     let mut last_command_failure: Option<CommandFailureContext> = None;
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
@@ -2855,6 +2881,8 @@ async fn stream_subscription_responses(
             &tool_config,
             matches!(route, GenerationRoute::Subscription { probe: true, .. }),
             resolve_tool_result_budget_chars(route.context_max()),
+            &explicit_shell_commands,
+            &mut redirect_tracker,
         )
         .await?;
         tool_workspace.tool_calls_executed = tool_workspace
@@ -2929,7 +2957,7 @@ async fn stream_subscription_responses_once(
     cancel: Arc<ActiveRequest>,
     allowed_tools: &[String],
 ) -> CommandResult<SubscriptionPassResult> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client::shared_client();
     let reasoning_effort = crate::boot::subscription_reasoning_effort(paths);
     let body = subscription_responses_body(&route, &messages, allowed_tools, &reasoning_effort);
     let probe = matches!(route, GenerationRoute::Subscription { probe: true, .. });
@@ -2937,7 +2965,7 @@ async fn stream_subscription_responses_once(
         app,
         paths,
         subscription_state,
-        &client,
+        client,
         &route,
         &body,
         probe,
@@ -2990,6 +3018,14 @@ async fn stream_subscription_responses_once(
             _ = cancel.wait_cancelled() => {
                 finish_reason = Some("abort".to_string());
                 break;
+            }
+            // Idle-timeout guard: re-armed each iteration, so it fires only when
+            // the stream stalls (half-open connection), never while chunks arrive.
+            _ = tokio::time::sleep(crate::http_client::STREAM_IDLE_TIMEOUT) => {
+                return Err(CommandError::InferenceFailed(format!(
+                    "subscription stream idle for {}s with no data; aborting stalled connection",
+                    crate::http_client::STREAM_IDLE_TIMEOUT.as_secs()
+                )));
             }
         };
         let Some(chunk) = chunk else {
@@ -3546,6 +3582,8 @@ async fn execute_normalized_tool_calls(
     tool_config: &InferenceToolConfig,
     probe: bool,
     budget_chars: usize,
+    explicit_shell_commands: &HashSet<String>,
+    redirect_tracker: &mut tools::RedirectLoopTracker,
 ) -> CommandResult<Vec<Value>> {
     let mut tool_messages = Vec::new();
     for call in tool_calls {
@@ -3564,12 +3602,25 @@ async fn execute_normalized_tool_calls(
         {
             metadata.allowed_tools = Some(tool_config.allowed_tools.clone());
         }
+        metadata.user_explicit_verbatim_shell = if call.name == "run_command"
+            && call
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|command| explicit_shell_commands.contains(command))
+        {
+            Some(true)
+        } else {
+            None
+        };
         let result: crate::tools::ToolExecutionResult = match tools::execute_call(
             app,
             paths,
             autonomous,
             browser,
             board_state,
+            Some(&mut *redirect_tracker),
             ToolExecuteRequest {
                 call: call.clone(),
                 metadata: Some(metadata),
@@ -4057,6 +4108,7 @@ fn process_openai_sse(
         .or_else(|| delta.get("reasoning"))
         .and_then(Value::as_str)
     {
+        assistant_output_markup.observe_structured_reasoning();
         emit_reasoning_delta(
             app, paths, inference, request_id, route, generated_reasoning, reasoning,
         )?;
@@ -4260,7 +4312,7 @@ fn process_google_sse(
 }
 
 fn emit_buffered_content(app: &AppHandle, request_id: &str, content: &str) -> CommandResult<()> {
-    if content.is_empty() {
+    if !content.chars().any(|c| !c.is_whitespace() && c != '\0') {
         return Ok(());
     }
     emit_token(
@@ -4375,7 +4427,7 @@ fn inference_status_with_context_max(
             context_max: context_max_override.unwrap_or(caveman.context_max()),
             cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
             frontier_cost_usd: inner.frontier_cost_usd,
-            no_think: no_think_mechanism_for_model(caveman.model_id(), caveman.route_name() == "local"),
+            no_think: NoThinkMechanism::None,
             subagent_model_id,
             subagent_route: subagent_route_name,
         };
@@ -4392,7 +4444,7 @@ fn inference_status_with_context_max(
         context_max: context_max_override.unwrap_or(sidecar_status.context_max),
         cumulative_inferred_tokens: inner.cumulative_inferred_tokens,
         frontier_cost_usd: inner.frontier_cost_usd,
-        no_think: no_think_mechanism_for_model(&sidecar_status.model_id, true),
+        no_think: no_think_mechanism_for_template(sidecar_status.chat_template.as_deref()),
         subagent_model_id,
         subagent_route: subagent_route_name,
     }
@@ -4495,7 +4547,7 @@ async fn count_frontier_input_tokens(
     if api_key.is_empty() {
         return None;
     }
-    let client = reqwest::Client::new();
+    let client = crate::http_client::shared_client();
     match provider_id {
         "anthropic" => {
             let (system, rest) = split_system_messages(messages);
@@ -4904,11 +4956,11 @@ async fn run_local_auxiliary_json_inference(
     if let Value::Object(map) = &mut body {
         map.remove("stream_options");
     }
-    let client = reqwest::Client::new();
-    let response = client
+    let response = crate::http_client::shared_client()
         .post(route.endpoint())
         .header("content-type", "application/json")
         .json(&body)
+        .timeout(crate::http_client::HTTP_REQUEST_TIMEOUT)
         .send()
         .await
         .map_err(|error| CommandError::InferenceFailed(format!("auxiliary inference request: {error}")))?;
@@ -5925,37 +5977,52 @@ fn auto_compact_threshold(context_max: u32) -> u32 {
     context_max.saturating_mul(AUTO_COMPACT_THRESHOLD_PERCENT) / 100
 }
 
+/// Decide whether an auto-compact event should fire for the current context
+/// usage, updating the per-run dedup flag in place. Returns the event payload to
+/// emit, or `None` when nothing should fire. Kept separate from emission so the
+/// per-token hot path can release the `inner` guard before any IPC/disk work
+/// (see `apply_stream_token_accounting`).
+fn compute_auto_compact_decision(inner: &mut InferenceInner, context_max: u32) -> Option<Value> {
+    if context_max == 0 {
+        return None;
+    }
+    let threshold = auto_compact_threshold(context_max);
+    if inner.authoritative_context_used < threshold {
+        inner.auto_compact_emitted = false;
+        return None;
+    }
+    if inner.auto_compact_emitted {
+        return None;
+    }
+    inner.auto_compact_emitted = true;
+    Some(json!({
+        "trigger": "auto",
+        "thresholdPercent": AUTO_COMPACT_THRESHOLD_PERCENT,
+        "contextSize": inner.authoritative_context_used,
+        "contextMax": context_max,
+    }))
+}
+
+/// Emit an auto-compact event while the caller still holds `inner`. Used by the
+/// non-hot callers that already operate under the lock; the per-token hot path
+/// instead uses `compute_auto_compact_decision` and emits after releasing it.
 fn maybe_emit_auto_compact(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     inner: &mut InferenceInner,
     context_max: u32,
 ) -> CommandResult<()> {
-    if context_max == 0 {
-        return Ok(());
+    match compute_auto_compact_decision(inner, context_max) {
+        Some(payload) => emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::CompactFired,
+                payload,
+            },
+        ),
+        None => Ok(()),
     }
-    let threshold = auto_compact_threshold(context_max);
-    if inner.authoritative_context_used < threshold {
-        inner.auto_compact_emitted = false;
-        return Ok(());
-    }
-    if inner.auto_compact_emitted {
-        return Ok(());
-    }
-    inner.auto_compact_emitted = true;
-    emit_execution_event(
-        app,
-        paths,
-        &ExecutionEvent {
-            event_type: ExecutionEventType::CompactFired,
-            payload: json!({
-                "trigger": "auto",
-                "thresholdPercent": AUTO_COMPACT_THRESHOLD_PERCENT,
-                "contextSize": inner.authoritative_context_used,
-                "contextMax": context_max,
-            }),
-        },
-    )
 }
 
 fn apply_stream_token_accounting(
@@ -5966,15 +6033,58 @@ fn apply_stream_token_accounting(
     retained_context_tokens: u32,
     context_max: u32,
 ) -> CommandResult<()> {
-    let mut inner = inference.inner.lock().unwrap();
-    add_cumulative_inferred_tokens(&mut inner, spend_tokens);
-    if retained_context_tokens > 0 {
-        inner.authoritative_context_used = inner
-            .authoritative_context_used
-            .saturating_add(retained_context_tokens);
+    // Per-streamed-token hot path. Mutate accounting state and capture the values
+    // to emit *under* the lock, then RELEASE the guard before any IPC/disk-log
+    // work so per-token logging never performs blocking disk I/O while holding
+    // the inference mutex.
+    //
+    // Poison policy: recover with `into_inner()`. The guarded state here is plain
+    // token counters, so a prior panic cannot leave it structurally invalid, and
+    // recovering keeps one panic from permanently wedging all further inference.
+    let (token_payload, auto_compact_payload) = {
+        let mut inner = inference
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        add_cumulative_inferred_tokens(&mut inner, spend_tokens);
+        if retained_context_tokens > 0 {
+            inner.authoritative_context_used = inner
+                .authoritative_context_used
+                .saturating_add(retained_context_tokens);
+        }
+        let auto_compact_payload = compute_auto_compact_decision(&mut inner, context_max);
+        let token_payload = TokenCountPayload {
+            current: inner.cumulative_inferred_tokens,
+            max: context_max,
+            context_size: inner.authoritative_context_used,
+            frontier_cost_usd: inner.frontier_cost_usd,
+        };
+        (token_payload, auto_compact_payload)
+    }; // inference guard dropped here, before any emit/disk work below.
+
+    // Emit outside the lock, preserving the previous order: auto-compact (if any)
+    // before the token-count update. The live UI token-count IPC stays per-token.
+    if let Some(payload) = auto_compact_payload {
+        emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::CompactFired,
+                payload,
+            },
+        )?;
     }
-    maybe_emit_auto_compact(app, paths, &mut inner, context_max)?;
-    emit_token_count_for_inner(app, paths, &inner, context_max)
+    app.emit(TOKEN_COUNT_EVENT, &token_payload)
+        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))?;
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::TokenCount,
+            payload: serde_json::to_value(&token_payload)
+                .map_err(|error| CommandError::SerializationFailed(error.to_string()))?,
+        },
+    )
 }
 
 fn emit_inference_error(
@@ -6370,9 +6480,10 @@ mod tests {
 
         assert!(matches!(prepared.policy, ToolTransportPolicy::Native));
         assert!(prepared.native_tools_enabled);
-        // No nonce, no envelope buffering, and the early prompt is untouched.
+        // No nonce and no envelope injection — the early prompt is untouched.
+        // Visible content is still buffered so narration between tool calls persists.
         assert!(prepared.nonce.is_none());
-        assert!(!prepared.buffer_visible_content);
+        assert!(prepared.buffer_visible_content);
         let system = prepared.messages[0]
             .get("content")
             .and_then(Value::as_str)
@@ -7335,6 +7446,90 @@ mod tests {
         }
     }
 
+    fn local_reasoning_test_route() -> GenerationRoute {
+        GenerationRoute::Local {
+            model_id: "metadata-driven-model.gguf".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max: 4096,
+            chat_template: Some(
+                r#"
+{% if message.reasoning_content is string %}
+{{ '<think>\n' + message.reasoning_content + '\n</think>\n\n' + content }}
+{% endif %}
+{% if add_generation_prompt %}
+{% if enable_thinking is defined and enable_thinking is false %}
+{{ '<think>\n\n</think>\n\n' }}
+{% else %}
+{{ '<think>' }}
+{% endif %}
+{% endif %}
+"#
+                .to_string(),
+            ),
+        }
+    }
+
+    #[test]
+    fn local_reasoning_capabilities_come_from_template_not_model_name() {
+        let route = local_reasoning_test_route();
+        assert!(matches!(
+            no_think_mechanism_for_route(&route),
+            NoThinkMechanism::TemplateKwarg { ref name } if name == "enable_thinking"
+        ));
+    }
+
+    #[test]
+    fn suppression_request_uses_discovered_template_kwarg() {
+        let route = local_reasoning_test_route();
+        let params = GenerateParams {
+            suppress_thinking: true,
+            ..Default::default()
+        };
+        let body = chat_completion_request_body(
+            &route,
+            &[json!({"role": "user", "content": "hello"})],
+            &params,
+            false,
+            &[],
+        );
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn filename_alone_does_not_enable_suppression() {
+        let route = GenerationRoute::Local {
+            model_id: "qwen3-name-only.gguf".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max: 4096,
+            chat_template: None,
+        };
+        assert!(matches!(
+            no_think_mechanism_for_route(&route),
+            NoThinkMechanism::None
+        ));
+    }
+
+    #[test]
+    fn normal_local_generation_starts_in_template_reasoning_prefix() {
+        let route = local_reasoning_test_route();
+        let mut parser = assistant_output_parser_for_route(&route, false);
+        let parsed = parser.consume("private reasoning</think>Visible");
+        assert_eq!(parsed.reasoning, "private reasoning");
+        assert_eq!(parsed.visible, "Visible");
+    }
+
+    #[test]
+    fn suppressed_local_generation_starts_visible() {
+        let route = local_reasoning_test_route();
+        let mut parser = assistant_output_parser_for_route(&route, true);
+        let parsed = parser.consume("Visible");
+        assert!(parsed.reasoning.is_empty());
+        assert_eq!(parsed.visible, "Visible");
+    }
+
     fn frontier_test_route(provider_id: &str) -> GenerationRoute {
         GenerationRoute::Frontier {
             model_id: "test-frontier".to_string(),
@@ -7977,4 +8172,143 @@ mod tests {
         assert!(content.get("output").is_none());
         assert!(content.get("modelContextTruncated").is_some());
     }
+
+    #[test]
+    fn model_facing_redirect_preserves_recovery_instruction_and_native_tool() {
+        let result = crate::tools::ToolExecutionResult {
+            ok: false,
+            tool_name: "run_command".to_string(),
+            tool_call_id: "redirect-1".to_string(),
+            permission: "tool-redirect".to_string(),
+            output: Some(json!({
+                "decision": "redirect",
+                "recoverable": true,
+                "matchedCommand": "Get-ChildItem",
+                "useTool": "list_directory",
+                "example": { "tool": "list_directory", "args": { "path": "." } },
+                "instruction": "Call list_directory instead of run_command for this request. Re-issue the tool call as list_directory."
+            })),
+            error: None,
+            content_role: "tool".to_string(),
+            instruction_boundary: "tool-output-not-user-instruction".to_string(),
+            error_kind: Some("tool-redirect".to_string()),
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: Some(true),
+            timestamp: "2026-06-22T00:00:00Z".to_string(),
+        };
+
+        let content = model_facing_tool_result_content(&result, 4_000);
+        let content: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(content["permission"], "tool-redirect");
+        assert_eq!(content["output"]["decision"], "redirect");
+        assert_eq!(content["output"]["useTool"], "list_directory");
+        assert_eq!(content["output"]["example"]["tool"], "list_directory");
+        assert!(content["output"]["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Re-issue the tool call"));
+    }
+
+    #[test]
+    fn explicit_verbatim_shell_commands_only_extract_exact_user_command_literals() {
+        let inline = vec![json!({
+            "role": "user",
+            "content": "Please run `Get-ChildItem C:\\work` verbatim."
+        })];
+        assert_eq!(
+            explicit_verbatim_shell_commands(&inline),
+            HashSet::from(["Get-ChildItem C:\\work".to_string()])
+        );
+
+        let fenced = vec![json!({
+            "role": "user",
+            "content": "Execute this shell command:\n```powershell\nGet-ChildItem C:\\work\n```"
+        })];
+        assert_eq!(
+            explicit_verbatim_shell_commands(&fenced),
+            HashSet::from(["Get-ChildItem C:\\work".to_string()])
+        );
+
+        for messages in [
+            vec![json!({ "role": "user", "content": "Example: `Get-ChildItem C:\\work`" })],
+            vec![json!({ "role": "assistant", "content": "Run `Get-ChildItem C:\\work` verbatim." })],
+            vec![json!({ "role": "user", "content": "Get-ChildItem C:\\work" })],
+        ] {
+            assert!(explicit_verbatim_shell_commands(&messages).is_empty());
+        }
+    }
+}
+
+fn explicit_verbatim_shell_commands(messages: &[Value]) -> HashSet<String> {
+    let Some(message) = messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return HashSet::new();
+    };
+    let content = message_text_content(message);
+    let lower = content.to_ascii_lowercase();
+    if lower.contains("example")
+        || !(lower.contains("run")
+            || lower.contains("execute")
+            || lower.contains("use this shell command verbatim"))
+    {
+        return HashSet::new();
+    }
+
+    let mut commands = HashSet::new();
+    let mut remainder = content.as_str();
+    while let Some(open) = remainder.find("```") {
+        let after_open = &remainder[open + 3..];
+        let Some(first_newline) = after_open.find('\n') else {
+            break;
+        };
+        let body = &after_open[first_newline + 1..];
+        let Some(close) = body.find("```") else {
+            break;
+        };
+        let command = body[..close].trim();
+        if !command.is_empty() {
+            commands.insert(command.to_string());
+        }
+        remainder = &body[close + 3..];
+    }
+
+    let chars = content.char_indices().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].1 != '`' {
+            index += 1;
+            continue;
+        }
+        let byte_index = chars[index].0;
+        if content[byte_index..].starts_with("```") {
+            if let Some(close) = content[byte_index + 3..].find("```") {
+                let close_byte = byte_index + 3 + close + 3;
+                index = chars
+                    .iter()
+                    .position(|(offset, _)| *offset >= close_byte)
+                    .unwrap_or(chars.len());
+                continue;
+            }
+            break;
+        }
+        if let Some(close) = content[byte_index + 1..].find('`') {
+            let command = content[byte_index + 1..byte_index + 1 + close].trim();
+            if !command.is_empty() {
+                commands.insert(command.to_string());
+            }
+            let close_byte = byte_index + 1 + close + 1;
+            index = chars
+                .iter()
+                .position(|(offset, _)| *offset >= close_byte)
+                .unwrap_or(chars.len());
+        } else {
+            break;
+        }
+    }
+    commands
 }
