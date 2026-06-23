@@ -1391,7 +1391,7 @@ mod tests {
         for (command, expected_tool) in [
             ("Get-ChildItem src", "list_directory"),
             ("Get-Content small.txt", "read_file"),
-            (r#"Select-String "needle" src"#, "search_files"),
+            (r#"Select-String "needle" ."#, "search_files"),
         ] {
             let ContainmentDecision::Redirect(redirect) = decision(command) else {
                 panic!("expected redirect for {command}");
@@ -1447,8 +1447,12 @@ mod tests {
             ("ls -la", Expected::AllowContained),
             ("Get-Content small.txt", Expected::Redirect("read_file")),
             (
-                r#"Select-String "needle" src"#,
+                r#"Select-String "needle" ."#,
                 Expected::Redirect("search_files"),
+            ),
+            (
+                r#"Select-String "needle" src"#,
+                Expected::AllowContained,
             ),
             ("Test-Path src", Expected::AllowContained),
             (

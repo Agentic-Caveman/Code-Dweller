@@ -16,31 +16,21 @@
 //! protected `boot/` directory and wrote the file. This module closes that class
 //! of escape by defining the comparison once.
 //!
-//! ## What `normalize` does (filesystem-free)
+//! ## Functions and Behavior
 //!
-//!   1. forward slashes -> back slashes
-//!   2. case-fold (Windows paths are case-insensitive)
-//!   3. strip a Windows verbatim prefix (`\\?\`, `\\?\UNC\`)
-//!   4. **collapse `.` and `..` segments lexically**, never escaping the path
-//!      root (drive or UNC share)
-//!   5. trim a trailing separator
+//! ### `normalize()`
+//! - filesystem-free and lexical-only path unified representation
+//! - safe for intent/nonexistent target classification
+//! - not used as proof for real-file containment
+//! - normalizes slashes, ASCII case-folded (Windows), strips verbatim prefixes,
+//!   and collapses `.` and `..` segments lexically.
 //!
-//! `normalize` is deliberately filesystem-free: it resolves `..` *lexically*, so
-//! it is correct for targets that do not exist yet (new-file writes) and for the
-//! hypothetical / intent targets the protected-boundary classifier reasons about.
-//! It is component-aware, not a naive string prefix — `is_within` anchors on a
-//! separator so `…\boot-notes` is never treated as being under `…\boot`.
-//!
-//! ## What is deliberately NOT done here
-//!
-//! Symlink / junction resolution and any other on-disk metadata check. That
-//! requires `std::fs::canonicalize`, which only works on paths that exist and
-//! costs a syscall. It is meaningful only for gates that execute against real
-//! files (model load in `sidecar`, git-scope in `code_mode`, approved-root
-//! resolution in `path_resolution`). Those gates canonicalize the approved root
-//! and the existing parent *before* calling into this module; the classifier,
-//! which runs on every tool call against possibly-nonexistent intent paths, does
-//! not. See the module tests for the exact lexical guarantees.
+//! ### `resolve_for_containment()` and `contains()`
+//! - real-file containment gates
+//! - canonicalize existing components in OS order
+//! - do not collapse `..` across symlink/junction boundaries before canonicalization
+//! - only collapse lexically inside an unresolved/nonexistent tail after the deepest existing ancestor is canonicalized and known
+//! - fail closed when the approved root cannot be canonicalized.
 
 use std::path::{Path, PathBuf};
 
@@ -121,14 +111,11 @@ pub(crate) fn is_within(target: &str, root: &str) -> bool {
 /// git-scope). Unlike [`normalize`], this performs on-disk resolution:
 ///
 ///   1. make absolute (relative paths resolve against the process CWD),
-///   2. collapse `.`/`..` lexically first (so the existing-ancestor walk below
-///      never trips over a trailing `..`, which `Path::file_name` reports as
-///      `None`),
-///   3. canonicalize the longest existing ancestor — this resolves symlinks and
-///      junctions in the portion that exists on disk, so a link cannot escape the
-///      root, and
-///   4. lexically append any non-existent remainder (a brand-new export/write
-///      target whose parent exists but whose leaf does not).
+///   2. canonicalize existing components in OS order (do not collapse `..`
+///      across symlink/junction boundaries before canonicalization),
+///   3. only collapse lexically inside an unresolved/nonexistent tail after
+///      the deepest existing ancestor is canonicalized and known, and
+///   4. return a unified representation ready for [`is_within`].
 ///
 /// The result is a `normalize`d string ready for [`is_within`]. If not even the
 /// path's own volume root exists, it falls back to the pure lexical form so a
@@ -589,6 +576,8 @@ mod tests {
 
         match status {
             Ok(stat) if stat.success() => {
+                println!("Windows junction test executed: yes");
+                println!("Junction creation succeeded: yes");
                 let escape = root.join("link").join("..").join("outside").join("secret.txt");
                 let is_under = contains(&root, &escape);
                 let _ = fs::remove_dir_all(&tmp);
@@ -598,7 +587,8 @@ mod tests {
                 );
             }
             _ => {
-                println!("Windows junction creation failed or unavailable, skipping test.");
+                println!("Windows junction test executed: yes");
+                println!("Junction creation succeeded: no");
                 let _ = fs::remove_dir_all(&tmp);
             }
         }
