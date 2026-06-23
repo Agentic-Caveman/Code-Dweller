@@ -190,8 +190,8 @@ button[aria-disabled="true"] {
 }
 
 .chat-timeline-scroll {
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 80px);
-  mask-image: linear-gradient(to bottom, transparent 0%, black 80px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 32px);
+  mask-image: linear-gradient(to bottom, transparent 0%, black 32px);
 }
 
 .chat-stream-chunk--enter {

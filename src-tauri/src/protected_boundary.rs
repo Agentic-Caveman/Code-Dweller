@@ -580,17 +580,27 @@ fn unix_path_to_windows(path: &str) -> String {
     path.to_string()
 }
 
+#[cfg(windows)]
+const SEP: char = '\\';
+#[cfg(windows)]
+const SEP_STR: &str = "\\";
+
+#[cfg(not(windows))]
+const SEP: char = '/';
+#[cfg(not(windows))]
+const SEP_STR: &str = "/";
+
 /// If `norm` contains a path segment equal to the data-root directory name,
 /// re-root the remainder onto the actual data root. Returns a normalized path.
 fn reroot_on_marker(norm: &str, leaf: &str, paths: &CodeDwellerPaths) -> Option<String> {
-    let segments: Vec<&str> = norm.split('\\').collect();
+    let segments: Vec<&str> = norm.split(SEP).collect();
     let idx = segments.iter().position(|segment| *segment == leaf)?;
-    let suffix = segments[idx + 1..].join("\\");
+    let suffix = segments[idx + 1..].join(SEP_STR);
     let root = normalize(&paths.data_root.to_string_lossy());
     let joined = if suffix.is_empty() {
         root
     } else {
-        format!("{root}\\{suffix}")
+        format!("{root}{SEP_STR}{suffix}")
     };
     Some(normalize(&joined))
 }
@@ -895,7 +905,7 @@ pub(crate) fn resolve_target(raw: &str, paths: &CodeDwellerPaths) -> String {
 
 fn file_name(path: &str) -> String {
     normalize(path)
-        .rsplit('\\')
+        .rsplit(SEP)
         .next()
         .unwrap_or_default()
         .to_string()
@@ -952,6 +962,27 @@ mod tests {
         assert!(!classified.protected_boundary);
         assert!(!classified.hard_deny);
         assert_eq!(classified.action_class, "action:write-file");
+    }
+
+    #[test]
+    fn file_name_platform_awareness_checks() {
+        // 1. Windows-style protected filename detects protected gate source
+        assert!(is_permission_gate_source(r"C:\repo\src-tauri\src\permissions.rs"));
+        assert!(is_permission_gate_source(r"C:/repo/src-tauri/src/permissions.rs"));
+
+        // 2. Unix-style protected filename detects protected gate source
+        assert!(is_permission_gate_source("/repo/src-tauri/src/permissions.rs"));
+        assert!(is_permission_gate_source("/repo/src-tauri/src/protected_boundary.rs"));
+        assert!(is_permission_gate_source("/repo/src-tauri/src/autonomous.rs"));
+
+        // 3. Unix-style non-protected filename does not detect protected gate source
+        assert!(!is_permission_gate_source("/repo/src-tauri/src/ordinary.rs"));
+
+        // 4. Unix case-sensitive filename such as Permissions.rs does not match permissions.rs
+        #[cfg(not(windows))]
+        assert!(!is_permission_gate_source("/repo/src-tauri/src/Permissions.rs"));
+        #[cfg(windows)]
+        assert!(is_permission_gate_source("/repo/src-tauri/src/Permissions.rs"));
     }
 
     #[test]
