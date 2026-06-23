@@ -355,6 +355,8 @@ pub enum ExecutionEventType {
     ToolCriterionSelfCheck,
     #[serde(rename = "toolExecuted")]
     ToolExecuted,
+    #[serde(rename = "toolInputRepaired")]
+    ToolInputRepaired,
     #[serde(rename = "toolExecutionDenied")]
     ToolExecutionDenied,
     #[serde(rename = "toolExecutionResumed")]

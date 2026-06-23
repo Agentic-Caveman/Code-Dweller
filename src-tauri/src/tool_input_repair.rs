@@ -1,0 +1,1053 @@
+//! Schema-guided tool-input repair harness.
+//!
+//! Local/open models frequently emit *structurally* malformed native tool calls:
+//! an optional field set to `null`, a JSON array smuggled inside a string, a bare
+//! string where an array is expected, a singleton wrapper object, or a path field
+//! polluted by a leaked markdown auto-link. None of these are model-capability
+//! failures — they are narrow shape mistakes that can be repaired deterministically
+//! once validation has already told us *which* field is wrong.
+//!
+//! This module implements a strict validate-then-repair pipeline:
+//!
+//! ```text
+//! raw args -> validate exactly as-is
+//!   -> valid:   return untouched (never mutate a valid call)
+//!   -> invalid: inspect validator-reported issue paths
+//!               -> apply narrow structural repairs only at those paths
+//!               -> validate again
+//!                  -> valid:   execute repaired call + record transparent metadata
+//!                  -> invalid: return a model-readable retry message
+//! ```
+//!
+//! Hard invariants enforced here:
+//! * Valid calls are returned untouched (no normalization, no null stripping).
+//! * Repairs only ever happen at a validator-reported issue path.
+//! * `write_file.content`, `edit_file.old_string`, and `edit_file.new_string`
+//!   (and any other non-path string payload) are never structurally repaired and
+//!   never markdown-unwrapped.
+//! * Relational defaults (read-range only) are applied transparently with a
+//!   model-readable note — never silently, never error-styled.
+
+use crate::tools::{matches_json_type, ToolDefinition};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// Cap for every redacted value/argument summary stored in repair metadata.
+const SUMMARY_MAX_CHARS: usize = 120;
+/// Safe default line window used when only one bound of a read range is given.
+const RELATIONAL_RANGE_WINDOW: i64 = 200;
+
+/// Field names that are treated as filesystem paths for the (path-only) markdown
+/// auto-link repair. This is a deliberate allowlist: we never infer that an
+/// arbitrary string is a path, so content/payload fields are never affected.
+const PATH_FIELDS: &[&str] = &[
+    "path",
+    "filePath",
+    "absolutePath",
+    "relativePath",
+    "cwd",
+    "root",
+    "dir",
+    "directory",
+    "targetPath",
+    "sourcePath",
+];
+
+/// Fields whose values are user/file payloads and must never appear (even
+/// truncated) in repair telemetry, and which are never structurally repaired.
+const SENSITIVE_FIELDS: &[&str] = &[
+    "content",
+    "old_string",
+    "new_string",
+    "command",
+    "body",
+    "expression",
+];
+
+/// The narrow set of structural repairs this harness is allowed to perform.
+/// Serialized as the snake_case names used throughout the spec/telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairKind {
+    OmitOptionalNull,
+    ParseJsonArrayString,
+    WrapBareStringAsArray,
+    UnwrapSingletonPlaceholderObject,
+    UnwrapDegenerateMarkdownPathLink,
+    RelationalDefault,
+}
+
+/// One repair applied at exactly one argument path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInputRepair {
+    pub path: String,
+    pub repair_kind: RepairKind,
+    pub reason: String,
+    pub original_value_summary: String,
+    pub final_value_summary: String,
+}
+
+/// Transparent, bounded record of everything the harness did to a single call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInputRepairReport {
+    pub tool_name: String,
+    pub repair_applied: bool,
+    pub repairs: Vec<ToolInputRepair>,
+    pub original_args_summary: String,
+    pub final_args_summary: String,
+    pub validation_errors_before: Vec<String>,
+    pub validation_errors_after: Vec<String>,
+    /// Model-readable notes (e.g. relational defaults) to surface in the result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl ToolInputRepairReport {
+    /// Bounded, redacted telemetry projection. Carries only field paths, repair
+    /// kinds and counts — never raw values, secrets, or file content.
+    pub fn redacted_telemetry(&self) -> Value {
+        json!({
+            "toolName": self.tool_name,
+            "repairApplied": self.repair_applied,
+            "repairCount": self.repairs.len(),
+            "repairKinds": self
+                .repairs
+                .iter()
+                .map(|repair| repair.repair_kind)
+                .collect::<Vec<_>>(),
+            "repairPaths": self
+                .repairs
+                .iter()
+                .map(|repair| repair.path.clone())
+                .collect::<Vec<_>>(),
+            "validationFailureKindsBefore": self.validation_errors_before.len(),
+            "relationalNotes": self.notes.len(),
+        })
+    }
+}
+
+/// Why a single argument failed schema validation. The `path` is the
+/// validator-reported issue path the repair layer is permitted to touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub path: String,
+    pub kind: IssueKind,
+    pub expected: String,
+    pub actual: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueKind {
+    MissingRequired,
+    TypeMismatch,
+    DegenerateMarkdownPath,
+}
+
+impl ValidationIssue {
+    fn describe(&self) -> String {
+        match self.kind {
+            IssueKind::MissingRequired => {
+                format!("{}: missing required {}", self.path, self.expected)
+            }
+            IssueKind::TypeMismatch => {
+                format!(
+                    "{}: expected {}, received {}",
+                    self.path, self.expected, self.actual
+                )
+            }
+            IssueKind::DegenerateMarkdownPath => {
+                format!("{}: path contains a degenerate markdown auto-link", self.path)
+            }
+        }
+    }
+}
+
+/// Outcome of running the harness over one call's arguments.
+#[derive(Debug)]
+pub enum RepairOutcome {
+    /// Raw args validated as-is; nothing was touched.
+    Valid,
+    /// Args were invalid (or had a relational gap) and are now valid.
+    Repaired(ToolInputRepairReport),
+    /// Args could not be made valid; carries the remaining validator issues used
+    /// to build the model-readable retry message.
+    Unrepairable { issues: Vec<ValidationIssue> },
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn as_int(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|float| float as i64))
+}
+
+fn is_path_field(key: &str) -> bool {
+    PATH_FIELDS.contains(&key)
+}
+
+fn is_sensitive_field(key: &str) -> bool {
+    SENSITIVE_FIELDS.contains(&key)
+}
+
+fn truncate(text: &str) -> String {
+    if text.chars().count() <= SUMMARY_MAX_CHARS {
+        text.to_string()
+    } else {
+        let prefix: String = text.chars().take(SUMMARY_MAX_CHARS).collect();
+        format!("{prefix}…")
+    }
+}
+
+/// Redacted, truncated summary of a single value. Sensitive fields are never
+/// summarized verbatim.
+fn summarize_value(key: &str, value: &Value) -> String {
+    if is_sensitive_field(key) {
+        return format!("<{} omitted>", json_type_name(value));
+    }
+    let rendered = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    truncate(&rendered)
+}
+
+/// Redacted, truncated summary of an entire argument map.
+fn summarize_args(args: &BTreeMap<String, Value>) -> String {
+    let redacted: BTreeMap<String, Value> = args
+        .iter()
+        .map(|(key, value)| {
+            if is_sensitive_field(key) {
+                (key.clone(), json!(format!("<{} omitted>", json_type_name(value))))
+            } else {
+                (key.clone(), value.clone())
+            }
+        })
+        .collect();
+    truncate(&serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".to_string()))
+}
+
+/// Collect every validator-reported issue for the given arguments. This is the
+/// authoritative "validator" the repair layer keys off: a type mismatch, a
+/// missing required field, or a degenerate markdown auto-link in a path field.
+pub fn collect_issues(
+    args: &BTreeMap<String, Value>,
+    definition: &ToolDefinition,
+) -> Vec<ValidationIssue> {
+    let schema = &definition.input_schema;
+    let mut issues = Vec::new();
+
+    for required in &schema.required {
+        if !args.contains_key(required) {
+            let expected = schema
+                .properties
+                .get(required)
+                .map(|property| property.property_type.clone())
+                .unwrap_or_else(|| "value".to_string());
+            issues.push(ValidationIssue {
+                path: required.clone(),
+                kind: IssueKind::MissingRequired,
+                expected,
+                actual: "(absent)".to_string(),
+            });
+        }
+    }
+
+    for (key, value) in args {
+        let Some(property) = schema.properties.get(key) else {
+            continue;
+        };
+        if !matches_json_type(value, &property.property_type) {
+            issues.push(ValidationIssue {
+                path: key.clone(),
+                kind: IssueKind::TypeMismatch,
+                expected: property.property_type.clone(),
+                actual: json_type_name(value).to_string(),
+            });
+            continue;
+        }
+        // A type-valid string in a path field can still be malformed if it
+        // carries a leaked markdown auto-link. That is a path-only concern.
+        if is_path_field(key) {
+            if let Value::String(text) = value {
+                if unwrap_degenerate_markdown_path_link(text).is_some() {
+                    issues.push(ValidationIssue {
+                        path: key.clone(),
+                        kind: IssueKind::DegenerateMarkdownPath,
+                        expected: "plain path".to_string(),
+                        actual: "markdown auto-link".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    issues
+}
+
+/// Repair a single tool call's arguments in place following the strict
+/// validate-then-repair pipeline. `definition` is the schema for `tool_name`.
+pub fn repair_tool_call(
+    tool_name: &str,
+    args: &mut BTreeMap<String, Value>,
+    definition: &ToolDefinition,
+) -> RepairOutcome {
+    let original_args_summary = summarize_args(args);
+    let issues_before = collect_issues(args, definition);
+    let validation_errors_before: Vec<String> =
+        issues_before.iter().map(ValidationIssue::describe).collect();
+
+    let mut repairs: Vec<ToolInputRepair> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    if issues_before.is_empty() {
+        // Schema-valid: never touch shape. Relational invariants (read range)
+        // are the one documented exception and are applied transparently.
+        apply_relational_defaults(tool_name, args, &mut repairs, &mut notes);
+        if repairs.is_empty() {
+            return RepairOutcome::Valid;
+        }
+        return RepairOutcome::Repaired(ToolInputRepairReport {
+            tool_name: tool_name.to_string(),
+            repair_applied: true,
+            repairs,
+            original_args_summary,
+            final_args_summary: summarize_args(args),
+            validation_errors_before,
+            validation_errors_after: Vec::new(),
+            notes,
+        });
+    }
+
+    // Invalid: repair only at validator-reported issue paths, in required order.
+    apply_shape_repairs(&issues_before, args, definition, &mut repairs);
+    // Relational defaults can resolve a missing-required range bound.
+    apply_relational_defaults(tool_name, args, &mut repairs, &mut notes);
+
+    let issues_after = collect_issues(args, definition);
+    if issues_after.is_empty() {
+        RepairOutcome::Repaired(ToolInputRepairReport {
+            tool_name: tool_name.to_string(),
+            repair_applied: !repairs.is_empty(),
+            repairs,
+            original_args_summary,
+            final_args_summary: summarize_args(args),
+            validation_errors_before,
+            // Re-validation passed: no validation errors remain.
+            validation_errors_after: Vec::new(),
+            notes,
+        })
+    } else {
+        RepairOutcome::Unrepairable {
+            issues: issues_after,
+        }
+    }
+}
+
+/// Apply structural repairs in the required global order:
+/// 1. optional null -> omit
+/// 2. JSON array string -> parse
+/// 3. singleton placeholder object -> unwrap (schema-proven only)
+/// 4. bare string -> wrap as single-element array
+/// 5. degenerate markdown path link -> unwrap (path fields only)
+fn apply_shape_repairs(
+    issues: &[ValidationIssue],
+    args: &mut BTreeMap<String, Value>,
+    definition: &ToolDefinition,
+    repairs: &mut Vec<ToolInputRepair>,
+) {
+    let schema = &definition.input_schema;
+
+    // 1. optional null -> omit
+    for issue in issues {
+        if issue.kind != IssueKind::TypeMismatch {
+            continue;
+        }
+        let Some(value) = args.get(&issue.path) else {
+            continue;
+        };
+        if !value.is_null() {
+            continue;
+        }
+        // Never omit a required field; required-null stays an error.
+        if schema.required.iter().any(|name| name == &issue.path) {
+            continue;
+        }
+        let original = summarize_value(&issue.path, value);
+        args.remove(&issue.path);
+        repairs.push(ToolInputRepair {
+            path: issue.path.clone(),
+            repair_kind: RepairKind::OmitOptionalNull,
+            reason: "Optional field was null; omitted so the schema default applies.".to_string(),
+            original_value_summary: original,
+            final_value_summary: "(omitted)".to_string(),
+        });
+    }
+
+    // 2-4. array-shaped repairs (parse string array, unwrap singleton object,
+    // wrap bare string). Only at array-typed issue paths.
+    for issue in issues {
+        if issue.kind != IssueKind::TypeMismatch {
+            continue;
+        }
+        let Some(property) = schema.properties.get(&issue.path) else {
+            continue;
+        };
+        if property.property_type != "array" {
+            continue;
+        }
+        let Some(value) = args.get(&issue.path).cloned() else {
+            continue;
+        };
+        match &value {
+            // 2. JSON array encoded as a string -> parse the real array.
+            Value::String(text) => {
+                if let Some(parsed) = parse_json_array_string(text) {
+                    let original = summarize_value(&issue.path, &value);
+                    let final_summary = summarize_value(&issue.path, &parsed);
+                    args.insert(issue.path.clone(), parsed);
+                    repairs.push(ToolInputRepair {
+                        path: issue.path.clone(),
+                        repair_kind: RepairKind::ParseJsonArrayString,
+                        reason: "Argument was a JSON array encoded as a string; parsed to a real array.".to_string(),
+                        original_value_summary: original,
+                        final_value_summary: final_summary,
+                    });
+                } else {
+                    // 4. bare string -> single-element array.
+                    let original = summarize_value(&issue.path, &value);
+                    let wrapped = Value::Array(vec![value.clone()]);
+                    let final_summary = summarize_value(&issue.path, &wrapped);
+                    args.insert(issue.path.clone(), wrapped);
+                    repairs.push(ToolInputRepair {
+                        path: issue.path.clone(),
+                        repair_kind: RepairKind::WrapBareStringAsArray,
+                        reason: "Argument was a bare string where an array is expected; wrapped as a single-element array.".to_string(),
+                        original_value_summary: original,
+                        final_value_summary: final_summary,
+                    });
+                }
+            }
+            // 3. singleton placeholder object -> unwrap, only when unambiguous.
+            Value::Object(object) => {
+                if let Some(unwrapped) = unwrap_singleton_placeholder_object(object) {
+                    let original = summarize_value(&issue.path, &value);
+                    let final_summary = summarize_value(&issue.path, &unwrapped);
+                    args.insert(issue.path.clone(), unwrapped);
+                    repairs.push(ToolInputRepair {
+                        path: issue.path.clone(),
+                        repair_kind: RepairKind::UnwrapSingletonPlaceholderObject,
+                        reason: "Argument was a singleton placeholder object where an array is expected; unwrapped to the array.".to_string(),
+                        original_value_summary: original,
+                        final_value_summary: final_summary,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 5. degenerate markdown path link -> plain path (path fields only).
+    for issue in issues {
+        if issue.kind != IssueKind::DegenerateMarkdownPath {
+            continue;
+        }
+        let Some(Value::String(text)) = args.get(&issue.path) else {
+            continue;
+        };
+        let Some(plain) = unwrap_degenerate_markdown_path_link(text) else {
+            continue;
+        };
+        let original = summarize_value(&issue.path, &Value::String(text.clone()));
+        let final_value = Value::String(plain);
+        let final_summary = summarize_value(&issue.path, &final_value);
+        args.insert(issue.path.clone(), final_value);
+        repairs.push(ToolInputRepair {
+            path: issue.path.clone(),
+            repair_kind: RepairKind::UnwrapDegenerateMarkdownPathLink,
+            reason: "Path field contained a degenerate markdown auto-link; unwrapped to the plain path.".to_string(),
+            original_value_summary: original,
+            final_value_summary: final_summary,
+        });
+    }
+}
+
+/// Parse a string that *is* a JSON array literal into that array. Returns `None`
+/// for anything that is not a JSON array (so callers can fall back to wrapping).
+fn parse_json_array_string(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value @ Value::Array(_)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Unwrap a singleton placeholder object into the array it clearly intends.
+/// Only repairs the unambiguous single-key case; multi-key or nested-object
+/// wrappers are left untouched (the caller then reports an unrepairable error).
+fn unwrap_singleton_placeholder_object(object: &serde_json::Map<String, Value>) -> Option<Value> {
+    if object.len() != 1 {
+        return None;
+    }
+    let (_, inner) = object.iter().next()?;
+    match inner {
+        Value::Array(_) => Some(inner.clone()),
+        Value::String(_) | Value::Number(_) | Value::Bool(_) => {
+            Some(Value::Array(vec![inner.clone()]))
+        }
+        // Nested objects / nulls are ambiguous: do not guess.
+        _ => None,
+    }
+}
+
+fn strip_protocol(url: &str) -> &str {
+    for protocol in ["https://", "http://", "file://"] {
+        if let Some(rest) = url.strip_prefix(protocol) {
+            return rest;
+        }
+    }
+    url
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Repair a single degenerate markdown auto-link embedded in a path string.
+///
+/// A degenerate link is `[text](url)` where `text` equals the basename of `url`
+/// after stripping a harmless protocol artifact (e.g. `notes.md` /
+/// `http://notes.md`). Real markdown links such as `[click](https://x.com)` —
+/// where the text does not match the URL basename — are left untouched.
+fn unwrap_degenerate_markdown_path_link(value: &str) -> Option<String> {
+    let open_bracket = value.find('[')?;
+    let close_bracket_rel = value[open_bracket..].find("](")?;
+    let close_bracket = open_bracket + close_bracket_rel;
+    let text = &value[open_bracket + 1..close_bracket];
+    let url_start = close_bracket + 2;
+    let close_paren_rel = value[url_start..].find(')')?;
+    let url = &value[url_start..url_start + close_paren_rel];
+
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let stripped = strip_protocol(url);
+    if basename(stripped) != text {
+        return None;
+    }
+
+    let prefix = &value[..open_bracket];
+    let suffix = &value[url_start + close_paren_rel + 1..];
+    let repaired = format!("{prefix}{text}{suffix}");
+    // The repaired value must be a plain path with no markdown remnants.
+    if repaired.contains("](") || repaired.contains('[') || repaired.contains(']') {
+        return None;
+    }
+    if repaired == value {
+        return None;
+    }
+    Some(repaired)
+}
+
+/// Apply safe relational defaults for read-range tools. A relational invariant
+/// (one range bound provided without the other) cannot be expressed structurally,
+/// so it is handled here — transparently, with a model-readable note, and only
+/// for read tools. Never broadened to write/edit tools.
+fn apply_relational_defaults(
+    tool_name: &str,
+    args: &mut BTreeMap<String, Value>,
+    repairs: &mut Vec<ToolInputRepair>,
+    notes: &mut Vec<String>,
+) {
+    if !matches!(tool_name, "read_file_range" | "read_large_file_range") {
+        return;
+    }
+    let start = args.get("startLine").and_then(as_int);
+    let end = args.get("endLine").and_then(as_int);
+
+    match (start, end) {
+        (Some(start_line), None) => {
+            let end_line = start_line.saturating_add(RELATIONAL_RANGE_WINDOW);
+            args.insert("endLine".to_string(), json!(end_line));
+            repairs.push(ToolInputRepair {
+                path: "endLine".to_string(),
+                repair_kind: RepairKind::RelationalDefault,
+                reason: format!(
+                    "endLine missing; defaulted to startLine + {RELATIONAL_RANGE_WINDOW}."
+                ),
+                original_value_summary: "(absent)".to_string(),
+                final_value_summary: end_line.to_string(),
+            });
+            notes.push(format!(
+                "Note: startLine was provided without endLine, so endLine defaulted to {end_line} (startLine + {RELATIONAL_RANGE_WINDOW}). To change the range, retry with both startLine and endLine."
+            ));
+        }
+        (None, Some(_)) => {
+            args.insert("startLine".to_string(), json!(1));
+            repairs.push(ToolInputRepair {
+                path: "startLine".to_string(),
+                repair_kind: RepairKind::RelationalDefault,
+                reason: "startLine missing; defaulted to 1.".to_string(),
+                original_value_summary: "(absent)".to_string(),
+                final_value_summary: "1".to_string(),
+            });
+            notes.push(
+                "Note: endLine was provided without startLine, so startLine defaulted to 1. To change the range, retry with both startLine and endLine.".to_string(),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Build the compact, model-readable retry message used when repair fails. This
+/// is deliberately *not* a raw serde/validator blob — those stay in telemetry.
+pub fn model_readable_failure(tool_name: &str, issues: &[ValidationIssue]) -> String {
+    let mut lines = vec![format!("Tool input invalid for {tool_name}.")];
+    lines.push("Invalid fields:".to_string());
+    for issue in issues {
+        match issue.kind {
+            IssueKind::MissingRequired => {
+                lines.push(format!("- {}: required field is missing", issue.path));
+            }
+            IssueKind::DegenerateMarkdownPath => {
+                lines.push(format!(
+                    "- {}: path must be a plain string, not a markdown link",
+                    issue.path
+                ));
+            }
+            IssueKind::TypeMismatch => {
+                lines.push(format!(
+                    "- {}: expected {}, received {}",
+                    issue.path, issue.expected, issue.actual
+                ));
+            }
+        }
+    }
+    lines.push("Possible correction:".to_string());
+    for issue in issues {
+        lines.push(format!("- {}", correction_hint(issue)));
+    }
+    lines.push("Retry the same tool call with corrected JSON.".to_string());
+    lines.join("\n")
+}
+
+fn correction_hint(issue: &ValidationIssue) -> String {
+    match issue.kind {
+        IssueKind::MissingRequired => {
+            format!("include the required field \"{}\".", issue.path)
+        }
+        IssueKind::DegenerateMarkdownPath => {
+            format!("send \"{}\" as a plain path with no markdown.", issue.path)
+        }
+        IssueKind::TypeMismatch => match issue.expected.as_str() {
+            "array" => format!("send \"{}\" as a JSON array, e.g. [\"value\"].", issue.path),
+            "string" => format!("send \"{}\" as a JSON string.", issue.path),
+            "number" => format!("send \"{}\" as a JSON number.", issue.path),
+            "boolean" => format!("send \"{}\" as true or false.", issue.path),
+            "object" => format!("send \"{}\" as a JSON object.", issue.path),
+            other => format!("send \"{}\" as a {other}.", issue.path),
+        },
+    }
+}
+
+/// Recovery guidance returned to the model when `run_command` is denied, blocked,
+/// waiting, or otherwise unavailable due to permission policy. Blocked shell does
+/// not mean the task is impossible: native tools can usually continue. This is
+/// *guidance only* — it never auto-executes a native replacement and never
+/// reintroduces Router->Redirect semantic mappings.
+pub fn shell_blocked_recovery_guidance(command: Option<&str>) -> String {
+    let mut message = String::from(
+        "Shell command was not available for this step. Continue using native tools instead. \
+Prefer read_file, list_directory, and search_files for repository inspection. \
+Do not stop the task unless the required files cannot be accessed with native tools.",
+    );
+    if command.is_some_and(command_resembles_file_inspection) {
+        message.push_str(
+            "\nFor file reading, use read_file.\nFor directory listing, use list_directory.\nFor repository text search, use search_files.",
+        );
+    }
+    message
+}
+
+fn command_resembles_file_inspection(command: &str) -> bool {
+    let first = command
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("./");
+    // Strip a leading path so `/bin/cat` / `C:\\Windows\\type` still match.
+    let executable = basename(first).to_ascii_lowercase();
+    matches!(
+        executable.as_str(),
+        "cat" | "less"
+            | "more"
+            | "head"
+            | "tail"
+            | "type"
+            | "ls"
+            | "dir"
+            | "tree"
+            | "grep"
+            | "rg"
+            | "find"
+            | "findstr"
+            | "ag"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::registry;
+
+    fn definition(name: &str) -> ToolDefinition {
+        registry()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("missing tool definition for {name}"))
+    }
+
+    fn args(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn valid_input_is_not_mutated() {
+        let mut input = args(&[("path", json!("src/main.rs"))]);
+        let before = input.clone();
+        let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
+        assert!(matches!(outcome, RepairOutcome::Valid));
+        assert_eq!(input, before, "valid args must be left untouched");
+    }
+
+    #[test]
+    fn optional_null_field_is_omitted_only_when_optional() {
+        // run_command.cwd is optional; null -> omitted.
+        let mut input = args(&[("command", json!("ls")), ("cwd", Value::Null)]);
+        let outcome = repair_tool_call("run_command", &mut input, &definition("run_command"));
+        match outcome {
+            RepairOutcome::Repaired(report) => {
+                assert!(!input.contains_key("cwd"), "optional null must be omitted");
+                assert!(report
+                    .repairs
+                    .iter()
+                    .any(|r| r.repair_kind == RepairKind::OmitOptionalNull && r.path == "cwd"));
+            }
+            other => panic!("expected repaired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn required_null_is_not_repaired() {
+        // read_file.path is required; null must NOT be omitted or coerced.
+        let mut input = args(&[("path", Value::Null)]);
+        let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
+        match outcome {
+            RepairOutcome::Unrepairable { issues, .. } => {
+                assert!(input.contains_key("path"), "required null must not be omitted");
+                assert!(issues.iter().any(|issue| issue.path == "path"));
+            }
+            other => panic!("expected unrepairable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_array_string_parses_before_bare_string_wrapping() {
+        // knowledge_write.edges is the array field. A JSON-array-encoded string
+        // must parse to the real array, NOT be wrapped as ["[...]"].
+        let mut input = args(&[
+            ("nodeId", json!("n1")),
+            ("type", json!("note")),
+            ("title", json!("t")),
+            ("summary", json!("s")),
+            ("content", json!("c")),
+            ("edges", json!("[\"a\",\"b\"]")),
+        ]);
+        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        match outcome {
+            RepairOutcome::Repaired(report) => {
+                assert_eq!(input.get("edges"), Some(&json!(["a", "b"])));
+                assert!(report
+                    .repairs
+                    .iter()
+                    .any(|r| r.repair_kind == RepairKind::ParseJsonArrayString && r.path == "edges"));
+                assert!(!report
+                    .repairs
+                    .iter()
+                    .any(|r| r.repair_kind == RepairKind::WrapBareStringAsArray));
+            }
+            other => panic!("expected repaired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_string_wraps_only_for_array_fields() {
+        // A non-JSON-array string on an array field is wrapped.
+        let mut input = args(&[
+            ("nodeId", json!("n1")),
+            ("type", json!("note")),
+            ("title", json!("t")),
+            ("summary", json!("s")),
+            ("content", json!("c")),
+            ("edges", json!("just-one")),
+        ]);
+        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        match outcome {
+            RepairOutcome::Repaired(_) => {
+                assert_eq!(input.get("edges"), Some(&json!(["just-one"])));
+            }
+            other => panic!("expected repaired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_string_on_string_field_is_not_wrapped() {
+        // read_file.path is a string field: a string is valid, never wrapped.
+        let mut input = args(&[("path", json!("src/main.rs"))]);
+        let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
+        assert!(matches!(outcome, RepairOutcome::Valid));
+        assert_eq!(input.get("path"), Some(&json!("src/main.rs")));
+    }
+
+    #[test]
+    fn singleton_placeholder_object_repairs_only_when_unambiguous() {
+        let mut input = args(&[
+            ("nodeId", json!("n1")),
+            ("type", json!("note")),
+            ("title", json!("t")),
+            ("summary", json!("s")),
+            ("content", json!("c")),
+            ("edges", json!({ "items": ["a", "b"] })),
+        ]);
+        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        match outcome {
+            RepairOutcome::Repaired(report) => {
+                assert_eq!(input.get("edges"), Some(&json!(["a", "b"])));
+                assert!(report
+                    .repairs
+                    .iter()
+                    .any(|r| r.repair_kind == RepairKind::UnwrapSingletonPlaceholderObject));
+            }
+            other => panic!("expected repaired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn singleton_scalar_object_wraps_to_single_element_array() {
+        let mut input = args(&[
+            ("nodeId", json!("n1")),
+            ("type", json!("note")),
+            ("title", json!("t")),
+            ("summary", json!("s")),
+            ("content", json!("c")),
+            ("edges", json!({ "value": "a" })),
+        ]);
+        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        assert!(matches!(outcome, RepairOutcome::Repaired(_)));
+        assert_eq!(input.get("edges"), Some(&json!(["a"])));
+    }
+
+    #[test]
+    fn ambiguous_object_does_not_repair() {
+        // Multi-key object: ambiguous mapping -> not repaired.
+        let mut input = args(&[
+            ("nodeId", json!("n1")),
+            ("type", json!("note")),
+            ("title", json!("t")),
+            ("summary", json!("s")),
+            ("content", json!("c")),
+            ("edges", json!({ "a": 1, "b": 2 })),
+        ]);
+        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        match outcome {
+            RepairOutcome::Unrepairable { issues, .. } => {
+                assert!(input.get("edges").unwrap().is_object());
+                assert!(issues.iter().any(|issue| issue.path == "edges"));
+            }
+            other => panic!("expected unrepairable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn path_markdown_auto_link_unwraps_only_degenerate_path_case() {
+        let mut input = args(&[(
+            "path",
+            json!("/Users/x/proj/[notes.md](http://notes.md)"),
+        )]);
+        let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
+        match outcome {
+            RepairOutcome::Repaired(report) => {
+                assert_eq!(input.get("path"), Some(&json!("/Users/x/proj/notes.md")));
+                assert!(report
+                    .repairs
+                    .iter()
+                    .any(|r| r.repair_kind == RepairKind::UnwrapDegenerateMarkdownPathLink));
+            }
+            other => panic!("expected repaired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn real_markdown_link_in_path_is_not_touched() {
+        // A genuine link whose text != url basename is not a degenerate path.
+        let mut input = args(&[("path", json!("[click](https://x.com)"))]);
+        let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
+        assert!(matches!(outcome, RepairOutcome::Valid));
+        assert_eq!(input.get("path"), Some(&json!("[click](https://x.com)")));
+    }
+
+    #[test]
+    fn real_markdown_link_in_content_is_not_touched() {
+        // content is not a path field: even a degenerate-looking link stays.
+        let mut input = args(&[
+            ("path", json!("notes.md")),
+            ("content", json!("see [notes.md](http://notes.md) for details")),
+        ]);
+        let outcome = repair_tool_call("write_file", &mut input, &definition("write_file"));
+        assert!(matches!(outcome, RepairOutcome::Valid));
+        assert_eq!(
+            input.get("content"),
+            Some(&json!("see [notes.md](http://notes.md) for details"))
+        );
+    }
+
+    #[test]
+    fn write_file_content_is_never_repaired_as_json_or_markdown() {
+        // content that *looks* like a JSON array string stays a string.
+        let mut input = args(&[
+            ("path", json!("data.json")),
+            ("content", json!("[\"a\",\"b\"]")),
+        ]);
+        let outcome = repair_tool_call("write_file", &mut input, &definition("write_file"));
+        assert!(matches!(outcome, RepairOutcome::Valid));
+        assert_eq!(input.get("content"), Some(&json!("[\"a\",\"b\"]")));
+    }
+
+    #[test]
+    fn edit_file_old_new_strings_are_never_repaired() {
+        let mut input = args(&[
+            ("path", json!("a.rs")),
+            ("old_string", json!("[\"x\"]")),
+            ("new_string", json!("[notes.md](http://notes.md)")),
+        ]);
+        let before = input.clone();
+        let outcome = repair_tool_call("edit_file", &mut input, &definition("edit_file"));
+        assert!(matches!(outcome, RepairOutcome::Valid));
+        assert_eq!(input, before, "edit_file old/new strings must be untouched");
+    }
+
+    #[test]
+    fn read_range_relational_default_is_surfaced_as_non_error_note() {
+        // read_large_file_range: startLine without endLine -> endLine defaulted.
+        let mut input = args(&[("path", json!("big.log")), ("startLine", json!(10))]);
+        let outcome =
+            repair_tool_call("read_large_file_range", &mut input, &definition("read_large_file_range"));
+        match outcome {
+            RepairOutcome::Repaired(report) => {
+                assert_eq!(input.get("endLine"), Some(&json!(210)));
+                assert!(report
+                    .repairs
+                    .iter()
+                    .any(|r| r.repair_kind == RepairKind::RelationalDefault));
+                assert_eq!(report.notes.len(), 1);
+                let note = &report.notes[0];
+                assert!(!note.starts_with("ERROR"), "note must not be error-styled");
+                assert!(note.contains("endLine defaulted"));
+            }
+            other => panic!("expected repaired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_file_range_missing_required_bound_is_filled_by_relational_default() {
+        // read_file_range requires startLine AND endLine; providing only one
+        // is resolved by the relational default rather than rejected.
+        let mut input = args(&[("path", json!("a.rs")), ("startLine", json!(5))]);
+        let outcome = repair_tool_call("read_file_range", &mut input, &definition("read_file_range"));
+        match outcome {
+            RepairOutcome::Repaired(_) => {
+                assert_eq!(input.get("endLine"), Some(&json!(205)));
+            }
+            other => panic!("expected repaired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blocked_shell_returns_native_tool_recovery_guidance() {
+        let generic = shell_blocked_recovery_guidance(None);
+        assert!(generic.contains("Continue using native tools"));
+        assert!(generic.contains("read_file"));
+
+        let file_like = shell_blocked_recovery_guidance(Some("cat src/main.rs"));
+        assert!(file_like.contains("For file reading, use read_file."));
+        assert!(file_like.contains("For directory listing, use list_directory."));
+
+        let non_file = shell_blocked_recovery_guidance(Some("python build.py"));
+        assert!(!non_file.contains("For file reading, use read_file."));
+    }
+
+    #[test]
+    fn model_readable_failure_is_not_a_raw_validator_blob() {
+        let mut input = args(&[
+            ("nodeId", json!("n1")),
+            ("type", json!("note")),
+            ("title", json!("t")),
+            ("summary", json!("s")),
+            ("content", json!("c")),
+            ("edges", json!({ "a": 1, "b": 2 })),
+        ]);
+        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        let RepairOutcome::Unrepairable { issues, .. } = outcome else {
+            panic!("expected unrepairable");
+        };
+        let message = model_readable_failure("knowledge_write", &issues);
+        assert!(message.contains("Tool input invalid for knowledge_write."));
+        assert!(message.contains("Invalid fields:"));
+        assert!(message.contains("Possible correction:"));
+        assert!(message.contains("Retry the same tool call with corrected JSON."));
+        // Must not leak raw serde/validator internals.
+        assert!(!message.to_lowercase().contains("serde"));
+        assert!(!message.contains("BTreeMap"));
+    }
+
+    #[test]
+    fn telemetry_is_redacted_and_truncated() {
+        // A repaired command with a long, sensitive value: telemetry must not
+        // carry the raw value and summaries must be bounded.
+        let long_command = "x".repeat(5_000);
+        let mut input = args(&[
+            ("command", json!(long_command)),
+            ("cwd", Value::Null),
+        ]);
+        let outcome = repair_tool_call("run_command", &mut input, &definition("run_command"));
+        let RepairOutcome::Repaired(report) = outcome else {
+            panic!("expected repaired");
+        };
+        // Sensitive arg never appears verbatim in the redacted summary.
+        assert!(!report.original_args_summary.contains(&"x".repeat(200)));
+        assert!(report.original_args_summary.chars().count() <= SUMMARY_MAX_CHARS + 1);
+        let telemetry = report.redacted_telemetry();
+        let serialized = serde_json::to_string(&telemetry).unwrap();
+        assert!(!serialized.contains(&"x".repeat(200)));
+        assert!(serialized.contains("repairCount"));
+    }
+}
