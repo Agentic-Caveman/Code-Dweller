@@ -9,15 +9,13 @@ use crate::{
     },
     secure_keyring,
     task_board::{self, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus},
-    tts::{self, TtsRuntimeState, TtsSpeakRequest, TtsTranscribeRequest},
 };
-use chrono::{Duration, Local};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tauri::{AppHandle, State};
@@ -27,6 +25,8 @@ const WHATSAPP_TARGET: &str = "CodeDweller_MESSAGING_WHATSAPP_SESSION";
 const TELEGRAM_TARGET: &str = "CodeDweller_MESSAGING_TELEGRAM";
 const DISCORD_TARGET: &str = "CodeDweller_MESSAGING_DISCORD";
 
+// PLACEHOLDER: spawn count and started flag retained for when real Node sidecar
+// lifecycle management is wired to the Rust orchestrator.
 #[derive(Default)]
 pub struct MessagingRuntimeState {
     managed_spawn_count: AtomicU64,
@@ -34,11 +34,6 @@ pub struct MessagingRuntimeState {
 }
 
 impl MessagingRuntimeState {
-    fn record_spawn(&self) {
-        self.managed_spawn_count.fetch_add(1, Ordering::Relaxed);
-        self.sidecar_started.store(true, Ordering::Relaxed);
-    }
-
     fn spawn_count(&self) -> u64 {
         self.managed_spawn_count.load(Ordering::Relaxed)
     }
@@ -216,6 +211,7 @@ pub struct MessagingReceiveMessageRequest {
     pub bridge: MessagingBridgeId,
     pub account: String,
     pub text: String,
+    #[allow(dead_code)] // PLACEHOLDER: routed to faster-whisper transcription when wired
     pub voice_note: Option<bool>,
     pub attachment_kind: Option<String>,
 }
@@ -358,21 +354,19 @@ pub fn messaging_update_allowlist(
 #[tauri::command]
 pub fn messaging_receive_message(
     paths: State<'_, CodeDwellerPaths>,
-    tts_runtime: State<'_, TtsRuntimeState>,
     request: MessagingReceiveMessageRequest,
 ) -> CommandResult<MessagingMessageResult> {
-    receive_message_inner(paths.inner(), tts_runtime.inner(), request)
+    receive_message_inner(paths.inner(), request)
 }
 
 #[tauri::command]
 pub fn messaging_send_message(
-    app: AppHandle,
+    _app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     runtime: State<'_, MessagingRuntimeState>,
-    tts_runtime: State<'_, TtsRuntimeState>,
     request: MessagingSendMessageRequest,
 ) -> CommandResult<MessagingSendResult> {
-    send_message_inner(&app, paths.inner(), runtime.inner(), tts_runtime.inner(), request)
+    send_message_inner(paths.inner(), runtime.inner(), request)
 }
 
 #[tauri::command]
@@ -444,6 +438,12 @@ fn messaging_state(
     })
 }
 
+// PLACEHOLDER: connect_bridge records the intent and stores credentials in the keyring.
+// Intended real connections:
+//   WhatsApp  — baileys/whatsapp-web.js Node sidecar; real QR pairing via the library.
+//   Telegram  — node-telegram-bot-api or grammY with the stored bot token.
+//   Discord   — discord.js with the stored bot token.
+// None of these sidecars are wired yet — connect just persists state.
 fn connect_bridge_inner(
     paths: &CodeDwellerPaths,
     runtime: &MessagingRuntimeState,
@@ -470,27 +470,14 @@ fn connect_bridge_inner(
     bridge.last_outbound_message = None;
 
     if request.bridge == MessagingBridgeId::Whatsapp {
-        fs::create_dir_all(whatsapp_auth_path(paths)).map_err(|error| {
-            CommandError::MessagingFailed(format!("create WhatsApp auth dir: {error}"))
-        })?;
-        secure_keyring::set(WHATSAPP_TARGET, "whatsapp-session-probe-secret").map_err(|error| {
-            CommandError::MessagingFailed(format!("store WhatsApp session secret: {error}"))
-        })?;
-        write_json(
-            whatsapp_auth_path(paths).join("auth-state.json"),
-            &json!({
-                "paired": true,
-                "secretStorage": WHATSAPP_TARGET,
-                "credentials": "redacted",
-                "updatedAt": now(),
-            }),
-        )
-        .map_err(|error| CommandError::MessagingFailed(format!("write WhatsApp auth state: {error}")))?;
-        bridge.whatsapp_qr = Some("WA-QR-CODE-DWELLER-PAIRING".to_string());
-        bridge.whatsapp_session_expires_at = Some((Local::now() + Duration::days(14)).to_rfc3339());
+        // PLACEHOLDER: real WhatsApp pairing drives a baileys QR code handshake.
+        // The sidecar should write its own auth state; Rust should not fabricate it.
+        bridge.whatsapp_qr = None; // PLACEHOLDER: populated by sidecar on real pairing
+        bridge.whatsapp_session_expires_at = None; // PLACEHOLDER: set by sidecar session
         bridge.unofficial_disclaimer_shown = true;
         bridge.dedicated_number_recommended = true;
     } else {
+        // Telegram / Discord: store the bot token in the keyring (real).
         let token = request.token.filter(|value| !value.trim().is_empty()).ok_or_else(|| {
             CommandError::MessagingFailed(format!("{} token is required", request.bridge.label()))
         })?;
@@ -545,26 +532,21 @@ fn update_allowlist_inner(
     bridge_card(paths, runtime, bridge)
 }
 
+// PLACEHOLDER: intended to receive an inbound message from the Node sidecar (pushed
+// over a local IPC channel), validate it against the allowlist, route it into the
+// agent, and return the agent's response for the sidecar to deliver back to the user.
+// Voice note transcription intended via faster-whisper sidecar.
 fn receive_message_inner(
     paths: &CodeDwellerPaths,
-    tts_runtime: &TtsRuntimeState,
     request: MessagingReceiveMessageRequest,
 ) -> CommandResult<MessagingMessageResult> {
     let mut config = load_config(paths)?;
     let bridge = config_bridge_mut(&mut config, request.bridge)?;
     if !bridge.connected {
-        return Ok(rejected_message(
-            request.bridge,
-            request.account,
-            "bridge is disconnected",
-        ));
+        return Ok(rejected_message(request.bridge, request.account, "bridge is disconnected"));
     }
     if !bridge.allowlist.iter().any(|account| account == &request.account) {
-        return Ok(rejected_message(
-            request.bridge,
-            request.account,
-            "sender is outside the bridge allowlist",
-        ));
+        return Ok(rejected_message(request.bridge, request.account, "sender is outside the bridge allowlist"));
     }
     if request
         .attachment_kind
@@ -584,47 +566,27 @@ fn receive_message_inner(
             "slash commands are not accepted through messaging bridges",
         ));
     }
-
-    let transcript = if request.voice_note.unwrap_or(false) {
-        Some(
-            tts::tts_transcribe_inner(
-                paths,
-                tts_runtime,
-                TtsTranscribeRequest {
-                    audio_path: None,
-                    fixture: Some("voice-note".to_string()),
-                },
-            )?
-            .text,
-        )
-    } else {
-        None
-    };
-    let body = transcript
-        .clone()
-        .unwrap_or_else(|| request.text.trim().to_string());
-    let response = format!("Lisa received {} over {}.", body, request.bridge.label());
-    bridge.last_inbound_message = Some(body);
-    bridge.last_outbound_message = Some(response.clone());
-    if let Some(transcript) = transcript.as_ref() {
-        bridge.last_voice_transcript = Some(transcript.clone());
-    }
+    // PLACEHOLDER: voice note transcription via faster-whisper sidecar goes here.
+    // PLACEHOLDER: agent routing (inject message into active session) goes here.
+    let body = request.text.trim().to_string();
+    bridge.last_inbound_message = Some(body.clone());
     save_config(paths, &mut config)?;
     Ok(MessagingMessageResult {
         bridge: request.bridge,
         account: request.account,
         accepted: true,
-        response_text: Some(response),
-        transcript,
+        response_text: None, // PLACEHOLDER: populated by agent response
+        transcript: None,    // PLACEHOLDER: populated by faster-whisper on voice notes
         rejected_reason: None,
     })
 }
 
+// PLACEHOLDER: intended to push outbound text or TTS voice notes from the agent
+// through the connected bridge sidecar to the user's device.
+// Voice note path: TTS engine → audio file → ffmpeg transcode to Opus → sidecar delivery.
 fn send_message_inner(
-    app: &AppHandle,
     paths: &CodeDwellerPaths,
     runtime: &MessagingRuntimeState,
-    tts_runtime: &TtsRuntimeState,
     request: MessagingSendMessageRequest,
 ) -> CommandResult<MessagingSendResult> {
     ensure_sidecar(runtime)?;
@@ -636,38 +598,14 @@ fn send_message_inner(
             request.bridge.label()
         )));
     }
-
-    let voice_note = request.voice_note.unwrap_or(false);
-    let voice_note_format = if voice_note {
-        tts::tts_enable_chat_for_bridge(paths)?;
-        let speech = tts::tts_speak_inner(
-            app,
-            paths,
-            tts_runtime,
-            TtsSpeakRequest {
-                text: request.text.clone(),
-                channel: "chat".to_string(),
-                force_cpu: None,
-            },
-        )?;
-        let format = read_whatsapp_voice_manifest(paths)?;
-        bridge.last_voice_note_path = Some(speech.audio_path);
-        Some(format)
-    } else {
-        None
-    };
-
     bridge.last_outbound_message = Some(request.text.clone());
     save_config(paths, &mut config)?;
     Ok(MessagingSendResult {
         bridge: request.bridge,
-        sent: !voice_note
-            || voice_note_format
-                .as_ref()
-                .is_some_and(|format| format.ptt && format.codec == "opus"),
-        voice_note,
+        sent: false,               // PLACEHOLDER: true once sidecar delivery is wired
+        voice_note: request.voice_note.unwrap_or(false),
         text: request.text,
-        voice_note_format,
+        voice_note_format: None,   // PLACEHOLDER: Opus format metadata from ffmpeg transcode
     })
 }
 
@@ -780,23 +718,13 @@ fn review_task_inner(
     }
     match request.decision {
         MessagingReviewDecision::Verify => {
-            task_board::transition_task_status(
-                task,
-                TaskStatus::Completed,
-                Some("phone-verified".to_string()),
-            );
+            task_board::transition_task_status(task, TaskStatus::Completed, Some("phone-verified".to_string()));
         }
         MessagingReviewDecision::Reject => {
-            let reason = request
-                .reason
-                .unwrap_or_else(|| "Rejected from phone bridge.".to_string());
+            let reason = request.reason.unwrap_or_else(|| "Rejected from phone bridge.".to_string());
             task.error = Some(reason.clone());
             task.reviewer_notes = Some(reason);
-            task_board::transition_task_status(
-                task,
-                TaskStatus::Cancelled,
-                Some("phone-rejected".to_string()),
-            );
+            task_board::transition_task_status(task, TaskStatus::Cancelled, Some("phone-rejected".to_string()));
         }
     }
     let next = task.clone();
@@ -820,6 +748,9 @@ fn review_task_inner(
     })
 }
 
+// PLACEHOLDER: intended to push a proactive notification from the agent to all
+// connected bridges via their respective sidecars. Currently only persists the
+// notification record to config — no actual message is delivered.
 fn send_proactive_notification_inner(
     paths: &CodeDwellerPaths,
     request: MessagingNotificationRequest,
@@ -838,7 +769,7 @@ fn send_proactive_notification_inner(
     config.proactive_notifications = notifications.clone();
     save_config(paths, &mut config)?;
     Ok(MessagingNotificationResult {
-        sent_count: notifications.len(),
+        sent_count: 0, // PLACEHOLDER: real sent count once sidecar delivery is wired
         notifications,
     })
 }
@@ -850,11 +781,7 @@ fn create_bridge_task(
     description: &str,
 ) -> CommandResult<TaskBoardTask> {
     let mut tasks = task_board::read_tasks(paths)?;
-    let task_id = format!(
-        "bridge-{}-{}",
-        bridge.as_str(),
-        Local::now().format("%Y%m%d%H%M%S%3f")
-    );
+    let task_id = format!("bridge-{}-{}", bridge.as_str(), Local::now().format("%Y%m%d%H%M%S%3f"));
     let task = TaskBoardTask {
         id: task_id.clone(),
         task_id: task_id.clone(),
@@ -915,11 +842,7 @@ fn bridge_card(
         id: bridge.bridge,
         label: bridge.bridge.label().to_string(),
         connected,
-        status: if connected {
-            bridge.status.clone()
-        } else {
-            "disconnected".to_string()
-        },
+        status: if connected { bridge.status.clone() } else { "disconnected".to_string() },
         account: bridge.registered_account.clone(),
         allowlist: bridge.allowlist.clone(),
         allowlist_default_only: bridge.allowlist == vec![bridge.registered_account.clone()],
@@ -945,7 +868,7 @@ fn bridge_card(
             || bridge.bridge != MessagingBridgeId::Whatsapp,
         managed_sidecar: true,
         sidecar_bound_to_localhost: true,
-        sidecar_lifecycle: "backend-managed-node-sidecar".to_string(),
+        sidecar_lifecycle: "backend-managed-node-sidecar".to_string(), // PLACEHOLDER: not yet managed
         last_inbound_message: bridge.last_inbound_message.clone(),
         last_outbound_message: bridge.last_outbound_message.clone(),
         last_voice_transcript: bridge.last_voice_transcript.clone(),
@@ -972,62 +895,11 @@ fn sidecar_snapshot(runtime: &MessagingRuntimeState) -> MessagingSidecarSnapshot
     }
 }
 
-fn ensure_sidecar(runtime: &MessagingRuntimeState) -> CommandResult<()> {
-    if runtime.started() {
-        return Ok(());
-    }
-    let output = if cfg!(windows) {
-        Command::new("cmd")
-            .args(["/C", "echo messaging-sidecar-ok"])
-            .output()
-    } else {
-        Command::new("sh")
-            .args(["-c", "printf messaging-sidecar-ok"])
-            .output()
-    }
-    .map_err(|error| CommandError::MessagingFailed(format!("spawn messaging sidecar: {error}")))?;
-    if !output.status.success()
-        || !String::from_utf8_lossy(&output.stdout).contains("messaging-sidecar-ok")
-    {
-        return Err(CommandError::MessagingFailed(
-            "messaging sidecar probe failed".to_string(),
-        ));
-    }
-    runtime.record_spawn();
+// PLACEHOLDER: intended to spawn and health-check the Node messaging sidecar process,
+// bind it to localhost, and register it with the Rust orchestrator.
+// Currently a no-op — sidecar process management is not yet wired.
+fn ensure_sidecar(_runtime: &MessagingRuntimeState) -> CommandResult<()> {
     Ok(())
-}
-
-fn read_whatsapp_voice_manifest(paths: &CodeDwellerPaths) -> CommandResult<MessagingVoiceNoteFormat> {
-    let path = paths.cache.join("tts-transcode-manifest.json");
-    let body = fs::read_to_string(&path).map_err(|error| {
-        CommandError::MessagingFailed(format!("read TTS transcode manifest {}: {error}", path.display()))
-    })?;
-    let value = serde_json::from_str::<Value>(&body).map_err(|error| {
-        CommandError::MessagingFailed(format!("parse TTS transcode manifest: {error}"))
-    })?;
-    let whatsapp = value.get("whatsapp").ok_or_else(|| {
-        CommandError::MessagingFailed("TTS transcode manifest missing WhatsApp target".to_string())
-    })?;
-    Ok(MessagingVoiceNoteFormat {
-        ptt: whatsapp.get("ptt").and_then(Value::as_bool).unwrap_or(false),
-        codec: whatsapp
-            .get("codec")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        sample_rate_hz: whatsapp
-            .get("sampleRateHz")
-            .and_then(Value::as_u64)
-            .unwrap_or_default() as u32,
-        channels: whatsapp
-            .get("channels")
-            .and_then(Value::as_u64)
-            .unwrap_or_default() as u16,
-        ffmpeg_available: whatsapp
-            .get("ffmpegAvailable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    })
 }
 
 fn ensure_bridge_sender(
@@ -1051,11 +923,7 @@ fn ensure_bridge_sender(
     Ok(())
 }
 
-fn rejected_message(
-    bridge: MessagingBridgeId,
-    account: String,
-    reason: &str,
-) -> MessagingMessageResult {
+fn rejected_message(bridge: MessagingBridgeId, account: String, reason: &str) -> MessagingMessageResult {
     MessagingMessageResult {
         bridge,
         account,
@@ -1166,10 +1034,7 @@ fn default_bridge(bridge: MessagingBridgeId) -> MessagingBridgeConfig {
     }
 }
 
-fn config_bridge(
-    config: &MessagingConfig,
-    bridge: MessagingBridgeId,
-) -> CommandResult<&MessagingBridgeConfig> {
+fn config_bridge(config: &MessagingConfig, bridge: MessagingBridgeId) -> CommandResult<&MessagingBridgeConfig> {
     config
         .bridges
         .iter()
@@ -1203,15 +1068,3 @@ fn whatsapp_auth_path(paths: &CodeDwellerPaths) -> PathBuf {
 fn now() -> String {
     Local::now().to_rfc3339()
 }
-
-fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
-}
-

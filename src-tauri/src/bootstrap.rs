@@ -317,7 +317,16 @@ Your response must contain a JSON block with this shape:
           "description": "Specific task description",
           "soul": "RESEARCH | CODING | WRITER | GENERALIST",
           "completionCriteria": "Specific, measurable definition of done",
-          "deliverables": ["deliverable_name"]
+          "inputs": [
+            { "kind": "file_read", "path": "src-tauri/src/example.rs" },
+            { "kind": "codebase_search", "root": "source_root", "query": "search terms" },
+            { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }
+          ],
+          "output": {
+            "kind": "the_cave",
+            "path": "audits/example",
+            "deliverables": ["findings.md"]
+          }
         }
       ]
     }
@@ -325,8 +334,25 @@ Your response must contain a JSON block with this shape:
 }
 ```
 
+## Input kinds (use exactly these kind values)
+- `file_read` — read a specific file by path (must be inside the source root)
+- `codebase_search` — search the codebase with a query string
+- `web_search` — search the web (only for souls that have a web tool)
+- `dependency` — consume a deliverable from a prior phase (use `fromPhase` + `deliverable`)
+- `external_read` — read a path outside approved roots (requires explicit grant, use `grantRequired: true`)
+
+Do NOT use `sourceInputs` — that field name is deprecated. Use `inputs`.
+
+## Output kinds (use exactly these kind values)
+- `the_cave` — write artifacts to the cave directory (default for most tasks)
+- `source_root_write` — edit source files directly (only for CODING tasks that must change code)
+- `none` — coordination-only task; produces no artifact (must be explicit and rare)
+
+Do NOT use `outputRoot` — that field name is deprecated. Use `output`.
+
 ## Rules you must follow
 - Every task must have completionCriteria. A task without criteria will be rejected.
+- Every task must have an `inputs` array and an `output` object.
 - soul must be one of the available worker souls. CAVEMAN plans and reviews; it is not assigned as a worker soul.
 - Use GENERALIST only when none of the task metadata cleanly points to RESEARCH, CODING, WRITER, or another specialist worker soul. GENERALIST is the fallback, never the first choice.
 - Phases that depend on earlier phase outputs should have an empty tasks array and a dependsOn field pointing to the phase they need. You will be asked to fill them in after that phase completes.

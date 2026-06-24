@@ -130,6 +130,8 @@ fn json_only_directive() -> String {
         "Do not use markdown fences. Do not explain. Do not call tools. Do not describe what you would do.",
         "Every task must use a worker soul such as RESEARCH, CODING, WRITER, or GENERALIST. Never assign CAVEMAN or REVIEWER as a worker.",
         "Do not create worker tasks whose only purpose is final completeness judgment, final verification, or deciding readiness for user review; CAVEMAN performs that review.",
+        "Every task must declare its inputs as an \"inputs\" array (not \"sourceInputs\"). Each entry must have a \"kind\" field from: file_read, codebase_search, web_search, dependency, external_read.",
+        "Every task must declare its output as an \"output\" object with a \"kind\" field from: the_cave, source_root_write, none. Use \"the_cave\" for artifact/findings output. Do not use \"outputRoot\".",
     ]
     .join("\n")
 }
@@ -314,6 +316,86 @@ fn normalize_task(task: &mut Map<String, Value>) {
             criteria_to_object(criteria),
         );
     }
+
+    // --- WS1: back-compat translation of old authored field names → canonical ---
+    // If no canonical `inputs` present, translate old `sourceInputs` and
+    // `dependencyInputs` into the canonical `inputs[]` shape.
+    let has_inputs = task
+        .get("inputs")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_inputs {
+        let mut combined: Vec<Value> = Vec::new();
+        // Old sourceInputs: [{kind:"path",named:X}, {kind:"search",scope:X}]
+        let old_sources = task
+            .remove("sourceInputs")
+            .or_else(|| task.remove("source_inputs"));
+        if let Some(Value::Array(sources)) = old_sources {
+            for s in sources {
+                let translated = match s.get("kind").and_then(Value::as_str) {
+                    Some("path") => s
+                        .get("named")
+                        .and_then(Value::as_str)
+                        .map(|p| json!({ "kind": "file_read", "path": p })),
+                    Some("search") => s
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .map(|q| json!({ "kind": "codebase_search", "query": q })),
+                    _ => None,
+                };
+                if let Some(v) = translated {
+                    combined.push(v);
+                }
+            }
+        }
+        // Old dependencyInputs: [{fromPhase:X, deliverable:Y}]
+        let old_deps = task
+            .remove("dependencyInputs")
+            .or_else(|| task.remove("dependency_inputs"));
+        if let Some(Value::Array(deps)) = old_deps {
+            for d in deps {
+                if let (Some(fp), Some(del)) = (
+                    d.get("fromPhase").and_then(Value::as_str),
+                    d.get("deliverable").and_then(Value::as_str),
+                ) {
+                    combined.push(json!({ "kind": "dependency", "fromPhase": fp, "deliverable": del }));
+                }
+            }
+        }
+        if !combined.is_empty() {
+            task.insert("inputs".to_string(), Value::Array(combined));
+        }
+    } else {
+        // Inputs present in canonical form — discard stale legacy keys.
+        task.remove("sourceInputs");
+        task.remove("source_inputs");
+        task.remove("dependencyInputs");
+        task.remove("dependency_inputs");
+    }
+
+    // Translate old outputRoot → canonical output (if new output absent).
+    let has_output = task.contains_key("output");
+    if !has_output {
+        let old_root = task
+            .remove("outputRoot")
+            .or_else(|| task.remove("output_root"));
+        if let Some(root) = old_root {
+            let named = root
+                .get("named")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !named.is_empty() {
+                task.insert(
+                    "output".to_string(),
+                    json!({ "kind": "the_cave", "path": named }),
+                );
+            }
+        }
+    } else {
+        task.remove("outputRoot");
+        task.remove("output_root");
+    }
+
     // Electron skill emits `deliverables: ["name"]`; the envelope wants
     // `expectedDeliverables: [{ id, kind }]`. Only fill it when the planner did
     // not already provide expectedDeliverables.
@@ -1357,5 +1439,98 @@ mod tests {
             .iter()
             .any(|error| error.code() == "DANGLING_DEPENDENCY"));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    // -----------------------------------------------------------------------
+    // WS1: normalize_task back-compat translation tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn normalize_task_translates_old_source_inputs_to_inputs() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Old format task",
+                    "soul": "CODING",
+                    "completionCriteria": "done",
+                    "sourceInputs": [
+                        { "kind": "path", "named": "src/lib.rs" },
+                        { "kind": "search", "scope": "fn main" }
+                    ],
+                    "outputRoot": { "named": "/some/output/path" }
+                }]
+            }]
+        });
+        let envelope = normalize_plan_value(plan, "test").expect("envelope");
+        let task = &envelope.phases[0].tasks[0];
+        assert_eq!(task.inputs.len(), 2,
+            "sourceInputs should be translated into inputs[]");
+        assert!(matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/lib.rs"));
+        assert!(matches!(&task.inputs[1], crate::agentic_plan::InputSpec::CodebaseSearch { query, .. } if query == "fn main"));
+        let out = task.output.as_ref().expect("output");
+        assert!(matches!(out.kind, crate::agentic_plan::OutputKind::TheCave));
+        assert_eq!(out.path.as_deref(), Some("/some/output/path"));
+    }
+
+    #[test]
+    fn normalize_task_translates_old_dependency_inputs_to_inputs() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Old dep format",
+                    "soul": "WRITER",
+                    "completionCriteria": "done",
+                    "dependencyInputs": [
+                        { "fromPhase": "phase_0", "deliverable": "findings.md" }
+                    ]
+                }]
+            }]
+        });
+        let envelope = normalize_plan_value(plan, "test").expect("envelope");
+        let task = &envelope.phases[0].tasks[0];
+        assert_eq!(task.inputs.len(), 1);
+        assert!(matches!(&task.inputs[0], crate::agentic_plan::InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_0" && deliverable == "findings.md"));
+    }
+
+    #[test]
+    fn normalize_task_preserves_canonical_inputs_when_already_present() {
+        // If `inputs` is already in canonical form, old field names are discarded.
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Canonical task",
+                    "soul": "RESEARCH",
+                    "completionCriteria": "done",
+                    "inputs": [
+                        { "kind": "file_read", "path": "src/main.rs" }
+                    ],
+                    "sourceInputs": [
+                        { "kind": "path", "named": "src/old.rs" }
+                    ],
+                    "output": { "kind": "the_cave", "path": "research/x" }
+                }]
+            }]
+        });
+        let envelope = normalize_plan_value(plan, "test").expect("envelope");
+        let task = &envelope.phases[0].tasks[0];
+        // Only the canonical `inputs` entry should survive; `sourceInputs` discarded.
+        assert_eq!(task.inputs.len(), 1);
+        assert!(matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/main.rs"));
+    }
+
+    #[test]
+    fn json_only_directive_describes_canonical_schema() {
+        let directive = json_only_directive();
+        assert!(directive.contains("\"inputs\""), "directive must mention inputs");
+        assert!(directive.contains("\"output\""), "directive must mention output");
+        // The directive may mention outputRoot only to deprecate it.
+        assert!(
+            !directive.contains("outputRoot") || directive.to_lowercase().contains("do not use"),
+            "directive must not instruct use of outputRoot"
+        );
     }
 }

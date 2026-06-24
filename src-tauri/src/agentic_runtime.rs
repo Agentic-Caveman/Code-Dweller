@@ -564,7 +564,7 @@ pub(crate) fn build_population_messages(
         ),
         "Return ONLY this JSON object for THIS phase (not a full plan):".to_string(),
         format!(
-            "{{ \"tasks\": [ {{ \"description\": \"...\", \"soul\": \"{souls}\", \"completionCriteria\": \"...\", \"deliverables\": [\"...\"] }} ] }}"
+            "{{ \"tasks\": [ {{ \"description\": \"...\", \"soul\": \"{souls}\", \"completionCriteria\": \"...\", \"inputs\": [ {{ \"kind\": \"file_read | codebase_search | web_search | dependency | external_read\", \"...\" }} ], \"output\": {{ \"kind\": \"the_cave | source_root_write | none\", \"path\": \"relative/path\", \"deliverables\": [\"findings.md\"] }} }} ] }}"
         ),
         "If the waiting phase is only final completeness judgment, final verification, or readiness-for-user-review, return { \"tasks\": [] }; CAVEMAN performs that review.".to_string(),
         String::new(),

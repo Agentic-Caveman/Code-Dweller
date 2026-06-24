@@ -27,13 +27,16 @@ export function AutonomousPreApprovalPanel() {
 
   useEffect(() => {
     let active = true;
-    void autonomousGetPreApproval().then((state) => {
-      if (!active) return;
-      setPreApprovable(state.preApprovable);
-      setPreApproved(new Set(state.preApproved));
-      setLoaded(true);
-    });
+    const id = setTimeout(() => {
+      void autonomousGetPreApproval().then((state) => {
+        if (!active) return;
+        setPreApprovable(state.preApprovable);
+        setPreApproved(new Set(state.preApproved));
+        setLoaded(true);
+      });
+    }, 0);
     return () => {
+      clearTimeout(id);
       active = false;
     };
   }, []);

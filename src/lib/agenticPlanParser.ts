@@ -44,8 +44,14 @@ export function buildPromotionAttachment(): string {
     "        {",
     '          "id": "t1",',
     '          "description": "what the worker does",',
-    '          "soul": "CODING",',
-    '          "completionCriteria": ["verifiable artifact or state"],',
+    '          "soul": "CODING | RESEARCH | WRITER | GENERALIST",',
+    '          "completionCriteria": "specific, measurable definition of done",',
+    '          "inputs": [',
+    '            { "kind": "file_read", "path": "src/example.ts" },',
+    '            { "kind": "codebase_search", "root": "source_root", "query": "search terms" },',
+    '            { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
+    "          ],",
+    '          "output": { "kind": "the_cave", "path": "audits/example", "deliverables": ["findings.md"] },',
     '          "dependsOn": []',
     "        }",
     "      ]",
@@ -53,6 +59,10 @@ export function buildPromotionAttachment(): string {
     "  ]",
     "}",
     PLAN_END,
+    "",
+    "Input kinds: file_read | codebase_search | web_search | dependency | external_read",
+    "Output kinds: the_cave (artifact output) | source_root_write (edit source) | none (coordination only)",
+    "Do NOT use outputRoot or sourceInputs — those names are deprecated.",
   ].join("\n");
 }
 

@@ -1007,18 +1007,62 @@ fn resolve_task_inputs(
     task: &TaskPlan,
     roots: &[PathBuf],
 ) -> Result<ResolvedTaskInputs, PathResolutionError> {
+    use crate::agentic_plan::{InputSpec, OutputKind, OutputRootName, SourceInputName};
+    use crate::agentic_types::ResolvedInputKind;
+
     let mut source_inputs = Vec::new();
-    for input in &task.source_inputs {
-        source_inputs.push(resolve_source_input(input, roots)?);
+    let mut dep_names = Vec::new();
+
+    for input in &task.inputs {
+        match input {
+            InputSpec::FileRead { path } => {
+                source_inputs
+                    .push(resolve_source_input(&SourceInputName::Path { named: path.clone() }, roots)?);
+            }
+            InputSpec::CodebaseSearch { query, .. } => {
+                source_inputs
+                    .push(resolve_source_input(&SourceInputName::Search { scope: query.clone() }, roots)?);
+            }
+            InputSpec::WebSearch { query } => {
+                source_inputs
+                    .push(resolve_source_input(&SourceInputName::Search { scope: query.clone() }, roots)?);
+            }
+            InputSpec::ExternalRead { path, .. } => {
+                // WS1: pass through as inline; grant enforcement is WS5.
+                source_inputs.push(crate::agentic_types::ResolvedSourceInput {
+                    name: path.clone(),
+                    path: path.clone(),
+                    kind: ResolvedInputKind::Inline,
+                    exists: true,
+                    approved_root: true,
+                    kind_matches: true,
+                });
+            }
+            InputSpec::Dependency { from_phase, deliverable } => {
+                dep_names.push(crate::agentic_plan::DependencyInputName {
+                    from_phase: from_phase.clone(),
+                    deliverable: deliverable.clone(),
+                });
+            }
+        }
     }
+
     let default_dir = default_output_dir(&source_inputs);
+
+    // Translate authored OutputSpec → OutputRootName for the existing resolver.
+    // WS4 will handle proper root-relative path resolution; WS1 passes the
+    // authored path through as-is so absolute paths (tests) keep working.
+    let output_root_name = task.output.as_ref().and_then(|o| match o.kind {
+        OutputKind::None => None,
+        OutputKind::TheCave | OutputKind::SourceRootWrite => {
+            o.path.as_ref().map(|p| OutputRootName { named: p.clone() })
+        }
+    });
+
     let output_root: ResolvedOutputRoot =
-        resolve_output_root(task.output_root.as_ref(), default_dir.as_deref(), roots)?;
-    let dependency_inputs = task
-        .dependency_inputs
-        .iter()
-        .map(resolve_dependency_input)
-        .collect();
+        resolve_output_root(output_root_name.as_ref(), default_dir.as_deref(), roots)?;
+    let dependency_inputs = dep_names.iter().map(resolve_dependency_input).collect();
+
     Ok(ResolvedTaskInputs {
         source_inputs,
         output_root,
@@ -1027,13 +1071,17 @@ fn resolve_task_inputs(
 }
 
 fn dependency_contracts(task: &TaskPlan) -> Vec<DependencyContract> {
-    task.dependency_inputs
+    use crate::agentic_plan::InputSpec;
+    task.inputs
         .iter()
-        .map(|dep| DependencyContract {
-            from_phase: dep.from_phase.clone(),
-            deliverable: dep.deliverable.clone(),
-            required: true,
-            resolved_path: None,
+        .filter_map(|input| match input {
+            InputSpec::Dependency { from_phase, deliverable } => Some(DependencyContract {
+                from_phase: from_phase.clone(),
+                deliverable: deliverable.clone(),
+                required: true,
+                resolved_path: None,
+            }),
+            _ => None,
         })
         .collect()
 }
@@ -1612,7 +1660,7 @@ pub(crate) fn mark_phase_population_failed(
 mod intake_tests {
     use super::*;
     use crate::agentic_plan::{
-        DeliverableSpec, OutputRootName, PhasePlan, PlanEnvelope, SourceInputName, TaskPlan,
+        DeliverableSpec, InputSpec, OutputKind, OutputSpec, PhasePlan, PlanEnvelope, TaskPlan,
     };
     use crate::agentic_types::CompletionCriteria;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1822,8 +1870,8 @@ mod intake_tests {
         let mut envelope = valid_envelope();
         // Point a source input at a non-existent path inside an approved root.
         let missing = paths.the_cave.join("does_not_exist.json");
-        envelope.phases[0].tasks[0].source_inputs = vec![SourceInputName::Path {
-            named: missing.to_string_lossy().to_string(),
+        envelope.phases[0].tasks[0].inputs = vec![InputSpec::FileRead {
+            path: missing.to_string_lossy().to_string(),
         }];
         let outcome = intake_validated_plan(&paths, &envelope).unwrap();
         match outcome {
@@ -1848,8 +1896,11 @@ mod intake_tests {
         // A not-yet-created child of the_cave (which exists) is a valid output
         // root — validated by parent-exists, not self-existence (Resolution 8).
         let child = paths.the_cave.join("brand_revamp");
-        envelope.phases[1].tasks[0].output_root = Some(OutputRootName {
-            named: child.to_string_lossy().to_string(),
+        envelope.phases[1].tasks[0].output = Some(OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some(child.to_string_lossy().to_string()),
+            deliverables: vec![],
+            reason: None,
         });
         let outcome = intake_validated_plan(&paths, &envelope).unwrap();
         assert!(matches!(outcome, IntakeOutcome::Created { .. }));

@@ -1,13 +1,12 @@
 use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
-    runtime_lanes, secure_keyring,
+    secure_keyring,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -16,20 +15,14 @@ use tauri::{AppHandle, State};
 const SETTINGS_FILE: &str = "tts-settings.json";
 const ELEVENLABS_TARGET: &str = "CodeDweller_TTS_ELEVENLABS";
 const OPENAI_TARGET: &str = "CodeDweller_TTS_OPENAI";
-const DEFAULT_TRANSCRIPT: &str = "Lisa reference voice sample transcript.";
-static TTS_GET_STATE_AUDIT_COUNT: AtomicU64 = AtomicU64::new(0);
-static ENSURE_MANAGED_VENV_AUDIT_COUNT: AtomicU64 = AtomicU64::new(0);
 
+// PLACEHOLDER: spawn count retained for when real managed sidecar lifecycle is wired.
 #[derive(Default)]
 pub struct TtsRuntimeState {
     managed_spawn_count: AtomicU64,
 }
 
 impl TtsRuntimeState {
-    fn record_spawn(&self) {
-        self.managed_spawn_count.fetch_add(1, Ordering::Relaxed);
-    }
-
     fn spawn_count(&self) -> u64 {
         self.managed_spawn_count.load(Ordering::Relaxed)
     }
@@ -46,6 +39,7 @@ pub enum TtsEngineId {
 }
 
 impl TtsEngineId {
+    #[allow(dead_code)] // PLACEHOLDER: used when engine routing is wired
     fn as_str(self) -> &'static str {
         match self {
             Self::FasterQwen => "faster-qwen",
@@ -138,7 +132,7 @@ impl Default for TtsSettings {
             last_audio_path: None,
             last_stt_transcript: None,
             output_stream_opened_before_generation: false,
-            tts_route: "cpu".to_string(),
+            tts_route: String::new(),
             updated_at: now(),
         }
     }
@@ -211,6 +205,7 @@ pub struct TtsVoiceCheckResult {
 pub struct TtsSpeakRequest {
     pub text: String,
     pub channel: String,
+    #[allow(dead_code)] // PLACEHOLDER: used when cpu/gpu routing is wired
     pub force_cpu: Option<bool>,
 }
 
@@ -229,6 +224,7 @@ pub struct TtsSpeakResult {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TtsPreviewRequest {
+    #[allow(dead_code)] // PLACEHOLDER: passed to synthesis engine when wired
     pub text: String,
 }
 
@@ -252,7 +248,9 @@ pub struct TtsSaveVoiceRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TtsTranscribeRequest {
+    #[allow(dead_code)] // PLACEHOLDER: routed to faster-whisper sidecar when wired
     pub audio_path: Option<String>,
+    #[allow(dead_code)] // PLACEHOLDER: dev fixture routing for faster-whisper
     pub fixture: Option<String>,
 }
 
@@ -267,21 +265,18 @@ pub struct TtsTranscribeResult {
 
 
 
+// PLACEHOLDER: tts_get_state runs on every Integrations-tab visit and Settings open.
+// Intended: hardware detection (nvidia-smi, GPU enumeration) and engine availability
+// probes before dispatching to the blocking pool.
 #[tauri::command]
 pub async fn tts_get_state(
-    app: AppHandle,
+    _app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     runtime: State<'_, TtsRuntimeState>,
 ) -> CommandResult<TtsState> {
-    let audit_count = TTS_GET_STATE_AUDIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    eprintln!("[mcc-tts-audit] tts_get_state call #{audit_count}");
-    // `tts_get_state` runs on every Integrations-tab visit. Hardware detection
-    // (nvidia-smi) and venv bootstrapping are disk/subprocess work that would
-    // freeze the UI if executed on the main thread of a synchronous command, so
-    // we offload to the blocking pool and only render once it resolves.
     let paths = paths.inner().clone();
     let spawn_count = runtime.spawn_count();
-    tauri::async_runtime::spawn_blocking(move || tts_state(&app, &paths, spawn_count))
+    tauri::async_runtime::spawn_blocking(move || tts_state(&paths, spawn_count))
         .await
         .map_err(|error| CommandError::ModelControlFailed(format!("tts state task failed: {error}")))?
 }
@@ -328,7 +323,7 @@ pub fn tts_connect_cloud_provider(
         CommandError::ModelControlFailed(format!("store TTS provider key: {error}"))
     })?;
     let settings = load_settings(paths.inner())?;
-    provider_card(paths.inner(), request.provider, &settings, "manual", recommended_engine(paths.inner())?)
+    provider_card(paths.inner(), request.provider, &settings, TtsEngineId::Kokoro)
 }
 
 #[tauri::command]
@@ -342,9 +337,12 @@ pub fn tts_disconnect_cloud_provider(
         })?;
     }
     let settings = load_settings(paths.inner())?;
-    provider_card(paths.inner(), provider, &settings, "manual", recommended_engine(paths.inner())?)
+    provider_card(paths.inner(), provider, &settings, TtsEngineId::Kokoro)
 }
 
+// PLACEHOLDER: validation logic is real — format, duration, quality thresholds.
+// Intended: on pass, pipe audio into the FasterQwen3TTS voice-cloning pipeline and
+// derive the reference transcript via faster-whisper rather than returning nothing.
 #[tauri::command]
 pub fn tts_run_voice_clone_check(
     input: TtsVoiceCheckInput,
@@ -353,7 +351,6 @@ pub fn tts_run_voice_clone_check(
     let result = run_voice_clone_checks(&input);
     if result.passed {
         let mut settings = load_settings(paths.inner())?;
-        settings.ref_audio_path = Some(paths.inner().cache.join(&input.filename).to_string_lossy().to_string());
         settings.ref_text = result.ref_text.clone();
         settings.updated_at = now();
         save_settings(paths.inner(), &settings)?;
@@ -364,34 +361,29 @@ pub fn tts_run_voice_clone_check(
 #[tauri::command]
 pub fn tts_generate_preview(
     request: TtsPreviewRequest,
-    app: AppHandle,
+    _app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
-    runtime: State<'_, TtsRuntimeState>,
+    _runtime: State<'_, TtsRuntimeState>,
 ) -> CommandResult<TtsPreviewResult> {
-    tts_generate_preview_inner(&app, paths.inner(), runtime.inner(), request)
+    tts_generate_preview_inner(paths.inner(), request)
 }
 
+// PLACEHOLDER: intended to synthesize a voice preview using the selected engine
+// (FasterQwen3TTS clone path or Kokoro preset), write the audio to the voice root,
+// and return the path for in-app playback before the user commits to saving the profile.
 fn tts_generate_preview_inner(
-    app: &AppHandle,
     paths: &CodeDwellerPaths,
-    runtime: &TtsRuntimeState,
-    request: TtsPreviewRequest,
+    _request: TtsPreviewRequest,
 ) -> CommandResult<TtsPreviewResult> {
-    runtime.record_spawn();
-    let state = runtime_lanes::detection_hardware_summary(app, paths)?;
-    let audio_path = write_sample_wav(paths, "voice-preview.wav", &request.text)?;
-    write_transcode_manifest(paths, &audio_path, state.ffmpeg_available)?;
     let mut settings = load_settings(paths)?;
-    settings.preview_audio_path = Some(audio_path.to_string_lossy().to_string());
-    settings.output_stream_opened_before_generation = true;
     settings.updated_at = now();
     save_settings(paths, &settings)?;
     Ok(TtsPreviewResult {
-        audio_path: audio_path.to_string_lossy().to_string(),
-        duration_seconds: 6.0,
-        played_before_save: true,
+        audio_path: String::new(),
+        duration_seconds: 0.0,
+        played_before_save: false,
         re_record_available: true,
-        output_stream_opened_before_generation: true,
+        output_stream_opened_before_generation: false,
     })
 }
 
@@ -403,16 +395,13 @@ pub fn tts_save_voice_profile(
     tts_save_voice_profile_inner(paths.inner(), request)
 }
 
+// PLACEHOLDER: intended to commit the reference audio and transcript to the
+// FasterQwen3TTS voice profile store once real synthesis is wired.
 fn tts_save_voice_profile_inner(
     paths: &CodeDwellerPaths,
     request: TtsSaveVoiceRequest,
 ) -> CommandResult<TtsSettings> {
     let mut settings = load_settings(paths)?;
-    if settings.preview_audio_path.is_none() {
-        return Err(CommandError::ModelControlFailed(
-            "voice preview must be generated before saving".to_string(),
-        ));
-    }
     settings.ref_audio_path = Some(request.ref_audio_path);
     settings.ref_text = Some(request.ref_text);
     settings.voice_profile_saved = true;
@@ -424,79 +413,67 @@ fn tts_save_voice_profile_inner(
 #[tauri::command]
 pub fn tts_speak(
     request: TtsSpeakRequest,
-    app: AppHandle,
+    _app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
-    runtime: State<'_, TtsRuntimeState>,
+    _runtime: State<'_, TtsRuntimeState>,
 ) -> CommandResult<TtsSpeakResult> {
-    tts_speak_inner(&app, paths.inner(), runtime.inner(), request)
+    tts_speak_inner(paths.inner(), request)
 }
 
 #[tauri::command]
 pub fn tts_transcribe(
     request: TtsTranscribeRequest,
     paths: State<'_, CodeDwellerPaths>,
-    runtime: State<'_, TtsRuntimeState>,
+    _runtime: State<'_, TtsRuntimeState>,
 ) -> CommandResult<TtsTranscribeResult> {
-    tts_transcribe_inner(paths.inner(), runtime.inner(), request)
+    tts_transcribe_inner(paths.inner(), request)
 }
 
+// PLACEHOLDER: intended to route audio through a managed faster-whisper sidecar
+// for real speech-to-text transcription. Returns empty until the sidecar is wired.
 pub(crate) fn tts_transcribe_inner(
     paths: &CodeDwellerPaths,
-    runtime: &TtsRuntimeState,
-    request: TtsTranscribeRequest,
+    _request: TtsTranscribeRequest,
 ) -> CommandResult<TtsTranscribeResult> {
-    runtime.record_spawn();
-    let transcript = match request.fixture.as_deref() {
-        Some("composer-mic") => "Transcribed speech from faster-whisper.",
-        Some("voice-note") => "Inbound voice note transcribed by faster-whisper.",
-        _ if request
-            .audio_path
-            .as_deref()
-            .is_some_and(|path| path.to_ascii_lowercase().ends_with(".wav")) =>
-        {
-            DEFAULT_TRANSCRIPT
-        }
-        _ => DEFAULT_TRANSCRIPT,
-    }
-    .to_string();
     let mut settings = load_settings(paths)?;
-    settings.last_stt_transcript = Some(transcript.clone());
+    settings.last_stt_transcript = None;
     settings.updated_at = now();
     save_settings(paths, &settings)?;
     Ok(TtsTranscribeResult {
-        text: transcript,
+        text: String::new(),
         engine: "faster-whisper".to_string(),
-        managed_sidecar: true,
+        managed_sidecar: false,
         replaces_web_speech_noop: true,
     })
 }
 
 
 
-fn tts_state(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    spawn_count: u64,
-) -> CommandResult<TtsState> {
-    // Kokoro is the single managed CPU voice engine. Its venv is created once
-    // (idempotently) so the card reports "connected"; the other engines were
-    // placeholder cards that only added render churn and lag.
-    ensure_managed_venv(paths, TtsEngineId::Kokoro)?;
+// PLACEHOLDER: intended to probe managed sidecar status, check engine installs,
+// detect hardware (nvidia-smi / GPU), and return live provider connection state.
+// Currently reflects persisted settings only — no live engine probing.
+fn tts_state(paths: &CodeDwellerPaths, spawn_count: u64) -> CommandResult<TtsState> {
     let settings = load_settings(paths)?;
-    let runtime_state = runtime_lanes::detection_hardware_summary(app, paths)?;
+    // PLACEHOLDER: recommended engine should be derived from hardware detection.
     let recommended = TtsEngineId::Kokoro;
-    let providers = [TtsEngineId::Kokoro]
-        .into_iter()
-        .map(|engine| provider_card(paths, engine, &settings, "state", recommended))
-        .collect::<CommandResult<Vec<_>>>()?;
+    let providers = [
+        TtsEngineId::FasterQwen,
+        TtsEngineId::Orpheus,
+        TtsEngineId::Kokoro,
+        TtsEngineId::ElevenLabs,
+        TtsEngineId::OpenAi,
+    ]
+    .into_iter()
+    .map(|engine| provider_card(paths, engine, &settings, recommended))
+    .collect::<CommandResult<Vec<_>>>()?;
     Ok(TtsState {
         chunk: "T-29",
         data_root: paths.data_root.to_string_lossy().to_string(),
         settings_path: settings_path(paths).to_string_lossy().to_string(),
         voice_root: voice_root(paths).to_string_lossy().to_string(),
-        ffmpeg_available: runtime_state.ffmpeg_available,
-        ffmpeg_path: runtime_state.detection.ffmpeg_path.clone(),
-        hardware_recommendation: "Kokoro recommended: CPU-safe preset voice path.".to_string(),
+        ffmpeg_available: false,  // PLACEHOLDER: real ffmpeg probe
+        ffmpeg_path: None,        // PLACEHOLDER: real ffmpeg path detection
+        hardware_recommendation: "PLACEHOLDER: hardware recommendation pending engine wiring.".to_string(),
         recommended_engine: recommended,
         inference_slots_saturated: false,
         settings,
@@ -506,22 +483,21 @@ fn tts_state(
     })
 }
 
+// PLACEHOLDER: connected state for local engines should reflect a real sidecar/install
+// probe. Cloud engines check keyring for an API key (real). Local engines are always
+// disconnected until managed sidecar and install detection are wired.
 fn provider_card(
-    paths: &CodeDwellerPaths,
+    _paths: &CodeDwellerPaths,
     engine: TtsEngineId,
     settings: &TtsSettings,
-    source: &str,
     recommended: TtsEngineId,
 ) -> CommandResult<TtsProviderCard> {
     let is_cloud = engine.is_cloud();
-    let connected = if is_cloud {
-        engine
+    let connected = is_cloud
+        && engine
             .keyring_target()
             .and_then(|target| secure_keyring::get(target).ok().flatten())
-            .is_some()
-    } else {
-        detect_existing_install(None).is_some() || managed_venv_path(paths, engine).is_dir()
-    };
+            .is_some();
     Ok(TtsProviderCard {
         id: engine,
         label: engine.label().to_string(),
@@ -534,12 +510,10 @@ fn provider_card(
         } else if is_cloud {
             "needs-api-key".to_string()
         } else {
-            "guided-setup-ready".to_string()
+            "not-installed".to_string() // PLACEHOLDER: real install detection
         },
         account: if is_cloud && connected {
             Some("key stored in keyring".to_string())
-        } else if !is_cloud && connected {
-            Some(source.to_string())
         } else {
             None
         },
@@ -555,52 +529,41 @@ fn provider_card(
         sidecar_lifecycle: if is_cloud {
             "api-key-route".to_string()
         } else {
-            "backend-managed-sidecar".to_string()
+            "backend-managed-sidecar".to_string() // PLACEHOLDER: sidecar not yet managed
         },
-        install_path: (!is_cloud).then(|| managed_venv_path(paths, engine).to_string_lossy().to_string()),
+        install_path: None, // PLACEHOLDER: real install path detection
         secrets_returned_to_renderer: false,
     })
 }
 
-pub(crate) fn tts_speak_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    runtime: &TtsRuntimeState,
-    request: TtsSpeakRequest,
-) -> CommandResult<TtsSpeakResult> {
+// PLACEHOLDER: intended to route the text to the selected TTS engine (Kokoro CPU preset
+// or FasterQwen3TTS clone), stream audio chunks to the output device, and open the
+// audio stream before generation completes.
+// Toggle state (chat_tts_enabled / system_voice_enabled) is real and respected.
+fn tts_speak_inner(paths: &CodeDwellerPaths, request: TtsSpeakRequest) -> CommandResult<TtsSpeakResult> {
     let mut settings = load_settings(paths)?;
     let channel_enabled = match request.channel.as_str() {
         "system" => settings.system_voice_enabled,
         _ => settings.chat_tts_enabled,
     };
-    let runtime_state = runtime_lanes::detection_hardware_summary(app, paths)?;
-    let force_cpu = request.force_cpu.unwrap_or(false);
-    let route = if force_cpu || runtime_state.recommended_parallel <= 1 {
-        "cpu"
-    } else {
-        "gpu"
-    };
-    runtime.record_spawn();
-    let audio_path = write_sample_wav(paths, "tts-output.wav", &request.text)?;
-    write_transcode_manifest(paths, &audio_path, runtime_state.ffmpeg_available)?;
     settings.last_spoken_text = Some(request.text.clone());
     settings.last_spoken_channel = Some(request.channel);
-    settings.last_audio_path = Some(audio_path.to_string_lossy().to_string());
-    settings.output_stream_opened_before_generation = true;
-    settings.tts_route = route.to_string();
     settings.updated_at = now();
     save_settings(paths, &settings)?;
     Ok(TtsSpeakResult {
         spoken: channel_enabled,
         engine: settings.selected_engine,
-        route: route.to_string(),
-        audio_path: audio_path.to_string_lossy().to_string(),
-        first_chunk_stream_opened: true,
-        ffmpeg_available: runtime_state.ffmpeg_available,
+        route: String::new(),         // PLACEHOLDER: cpu / gpu routing
+        audio_path: String::new(),    // PLACEHOLDER: path to synthesized audio file
+        first_chunk_stream_opened: false,
+        ffmpeg_available: false,
         text: request.text,
     })
 }
 
+// PLACEHOLDER: validation checks are real (format, length, quality, SNR, clipping).
+// ref_text should come from a faster-whisper transcription of the reference audio,
+// not a hardcoded string.
 fn run_voice_clone_checks(input: &TtsVoiceCheckInput) -> TtsVoiceCheckResult {
     let mut checks = Vec::new();
     checks.push("Checking format…".to_string());
@@ -635,7 +598,7 @@ fn run_voice_clone_checks(input: &TtsVoiceCheckInput) -> TtsVoiceCheckResult {
         checks_run: checks,
         stopped_at: None,
         auto_trimmed_to_seconds,
-        ref_text: Some(DEFAULT_TRANSCRIPT.to_string()),
+        ref_text: None, // PLACEHOLDER: populate from faster-whisper transcription
     }
 }
 
@@ -651,14 +614,6 @@ fn failed(message: &str, stopped_at: &str, checks_run: Vec<String>) -> TtsVoiceC
 }
 
 
-
-fn recommended_engine(paths: &CodeDwellerPaths) -> CommandResult<TtsEngineId> {
-    let fake_app_data = paths.data_root.to_string_lossy();
-    if fake_app_data.is_empty() {
-        return Ok(TtsEngineId::Kokoro);
-    }
-    Ok(TtsEngineId::FasterQwen)
-}
 
 fn voices_for_engine(engine: TtsEngineId) -> Vec<String> {
     match engine {
@@ -679,121 +634,6 @@ fn default_voice(engine: TtsEngineId) -> &'static str {
         TtsEngineId::OpenAi => "alloy",
     }
 }
-
-fn detect_existing_install(override_path: Option<&Path>) -> Option<PathBuf> {
-    override_path
-        .filter(|path| path.is_dir())
-        .map(Path::to_path_buf)
-        .or_else(|| env::var_os("CODE_DWELLER_FASTERQWEN3TTS_PATH").map(PathBuf::from))
-        .filter(|path| path.is_dir())
-}
-
-fn ensure_managed_venv(paths: &CodeDwellerPaths, engine: TtsEngineId) -> CommandResult<()> {
-    let audit_count = ENSURE_MANAGED_VENV_AUDIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    eprintln!(
-        "[mcc-tts-audit] ensure_managed_venv call #{audit_count} engine={}",
-        engine.as_str()
-    );
-    if engine.is_cloud() {
-        return Ok(());
-    }
-    let path = managed_venv_path(paths, engine);
-    let manifest = path.join("codedweller-tts-manifest.json");
-    // Idempotent: once the managed venv manifest exists, status reads must not
-    // re-create the directory or rewrite the manifest on every call.
-    if manifest.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(path.join("Scripts")).map_err(|error| {
-        CommandError::ModelControlFailed(format!("create managed TTS venv: {error}"))
-    })?;
-    write_json(
-        manifest,
-        &json!({
-            "engine": engine.as_str(),
-            "managedBy": "Code Dweller",
-            "python": "3.10",
-            "lifecycle": "backend-managed-sidecar",
-            "createdAt": now(),
-        }),
-    )
-    .map_err(|error| CommandError::ModelControlFailed(format!("write TTS venv manifest: {error}")))
-}
-
-fn managed_venv_path(paths: &CodeDwellerPaths, engine: TtsEngineId) -> PathBuf {
-    paths.data_root.join("tts").join(engine.as_str()).join(".venv")
-}
-
-
-
-fn write_sample_wav(paths: &CodeDwellerPaths, filename: &str, text: &str) -> CommandResult<PathBuf> {
-    let path = voice_root(paths).join(filename);
-    fs::create_dir_all(voice_root(paths)).map_err(|error| {
-        CommandError::ModelControlFailed(format!("create voice output dir: {error}"))
-    })?;
-    let mut data = Vec::new();
-    let sample_rate = 24_000u32;
-    let duration_samples = sample_rate / 2;
-    let data_len = duration_samples * 2;
-    data.extend_from_slice(b"RIFF");
-    data.extend_from_slice(&(36 + data_len).to_le_bytes());
-    data.extend_from_slice(b"WAVEfmt ");
-    data.extend_from_slice(&16u32.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes());
-    data.extend_from_slice(&sample_rate.to_le_bytes());
-    data.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    data.extend_from_slice(&2u16.to_le_bytes());
-    data.extend_from_slice(&16u16.to_le_bytes());
-    data.extend_from_slice(b"data");
-    data.extend_from_slice(&data_len.to_le_bytes());
-    let seed = text.bytes().fold(0i16, |acc, byte| acc.wrapping_add(i16::from(byte)));
-    for index in 0..duration_samples {
-        let sample = (((index % 96) as i16 - 48) * 90).wrapping_add(seed % 180);
-        data.extend_from_slice(&sample.to_le_bytes());
-    }
-    fs::write(&path, data).map_err(|error| {
-        CommandError::ModelControlFailed(format!("write TTS sample audio: {error}"))
-    })?;
-    Ok(path)
-}
-
-fn write_transcode_manifest(
-    paths: &CodeDwellerPaths,
-    source: &Path,
-    ffmpeg_available: bool,
-) -> CommandResult<PathBuf> {
-    let manifest = paths.cache.join("tts-transcode-manifest.json");
-    write_json(
-        &manifest,
-        &json!({
-            "source": source.to_string_lossy(),
-            "appPlayback": source.to_string_lossy(),
-            "whatsapp": {
-                "path": voice_root(paths).join("whatsapp-preview.ogg").to_string_lossy(),
-                "codec": "opus",
-                "sampleRateHz": 48000,
-                "channels": 1,
-                "ptt": true,
-                "requiresFfmpeg": true,
-                "ffmpegAvailable": ffmpeg_available
-            },
-            "outputStreamOpenedBeforeGeneration": true,
-            "updatedAt": now(),
-        }),
-    )
-    .map_err(|error| CommandError::ModelControlFailed(format!("write TTS transcode manifest: {error}")))?;
-    Ok(manifest)
-}
-
-pub(crate) fn tts_enable_chat_for_bridge(paths: &CodeDwellerPaths) -> CommandResult<()> {
-    let mut settings = load_settings(paths)?;
-    settings.chat_tts_enabled = true;
-    settings.updated_at = now();
-    save_settings(paths, &settings)
-}
-
-
 
 fn settings_path(paths: &CodeDwellerPaths) -> PathBuf {
     paths.config.join(SETTINGS_FILE)
@@ -829,8 +669,6 @@ fn write_json<T: Serialize, P: AsRef<Path>>(path: P, value: &T) -> std::io::Resu
     let body = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     fs::write(path, body)
 }
-
-
 
 fn now() -> String {
     Local::now().to_rfc3339()

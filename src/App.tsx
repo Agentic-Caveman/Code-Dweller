@@ -80,7 +80,6 @@ import { ErrorNotification } from "./components/ErrorNotification";
 import { FirstRunFlow } from "./components/FirstRunFlow";
 import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
 import { HintEngine } from "./components/HintEngine";
-import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { ProtectedBoundaryPolicyPanel } from "./components/ProtectedBoundaryPolicyPanel";
 import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
@@ -5572,7 +5571,6 @@ function SettingsBody() {
       <MessagingSettingsCard />
       <SessionTrashSettingsCard />
       <DataPortabilitySettingsCard />
-      <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub={`Standing permissions ${agentName} has been granted.`}>
         <PermsList />
         <AutonomousPreApprovalPanel />
@@ -5629,7 +5627,7 @@ function TtsSettingsCard() {
   };
 
   return (
-    <SettingsCard title="TTS" sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
+    <SettingsCard title={<span className="inline-flex items-center gap-2">TTS <PlaceholderBadge /></span>} sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
       <span
         className="hidden"
         data-tts-settings-section="true"
@@ -5707,19 +5705,7 @@ function TtsSettingsCard() {
 }
 
 function SessionTrashSettingsCard() {
-  const settings = useSessionTrash().settings;
-  const trashedSessions = useSessionTrash().trashedSessions;
-  const lastResult = useSessionTrash().lastResult;
-  const refresh = useSessionTrash().refresh;
-  const refreshSettings = useSessionTrash().refreshSettings;
-  const setAutoPurge = useSessionTrash().setAutoPurge;
-  const runAutoPurge = useSessionTrash().runAutoPurge;
-
-  useEffect(() => {
-    void refreshSettings().catch(() => undefined);
-    void refresh().catch(() => undefined);
-  }, [refresh, refreshSettings]);
-
+  const { settings, trashedSessions, lastResult, setAutoPurge, runAutoPurge } = useSessionTrash();
   const days = settings.autoPurgeDays;
 
   return (
@@ -5934,7 +5920,8 @@ function MessagingSettingsCard() {
   const [allowlistAccount, setAllowlistAccount] = useState("whatsapp-group:family");
 
   useEffect(() => {
-    void refresh().catch(() => undefined);
+    const id = setTimeout(() => void refresh().catch(() => undefined), 0);
+    return () => clearTimeout(id);
   }, [refresh]);
 
   const bridgeCards = messagingBridgeOrder
@@ -5944,7 +5931,7 @@ function MessagingSettingsCard() {
   const expandedWarning = bridgeCards.every((bridge) => bridge?.allowlistExpansionWarning.includes("not recommended"));
 
   return (
-    <SettingsCard title="Messaging Bridges" sub="Phone and chat bridges run through the Rust-managed Node sidecar.">
+    <SettingsCard title={<span className="inline-flex items-center gap-2">Messaging Bridges <PlaceholderBadge /></span>} sub="Phone and chat bridges run through the Rust-managed Node sidecar.">
       <span
         className="hidden"
         data-messaging-settings-section="true"
@@ -6091,7 +6078,7 @@ function MessagingSettingsCard() {
   );
 }
 
-function SettingsCard({ title, sub, danger = false, children }: { title: string; sub?: string; danger?: boolean; children: ReactNode }) {
+function SettingsCard({ title, sub, danger = false, children }: { title: ReactNode; sub?: string; danger?: boolean; children: ReactNode }) {
   return (
     <Card danger={danger} className="mb-4 px-[18px] py-4">
       <div className="mb-3.5">
@@ -6115,7 +6102,8 @@ function AutonomousModeRows() {
   const agentName = preferences?.agentName?.trim() || "The agent";
 
   useEffect(() => {
-    void load();
+    const id = setTimeout(() => void load(), 0);
+    return () => clearTimeout(id);
   }, [load]);
 
   const enabled = snapshot?.enabled ?? false;
@@ -6421,7 +6409,8 @@ function PermsList() {
   const perms = Object.entries(standing).sort(([left], [right]) => left.localeCompare(right));
 
   useEffect(() => {
-    void initialize().catch(() => undefined);
+    const id = setTimeout(() => void initialize().catch(() => undefined), 0);
+    return () => clearTimeout(id);
   }, [initialize]);
 
   return (

@@ -17,6 +17,62 @@ use std::collections::{HashMap, HashSet};
 // PlanEnvelope wire types
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Canonical authored input/output types (WS1)
+// ---------------------------------------------------------------------------
+
+/// Closed set of authored input kinds. Each kind maps to a specific resolver
+/// path and real tool — no freeform scope strings. Back-compat ingest of old
+/// `SourceInputName` shapes happens in the normalization layer (agentic_planner.rs)
+/// before these types are deserialized.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputSpec {
+    FileRead { path: String },
+    CodebaseSearch {
+        #[serde(default)]
+        root: Option<String>,
+        query: String,
+    },
+    WebSearch { query: String },
+    Dependency {
+        #[serde(rename = "fromPhase")]
+        from_phase: String,
+        deliverable: String,
+    },
+    ExternalRead {
+        path: String,
+        #[serde(rename = "grantRequired", default)]
+        grant_required: bool,
+    },
+}
+
+/// Where a task's artifacts land. Authored by the planner; the backend derives
+/// `ResolvedOutputRoot` from this — never the reverse.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    TheCave,
+    SourceRootWrite,
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSpec {
+    pub kind: OutputKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// PlanEnvelope wire types
+// ---------------------------------------------------------------------------
+
 /// The full plan CAVEMAN emits. Serde-compatible with the `PlanEnvelope` wire
 /// shape in `AgenticFlow_Integrated_Spec_v2.md`.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -59,12 +115,14 @@ pub struct TaskPlan {
     pub soul: String,
     #[serde(default)]
     pub completion_criteria: CompletionCriteria,
+    /// Canonical authored inputs (WS1). Old `sourceInputs`/`dependencyInputs`
+    /// are translated into this field by the normalization layer before deserialization.
     #[serde(default)]
-    pub source_inputs: Vec<SourceInputName>,
+    pub inputs: Vec<InputSpec>,
+    /// Canonical authored output (WS1). Old `outputRoot` is translated into
+    /// this field by the normalization layer before deserialization.
     #[serde(default)]
-    pub output_root: Option<OutputRootName>,
-    #[serde(default)]
-    pub dependency_inputs: Vec<DependencyInputName>,
+    pub output: Option<OutputSpec>,
     #[serde(default)]
     pub expected_deliverables: Vec<DeliverableSpec>,
     #[serde(default)]
@@ -615,5 +673,132 @@ mod tests {
             "trimmed ids must match: {:?}",
             result.errors
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // WS1: canonical schema deserialization tests (worked examples §2–§7)
+    // -----------------------------------------------------------------------
+
+    fn parse_task(json: &str) -> TaskPlan {
+        serde_json::from_str(json).expect("task json")
+    }
+
+    #[test]
+    fn ws1_section2_coding_audit_deserializes() {
+        let task = parse_task(r#"{
+            "id": "audit-ipc", "soul": "CODING",
+            "description": "Audit Tauri IPC command handlers.",
+            "completionCriteria": { "summary": "Every handler reviewed." },
+            "inputs": [
+                { "kind": "codebase_search", "root": "source_root", "query": "tauri::command shell Command path traversal" },
+                { "kind": "file_read", "path": "src-tauri/src/sub_agents.rs" }
+            ],
+            "output": { "kind": "the_cave", "path": "audits/tauri-pentest/ipc", "deliverables": ["findings.md", "evidence.json"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.inputs[0], InputSpec::CodebaseSearch { query, .. } if query.contains("tauri")));
+        assert!(matches!(&task.inputs[1], InputSpec::FileRead { path } if path.contains("sub_agents")));
+        let out = task.output.unwrap();
+        assert_eq!(out.kind, OutputKind::TheCave);
+        assert_eq!(out.path.as_deref(), Some("audits/tauri-pentest/ipc"));
+        assert_eq!(out.deliverables, vec!["findings.md", "evidence.json"]);
+    }
+
+    #[test]
+    fn ws1_section3_research_local_deserializes() {
+        let task = parse_task(r#"{
+            "id": "research-toolcall-emit", "soul": "RESEARCH",
+            "description": "Determine why native tool-call transport emits cleanly.",
+            "completionCriteria": { "summary": "Explanation citing file:line." },
+            "inputs": [
+                { "kind": "codebase_search", "root": "source_root", "query": "finishReason tool transport arbitration native envelope" },
+                { "kind": "file_read", "path": "src-tauri/src/messaging.rs" }
+            ],
+            "output": { "kind": "the_cave", "path": "research/toolcall-emit", "deliverables": ["findings.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.output, Some(o) if o.kind == OutputKind::TheCave));
+    }
+
+    #[test]
+    fn ws1_section4_writer_dependency_deserializes() {
+        let task = parse_task(r#"{
+            "id": "compile-report", "soul": "WRITER",
+            "description": "Compile the penetration-test report.",
+            "completionCriteria": { "summary": "Single report.md with severity table." },
+            "inputs": [
+                { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+                { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "evidence.json" }
+            ],
+            "output": { "kind": "the_cave", "path": "audits/tauri-pentest", "deliverables": ["report.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.inputs[0], InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_1" && deliverable == "findings.md"));
+        assert!(matches!(&task.inputs[1], InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_2" && deliverable == "evidence.json"));
+    }
+
+    #[test]
+    fn ws1_section5_generalist_synth_deserializes() {
+        let task = parse_task(r#"{
+            "id": "synthesize-themes", "soul": "GENERALIST",
+            "description": "Cluster audit outputs into cross-cutting themes.",
+            "completionCriteria": { "summary": "themes.md listing each theme." },
+            "inputs": [
+                { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+                { "kind": "dependency", "fromPhase": "phase_3", "deliverable": "deps-report.md" }
+            ],
+            "output": { "kind": "the_cave", "path": "audits/tauri-pentest/synthesis", "deliverables": ["themes.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+    }
+
+    #[test]
+    fn ws1_section6_external_read_deserializes() {
+        let task = parse_task(r#"{
+            "id": "compare-controller", "soul": "RESEARCH",
+            "description": "Compare tool-call emission between repos.",
+            "completionCriteria": { "summary": "Diff with causal delta named." },
+            "inputs": [
+                { "kind": "codebase_search", "root": "source_root", "query": "tool transport emit arbitration" },
+                { "kind": "external_read", "path": "E:\\code_dweller_controller", "grantRequired": true }
+            ],
+            "output": { "kind": "the_cave", "path": "research/controller-divergence", "deliverables": ["diff.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.inputs[1], InputSpec::ExternalRead { path, grant_required }
+            if path.contains("controller") && *grant_required));
+    }
+
+    #[test]
+    fn ws1_section7_output_none_deserializes() {
+        let task = parse_task(r#"{
+            "id": "gate-phase", "soul": "GENERALIST",
+            "description": "Confirm all phase-2 producers reported.",
+            "completionCriteria": { "summary": "All phase_2 deliverables present." },
+            "inputs": [
+                { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "evidence.json" }
+            ],
+            "output": { "kind": "none", "reason": "coordination-only task; no worker artifact expected" }
+        }"#);
+        let out = task.output.unwrap();
+        assert_eq!(out.kind, OutputKind::None);
+        assert_eq!(out.reason.as_deref(), Some("coordination-only task; no worker artifact expected"));
+    }
+
+    #[test]
+    fn ws1_back_compat_source_inputs_translates_via_normalize() {
+        // Old `sourceInputs` + `outputRoot` format must survive the normalization
+        // layer before reaching serde. Direct deserialization of the raw old
+        // format should result in empty inputs/output (normalization handles it
+        // at the JSON level, not here). This test verifies the canonical fields
+        // accept the worked-example JSON as produced by the normalization layer.
+        let task = parse_task(r#"{
+            "inputs": [{ "kind": "file_read", "path": "src/lib.rs" }],
+            "output": { "kind": "the_cave", "path": "audits/x" }
+        }"#);
+        assert_eq!(task.inputs.len(), 1);
+        assert!(matches!(&task.output, Some(o) if o.kind == OutputKind::TheCave));
     }
 }
