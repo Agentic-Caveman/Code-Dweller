@@ -45,7 +45,7 @@ pub struct ResolvedSourceInput {
     pub kind_matches: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedOutputRoot {
     pub path: String,
@@ -66,7 +66,21 @@ pub struct ResolvedDependencyInput {
     pub available: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// WS4 derived runtime write scope. Backend-derived from the planner-authored
+/// `output.kind`; never planner-authored. A worker may write only within its
+/// declared output root; `None` means no artifact write is authorized at all.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteScope {
+    /// Writes are confined to the task's declared output root (the_cave for
+    /// `the_cave`, or the source-root-nested output path for `source_root_write`).
+    DeclaredOutputRootOnly,
+    /// No artifact write authorized (output.kind == none).
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedTaskInputs {
     #[serde(default)]
@@ -74,6 +88,18 @@ pub struct ResolvedTaskInputs {
     pub output_root: ResolvedOutputRoot,
     #[serde(default)]
     pub dependency_inputs: Vec<ResolvedDependencyInput>,
+    // --- WS4 derived write scope (from authored output.kind) ---
+    /// Derived write confinement for this task.
+    #[serde(default)]
+    pub write_scope: WriteScope,
+    /// Whether the task may write inside the source root (output.kind ==
+    /// source_root_write). Only CODING qualifies; enforced by the WS2 matrix.
+    #[serde(default)]
+    pub source_root_write: bool,
+    /// Whether the task may produce any artifact at all (output.kind != none).
+    /// When false, no write tool is granted to the worker.
+    #[serde(default)]
+    pub artifact_write: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

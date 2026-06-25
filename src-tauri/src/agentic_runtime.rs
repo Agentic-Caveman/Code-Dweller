@@ -1108,6 +1108,7 @@ mod tests {
                     creatable: true,
                 },
                 dependency_inputs: Vec::new(),
+                ..Default::default()
             },
             dependency_contracts: Vec::new(),
             expected_deliverables: vec![ExpectedDeliverable {

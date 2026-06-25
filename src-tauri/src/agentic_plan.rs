@@ -139,13 +139,6 @@ pub enum SourceInputName {
     Search { scope: String },
 }
 
-/// The write-to destination named by CAVEMAN.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutputRootName {
-    pub named: String,
-}
-
 /// A prior task's artifact this task depends on. A relationship at plan time;
 /// resolved from accepted reality only after the producer completes.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1456,5 +1449,28 @@ mod tests {
         for code in codes(&plan_preflight(&plan)) {
             assert!(allowed.contains(code.as_str()), "unexpected code {code}");
         }
+    }
+
+    // WS4 Test D — RESEARCH may not author output.kind source_root_write; the
+    // capability matrix forbids it, so preflight rejects it as CAPABILITY_MISMATCH
+    // (the write scope is never even derived for a forbidden output kind).
+    #[test]
+    fn ws4_research_source_root_write_is_capability_mismatch() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "RESEARCH",
+                "description": "Try to patch source.",
+                "completionCriteria": { "summary": "patched" },
+                "inputs": [ { "kind": "file_read", "path": "src-tauri/src/lib.rs" } ],
+                "output": { "kind": "source_root_write", "path": "src/x.rs" }
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"CAPABILITY_MISMATCH".to_string()));
     }
 }

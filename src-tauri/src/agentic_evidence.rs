@@ -633,6 +633,7 @@ mod tests {
                     inline_evidence: Some("observedSchema".to_string()),
                     available: true,
                 }],
+                ..Default::default()
             }),
             evidence_checks: Vec::new(),
             ..AgenticTaskMetadata::default()

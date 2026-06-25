@@ -6,12 +6,13 @@ use crate::{
     agentic_types::{
         AgenticTaskMetadata, BlockerType, DependencyContract, EvidenceCheck, EvidenceSeverity,
         ExpectedDeliverable, ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState,
-        ResolvedOutputRoot, ResolvedSourceInput, ResolvedTaskInputs, ReviewRetryState,
+        ResolvedTaskInputs, ReviewRetryState,
     },
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     path_resolution::{
-        resolve_dependency_input, resolve_output_root, resolve_source_input, PathResolutionError,
+        resolve_authored_output, resolve_dependency_input, resolve_source_input,
+        PathResolutionError,
     },
     paths::CodeDwellerPaths,
     pulse,
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Mutex,
 };
 use tauri::{AppHandle, State};
@@ -987,48 +988,46 @@ fn map_evidence_check(req: &EvidenceRequirement) -> EvidenceCheck {
     }
 }
 
-/// Directory a single deliverable lands in by default when the planner left
-/// `outputRoot` null: the directory of the first resolved source input
-/// (Resolution 3).
-fn default_output_dir(sources: &[ResolvedSourceInput]) -> Option<PathBuf> {
-    let first = sources.first()?;
-    let path = PathBuf::from(&first.path);
-    if path.is_dir() {
-        Some(path)
-    } else {
-        path.parent().map(Path::to_path_buf)
-    }
-}
-
 /// Resolve a single task plan's inputs into a `ResolvedTaskInputs`. Any source
 /// or output failure aborts intake (returned as a `PathResolutionError`) before
 /// any executable work is written.
+///
+/// WS4: the artifact destination and write scope derive solely from the
+/// planner-authored `output.kind` (omitted → the_cave). Source inputs never
+/// influence the output root.
 fn resolve_task_inputs(
     task: &TaskPlan,
-    roots: &[PathBuf],
+    paths: &CodeDwellerPaths,
 ) -> Result<ResolvedTaskInputs, PathResolutionError> {
-    use crate::agentic_plan::{InputSpec, OutputKind, OutputRootName, SourceInputName};
+    use crate::agentic_plan::{InputSpec, SourceInputName};
     use crate::agentic_types::ResolvedInputKind;
 
+    let roots = approved_roots(paths);
     let mut source_inputs = Vec::new();
     let mut dep_names = Vec::new();
 
     for input in &task.inputs {
         match input {
             InputSpec::FileRead { path } => {
-                source_inputs
-                    .push(resolve_source_input(&SourceInputName::Path { named: path.clone() }, roots)?);
+                source_inputs.push(resolve_source_input(
+                    &SourceInputName::Path { named: path.clone() },
+                    &roots,
+                )?);
             }
             InputSpec::CodebaseSearch { query, .. } => {
-                source_inputs
-                    .push(resolve_source_input(&SourceInputName::Search { scope: query.clone() }, roots)?);
+                source_inputs.push(resolve_source_input(
+                    &SourceInputName::Search { scope: query.clone() },
+                    &roots,
+                )?);
             }
             InputSpec::WebSearch { query } => {
-                source_inputs
-                    .push(resolve_source_input(&SourceInputName::Search { scope: query.clone() }, roots)?);
+                source_inputs.push(resolve_source_input(
+                    &SourceInputName::Search { scope: query.clone() },
+                    &roots,
+                )?);
             }
             InputSpec::ExternalRead { path, .. } => {
-                // WS1: pass through as inline; grant enforcement is WS5.
+                // Pass through as inline; grant enforcement is WS5 (unchanged here).
                 source_inputs.push(crate::agentic_types::ResolvedSourceInput {
                     name: path.clone(),
                     path: path.clone(),
@@ -1047,26 +1046,20 @@ fn resolve_task_inputs(
         }
     }
 
-    let default_dir = default_output_dir(&source_inputs);
-
-    // Translate authored OutputSpec → OutputRootName for the existing resolver.
-    // WS4 will handle proper root-relative path resolution; WS1 passes the
-    // authored path through as-is so absolute paths (tests) keep working.
-    let output_root_name = task.output.as_ref().and_then(|o| match o.kind {
-        OutputKind::None => None,
-        OutputKind::TheCave | OutputKind::SourceRootWrite => {
-            o.path.as_ref().map(|p| OutputRootName { named: p.clone() })
-        }
-    });
-
-    let output_root: ResolvedOutputRoot =
-        resolve_output_root(output_root_name.as_ref(), default_dir.as_deref(), roots)?;
+    // WS4: derive the output root + write scope from the authored output.kind
+    // alone (omitted → the_cave). The artifact destination is NOT inferred from
+    // any source input.
+    let derived =
+        resolve_authored_output(task.output.as_ref(), &paths.the_cave, &paths.source_root, &roots)?;
     let dependency_inputs = dep_names.iter().map(resolve_dependency_input).collect();
 
     Ok(ResolvedTaskInputs {
         source_inputs,
-        output_root,
+        output_root: derived.root,
         dependency_inputs,
+        write_scope: derived.write_scope,
+        source_root_write: derived.source_root_write,
+        artifact_write: derived.artifact_write,
     })
 }
 
@@ -1348,7 +1341,6 @@ pub(crate) fn intake_validated_plan(
         });
     }
 
-    let roots = approved_roots(paths);
     let parent_id = new_task_id();
 
     // Build all subtasks in memory first. A path-resolution failure aborts the
@@ -1358,7 +1350,7 @@ pub(crate) fn intake_validated_plan(
     for phase in &envelope.phases {
         let phase_id = phase.id.trim().to_string();
         for task in &phase.tasks {
-            let resolved = match resolve_task_inputs(task, &roots) {
+            let resolved = match resolve_task_inputs(task, paths) {
                 Ok(resolved) => resolved,
                 Err(err) => {
                     return Ok(IntakeOutcome::Blocked {
@@ -1517,7 +1509,6 @@ pub(crate) fn register_phase_tasks(
     phase_id: &str,
     plan_tasks: &[TaskPlan],
 ) -> CommandResult<Vec<String>> {
-    let roots = approved_roots(paths);
     let mut tasks = read_tasks(paths)?;
     let parent_host = tasks
         .iter()
@@ -1527,7 +1518,7 @@ pub(crate) fn register_phase_tasks(
     // Build everything in memory first — a resolution failure writes nothing.
     let mut subtasks = Vec::new();
     for task in plan_tasks {
-        let resolved = resolve_task_inputs(task, &roots).map_err(|error| {
+        let resolved = resolve_task_inputs(task, paths).map_err(|error| {
             CommandError::TaskBoardFailed(format!("{}: {}", error.code(), error.message()))
         })?;
         let mut subtask = build_subtask(parent_task_id, phase_id, task, resolved);
@@ -1957,6 +1948,226 @@ mod intake_tests {
         let outcome = intake_validated_plan(&paths, &envelope).unwrap();
         assert!(matches!(outcome, IntakeOutcome::Created { .. }));
         assert!(!child.exists(), "child output root not created at intake");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_ws4_omitted_output_defaults_to_the_cave() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        // Omitted output with valid codebase search input
+        envelope.phases[0].tasks[0].inputs = vec![InputSpec::CodebaseSearch {
+            root: Some("source_root".to_string()),
+            query: "some search".to_string(),
+        }];
+        envelope.phases[0].tasks[0].output = None;
+
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        assert!(matches!(outcome, IntakeOutcome::Created { .. }));
+
+        let tasks = read_tasks(&paths).unwrap();
+        let subtask = tasks
+            .iter()
+            .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .expect("subtask created");
+        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+
+        assert!(resolved.artifact_write);
+        assert!(!resolved.source_root_write);
+        assert_eq!(resolved.write_scope, crate::agentic_types::WriteScope::DeclaredOutputRootOnly);
+        assert!(!resolved.output_root.path.is_empty());
+        assert!(crate::path_safety::contains(&paths.the_cave, std::path::Path::new(&resolved.output_root.path)));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_ws4_output_none_creates_no_artifact_destination() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        // output.kind is none (with valid codebase search input)
+        envelope.phases[0].tasks[0].inputs = vec![InputSpec::CodebaseSearch {
+            root: Some("source_root".to_string()),
+            query: "some search".to_string(),
+        }];
+        envelope.phases[0].tasks[0].output = Some(OutputSpec {
+            kind: OutputKind::None,
+            path: None,
+            deliverables: vec![],
+            reason: Some("coordination-only".to_string()),
+        });
+
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        assert!(matches!(outcome, IntakeOutcome::Created { .. }));
+
+        let tasks = read_tasks(&paths).unwrap();
+        let subtask = tasks
+            .iter()
+            .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .expect("subtask created");
+        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+
+        assert!(!resolved.artifact_write);
+        assert!(!resolved.source_root_write);
+        assert_eq!(resolved.write_scope, crate::agentic_types::WriteScope::None);
+        assert!(resolved.output_root.path.is_empty());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_ws4_coding_with_source_root_write() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        // CODING task (subtask 1 in phase_build is CODING)
+        envelope.phases[1].tasks[0].inputs = vec![InputSpec::CodebaseSearch {
+            root: Some("source_root".to_string()),
+            query: "some search".to_string(),
+        }];
+        envelope.phases[1].tasks[0].output = Some(OutputSpec {
+            kind: OutputKind::SourceRootWrite,
+            path: Some("src/gen".to_string()),
+            deliverables: vec![],
+            reason: None,
+        });
+
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        assert!(matches!(outcome, IntakeOutcome::Created { .. }));
+
+        let tasks = read_tasks(&paths).unwrap();
+        let subtask = tasks
+            .iter()
+            .find(|t| t.agentic.as_ref().unwrap().soul_id.as_deref() == Some("CODING"))
+            .expect("CODING subtask created");
+        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+
+        assert!(resolved.artifact_write);
+        assert!(resolved.source_root_write);
+        assert_eq!(resolved.write_scope, crate::agentic_types::WriteScope::DeclaredOutputRootOnly);
+        assert!(crate::path_safety::contains(&paths.source_root, std::path::Path::new(&resolved.output_root.path)));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_ws4_source_paths_do_not_influence_output_root() {
+        let (base, paths) = temp_paths();
+        let input_a = paths.source_root.join("a.rs");
+        let input_b = paths.source_root.join("b.rs");
+        fs::create_dir_all(&paths.source_root).unwrap();
+        fs::write(&input_a, "// a").unwrap();
+        fs::write(&input_b, "// b").unwrap();
+
+        let task_a = TaskPlan {
+            description: "Task A".to_string(),
+            soul: "CODING".to_string(),
+            completion_criteria: criteria("criteria"),
+            inputs: vec![InputSpec::FileRead {
+                path: input_a.to_string_lossy().to_string(),
+            }],
+            output: None,
+            ..Default::default()
+        };
+
+        let task_b = TaskPlan {
+            description: "Task B".to_string(),
+            soul: "CODING".to_string(),
+            completion_criteria: criteria("criteria"),
+            inputs: vec![InputSpec::FileRead {
+                path: input_b.to_string_lossy().to_string(),
+            }],
+            output: None,
+            ..Default::default()
+        };
+
+        let resolved_a = resolve_task_inputs(&task_a, &paths).unwrap();
+        let resolved_b = resolve_task_inputs(&task_b, &paths).unwrap();
+
+        assert_eq!(resolved_a.output_root.path, resolved_b.output_root.path);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_ws4_old_incident_regression() {
+        let (base, paths) = temp_paths();
+        fs::create_dir_all(&paths.source_root).unwrap();
+
+        // 1. Repaired incident: valid inputs + omitted output
+        let input_file = paths.source_root.join("main.rs");
+        fs::write(&input_file, "// main").unwrap();
+
+        let repaired_envelope = PlanEnvelope {
+            user_request: "Incident fix".to_string(),
+            intent_summary: "fix".to_string(),
+            parent_completion_criteria: criteria("done"),
+            phases: vec![phase(
+                "phase_1",
+                None,
+                vec![TaskPlan {
+                    description: "Repaired task".to_string(),
+                    soul: "CODING".to_string(),
+                    completion_criteria: criteria("done"),
+                    inputs: vec![InputSpec::FileRead {
+                        path: input_file.to_string_lossy().to_string(),
+                    }],
+                    output: None,
+                    ..Default::default()
+                }],
+            )],
+            ..Default::default()
+        };
+
+        let outcome = intake_validated_plan(&paths, &repaired_envelope).unwrap();
+        assert!(matches!(outcome, IntakeOutcome::Created { .. }));
+
+        let tasks = read_tasks(&paths).unwrap();
+        let subtask = tasks
+            .iter()
+            .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .expect("subtask materialized");
+        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+        assert!(resolved.output_root.creatable);
+        assert!(resolved.output_root.parent_exists);
+        assert!(!resolved.output_root.path.is_empty());
+        assert!(crate::path_safety::contains(&paths.the_cave, std::path::Path::new(&resolved.output_root.path)));
+
+        // Clear tasks file for next part of test
+        let _ = fs::remove_file(paths.tasks.join("tasks.json"));
+
+        // 2. Raw incident: empty inputs + omitted output
+        let raw_envelope = PlanEnvelope {
+            user_request: "Incident raw".to_string(),
+            intent_summary: "raw".to_string(),
+            parent_completion_criteria: criteria("done"),
+            phases: vec![phase(
+                "phase_1",
+                None,
+                vec![TaskPlan {
+                    description: "Raw task".to_string(),
+                    soul: "CODING".to_string(),
+                    completion_criteria: criteria("done"),
+                    inputs: vec![],
+                    output: None,
+                    ..Default::default()
+                }],
+            )],
+            ..Default::default()
+        };
+
+        let raw_outcome = intake_validated_plan(&paths, &raw_envelope).unwrap();
+        let codes = match raw_outcome {
+            IntakeOutcome::NeedsPlanningReview { validation_codes, .. } => validation_codes,
+            other => panic!("expected NeedsPlanningReview, got {other:?}"),
+        };
+        assert!(codes.contains(&"EMPTY_INPUTS".to_string()));
+
+        let tasks_raw = read_tasks(&paths).unwrap();
+        let subtask_count = tasks_raw
+            .iter()
+            .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .count();
+        assert_eq!(subtask_count, 0);
+
         let _ = fs::remove_dir_all(base);
     }
 }
