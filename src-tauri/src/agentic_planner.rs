@@ -1137,6 +1137,11 @@ mod tests {
     }
 
     #[test]
+    fn extraction_rejects_malformed_plan_json_when_plan_attempted() {
+        assert!(extract_json_object_with_key("{ \"phases\": [ }", "phases").is_none());
+    }
+
+    #[test]
     fn normalizes_electron_skill_shape_into_envelope() {
         let plan = serde_json::json!({
             "phases": [

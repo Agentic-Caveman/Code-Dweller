@@ -3,10 +3,9 @@
 //
 // In the promote-on-signal design the trigger net (`agenticTrigger.ts`) decides
 // whether to PRESS the model toward planning. The press is a one-directional
-// attachment appended to the normal streamed turn: it carries the plan format
-// skeleton and nothing else. It deliberately does NOT name the conversational
-// alternative — the soul (CODE_DWELLER.md / AGENTIC_CAVEMAN.md) already holds
-// the converse behavior, and a counterweight here would cancel the press.
+// attachment appended to the normal streamed turn: it is a nudge that preserves
+// the normal conversational/tool-capable path while defining the delimited plan
+// artifact when the request is ready for task-board planning.
 //
 // The model's job is therefore not to answer a meta-question ("is this a
 // task?") but to respond with a primed affordance. Routing keys on the ARTIFACT,
@@ -23,46 +22,47 @@ export const PLAN_START = "%%PLAN_START%%";
 export const PLAN_END = "%%PLAN_END%%";
 
 /**
- * The one-directional promotion appended to the user turn when the net fires.
- * It presses toward planning and carries the format skeleton; it never tells the
- * model to converse instead (the soul owns that branch).
+ * The promotion appended to the user turn when the net fires. It nudges toward
+ * planning without overriding normal live chat/tool behavior.
  */
 export function buildPromotionAttachment(): string {
   return [
-    "This looks like it might be work to build. If it is, return your execution",
-    `plan as one JSON object wrapped EXACTLY in ${PLAN_START} and ${PLAN_END}`,
-    "delimiters, with nothing else between them. Use this plan format:",
+    "This request looks like it might be suitable for task-board planning.",
+    "",
+    "Use the normal response path when that fits the request.",
+    "",
+    "Use the available live tools as usual when memory, repository, file, or project context is needed.",
+    "",
+    `When the request is suitable for task-board planning and the work is ready to hand off to task-board workers, you must include a task-board plan as one JSON object wrapped EXACTLY in ${PLAN_START} and ${PLAN_END}.`,
+    "",
+    `Text outside those delimiters is normal conversation. Only the JSON between the delimiters is parsed as a plan. A response without ${PLAN_START} is a normal assistant response, not a plan failure.`,
     "",
     PLAN_START,
     "{",
-    '  "goal": "one sentence",',
-    '  "phases": [',
-    "    {",
-    '      "phase": 1,',
-    '      "label": "short label",',
-    '      "tasks": [',
-    "        {",
-    '          "id": "t1",',
-    '          "description": "what the worker does",',
-    '          "soul": "CODING | RESEARCH | WRITER | GENERALIST",',
-    '          "completionCriteria": "specific, measurable definition of done",',
-    '          "inputs": [',
-    '            { "kind": "file_read", "path": "src/example.ts" },',
-    '            { "kind": "codebase_search", "root": "source_root", "query": "search terms" },',
-    '            { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
-    "          ],",
-    '          "output": { "kind": "the_cave", "path": "audits/example", "deliverables": ["findings.md"] },',
-    '          "dependsOn": []',
-    "        }",
-    "      ]",
-    "    }",
-    "  ]",
+    '"goal": "one sentence",',
+    '"phases": [',
+    "{",
+    '"phase": 1,',
+    '"label": "short label",',
+    '"tasks": [',
+    "{",
+    '"id": "t1",',
+    '"description": "what the worker does",',
+    '"soul": "CODING | RESEARCH | WRITER | GENERALIST",',
+    '"completionCriteria": "specific, measurable definition of done",',
+    '"inputs": [],',
+    '"output": { "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] },',
+    '"dependsOn": []',
+    "}",
+    "]",
+    "}",
+    "]",
     "}",
     PLAN_END,
     "",
-    "Input kinds: file_read | codebase_search | web_search | dependency | external_read",
-    "Output kinds: the_cave (artifact output) | source_root_write (edit source) | none (coordination only)",
-    "Do NOT use outputRoot or sourceInputs — those names are deprecated.",
+    "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
+    "",
+    "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
   ].join("\n");
 }
 

@@ -10,18 +10,53 @@ import {
 describe("buildPromotionAttachment", () => {
   const attachment = buildPromotionAttachment();
 
-  test("carries the delimiter protocol and the plan skeleton", () => {
-    expect(attachment).toContain(PLAN_START);
-    expect(attachment).toContain(PLAN_END);
-    expect(attachment).toContain('"phases"');
-    expect(attachment).toContain('"soul": "CODING"');
+  test("emits the approved active chat-stream promotion nudge exactly", () => {
+    expect(attachment).toBe([
+      "This request looks like it might be suitable for task-board planning.",
+      "",
+      "Use the normal response path when that fits the request.",
+      "",
+      "Use the available live tools as usual when memory, repository, file, or project context is needed.",
+      "",
+      `When the request is suitable for task-board planning and the work is ready to hand off to task-board workers, you must include a task-board plan as one JSON object wrapped EXACTLY in ${PLAN_START} and ${PLAN_END}.`,
+      "",
+      `Text outside those delimiters is normal conversation. Only the JSON between the delimiters is parsed as a plan. A response without ${PLAN_START} is a normal assistant response, not a plan failure.`,
+      "",
+      PLAN_START,
+      "{",
+      "\"goal\": \"one sentence\",",
+      "\"phases\": [",
+      "{",
+      "\"phase\": 1,",
+      "\"label\": \"short label\",",
+      "\"tasks\": [",
+      "{",
+      "\"id\": \"t1\",",
+      "\"description\": \"what the worker does\",",
+      "\"soul\": \"CODING | RESEARCH | WRITER | GENERALIST\",",
+      "\"completionCriteria\": \"specific, measurable definition of done\",",
+      "\"inputs\": [],",
+      "\"output\": { \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] },",
+      "\"dependsOn\": []",
+      "}",
+      "]",
+      "}",
+      "]",
+      "}",
+      PLAN_END,
+      "",
+      "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
+      "",
+      "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
+    ].join("\n"));
   });
 
-  test("is one-directional — never names the converse alternative", () => {
-    const lower = attachment.toLowerCase();
-    expect(lower).not.toContain("if it's a conversation");
-    expect(lower).not.toContain("just answer");
-    expect(lower).not.toContain("otherwise");
+  test("does not include standalone planner contract text", () => {
+    expect(attachment).not.toContain("AGENTIC PLANNING RESPONSE CONTRACT");
+    expect(attachment).not.toContain("Do not call tools");
+    expect(attachment).not.toContain("Do not explain");
+    expect(attachment).not.toContain("Return exactly one JSON object and nothing else");
+    expect(attachment).not.toContain("Do NOT use outputRoot or sourceInputs");
   });
 });
 
@@ -38,6 +73,14 @@ describe("routePlannerResponse", () => {
     // Routing keys on the delimiter artifact, never on JSON-looking content.
     const route = routePlannerResponse('I could return { "phases": [] } but let me clarify first.');
     expect(route.kind).toBe("converse");
+  });
+
+  test("malformed JSON only routes to plan intake when delimiters are present", () => {
+    const route = routePlannerResponse(`${PLAN_START}\n{ "phases": [ }\n${PLAN_END}`);
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") {
+      expect(route.planText).toBe('{ "phases": [ }');
+    }
   });
 
   test("a delimited plan is extracted and routes to intake", () => {

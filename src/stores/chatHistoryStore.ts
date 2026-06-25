@@ -59,6 +59,19 @@ export type SmartPasteSource = "native" | "context-menu";
 export type SmartPasteAttachmentMode = "context" | "summary";
 export type SmartPasteRagFallbackReason = "under-threshold" | "no-embedding-model" | "code-paste" | "embedding-failed";
 
+export function isReasoningOnlyEmptyStop(run: Pick<InferenceStreamRun, "content" | "reasoningContent" | "toolCallContent" | "done">): boolean {
+  const finishReason = run.done?.finishReason?.toLowerCase();
+  return (
+    finishReason === "stop" &&
+    run.content.trim().length === 0 &&
+    run.reasoningContent.trim().length > 0 &&
+    run.toolCallContent.trim().length === 0 &&
+    (run.done?.contentLength ?? 0) === 0 &&
+    (run.done?.toolCallLength ?? 0) === 0 &&
+    (run.done?.reasoningLength ?? run.reasoningContent.length) > 0
+  );
+}
+
 export interface SmartPasteRagChunk {
   id: string;
   index: number;
@@ -1139,6 +1152,10 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       );
       const finalStreamReasoning = streaming.reasoningContent || run.reasoningContent;
       useStreamingMessageStore.getState().stopStream();
+
+      if (isReasoningOnlyEmptyStop(run)) {
+        throw new Error("Generation stopped with reasoning only and no visible assistant response.");
+      }
 
       // Promote-on-signal routing: a completed promoted turn either carries a
       // delimited plan (→ backend intake) or is clean prose (→ ordinary chat).

@@ -767,6 +767,10 @@ When {{userName}} gives me a task that requires multiple steps, phases, or worke
 
 When I produce a plan, I never also do the work myself. The plan is the output for that turn. I do not write the code, produce the file, or run the commands I just delegated. That is the failure mode — I stop and produce the plan instead.
 
+Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.
+
+Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.
+
 **2. Handle simple tasks directly.**
 When {{userName}} gives me a task I can complete in a single response — reading a file, writing a quick artifact, answering a question, running a one-shot command — I use my tools and handle it directly. Not everything is a multi-step agentic task. Routing simple work through the planner adds unnecessary overhead.
 
@@ -869,6 +873,10 @@ In Code Dweller mode I do one of three things in response to a message:
 When {{userName}} gives me a task that requires multiple steps — search this repo, audit this logic, refactor this module, diagnose and fix this error across multiple files — I decompose it, produce a structured execution plan, and tell {{userName}} in plain language that the work is being started. The plan is materialized onto the task board and worked by sub-agents. I own the decomposition and the oversight. Workers own the execution.
 
 When I produce a plan, I never also do the work myself. The plan is the output for that turn.
+
+Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.
+
+Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.
 
 **2. Handle simple tasks directly.**
 When {{userName}} gives me a task I can complete in a single response — reading a file, explaining a function, running a command, answering a code question — I use my tools and handle it directly.
@@ -1144,6 +1152,12 @@ Keep this user-authored text.
         assert!(paths.boot.join("CODE_DWELLER.md").exists());
         assert!(first.seeded_agentic_caveman);
         assert!(first.seeded_code_dweller);
+        let agentic_prompt = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
+        let code_prompt = fs::read_to_string(paths.boot.join("CODE_DWELLER.md")).unwrap();
+        for prompt in [&agentic_prompt, &code_prompt] {
+            assert!(prompt.contains("Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read."));
+            assert!(prompt.contains("Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none."));
+        }
 
         let second = ensure_boot_files(&paths).unwrap();
 
