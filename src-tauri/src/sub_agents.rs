@@ -355,6 +355,20 @@ pub(crate) fn build_context_package(
     })
 }
 
+/// Pre-spawn readiness gate for a materialized executable subtask. Checks the
+/// genuine, still-reachable failure causes: a source input that is missing /
+/// out-of-root / wrong-kind, or a dependency artifact not yet produced.
+///
+/// WS6: the obsolete `output_root_unavailable` branch was removed. It only ever
+/// fired on the pre-WS4 placeholder record
+/// (`{ path:"", parent_exists:false, creatable:false }`) emitted when an
+/// executable task could not determine an output destination. WS4 deleted that
+/// placeholder: `resolve_authored_output` now returns a creatable record for
+/// every authored output mode (`the_cave`/`source_root_write`/`none`) and errors
+/// out (aborting intake) when an output is genuinely outside an approved root, so
+/// no materialized task can carry a non-creatable output root. The branch was
+/// therefore provably unreachable. Output-destination correctness is now owned by
+/// WS4 routing; this gate no longer second-guesses it.
 pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
     let inputs = metadata.resolved_inputs.as_ref()?;
     for input in &inputs.source_inputs {
@@ -367,12 +381,6 @@ pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'stat
         if !input.kind_matches {
             return Some("source_input_wrong_kind");
         }
-    }
-    if !inputs.output_root.parent_exists
-        || !inputs.output_root.approved_root
-        || !inputs.output_root.creatable
-    {
-        return Some("output_root_unavailable");
     }
     if inputs
         .dependency_inputs
@@ -1069,6 +1077,55 @@ mod readiness_tests {
             readiness_failure(&meta),
             Some("dependency_artifact_unavailable")
         );
+    }
+
+    // WS6 Test H — an explicit `output.kind:"none"` record (WS4 shape: empty
+    // path, all flags true) passes readiness and is never killed by the removed
+    // placeholder gate. This is the incident-proofing invariant: a declared
+    // no-output task spawns.
+    #[test]
+    fn ws6_output_none_record_passes_readiness() {
+        let none_output = ResolvedOutputRoot {
+            path: String::new(),
+            parent_exists: true,
+            approved_root: true,
+            creatable: true,
+        };
+        let meta = metadata_with(ResolvedTaskInputs {
+            source_inputs: vec![ok_source()],
+            output_root: none_output,
+            dependency_inputs: Vec::new(),
+            ..Default::default()
+        });
+        assert!(
+            readiness_failure(&meta).is_none(),
+            "declared no-output task must pass readiness, not output_root_unavailable"
+        );
+    }
+
+    // WS6 Test I — the obsolete placeholder readiness path is gone: there is no
+    // input for which readiness returns `output_root_unavailable`. Genuine source
+    // and dependency checks still fire; the output-root branch does not exist.
+    #[test]
+    fn ws6_no_output_root_unavailable_path_remains() {
+        // Even a deliberately empty/blank output-root record (which the pre-WS4
+        // placeholder would have flagged) no longer yields a readiness failure —
+        // the only remaining failures are genuine source/dependency causes.
+        let blank_output = ResolvedOutputRoot {
+            path: String::new(),
+            parent_exists: false,
+            approved_root: false,
+            creatable: false,
+        };
+        let meta = metadata_with(ResolvedTaskInputs {
+            source_inputs: vec![ok_source()],
+            output_root: blank_output,
+            dependency_inputs: Vec::new(),
+            ..Default::default()
+        });
+        // Source + dependency are fine, and the output-root branch is removed, so
+        // readiness passes — proving no `output_root_unavailable` path survives.
+        assert_eq!(readiness_failure(&meta), None);
     }
 
     #[test]
