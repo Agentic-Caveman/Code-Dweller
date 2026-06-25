@@ -388,6 +388,10 @@ pub struct AgenticTaskMetadata {
     /// Free-text intake triage notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intake_notes: Option<String>,
+    /// Non-executable planning-review repair context. Present only for failed
+    /// planner intake cards; never consumed as executable task data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning_repair_context: Option<PlanningRepairContext>,
     /// Who authored the canonical `task.completion_criteria`. Delegation and
     /// CAVEMAN slot-0 runs require `"CAVEMAN"` (the ratification gate) — never
     /// inferred from the criteria string merely existing.
@@ -417,9 +421,21 @@ impl Default for AgenticTaskMetadata {
             proposed_completion_criteria: None,
             intended_soul_id: None,
             intake_notes: None,
+            planning_repair_context: None,
             completion_criteria_source: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanningRepairContext {
+    pub original_user_request: String,
+    pub raw_response: String,
+    pub parse_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_field_path: Option<String>,
+    pub actionable_schema_correction: String,
 }
 
 /// One acceptance-rubric line: a criterion and the condition under which it

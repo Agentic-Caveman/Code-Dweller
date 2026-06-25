@@ -174,4 +174,20 @@ describe("streamingMessageStore provider", () => {
 
     store.clearStream();
   });
+
+  test("preserves visible narration when reasoning content is also streaming", () => {
+    const store = useStreamingMessageStore.getState();
+    store.clearStream();
+    store.startStream("assistant-reasoning-visible");
+    const provider = getStreamingMessageProvider("assistant-reasoning-visible");
+
+    store.appendReasoning("private chain of thought");
+    store.appendContent("I am checking the manifest now.");
+
+    expect(provider.getContent()).toBe("I am checking the manifest now.");
+    expect(provider.getReasoningContent()).toBe("private chain of thought");
+    expect(provider.getContent()).not.toContain("private chain of thought");
+
+    store.clearStream();
+  });
 });

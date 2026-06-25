@@ -157,7 +157,9 @@ export interface TaskCardControls {
   abandonFailure: boolean;
   /** taskBoardFailureDecision(...insert_prerequisite) — failed pending review only. */
   insertPrerequisite: boolean;
-  /** taskBoardRemoveTask — safe archive for terminal states only. */
+  /** agenticPlanIntake — planning-review repair context only. */
+  repairPlan: boolean;
+  /** taskBoardRemoveTask — safe archive for terminal/planning-review states. */
   archive: boolean;
   /** taskBoardGrantExternalRead — held external_read grant only (WS5). */
   grantExternalRead: boolean;
@@ -167,7 +169,9 @@ export interface TaskCardControls {
   details: true;
 }
 
-export function taskCardControls(task: Pick<TaskBoardTask, "status">): TaskCardControls {
+export function taskCardControls(
+  task: Pick<TaskBoardTask, "status"> & Partial<Pick<TaskBoardTask, "agentic">>,
+): TaskCardControls {
   const status = task.status;
   return {
     cancel: status === "queued" || status === "active" || status === "delegated",
@@ -177,7 +181,8 @@ export function taskCardControls(task: Pick<TaskBoardTask, "status">): TaskCardC
     acceptPartialFailure: status === "failed_pending_review",
     abandonFailure: status === "failed_pending_review",
     insertPrerequisite: status === "failed_pending_review",
-    archive: isTerminalTaskStatus(status),
+    repairPlan: status === "needs_planning_review" && Boolean(task.agentic?.planningRepairContext),
+    archive: isTerminalTaskStatus(status) || status === "needs_planning_review",
     grantExternalRead: status === "blocked_pending_external_read_grant",
     denyExternalRead: status === "blocked_pending_external_read_grant",
     details: true,
@@ -201,6 +206,13 @@ export interface TaskReviewDetails {
   soulId: string | null;
   phaseId: string | null;
   parentTaskId: string | null;
+  planningRepairContext: {
+    originalUserRequest: string;
+    rawResponse: string;
+    parseError: string;
+    failedFieldPath: string | null;
+    actionableSchemaCorrection: string;
+  } | null;
 }
 
 function presentText(value: string | null | undefined): string | null {
@@ -240,5 +252,14 @@ export function taskReviewDetails(task: TaskBoardTask): TaskReviewDetails {
     soulId: presentText(agentic?.soulId),
     phaseId: presentText(agentic?.phaseId),
     parentTaskId: presentText(agentic?.parentTaskId),
+    planningRepairContext: agentic?.planningRepairContext
+      ? {
+          originalUserRequest: agentic.planningRepairContext.originalUserRequest,
+          rawResponse: agentic.planningRepairContext.rawResponse,
+          parseError: agentic.planningRepairContext.parseError,
+          failedFieldPath: presentText(agentic.planningRepairContext.failedFieldPath),
+          actionableSchemaCorrection: agentic.planningRepairContext.actionableSchemaCorrection,
+        }
+      : null,
   };
 }

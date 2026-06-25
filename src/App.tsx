@@ -110,6 +110,7 @@ import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type 
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
 import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
+import { agenticPlanRequest } from "./ipc/agenticPlanner";
 import { formatGenerationDuration } from "./lib/chatGenerationMetrics";
 import { userMessageDisplay } from "./lib/chatMessageDisplay";
 import {
@@ -1763,6 +1764,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const [failureReason, setFailureReason] = useState("");
   const [prerequisiteTitle, setPrerequisiteTitle] = useState("");
   const [prerequisiteCriteria, setPrerequisiteCriteria] = useState("");
+  const [repairingPlan, setRepairingPlan] = useState(false);
   const removeTask = useTaskBoardStore((state) => state.removeTask);
   const verifyTask = useTaskBoardStore((state) => state.verifyTask);
   const rejectTask = useTaskBoardStore((state) => state.rejectTask);
@@ -1808,6 +1810,38 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
     setFailureReason("");
     setPrerequisiteTitle("");
     setPrerequisiteCriteria("");
+  };
+  const submitPlanningRepair = async () => {
+    const context = task.agentic?.planningRepairContext;
+    if (!context || repairingPlan) return;
+    setRepairingPlan(true);
+    try {
+      await agenticPlanRequest({
+        userRequest: [
+          "Repair and replan this malformed task-board plan.",
+          "",
+          "Original user request:",
+          context.originalUserRequest,
+          "",
+          "Parse/intake error:",
+          context.parseError,
+          "",
+          context.failedFieldPath ? `Failed field/path: ${context.failedFieldPath}` : "",
+          "",
+          "Actionable schema correction:",
+          context.actionableSchemaCorrection,
+          "",
+          "Raw failed planner response:",
+          context.rawResponse,
+        ].filter(Boolean).join("\n"),
+        hostMessageId: task.hostMessageId ?? task.taskId,
+        mode: "agentic",
+      });
+      await useTaskBoardStore.getState().loadSnapshot();
+      await removeTask(task.taskId);
+    } finally {
+      setRepairingPlan(false);
+    }
   };
 
   return (
@@ -1962,6 +1996,18 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.32)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
           >
             <Plus size={12} />
+          </button>
+        )}
+        {controls.repairPlan && (
+          <button
+            type="button"
+            title="Repair and replan"
+            data-task-planning-repair-button
+            disabled={repairingPlan}
+            onClick={() => void submitPlanningRepair()}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(77,184,200,0.32)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw size={12} />
           </button>
         )}
         {controls.grantExternalRead && (
@@ -2154,6 +2200,22 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <ReviewDetailRow label="Reviewer notes" value={review.reviewerNotes} />
           <ReviewDetailRow label="Error" value={review.error} tone="red" />
           <ReviewDetailRow label="Blocked reason" value={review.blockedReason} tone="red" />
+          {review.planningRepairContext && (
+            <div data-planning-repair-context>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Planning repair</div>
+              <div className="text-[10.5px] font-semibold leading-[1.45] text-[var(--text-secondary)]">
+                {review.planningRepairContext.parseError}
+              </div>
+              {review.planningRepairContext.failedFieldPath && (
+                <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">
+                  {review.planningRepairContext.failedFieldPath}
+                </div>
+              )}
+              <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-[6px] border border-[var(--glass-border)] bg-[rgba(3,8,14,0.32)] p-2 text-[10px] leading-[1.45] text-[var(--text-secondary)]">
+                {review.planningRepairContext.actionableSchemaCorrection}
+              </pre>
+            </div>
+          )}
           {review.expectedDeliverables.length > 0 && (
             <div data-review-deliverables>
               <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Expected deliverables</div>
@@ -2209,7 +2271,8 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <ReviewDetailRow label="Evidence fingerprint" value={review.lastEvidenceFingerprint} />
           {!review.completionCriteria && !review.agentSummary && !review.reviewVerdict && !review.reviewerNotes &&
             !review.error && !review.blockedReason && review.expectedDeliverables.length === 0 &&
-            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && review.attemptLedger.length === 0 && (
+            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && review.attemptLedger.length === 0 &&
+            !review.planningRepairContext && (
             <div data-review-empty className="text-[10.5px] font-semibold text-[var(--text-muted)]">
               No review details recorded for this task yet.
             </div>

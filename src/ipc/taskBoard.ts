@@ -97,6 +97,14 @@ export interface AttemptLedgerEntry {
   deltaFingerprint?: string | null;
 }
 
+export interface PlanningRepairContext {
+  originalUserRequest: string;
+  rawResponse: string;
+  parseError: string;
+  failedFieldPath?: string | null;
+  actionableSchemaCorrection: string;
+}
+
 /** Agentic plan metadata mirrored from `agentic_types::AgenticTaskMetadata`.
  *  Fields are read-only display data — controls never mutate these. */
 export interface AgenticTaskMetadata {
@@ -112,6 +120,7 @@ export interface AgenticTaskMetadata {
   /** WS5 — external roots a held external_read task is requesting grant for. */
   externalReadRequests?: string[];
   scopedTools?: string[];
+  planningRepairContext?: PlanningRepairContext | null;
 }
 
 export interface PhaseRecord {

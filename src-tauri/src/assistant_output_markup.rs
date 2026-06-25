@@ -21,11 +21,7 @@ pub(crate) struct AssistantOutputMarkupParser {
 
 impl Default for AssistantOutputMarkupParser {
     fn default() -> Self {
-        Self::with_reasoning_delimiters(
-            "<think>".to_string(),
-            "</think>".to_string(),
-            false,
-        )
+        Self::with_reasoning_delimiters("<think>".to_string(), "</think>".to_string(), false)
     }
 }
 
@@ -107,7 +103,9 @@ impl AssistantOutputMarkupParser {
 
             if self.in_fence {
                 let ch = self.pending.remove(0);
-                visible.push(self.emit_visible(ch));
+                if let Some(ch) = self.emit_visible(ch) {
+                    visible.push(ch);
+                }
                 continue;
             }
 
@@ -169,20 +167,22 @@ impl AssistantOutputMarkupParser {
     }
 
     fn emit_visible_text(&mut self, text: &str) -> String {
-        text.chars().map(|ch| self.emit_visible(ch)).collect()
+        text.chars()
+            .filter_map(|ch| self.emit_visible(ch))
+            .collect()
     }
 
-    fn emit_visible(&mut self, ch: char) -> char {
+    fn emit_visible(&mut self, ch: char) -> Option<char> {
         if self.suppress_leading_whitespace && !self.visible_non_whitespace && ch.is_whitespace() {
             self.update_fence_state(ch);
-            return '\0';
+            return None;
         }
         self.suppress_leading_whitespace = false;
         self.update_fence_state(ch);
         if !ch.is_whitespace() {
             self.visible_non_whitespace = true;
         }
-        ch
+        Some(ch)
     }
 
     fn update_fence_state(&mut self, ch: char) {
@@ -249,6 +249,18 @@ mod tests {
         visible.push_str(&final_chunk.visible.replace('\0', ""));
         reasoning.push_str(&final_chunk.reasoning);
         AssistantOutputMarkupChunk { visible, reasoning }
+    }
+
+    #[test]
+    fn suppressed_leading_whitespace_after_hidden_block_is_dropped_not_sentinel() {
+        let mut parser = AssistantOutputMarkupParser::default();
+        let first = parser.consume("<think>hidden</think>\n");
+        let second = parser.consume("\ntext");
+        let final_chunk = parser.finish();
+
+        let visible = format!("{}{}{}", first.visible, second.visible, final_chunk.visible);
+        assert_eq!(visible, "text");
+        assert!(!visible.contains('\0'));
     }
 
     #[test]

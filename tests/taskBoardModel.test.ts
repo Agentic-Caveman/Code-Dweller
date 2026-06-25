@@ -81,9 +81,8 @@ describe("taskCardControls", () => {
     expect(controls.cancel).toBe(false);
   });
 
-  test("planning and agent-review states expose details only — no fake accept/reject", () => {
-    for (const status of ["pending_agent_review", "needs_planning_review"] as TaskStatus[]) {
-      const controls = taskCardControls({ status });
+  test("agent-review state exposes details only — no fake accept/reject", () => {
+    const controls = taskCardControls({ status: "pending_agent_review" });
       expect(controls.verify).toBe(false);
       expect(controls.rejectWithNotes).toBe(false);
       expect(controls.retryFailure).toBe(false);
@@ -92,7 +91,36 @@ describe("taskCardControls", () => {
       expect(controls.insertPrerequisite).toBe(false);
       expect(controls.archive).toBe(false);
       expect(controls.details).toBe(true);
-    }
+  });
+
+  test("planning review exposes details plus safe archive so stale parse failures are removable", () => {
+    const controls = taskCardControls({ status: "needs_planning_review" });
+    expect(controls.verify).toBe(false);
+    expect(controls.rejectWithNotes).toBe(false);
+    expect(controls.retryFailure).toBe(false);
+    expect(controls.acceptPartialFailure).toBe(false);
+    expect(controls.abandonFailure).toBe(false);
+    expect(controls.insertPrerequisite).toBe(false);
+    expect(controls.repairPlan).toBe(false);
+    expect(controls.archive).toBe(true);
+    expect(controls.details).toBe(true);
+  });
+
+  test("planning review exposes repair only when parse context is preserved", () => {
+    const controls = taskCardControls({
+      status: "needs_planning_review",
+      agentic: {
+        planningRepairContext: {
+          originalUserRequest: "Fix the app",
+          rawResponse: '{ "phases": [] }',
+          parseError: "missing field `fromPhase`",
+          failedFieldPath: "phases[].tasks[].inputs[]",
+          actionableSchemaCorrection: "Use file_read for repository files/manifests.",
+        },
+      },
+    });
+    expect(controls.repairPlan).toBe(true);
+    expect(controls.archive).toBe(true);
   });
 
   test("failed pending review exposes real failure-lane decisions", () => {
@@ -119,6 +147,7 @@ describe("taskCardControls", () => {
     const controls = taskCardControls({ status: "blocked_pending_external_read_grant" });
     expect(controls.grantExternalRead).toBe(true);
     expect(controls.denyExternalRead).toBe(true);
+    expect(controls.repairPlan).toBe(false);
     // It is a waiting state — never a failure or review state.
     expect(controls.retryFailure).toBe(false);
     expect(controls.acceptPartialFailure).toBe(false);
@@ -178,6 +207,17 @@ describe("failure lane decision wiring", () => {
     expect(appSource).toContain("data-task-prerequisite-criteria-input");
     expect(appSource).toContain("data-review-attempt-ledger");
     expect(appSource).toContain("failureDecision(task.taskId");
+  });
+
+  test("Planning Review repair control routes through planner request then archives stale card", () => {
+    const appSource = readFileSync("src/App.tsx", "utf-8");
+    expect(appSource).toContain("data-task-planning-repair-button");
+    expect(appSource).toContain("agenticPlanRequest({");
+    expect(appSource).toContain("Repair and replan this malformed task-board plan.");
+    expect(appSource).toContain("context.parseError");
+    expect(appSource).toContain("context.actionableSchemaCorrection");
+    expect(appSource).toContain("await removeTask(task.taskId)");
+    expect(appSource).toContain("data-planning-repair-context");
   });
 });
 
@@ -247,6 +287,7 @@ describe("taskReviewDetails", () => {
     expect(details.phaseId).toBe("phase_build");
     expect(details.attemptLedger[0].correctionPacket?.requiredDelta).toEqual(["add chart"]);
     expect(details.attemptLedger[0].deltaFingerprint).toBe("delta-1");
+    expect(details.planningRepairContext).toBeNull();
   });
 
   test("missing data yields nulls/empties, never invented values", () => {
@@ -265,5 +306,36 @@ describe("taskReviewDetails", () => {
     expect(details.expectedDeliverables).toEqual([]);
     expect(details.evidenceChecks).toEqual([]);
     expect(details.rejectionHistory).toEqual([]);
+    expect(details.planningRepairContext).toBeNull();
+  });
+
+  test("surfaces planning parse repair context without inventing executable details", () => {
+    const details = taskReviewDetails({
+      id: "plan-review-1",
+      taskId: "plan-review-1",
+      description: "Fix live regression",
+      status: "needs_planning_review",
+      created: "2026-06-10T00:00:00Z",
+      source: "agentic-intake",
+      error: "plan parse failed: missing field `fromPhase`",
+      agentic: {
+        executable: false,
+        blockedReason: "plan_parse_error",
+        planningRepairContext: {
+          originalUserRequest: "Fix live regression",
+          rawResponse: '{ "kind": "dependency", "manifests": ["package.json"] }',
+          parseError: "missing field `fromPhase`",
+          failedFieldPath: "phases[].tasks[].inputs[]",
+          actionableSchemaCorrection: "Use file_read for repository files/manifests.",
+        },
+      },
+      stateHistory: [],
+    } as TaskBoardTask);
+
+    expect(details.planningRepairContext?.parseError).toContain("fromPhase");
+    expect(details.planningRepairContext?.rawResponse).toContain("manifests");
+    expect(details.planningRepairContext?.actionableSchemaCorrection).toContain("file_read");
+    expect(details.expectedDeliverables).toEqual([]);
+    expect(details.evidenceChecks).toEqual([]);
   });
 });

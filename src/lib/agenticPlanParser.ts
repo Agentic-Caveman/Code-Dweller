@@ -62,6 +62,14 @@ export function buildPromotionAttachment(): string {
     "",
     "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
     "",
+    "Use file_read for repository files or manifests:",
+    '{ "kind": "file_read", "path": "package.json" }',
+    '{ "kind": "file_read", "path": "bun.lock" }',
+    '{ "kind": "file_read", "path": "src-tauri/Cargo.toml" }',
+    "",
+    "Use dependency only for a deliverable from an earlier task:",
+    '{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
+    "",
     "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
   ].join("\n");
 }

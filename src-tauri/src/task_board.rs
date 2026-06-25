@@ -1,12 +1,12 @@
 use crate::{
     agentic_plan::{
-        validate_and_preflight, DeliverableSpec, EvidenceRequirement, PhasePlan, PlanEnvelope,
-        OutputKind, OutputSpec, TaskPlan, ValidationResult,
+        validate_and_preflight, DeliverableSpec, EvidenceRequirement, OutputKind, OutputSpec,
+        PhasePlan, PlanEnvelope, TaskPlan, ValidationResult,
     },
     agentic_types::{
         AgenticTaskMetadata, BlockerType, DependencyContract, EvidenceCheck, EvidenceSeverity,
         ExpectedDeliverable, ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState,
-        ResolvedTaskInputs, ReviewRetryState,
+        PlanningRepairContext, ResolvedTaskInputs, ReviewRetryState,
     },
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
@@ -229,6 +229,16 @@ fn active_tasks_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
 
 fn archive_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::PathBuf {
     paths.tasks.join("archive").join(format!("{task_id}.json"))
+}
+
+fn can_archive_task_status(status: &TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Completed
+            | TaskStatus::Failed
+            | TaskStatus::Cancelled
+            | TaskStatus::NeedsPlanningReview
+    )
 }
 
 fn observations_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::PathBuf {
@@ -661,7 +671,11 @@ pub(crate) fn apply_external_read_grant(task: &mut TaskBoardTask) -> CommandResu
     if let Some(metadata) = task.agentic.as_mut() {
         metadata.blocked_reason = None;
     }
-    transition_task_status(task, TaskStatus::Queued, Some("external-read-grant".to_string()));
+    transition_task_status(
+        task,
+        TaskStatus::Queued,
+        Some("external-read-grant".to_string()),
+    );
     Ok(())
 }
 
@@ -687,7 +701,11 @@ pub(crate) fn apply_external_read_denial(
     if let Some(metadata) = task.agentic.as_mut() {
         metadata.blocked_reason = Some("external_read_grant_denied".to_string());
     }
-    transition_task_status(task, TaskStatus::Cancelled, Some("external-read-denied".to_string()));
+    transition_task_status(
+        task,
+        TaskStatus::Cancelled,
+        Some("external-read-denied".to_string()),
+    );
     Ok(())
 }
 
@@ -964,12 +982,9 @@ pub fn task_board_remove_task(
         .position(|candidate| candidate.task_id == task_id)
         .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
     let task = tasks.remove(index);
-    if !matches!(
-        task.status,
-        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
-    ) {
+    if !can_archive_task_status(&task.status) {
         return Err(CommandError::TaskBoardFailed(format!(
-            "cannot remove non-terminal task: {task_id}"
+            "cannot remove active task: {task_id}"
         )));
     }
     fs::create_dir_all(paths.tasks.join("archive")).map_err(|error| {
@@ -1158,19 +1173,25 @@ fn resolve_task_inputs(
         match input {
             InputSpec::FileRead { path } => {
                 source_inputs.push(resolve_source_input(
-                    &SourceInputName::Path { named: path.clone() },
+                    &SourceInputName::Path {
+                        named: path.clone(),
+                    },
                     &roots,
                 )?);
             }
             InputSpec::CodebaseSearch { query, .. } => {
                 source_inputs.push(resolve_source_input(
-                    &SourceInputName::Search { scope: query.clone() },
+                    &SourceInputName::Search {
+                        scope: query.clone(),
+                    },
                     &roots,
                 )?);
             }
             InputSpec::WebSearch { query } => {
                 source_inputs.push(resolve_source_input(
-                    &SourceInputName::Search { scope: query.clone() },
+                    &SourceInputName::Search {
+                        scope: query.clone(),
+                    },
                     &roots,
                 )?);
             }
@@ -1185,7 +1206,10 @@ fn resolve_task_inputs(
                     kind_matches: true,
                 });
             }
-            InputSpec::Dependency { from_phase, deliverable } => {
+            InputSpec::Dependency {
+                from_phase,
+                deliverable,
+            } => {
                 dep_names.push(crate::agentic_plan::DependencyInputName {
                     from_phase: from_phase.clone(),
                     deliverable: deliverable.clone(),
@@ -1261,7 +1285,10 @@ fn dependency_contracts(task: &TaskPlan) -> Vec<DependencyContract> {
     task.inputs
         .iter()
         .filter_map(|input| match input {
-            InputSpec::Dependency { from_phase, deliverable } => Some(DependencyContract {
+            InputSpec::Dependency {
+                from_phase,
+                deliverable,
+            } => Some(DependencyContract {
                 from_phase: from_phase.clone(),
                 deliverable: deliverable.clone(),
                 required: true,
@@ -1298,8 +1325,7 @@ fn build_subtask(
     // records the external roots it requested, awaiting an explicit user grant.
     // The requested roots are surfaced to the user; the held-vs-not decision uses
     // the canonical predicate (true iff there is at least one such root).
-    let external_read_requests =
-        crate::external_read_grants::external_read_grant_roots(task);
+    let external_read_requests = crate::external_read_grants::external_read_grant_roots(task);
     let needs_grant = crate::external_read_grants::task_needs_external_read_grant(task);
     let metadata = AgenticTaskMetadata {
         parent_task_id: Some(parent_task_id.to_string()),
@@ -1422,6 +1448,7 @@ pub(crate) fn create_planning_parse_failure_parent(
     paths: &CodeDwellerPaths,
     description: &str,
     reason: &str,
+    repair_context: Option<PlanningRepairContext>,
 ) -> CommandResult<String> {
     let mut parent = blank_task(
         new_task_id(),
@@ -1436,6 +1463,7 @@ pub(crate) fn create_planning_parse_failure_parent(
     parent.agentic = Some(AgenticTaskMetadata {
         executable: Some(false),
         blocked_reason: Some("plan_parse_error".to_string()),
+        planning_repair_context: repair_context,
         ..AgenticTaskMetadata::default()
     });
     let parent_id = parent.task_id.clone();
@@ -2186,13 +2214,25 @@ mod intake_tests {
             .iter()
             .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
             .expect("subtask created");
-        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+        let resolved = subtask
+            .agentic
+            .as_ref()
+            .unwrap()
+            .resolved_inputs
+            .as_ref()
+            .unwrap();
 
         assert!(resolved.artifact_write);
         assert!(!resolved.source_root_write);
-        assert_eq!(resolved.write_scope, crate::agentic_types::WriteScope::DeclaredOutputRootOnly);
+        assert_eq!(
+            resolved.write_scope,
+            crate::agentic_types::WriteScope::DeclaredOutputRootOnly
+        );
         assert!(!resolved.output_root.path.is_empty());
-        assert!(crate::path_safety::contains(&paths.the_cave, std::path::Path::new(&resolved.output_root.path)));
+        assert!(crate::path_safety::contains(
+            &paths.the_cave,
+            std::path::Path::new(&resolved.output_root.path)
+        ));
         assert_ne!(
             std::path::Path::new(&resolved.output_root.path),
             paths.the_cave.as_path(),
@@ -2231,7 +2271,13 @@ mod intake_tests {
             .iter()
             .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
             .expect("subtask created");
-        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+        let resolved = subtask
+            .agentic
+            .as_ref()
+            .unwrap()
+            .resolved_inputs
+            .as_ref()
+            .unwrap();
 
         assert!(!resolved.artifact_write);
         assert!(!resolved.source_root_write);
@@ -2265,12 +2311,24 @@ mod intake_tests {
             .iter()
             .find(|t| t.agentic.as_ref().unwrap().soul_id.as_deref() == Some("CODING"))
             .expect("CODING subtask created");
-        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+        let resolved = subtask
+            .agentic
+            .as_ref()
+            .unwrap()
+            .resolved_inputs
+            .as_ref()
+            .unwrap();
 
         assert!(resolved.artifact_write);
         assert!(resolved.source_root_write);
-        assert_eq!(resolved.write_scope, crate::agentic_types::WriteScope::DeclaredOutputRootOnly);
-        assert!(crate::path_safety::contains(&paths.source_root, std::path::Path::new(&resolved.output_root.path)));
+        assert_eq!(
+            resolved.write_scope,
+            crate::agentic_types::WriteScope::DeclaredOutputRootOnly
+        );
+        assert!(crate::path_safety::contains(
+            &paths.source_root,
+            std::path::Path::new(&resolved.output_root.path)
+        ));
 
         let _ = fs::remove_dir_all(base);
     }
@@ -2366,11 +2424,20 @@ mod intake_tests {
             .iter()
             .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
             .expect("subtask materialized");
-        let resolved = subtask.agentic.as_ref().unwrap().resolved_inputs.as_ref().unwrap();
+        let resolved = subtask
+            .agentic
+            .as_ref()
+            .unwrap()
+            .resolved_inputs
+            .as_ref()
+            .unwrap();
         assert!(resolved.output_root.creatable);
         assert!(resolved.output_root.parent_exists);
         assert!(!resolved.output_root.path.is_empty());
-        assert!(crate::path_safety::contains(&paths.the_cave, std::path::Path::new(&resolved.output_root.path)));
+        assert!(crate::path_safety::contains(
+            &paths.the_cave,
+            std::path::Path::new(&resolved.output_root.path)
+        ));
 
         // Clear tasks file for next part of test
         let _ = fs::remove_file(paths.tasks.join("tasks.json"));
@@ -2397,7 +2464,9 @@ mod intake_tests {
 
         let raw_outcome = intake_validated_plan(&paths, &raw_envelope).unwrap();
         let codes = match raw_outcome {
-            IntakeOutcome::NeedsPlanningReview { validation_codes, .. } => validation_codes,
+            IntakeOutcome::NeedsPlanningReview {
+                validation_codes, ..
+            } => validation_codes,
             other => panic!("expected NeedsPlanningReview, got {other:?}"),
         };
         assert!(codes.contains(&"EMPTY_INPUTS".to_string()));
@@ -2469,14 +2538,23 @@ mod intake_tests {
         let outcome =
             intake_validated_plan(&paths, &external_read_envelope(vec![external_read_task()]))
                 .unwrap();
-        assert!(matches!(outcome, IntakeOutcome::Created { .. }), "well-formed: {outcome:?}");
+        assert!(
+            matches!(outcome, IntakeOutcome::Created { .. }),
+            "well-formed: {outcome:?}"
+        );
         let sub = only_subtask(&paths);
         assert_eq!(sub.status, TaskStatus::BlockedPendingExternalReadGrant);
         // Held, never failure review.
         assert_ne!(sub.status, TaskStatus::FailedPendingReview);
         let meta = sub.agentic.as_ref().unwrap();
-        assert_eq!(meta.blocked_reason.as_deref(), Some("awaiting_external_read_grant"));
-        assert_eq!(meta.external_read_requests, vec!["E:\\code_dweller_controller".to_string()]);
+        assert_eq!(
+            meta.blocked_reason.as_deref(),
+            Some("awaiting_external_read_grant")
+        );
+        assert_eq!(
+            meta.external_read_requests,
+            vec!["E:\\code_dweller_controller".to_string()]
+        );
         // No worker lane was created — nothing spawned.
         assert!(meta.lane_state.is_none());
         let _ = fs::remove_dir_all(base);
@@ -2562,8 +2640,11 @@ mod intake_tests {
             deliverables: vec!["diff2.md".to_string()],
             reason: None,
         });
-        intake_validated_plan(&paths, &external_read_envelope(vec![external_read_task(), t2]))
-            .unwrap();
+        intake_validated_plan(
+            &paths,
+            &external_read_envelope(vec![external_read_task(), t2]),
+        )
+        .unwrap();
         let mut tasks = read_tasks(&paths).unwrap();
         let held: Vec<String> = tasks
             .iter()
@@ -2636,7 +2717,12 @@ mod intake_tests {
         intake_validated_plan(&paths, &external_read_envelope(vec![normal])).unwrap();
         let sub = only_subtask(&paths);
         assert_eq!(sub.status, TaskStatus::Queued);
-        assert!(sub.agentic.as_ref().unwrap().external_read_requests.is_empty());
+        assert!(sub
+            .agentic
+            .as_ref()
+            .unwrap()
+            .external_read_requests
+            .is_empty());
         let _ = fs::remove_dir_all(base);
     }
 }
@@ -2742,6 +2828,15 @@ mod tests {
             initial_intake_status_for_source("failure-lane-prerequisite"),
             TaskIntakeStatus::NotRequired
         );
+    }
+
+    #[test]
+    fn planning_review_status_is_archivable_but_active_work_is_not() {
+        assert!(can_archive_task_status(&TaskStatus::NeedsPlanningReview));
+        assert!(can_archive_task_status(&TaskStatus::Completed));
+        assert!(!can_archive_task_status(&TaskStatus::Queued));
+        assert!(!can_archive_task_status(&TaskStatus::Active));
+        assert!(!can_archive_task_status(&TaskStatus::Delegated));
     }
 
     #[test]

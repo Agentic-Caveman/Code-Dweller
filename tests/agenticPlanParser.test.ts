@@ -47,6 +47,14 @@ describe("buildPromotionAttachment", () => {
       "",
       "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
       "",
+      "Use file_read for repository files or manifests:",
+      "{ \"kind\": \"file_read\", \"path\": \"package.json\" }",
+      "{ \"kind\": \"file_read\", \"path\": \"bun.lock\" }",
+      "{ \"kind\": \"file_read\", \"path\": \"src-tauri/Cargo.toml\" }",
+      "",
+      "Use dependency only for a deliverable from an earlier task:",
+      "{ \"kind\": \"dependency\", \"fromPhase\": \"phase_1\", \"deliverable\": \"findings.md\" }",
+      "",
       "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
     ].join("\n"));
   });
@@ -57,6 +65,17 @@ describe("buildPromotionAttachment", () => {
     expect(attachment).not.toContain("Do not explain");
     expect(attachment).not.toContain("Return exactly one JSON object and nothing else");
     expect(attachment).not.toContain("Do NOT use outputRoot or sourceInputs");
+  });
+
+  test("shows dependency shape and routes repository manifests through file_read", () => {
+    expect(attachment).toContain(
+      '{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
+    );
+    expect(attachment).toContain('{ "kind": "file_read", "path": "package.json" }');
+    expect(attachment).toContain('{ "kind": "file_read", "path": "bun.lock" }');
+    expect(attachment).toContain('{ "kind": "file_read", "path": "src-tauri/Cargo.toml" }');
+    expect(attachment).not.toContain('"manifests"');
+    expect(attachment).not.toContain('{ "kind": "dependency", "manifests"');
   });
 });
 

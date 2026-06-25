@@ -20,6 +20,7 @@
 //! non-executable `needs_planning_review` item; validation failures go through
 //! intake's own needs-review path; resolution failures create nothing.
 
+use crate::agentic_types::PlanningRepairContext;
 use crate::{
     agentic_plan::PlanEnvelope,
     autonomous::AutonomousState,
@@ -291,7 +292,9 @@ fn synthesize_phase_identity(phase: &mut Map<String, Value>, index: usize) {
     if !has_id {
         let id = match phase.get("phase") {
             Some(Value::Number(number)) => format!("phase_{number}"),
-            Some(Value::String(text)) if !text.trim().is_empty() => format!("phase_{}", text.trim()),
+            Some(Value::String(text)) if !text.trim().is_empty() => {
+                format!("phase_{}", text.trim())
+            }
             _ => format!("phase_{}", index + 1),
         };
         phase.insert("id".to_string(), Value::String(id));
@@ -358,7 +361,8 @@ fn normalize_task(task: &mut Map<String, Value>) {
                     d.get("fromPhase").and_then(Value::as_str),
                     d.get("deliverable").and_then(Value::as_str),
                 ) {
-                    combined.push(json!({ "kind": "dependency", "fromPhase": fp, "deliverable": del }));
+                    combined
+                        .push(json!({ "kind": "dependency", "fromPhase": fp, "deliverable": del }));
                 }
             }
         }
@@ -651,11 +655,10 @@ where
         repair_count += 1;
         // The repair prompt always carries the ORIGINAL authored plan plus the
         // CURRENT error set (Electron parity).
-        let messages =
-            match build_repair_messages(paths, &original_plan_json, &last_errors, mode) {
-                Ok(messages) => messages,
-                Err(_) => continue,
-            };
+        let messages = match build_repair_messages(paths, &original_plan_json, &last_errors, mode) {
+            Ok(messages) => messages,
+            Err(_) => continue,
+        };
         let raw = match repair_infer(messages).await {
             Ok(raw) => raw,
             Err(_) => continue,
@@ -702,7 +705,13 @@ fn surface_parse_failure(
     reason: &str,
     raw: &str,
 ) -> AgenticPlanResponse {
-    let parent = create_planning_parse_failure_parent(app, paths, user_request, reason);
+    let parent = create_planning_parse_failure_parent(
+        app,
+        paths,
+        user_request,
+        reason,
+        Some(build_planning_repair_context(user_request, raw, reason)),
+    );
     let _ = emit_task_event(
         app,
         paths,
@@ -727,6 +736,36 @@ fn surface_parse_failure(
         ));
     }
     response
+}
+
+const DEPENDENCY_FILE_READ_CORRECTION: &str = r#"The plan used dependency for repository files/manifests.
+
+Use file_read for repository files/manifests:
+{ "kind": "file_read", "path": "package.json" }
+
+Use dependency only for prior task deliverables:
+{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }"#;
+
+fn build_planning_repair_context(
+    user_request: &str,
+    raw_response: &str,
+    parse_error: &str,
+) -> PlanningRepairContext {
+    let dependency_manifest_shape = raw_response.contains("\"kind\"")
+        && raw_response.contains("\"dependency\"")
+        && raw_response.contains("\"manifests\"");
+    PlanningRepairContext {
+        original_user_request: user_request.to_string(),
+        raw_response: raw_response.to_string(),
+        parse_error: parse_error.to_string(),
+        failed_field_path: dependency_manifest_shape
+            .then(|| "phases[].tasks[].inputs[]".to_string()),
+        actionable_schema_correction: if dependency_manifest_shape {
+            DEPENDENCY_FILE_READ_CORRECTION.to_string()
+        } else {
+            "Repair the plan JSON so it matches the planner schema, then resubmit it through normal plan intake.".to_string()
+        },
+    }
 }
 
 #[tauri::command]
@@ -796,9 +835,15 @@ pub async fn agentic_plan_request(
     };
 
     // 2-6. Extract → normalize → repair → validated intake → ignition.
-    let response =
-        process_planner_output(&app, &paths, &raw, &user_request, request.host_message_id.as_deref(), request.mode.as_deref())
-            .await?;
+    let response = process_planner_output(
+        &app,
+        &paths,
+        &raw,
+        &user_request,
+        request.host_message_id.as_deref(),
+        request.mode.as_deref(),
+    )
+    .await?;
     // Keep the unused binding lint honest: executor_state participates through
     // wake_from_app's app-state lookup; reference it so the dependency is explicit.
     let _ = executor_state;
@@ -1244,6 +1289,30 @@ mod tests {
     }
 
     #[test]
+    fn dependency_manifests_parse_failure_gets_actionable_repair_context() {
+        let raw = r#"{ "phases": [{ "tasks": [{ "inputs": [{ "kind": "dependency", "manifests": ["package.json"] }] }] }] }"#;
+        let context =
+            build_planning_repair_context("Fix live regression", raw, "missing field `fromPhase`");
+
+        assert_eq!(context.original_user_request, "Fix live regression");
+        assert_eq!(context.raw_response, raw);
+        assert!(context.parse_error.contains("fromPhase"));
+        assert_eq!(
+            context.failed_field_path.as_deref(),
+            Some("phases[].tasks[].inputs[]")
+        );
+        assert!(context
+            .actionable_schema_correction
+            .contains("Use file_read for repository files/manifests"));
+        assert!(context.actionable_schema_correction.contains(
+            r#"{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }"#
+        ));
+        assert!(!context
+            .actionable_schema_correction
+            .contains("\"manifests\""));
+    }
+
+    #[test]
     fn repair_prompt_contains_original_plan_and_localized_errors() {
         let original = r#"{ "phases": [] }"#;
         let errors = vec![
@@ -1474,10 +1543,17 @@ mod tests {
         });
         let envelope = normalize_plan_value(plan, "test").expect("envelope");
         let task = &envelope.phases[0].tasks[0];
-        assert_eq!(task.inputs.len(), 2,
-            "sourceInputs should be translated into inputs[]");
-        assert!(matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/lib.rs"));
-        assert!(matches!(&task.inputs[1], crate::agentic_plan::InputSpec::CodebaseSearch { query, .. } if query == "fn main"));
+        assert_eq!(
+            task.inputs.len(),
+            2,
+            "sourceInputs should be translated into inputs[]"
+        );
+        assert!(
+            matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/lib.rs")
+        );
+        assert!(
+            matches!(&task.inputs[1], crate::agentic_plan::InputSpec::CodebaseSearch { query, .. } if query == "fn main")
+        );
         let out = task.output.as_ref().expect("output");
         assert!(matches!(out.kind, crate::agentic_plan::OutputKind::TheCave));
         assert_eq!(out.path.as_deref(), Some("/some/output/path"));
@@ -1501,8 +1577,10 @@ mod tests {
         let envelope = normalize_plan_value(plan, "test").expect("envelope");
         let task = &envelope.phases[0].tasks[0];
         assert_eq!(task.inputs.len(), 1);
-        assert!(matches!(&task.inputs[0], crate::agentic_plan::InputSpec::Dependency { from_phase, deliverable }
-            if from_phase == "phase_0" && deliverable == "findings.md"));
+        assert!(
+            matches!(&task.inputs[0], crate::agentic_plan::InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_0" && deliverable == "findings.md")
+        );
     }
 
     #[test]
@@ -1529,14 +1607,22 @@ mod tests {
         let task = &envelope.phases[0].tasks[0];
         // Only the canonical `inputs` entry should survive; `sourceInputs` discarded.
         assert_eq!(task.inputs.len(), 1);
-        assert!(matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/main.rs"));
+        assert!(
+            matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/main.rs")
+        );
     }
 
     #[test]
     fn json_only_directive_describes_canonical_schema() {
         let directive = json_only_directive();
-        assert!(directive.contains("\"inputs\""), "directive must mention inputs");
-        assert!(directive.contains("\"output\""), "directive must mention output");
+        assert!(
+            directive.contains("\"inputs\""),
+            "directive must mention inputs"
+        );
+        assert!(
+            directive.contains("\"output\""),
+            "directive must mention output"
+        );
         // The directive may mention outputRoot only to deprecate it.
         assert!(
             !directive.contains("outputRoot") || directive.to_lowercase().contains("do not use"),

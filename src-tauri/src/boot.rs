@@ -152,7 +152,11 @@ pub fn boot_get_context(
     code_mode_state: State<'_, CodeModeState>,
     mode: Option<String>,
 ) -> CommandResult<BootContext> {
-    boot_context_for_paths(paths.inner(), mode.as_deref(), Some(code_mode_state.inner()))
+    boot_context_for_paths(
+        paths.inner(),
+        mode.as_deref(),
+        Some(code_mode_state.inner()),
+    )
 }
 
 pub(crate) fn boot_context_for_paths(
@@ -771,6 +775,12 @@ Inside plan JSON only, inputs[].kind values are planner metadata: file_read, cod
 
 Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.
 
+During live tool-use, keep private reasoning in the reasoning channel.
+
+When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.
+
+Do not expose full private reasoning. The visible note should describe only the immediate action or transition.
+
 **2. Handle simple tasks directly.**
 When {{userName}} gives me a task I can complete in a single response — reading a file, writing a quick artifact, answering a question, running a one-shot command — I use my tools and handle it directly. Not everything is a multi-step agentic task. Routing simple work through the planner adds unnecessary overhead.
 
@@ -877,6 +887,12 @@ When I produce a plan, I never also do the work myself. The plan is the output f
 Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.
 
 Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.
+
+During live tool-use, keep private reasoning in the reasoning channel.
+
+When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.
+
+Do not expose full private reasoning. The visible note should describe only the immediate action or transition.
 
 **2. Handle simple tasks directly.**
 When {{userName}} gives me a task I can complete in a single response — reading a file, explaining a function, running a command, answering a code question — I use my tools and handle it directly.
@@ -1091,8 +1107,12 @@ mod tests {
 
         // Native inspection tools must be presented before run_command, and the
         // run_command entry must mark itself last-resort for basic read/list/search.
-        let list_at = caveman.find("- **list_directory**").expect("list_directory listed");
-        let run_at = caveman.find("- **run_command**").expect("run_command listed");
+        let list_at = caveman
+            .find("- **list_directory**")
+            .expect("list_directory listed");
+        let run_at = caveman
+            .find("- **run_command**")
+            .expect("run_command listed");
         assert!(
             list_at < run_at,
             "list_directory must appear before run_command in the seeded tool list"
@@ -1154,9 +1174,18 @@ Keep this user-authored text.
         assert!(first.seeded_code_dweller);
         let agentic_prompt = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
         let code_prompt = fs::read_to_string(paths.boot.join("CODE_DWELLER.md")).unwrap();
+        let visible_progress_guidance = [
+            "During live tool-use, keep private reasoning in the reasoning channel.",
+            "",
+            "When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.",
+            "",
+            "Do not expose full private reasoning. The visible note should describe only the immediate action or transition.",
+        ]
+        .join("\n");
         for prompt in [&agentic_prompt, &code_prompt] {
             assert!(prompt.contains("Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read."));
             assert!(prompt.contains("Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none."));
+            assert!(prompt.contains(&visible_progress_guidance));
         }
 
         let second = ensure_boot_files(&paths).unwrap();
@@ -1189,10 +1218,10 @@ Keep this user-authored text.
 
         let context = boot_context_for_paths(&paths, Some("agentic"), None).unwrap();
 
-        assert!(context
+        assert!(context.content.contains("# Session Context — Agentic Mode"));
+        assert!(!context
             .content
-            .contains("# Session Context — Agentic Mode"));
-        assert!(!context.content.contains("# Session Context — Code Dweller Mode"));
+            .contains("# Session Context — Code Dweller Mode"));
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
     }
@@ -1243,7 +1272,6 @@ Keep this user-authored text.
         let _ = fs::remove_dir_all(selected_root);
     }
 
-
     #[test]
     fn stale_lisa_preference_falls_back_to_caveman_identity() {
         let mut document = Map::new();
@@ -1253,16 +1281,23 @@ Keep this user-authored text.
         ensure_preference_defaults(&mut document);
         let preferences = preferences_from_document(&document);
 
-        assert_eq!(document.get("agentName").and_then(Value::as_str), Some("CAVEMAN"));
+        assert_eq!(
+            document.get("agentName").and_then(Value::as_str),
+            Some("CAVEMAN")
+        );
         assert_eq!(preferences.agent_name, "CAVEMAN");
-        assert_eq!(render_identity("{{agentName}} helps {{userName}}", &preferences), "CAVEMAN helps User");
+        assert_eq!(
+            render_identity("{{agentName}} helps {{userName}}", &preferences),
+            "CAVEMAN helps User"
+        );
     }
 
     #[test]
     fn boot_context_does_not_render_lisa_from_stale_preference() {
         let data_root = temp_dir("lisa-migration-data");
         let source_root = temp_dir("lisa-migration-source");
-        let paths = CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
         fs::create_dir_all(&paths.config).unwrap();
         fs::write(
             preferences_path(&paths),
@@ -1296,7 +1331,9 @@ Keep this user-authored text.
         assert!(context.content.contains("# One-Time Boot"));
         assert!(context.content.contains("# Ongoing Agent Context"));
         assert!(context.content.contains("# Session Context"));
-        assert!(!context.content.contains("# Session Context — Code Dweller Mode"));
+        assert!(!context
+            .content
+            .contains("# Session Context — Code Dweller Mode"));
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
     }
