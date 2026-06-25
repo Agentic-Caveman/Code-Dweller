@@ -17,6 +17,7 @@ const ALL_STATUSES: TaskStatus[] = [
   "pending_agent_review",
   "failed_pending_review",
   "pending_user_review",
+  "blocked_pending_external_read_grant",
   "completed",
   "failed",
   "cancelled",
@@ -112,6 +113,42 @@ describe("taskCardControls", () => {
       expect(controls.cancel).toBe(false);
       expect(controls.verify).toBe(false);
     }
+  });
+
+  test("held external_read grant exposes grant/deny, not review or failure controls (WS5)", () => {
+    const controls = taskCardControls({ status: "blocked_pending_external_read_grant" });
+    expect(controls.grantExternalRead).toBe(true);
+    expect(controls.denyExternalRead).toBe(true);
+    // It is a waiting state — never a failure or review state.
+    expect(controls.retryFailure).toBe(false);
+    expect(controls.acceptPartialFailure).toBe(false);
+    expect(controls.abandonFailure).toBe(false);
+    expect(controls.verify).toBe(false);
+    expect(controls.rejectWithNotes).toBe(false);
+    expect(controls.cancel).toBe(false);
+    expect(controls.archive).toBe(false);
+    expect(controls.details).toBe(true);
+  });
+
+  test("non-held states never expose external_read grant/deny controls", () => {
+    for (const status of [
+      "queued",
+      "active",
+      "failed_pending_review",
+      "pending_user_review",
+      "completed",
+    ] as TaskStatus[]) {
+      const controls = taskCardControls({ status });
+      expect(controls.grantExternalRead).toBe(false);
+      expect(controls.denyExternalRead).toBe(false);
+    }
+  });
+
+  test("AWAITING GRANT is a non-red waiting state, not failure review (WS5)", () => {
+    const meta = taskStatusMeta.blocked_pending_external_read_grant;
+    expect(meta.label).toBe("AWAITING GRANT");
+    expect(meta.cardClass.includes("217,85,85")).toBe(false);
+    expect(isTerminalTaskStatus("blocked_pending_external_read_grant")).toBe(false);
   });
 
   test("no pause control exists — backend has no pause command", () => {

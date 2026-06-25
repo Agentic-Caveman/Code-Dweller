@@ -3,8 +3,10 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import { subAgentSnapshot, type AgentLaneRecord, type SubAgentSnapshot } from "../ipc/subAgents";
 import {
   taskBoardCreateTask,
+  taskBoardDenyExternalRead,
   taskBoardFailureDecision,
   taskBoardGetObservations,
+  taskBoardGrantExternalRead,
   taskBoardIssueBinding,
   taskBoardRejectTask,
   taskBoardRemoveTask,
@@ -74,6 +76,8 @@ interface TaskBoardStore {
   verifyTask: (taskId: string) => Promise<TaskBoardTask>;
   rejectTask: (taskId: string, reason: string) => Promise<TaskBoardTask>;
   failureDecision: (taskId: string, decision: FailureLaneDecision) => Promise<TaskBoardTask>;
+  grantExternalRead: (taskId: string) => Promise<TaskBoardTask>;
+  denyExternalRead: (taskId: string, reason: string) => Promise<TaskBoardTask>;
   issueBinding: (agentId: string, taskId: string) => Promise<BindingSnapshot>;
   removeTask: (taskId: string) => Promise<TaskArchiveResult>;
 }
@@ -189,6 +193,18 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
 
   failureDecision: async (taskId, decision) => {
     const task = await taskBoardFailureDecision(taskId, decision);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  grantExternalRead: async (taskId) => {
+    const task = await taskBoardGrantExternalRead(taskId);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  denyExternalRead: async (taskId, reason) => {
+    const task = await taskBoardDenyExternalRead(taskId, reason);
     await get().loadSnapshot();
     return task;
   },

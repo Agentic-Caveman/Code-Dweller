@@ -1624,6 +1624,12 @@ function TaskBoardDrawer({
       empty: "No tasks awaiting your review.",
     },
     {
+      id: "blocked_pending_external_read_grant",
+      label: "Awaiting External-Read Grant",
+      statuses: ["blocked_pending_external_read_grant"],
+      empty: "No tasks awaiting external-read approval.",
+    },
+    {
       id: "terminal",
       label: "Completed / Failed / Cancelled",
       statuses: ["completed", "failed", "cancelled"],
@@ -1761,6 +1767,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const verifyTask = useTaskBoardStore((state) => state.verifyTask);
   const rejectTask = useTaskBoardStore((state) => state.rejectTask);
   const failureDecision = useTaskBoardStore((state) => state.failureDecision);
+  const grantExternalRead = useTaskBoardStore((state) => state.grantExternalRead);
+  const denyExternalRead = useTaskBoardStore((state) => state.denyExternalRead);
   const setStatus = useTaskBoardStore((state) => state.setStatus);
   const meta = taskStatusMeta[task.status];
   const controls = taskCardControls(task);
@@ -1824,6 +1832,17 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         </span>
       </div>
       <div data-task-title className="line-clamp-2 text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{task.description}</div>
+      {task.status === "blocked_pending_external_read_grant" && (
+        <div
+          data-task-external-read-grant-notice
+          className="mono mt-2 rounded-[6px] border border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)] px-2 py-1 text-[9.5px] font-semibold leading-[1.4] text-[var(--status-amber)]"
+        >
+          Waiting for external-read approval
+          {task.agentic?.externalReadRequests?.length
+            ? `: ${task.agentic.externalReadRequests.join(", ")}`
+            : ""}
+        </div>
+      )}
       <div className="mt-2 flex items-center gap-2">
         <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">
           {task.assignedAgent ? `${task.assignedAgent} · ` : ""}
@@ -1920,6 +1939,28 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.32)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
           >
             <Plus size={12} />
+          </button>
+        )}
+        {controls.grantExternalRead && (
+          <button
+            type="button"
+            title="Grant external-read access and resume"
+            data-task-grant-external-read-button
+            onClick={() => void grantExternalRead(task.taskId)}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
+          >
+            <Check size={12} />
+          </button>
+        )}
+        {controls.denyExternalRead && (
+          <button
+            type="button"
+            title="Deny external-read access"
+            data-task-deny-external-read-button
+            onClick={() => void denyExternalRead(task.taskId, "External-read access denied by user")}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+          >
+            <X size={12} />
           </button>
         )}
         {controls.archive && (

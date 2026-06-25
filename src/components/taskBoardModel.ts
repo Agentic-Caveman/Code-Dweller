@@ -17,6 +17,7 @@ import {
   CircleX,
   Clock,
   FileQuestion,
+  KeyRound,
   Play,
   SearchCheck,
   UserCheck,
@@ -87,6 +88,16 @@ export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
     cardClass: "border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)]",
     accentClass: "text-[var(--status-amber)]",
   },
+  // WS5 — waiting for an external-read grant. Deliberately NOT red: this is a
+  // waiting state, not a failure and not under review. Amber/gold "awaiting
+  // approval", distinct from FAILURE REVIEW (red) and AGENT/USER REVIEW.
+  blocked_pending_external_read_grant: {
+    label: "AWAITING GRANT",
+    tone: "amber",
+    icon: KeyRound,
+    cardClass: "border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)]",
+    accentClass: "text-[var(--status-amber)]",
+  },
   completed: {
     label: "COMPLETED",
     tone: "green",
@@ -123,6 +134,7 @@ export function taskStatusOrder(status: TaskStatus): number {
     "pending_agent_review",
     "failed_pending_review",
     "pending_user_review",
+    "blocked_pending_external_read_grant",
     "completed",
     "failed",
     "cancelled",
@@ -147,6 +159,10 @@ export interface TaskCardControls {
   insertPrerequisite: boolean;
   /** taskBoardRemoveTask — safe archive for terminal states only. */
   archive: boolean;
+  /** taskBoardGrantExternalRead — held external_read grant only (WS5). */
+  grantExternalRead: boolean;
+  /** taskBoardDenyExternalRead — held external_read grant only (WS5). */
+  denyExternalRead: boolean;
   /** Activity/details modal — always available. */
   details: true;
 }
@@ -162,6 +178,8 @@ export function taskCardControls(task: Pick<TaskBoardTask, "status">): TaskCardC
     abandonFailure: status === "failed_pending_review",
     insertPrerequisite: status === "failed_pending_review",
     archive: isTerminalTaskStatus(status),
+    grantExternalRead: status === "blocked_pending_external_read_grant",
+    denyExternalRead: status === "blocked_pending_external_read_grant",
     details: true,
   };
 }

@@ -63,6 +63,7 @@ const STATUS_META: Record<TaskStatus, { label: string; icon: LucideIcon; color: 
   pending_agent_review: { label: "Pending Agent Review", icon: Clock, color: "var(--status-amber)" },
   failed_pending_review: { label: "Pending User Review", icon: AlertTriangle, color: "var(--status-amber)" },
   pending_user_review: { label: "Pending User Review", icon: Clock, color: "var(--accent-gold)" },
+  blocked_pending_external_read_grant: { label: "Awaiting Grant", icon: Clock, color: "var(--status-amber)" },
   completed: { label: "Completed", icon: CheckCircle2, color: "var(--status-green)" },
   failed: { label: "Failed/Cancelled", icon: AlertTriangle, color: "var(--status-red)" },
   cancelled: { label: "Failed/Cancelled", icon: Circle, color: "var(--status-red)" },

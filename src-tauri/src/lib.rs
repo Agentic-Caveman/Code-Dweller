@@ -9,6 +9,7 @@ mod console;
 mod data_portability;
 mod embeddings;
 mod execution_stream;
+mod external_read_grants;
 mod frontier;
 mod hints;
 mod incognito;
@@ -50,6 +51,7 @@ pub fn run() {
         .manage(sidecar::EmbeddingSidecarState::default())
         .manage(inference::InferenceState::default())
         .manage(task_board::TaskBoardState::default())
+        .manage(external_read_grants::GrantRegistry::default())
         .manage(task_executor::TaskExecutorState::default())
         .manage(pulse::PulseState::default())
         .manage(tools::ToolRuntimeState::default())
@@ -219,6 +221,8 @@ pub fn run() {
             task_board::task_board_set_status,
             task_board::task_board_verify_task,
             task_board::task_board_reject_task,
+            task_board::task_board_grant_external_read,
+            task_board::task_board_deny_external_read,
             task_board::task_board_issue_binding,
             task_board::task_board_remove_task,
             task_board::task_board_run_probe,

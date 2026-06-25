@@ -305,6 +305,12 @@ pub struct AgenticTaskMetadata {
     pub reviewer_verdict: Option<ReviewerVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    /// WS5 — external roots this task requested grant for. Populated at intake
+    /// when the task holds at `blocked_pending_external_read_grant`; surfaced to
+    /// the grant/deny UI so the user can see exactly which out-of-root path is
+    /// being requested. Empty for every non-`external_read` task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_read_requests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane_state: Option<AgentLaneRecord>,
     #[serde(default)]
@@ -342,6 +348,7 @@ impl Default for AgenticTaskMetadata {
             deliverables: Vec::new(),
             reviewer_verdict: None,
             blocked_reason: None,
+            external_read_requests: Vec::new(),
             lane_state: None,
             scoped_tools: Vec::new(),
             proposed_completion_criteria: None,

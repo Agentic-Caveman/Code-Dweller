@@ -51,6 +51,11 @@ pub enum TaskStatus {
     PendingAgentReview,
     FailedPendingReview,
     PendingUserReview,
+    /// WS5 — a correctly-authored `external_read` task that passed WS3 preflight
+    /// and is waiting for an explicit user/root grant. NOT a failure, NOT under
+    /// review, NOT executing: a held materialization state. Granting resumes the
+    /// task (→ Queued); denial terminates it cleanly (→ Cancelled).
+    BlockedPendingExternalReadGrant,
     Completed,
     Failed,
     Cancelled,
@@ -629,6 +634,137 @@ pub fn task_board_reject_task(
     Ok(next)
 }
 
+// ---------------------------------------------------------------------------
+// WS5 — external_read held-grant resume / denial
+//
+// A task held at `blocked_pending_external_read_grant` is well-formed and waiting
+// (it passed WS3 preflight). The user's decision moves it off the held state:
+//   - grant → resume EXACTLY where it stopped: transition to Queued so the pump
+//     spawns it next wake. No planner rerun, no preflight rerun, no task
+//     recreation — the materialized record already exists.
+//   - deny → terminate cleanly: transition to Cancelled (a clean blocked/denied
+//     terminal). NEVER FailedPendingReview, no reviewer, no retry. The planner
+//     was correct; the user simply denied access.
+// ---------------------------------------------------------------------------
+
+/// Pure mutation: resume a held external_read task. Errors if the task is not in
+/// the held state, so a stray grant can never disturb an executing/queued task.
+pub(crate) fn apply_external_read_grant(task: &mut TaskBoardTask) -> CommandResult<()> {
+    if task.status != TaskStatus::BlockedPendingExternalReadGrant {
+        return Err(CommandError::TaskBoardFailed(format!(
+            "task {} is not awaiting an external-read grant (status: {:?})",
+            task.task_id, task.status
+        )));
+    }
+    task.error = None;
+    task.activation_policy = Some(ActivationPolicy::ResumeWhenFree);
+    if let Some(metadata) = task.agentic.as_mut() {
+        metadata.blocked_reason = None;
+    }
+    transition_task_status(task, TaskStatus::Queued, Some("external-read-grant".to_string()));
+    Ok(())
+}
+
+/// Pure mutation: deny a held external_read task into a clean terminal state.
+/// Errors if the task is not in the held state.
+pub(crate) fn apply_external_read_denial(
+    task: &mut TaskBoardTask,
+    reason: &str,
+) -> CommandResult<()> {
+    if task.status != TaskStatus::BlockedPendingExternalReadGrant {
+        return Err(CommandError::TaskBoardFailed(format!(
+            "task {} is not awaiting an external-read grant (status: {:?})",
+            task.task_id, task.status
+        )));
+    }
+    let reason = reason.trim();
+    let effective = if reason.is_empty() {
+        "External-read access denied by user".to_string()
+    } else {
+        reason.to_string()
+    };
+    task.error = Some(effective);
+    if let Some(metadata) = task.agentic.as_mut() {
+        metadata.blocked_reason = Some("external_read_grant_denied".to_string());
+    }
+    transition_task_status(task, TaskStatus::Cancelled, Some("external-read-denied".to_string()));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn task_board_grant_external_read(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    grants: State<'_, crate::external_read_grants::GrantRegistry>,
+    task_id: String,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = read_tasks(&paths)?;
+    let task = tasks
+        .iter_mut()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    // Record the approval scoped to (task, root) before flipping state.
+    let roots: Vec<String> = task
+        .agentic
+        .as_ref()
+        .map(|m| m.external_read_requests.clone())
+        .unwrap_or_default();
+    for root in &roots {
+        grants.record_grant(&task_id, root);
+    }
+    apply_external_read_grant(task)?;
+    let next = task.clone();
+    write_tasks(&paths, &tasks)?;
+    emit_task_event(
+        &app,
+        &paths,
+        ExecutionEventType::TaskStateChanged,
+        json!({ "taskId": task_id, "status": TaskStatus::Queued }),
+    )?;
+    emit_board_updated(&app, &paths)?;
+    // Resume: the now-queued task is immediately eligible to spawn.
+    crate::task_executor::wake_from_app(
+        &app,
+        crate::task_executor::QueueWakeTrigger::TaskQueued,
+        "external-read grant approved",
+    );
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn task_board_deny_external_read(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    grants: State<'_, crate::external_read_grants::GrantRegistry>,
+    task_id: String,
+    reason: String,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = read_tasks(&paths)?;
+    let task = tasks
+        .iter_mut()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    let roots: Vec<String> = task
+        .agentic
+        .as_ref()
+        .map(|m| m.external_read_requests.clone())
+        .unwrap_or_default();
+    for root in &roots {
+        grants.record_denial(&task_id, root);
+    }
+    apply_external_read_denial(task, &reason)?;
+    let next = task.clone();
+    write_tasks(&paths, &tasks)?;
+    emit_task_event(
+        &app,
+        &paths,
+        ExecutionEventType::TaskCancelled,
+        json!({ "taskId": task_id, "reason": "external_read_grant_denied" }),
+    )?;
+    emit_board_updated(&app, &paths)?;
+    Ok(next)
+}
+
 #[tauri::command]
 pub fn task_board_issue_binding(
     app: AppHandle,
@@ -1100,12 +1236,24 @@ fn build_subtask(
     if !summary.is_empty() {
         record.completion_criteria = Some(summary.to_string());
     }
+    // WS5: a correctly-authored external_read task (passed WS3 preflight) does
+    // NOT spawn and does NOT fail — it materializes into a held waiting state and
+    // records the external roots it requested, awaiting an explicit user grant.
+    let external_read_requests =
+        crate::external_read_grants::external_read_grant_roots(task);
+    let needs_grant = !external_read_requests.is_empty();
     let metadata = AgenticTaskMetadata {
         parent_task_id: Some(parent_task_id.to_string()),
         phase_id: Some(phase_id.to_string()),
         soul_id: Some(task.soul.trim().to_uppercase()),
         executable: Some(true),
         resolved_inputs: Some(resolved),
+        external_read_requests: external_read_requests.clone(),
+        blocked_reason: if needs_grant {
+            Some("awaiting_external_read_grant".to_string())
+        } else {
+            None
+        },
         dependency_contracts: dependency_contracts(task),
         expected_deliverables: task
             .expected_deliverables
@@ -1123,6 +1271,15 @@ fn build_subtask(
         ..AgenticTaskMetadata::default()
     };
     record.agentic = Some(metadata);
+    if needs_grant {
+        // Held, not Queued: the executor pump only picks up Queued subtasks, so
+        // this never spawns until the grant resumes it (→ Queued).
+        transition_task_status(
+            &mut record,
+            TaskStatus::BlockedPendingExternalReadGrant,
+            Some("intake-external-read-grant".to_string()),
+        );
+    }
     record
 }
 
@@ -2168,6 +2325,234 @@ mod intake_tests {
             .count();
         assert_eq!(subtask_count, 0);
 
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // -----------------------------------------------------------------------
+    // WS5 — external_read held-grant state
+    // -----------------------------------------------------------------------
+
+    /// A correctly-authored external_read task (Worked Examples §6): a real
+    /// in-root input plus a grant-gated out-of-root read, writing to the_cave.
+    fn external_read_task() -> TaskPlan {
+        TaskPlan {
+            description: "Compare this repo to the controller checkout".to_string(),
+            soul: "RESEARCH".to_string(),
+            completion_criteria: criteria("diff produced"),
+            inputs: vec![
+                InputSpec::CodebaseSearch {
+                    root: Some("source_root".to_string()),
+                    query: "tool transport emit arbitration".to_string(),
+                },
+                InputSpec::ExternalRead {
+                    path: "E:\\code_dweller_controller".to_string(),
+                    grant_required: true,
+                },
+            ],
+            output: Some(OutputSpec {
+                kind: OutputKind::TheCave,
+                path: Some("research/controller-divergence".to_string()),
+                deliverables: vec!["diff.md".to_string()],
+                reason: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn external_read_envelope(tasks: Vec<TaskPlan>) -> PlanEnvelope {
+        PlanEnvelope {
+            user_request: "compare repos".to_string(),
+            intent_summary: "Compare repositories".to_string(),
+            parent_completion_criteria: criteria("Deliver the comparison"),
+            phases: vec![phase("phase_compare", None, tasks)],
+            ..Default::default()
+        }
+    }
+
+    fn only_subtask(paths: &CodeDwellerPaths) -> TaskBoardTask {
+        read_tasks(paths)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .expect("one agentic subtask")
+    }
+
+    // Test A — a correct external_read passes WS3, materializes into the held
+    // state (NOT failure review, NOT a worker), and records the requested root.
+    #[test]
+    fn ws5_external_read_materializes_held_and_creates_no_worker() {
+        let (base, paths) = temp_paths();
+        let outcome =
+            intake_validated_plan(&paths, &external_read_envelope(vec![external_read_task()]))
+                .unwrap();
+        assert!(matches!(outcome, IntakeOutcome::Created { .. }), "well-formed: {outcome:?}");
+        let sub = only_subtask(&paths);
+        assert_eq!(sub.status, TaskStatus::BlockedPendingExternalReadGrant);
+        // Held, never failure review.
+        assert_ne!(sub.status, TaskStatus::FailedPendingReview);
+        let meta = sub.agentic.as_ref().unwrap();
+        assert_eq!(meta.blocked_reason.as_deref(), Some("awaiting_external_read_grant"));
+        assert_eq!(meta.external_read_requests, vec!["E:\\code_dweller_controller".to_string()]);
+        // No worker lane was created — nothing spawned.
+        assert!(meta.lane_state.is_none());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // Test B — granting resumes the task to Queued (where the pump spawns it).
+    // No planner rerun / preflight rerun / task recreation: the same record is
+    // transitioned in place.
+    #[test]
+    fn ws5_grant_resumes_task_to_queued() {
+        let (base, paths) = temp_paths();
+        intake_validated_plan(&paths, &external_read_envelope(vec![external_read_task()])).unwrap();
+        let mut tasks = read_tasks(&paths).unwrap();
+        let original_id = only_subtask(&paths).task_id;
+        let sub = tasks.iter_mut().find(|t| t.task_id == original_id).unwrap();
+        apply_external_read_grant(sub).unwrap();
+        assert_eq!(sub.status, TaskStatus::Queued);
+        assert!(sub.agentic.as_ref().unwrap().blocked_reason.is_none());
+        write_tasks(&paths, &tasks).unwrap();
+        // Same task id — not recreated.
+        assert_eq!(only_subtask(&paths).task_id, original_id);
+        let subtask_count = read_tasks(&paths)
+            .unwrap()
+            .iter()
+            .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .count();
+        assert_eq!(subtask_count, 1);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // Test C — denial terminates cleanly (Cancelled): never failure review, no
+    // reviewer work, no retry.
+    #[test]
+    fn ws5_denial_terminates_cleanly_without_review() {
+        let (base, paths) = temp_paths();
+        intake_validated_plan(&paths, &external_read_envelope(vec![external_read_task()])).unwrap();
+        let mut tasks = read_tasks(&paths).unwrap();
+        let id = only_subtask(&paths).task_id;
+        let sub = tasks.iter_mut().find(|t| t.task_id == id).unwrap();
+        apply_external_read_denial(sub, "user denied").unwrap();
+        assert_eq!(sub.status, TaskStatus::Cancelled);
+        assert_ne!(sub.status, TaskStatus::FailedPendingReview);
+        assert_eq!(
+            sub.agentic.as_ref().unwrap().blocked_reason.as_deref(),
+            Some("external_read_grant_denied")
+        );
+        assert!(is_terminal(&sub.status));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    fn is_terminal(status: &TaskStatus) -> bool {
+        matches!(
+            status,
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+        )
+    }
+
+    // Grant/deny only act on a held task — a stray decision can never disturb a
+    // queued/executing task.
+    #[test]
+    fn ws5_grant_rejects_non_held_task() {
+        let mut task = blank_task(
+            "t-queued".to_string(),
+            "queued".to_string(),
+            TaskStatus::Queued,
+            "agentic-intake",
+        );
+        assert!(apply_external_read_grant(&mut task).is_err());
+        assert!(apply_external_read_denial(&mut task, "x").is_err());
+    }
+
+    // Test F (regression) — two simultaneous external_read tasks. Granting one
+    // must not unblock the other: resume is by explicit task id.
+    #[test]
+    fn ws5_two_held_tasks_grant_one_leaves_other_held() {
+        let (base, paths) = temp_paths();
+        let mut t2 = external_read_task();
+        t2.description = "Second cross-repo compare".to_string();
+        // Distinct deliverable id keeps DANGLING_DELIVERABLE decidable.
+        t2.output = Some(OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("research/controller-divergence-2".to_string()),
+            deliverables: vec!["diff2.md".to_string()],
+            reason: None,
+        });
+        intake_validated_plan(&paths, &external_read_envelope(vec![external_read_task(), t2]))
+            .unwrap();
+        let mut tasks = read_tasks(&paths).unwrap();
+        let held: Vec<String> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::BlockedPendingExternalReadGrant)
+            .map(|t| t.task_id.clone())
+            .collect();
+        assert_eq!(held.len(), 2, "both materialize held");
+        let grant_id = held[0].clone();
+        let other_id = held[1].clone();
+        let registry = crate::external_read_grants::GrantRegistry::default();
+        {
+            let sub = tasks.iter_mut().find(|t| t.task_id == grant_id).unwrap();
+            for root in sub.agentic.as_ref().unwrap().external_read_requests.clone() {
+                registry.record_grant(&grant_id, &root);
+            }
+            apply_external_read_grant(sub).unwrap();
+        }
+        let granted = tasks.iter().find(|t| t.task_id == grant_id).unwrap();
+        let other = tasks.iter().find(|t| t.task_id == other_id).unwrap();
+        assert_eq!(granted.status, TaskStatus::Queued);
+        assert_eq!(other.status, TaskStatus::BlockedPendingExternalReadGrant);
+        // Registry scoping: grant for task A's root does not authorize task B.
+        let root = "E:\\code_dweller_controller";
+        assert!(registry.is_granted(&grant_id, root));
+        assert!(!registry.is_granted(&other_id, root));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // Test G (restart safety) — grants are not persisted by design; the HELD
+    // STATUS is. Re-reading tasks.json (a restart) returns the held state, so
+    // the task waits again for an explicit decision.
+    #[test]
+    fn ws5_held_state_survives_restart_as_waiting() {
+        let (base, paths) = temp_paths();
+        intake_validated_plan(&paths, &external_read_envelope(vec![external_read_task()])).unwrap();
+        // Simulate restart: a fresh read of the persisted board.
+        let reread = only_subtask(&paths);
+        assert_eq!(reread.status, TaskStatus::BlockedPendingExternalReadGrant);
+        assert_eq!(
+            reread.agentic.as_ref().unwrap().external_read_requests,
+            vec!["E:\\code_dweller_controller".to_string()]
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // Test E (regression) — a normal file_read task is unaffected: it
+    // materializes Queued, not held.
+    #[test]
+    fn ws5_normal_file_read_task_is_not_held() {
+        let (base, paths) = temp_paths();
+        // A real in-root file so file_read resolution succeeds.
+        let file = paths.source_root.join("input.rs");
+        fs::create_dir_all(&paths.source_root).unwrap();
+        fs::write(&file, "// x").unwrap();
+        let normal = TaskPlan {
+            description: "Read a local file".to_string(),
+            soul: "RESEARCH".to_string(),
+            completion_criteria: criteria("read"),
+            inputs: vec![InputSpec::FileRead {
+                path: file.to_string_lossy().to_string(),
+            }],
+            output: Some(OutputSpec {
+                kind: OutputKind::TheCave,
+                path: Some("research/local".to_string()),
+                deliverables: vec!["notes.md".to_string()],
+                reason: None,
+            }),
+            ..Default::default()
+        };
+        intake_validated_plan(&paths, &external_read_envelope(vec![normal])).unwrap();
+        let sub = only_subtask(&paths);
+        assert_eq!(sub.status, TaskStatus::Queued);
+        assert!(sub.agentic.as_ref().unwrap().external_read_requests.is_empty());
         let _ = fs::remove_dir_all(base);
     }
 }
