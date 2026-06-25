@@ -363,6 +363,7 @@ pub(crate) fn current_root(
         return Ok(Some(root));
     }
     let root = read_workspace_config(paths)?;
+    let root = root.or_else(|| Some(paths.source_root.clone()));
     if let Some(root) = &root {
         *state.workspace_root.lock().unwrap() = Some(root.clone());
     }
@@ -656,6 +657,19 @@ fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::CodeDwellerPaths;
+    use std::sync::Mutex;
+
+    static CURRENT_ROOT_LOCK: Mutex<()> = Mutex::new(());
+
+    fn normalized(path: &Path) -> String {
+        path.canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
 
     fn command_error_text(error: CommandError) -> String {
         match error {
@@ -697,6 +711,26 @@ mod tests {
         git(&root, &["add", "."]);
         git(&root, &["commit", "-m", "initial"]);
         root
+    }
+
+    #[test]
+    fn current_root_defaults_to_paths_source_root_when_no_config_exists() {
+        let _guard = CURRENT_ROOT_LOCK.lock().unwrap();
+        let data_root = temp_dir("workspace-config-data");
+        let source_root = temp_dir("workspace-config-source");
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            source_root.clone(),
+        );
+        let state = CodeModeState::default();
+
+        let resolved = current_root(&paths, &state).unwrap().expect("source root fallback");
+
+        assert_eq!(normalized(&resolved), normalized(&source_root));
+
+        let _ = fs::remove_dir_all(data_root);
+        let _ = fs::remove_dir_all(source_root);
     }
 
     #[test]
