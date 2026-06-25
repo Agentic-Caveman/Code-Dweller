@@ -23,6 +23,7 @@
 
 use crate::agentic_plan::{InputSpec, TaskPlan};
 use chrono::Local;
+use serde::Serialize;
 use std::sync::Mutex;
 
 fn now() -> String {
@@ -66,6 +67,22 @@ pub struct ExternalReadGrant {
     pub root: String,
     pub decision: GrantDecision,
     pub at: String,
+}
+
+/// Serializable ledger row returned by the read-only grant-history command
+/// (`task_board_external_read_grant_history`). This is the production read path
+/// that surfaces the auditable per-path grant ledger required by Spec §5.4.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalReadGrantRecord {
+    pub task_id: String,
+    pub root: String,
+    /// "granted" | "denied" — the recorded decision.
+    pub decision: String,
+    /// RFC3339 timestamp of the decision.
+    pub at: String,
+    /// Whether this (task, root) is currently approved in this session.
+    pub approved_this_session: bool,
 }
 
 /// In-memory, task-scoped approval registry (Tauri-managed `State`).
@@ -117,6 +134,29 @@ impl GrantRegistry {
             .lock()
             .expect("grant registry poisoned")
             .clone()
+    }
+
+    /// The auditable grant ledger as serializable rows, each annotated with
+    /// whether the (task, root) is currently approved this session. This is the
+    /// single production reader of the registry (Spec §5.4 "auditable"); the
+    /// state machine itself stays TaskStatus-authoritative.
+    pub fn history(&self) -> Vec<ExternalReadGrantRecord> {
+        self.decisions()
+            .into_iter()
+            .map(|grant| {
+                let approved_this_session = self.is_granted(&grant.task_id, &grant.root);
+                ExternalReadGrantRecord {
+                    decision: match grant.decision {
+                        GrantDecision::Granted => "granted".to_string(),
+                        GrantDecision::Denied => "denied".to_string(),
+                    },
+                    approved_this_session,
+                    task_id: grant.task_id,
+                    root: grant.root,
+                    at: grant.at,
+                }
+            })
+            .collect()
     }
 }
 
@@ -215,5 +255,26 @@ mod tests {
         assert!(!registry.is_granted("task_a", "E:\\repo"));
         assert_eq!(registry.decisions().len(), 1);
         assert_eq!(registry.decisions()[0].decision, GrantDecision::Denied);
+    }
+
+    // Required test 1: the grant-history read path returns ledger rows including
+    // decision, at, and approved_this_session (computed via is_granted).
+    #[test]
+    fn history_surfaces_decision_time_and_session_approval() {
+        let registry = GrantRegistry::default();
+        registry.record_grant("task_a", "E:\\granted_repo");
+        registry.record_denial("task_b", "E:\\denied_repo");
+        let history = registry.history();
+        assert_eq!(history.len(), 2);
+
+        let granted = history.iter().find(|r| r.task_id == "task_a").unwrap();
+        assert_eq!(granted.root, "E:\\granted_repo");
+        assert_eq!(granted.decision, "granted");
+        assert!(!granted.at.is_empty(), "decision timestamp is recorded");
+        assert!(granted.approved_this_session, "a granted root is approved this session");
+
+        let denied = history.iter().find(|r| r.task_id == "task_b").unwrap();
+        assert_eq!(denied.decision, "denied");
+        assert!(!denied.approved_this_session, "a denied root is not approved");
     }
 }

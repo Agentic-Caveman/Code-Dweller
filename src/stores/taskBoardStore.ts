@@ -4,6 +4,7 @@ import { subAgentSnapshot, type AgentLaneRecord, type SubAgentSnapshot } from ".
 import {
   taskBoardCreateTask,
   taskBoardDenyExternalRead,
+  taskBoardExternalReadGrantHistory,
   taskBoardFailureDecision,
   taskBoardGetObservations,
   taskBoardGrantExternalRead,
@@ -16,6 +17,7 @@ import {
   type BindingSnapshot,
   type CreateTaskRequest,
   type FailureLaneDecision,
+  type ExternalReadGrantRecord,
   type TaskArchiveResult,
   type TaskBoardTask,
   type TaskStatus,
@@ -68,7 +70,9 @@ interface TaskBoardStore {
   subAgentParentTaskId: string | null;
   subAgentPlanSummary: string | null;
   subAgentLoaded: boolean;
+  externalReadGrantHistory: ExternalReadGrantRecord[];
   loadSnapshot: () => Promise<void>;
+  loadExternalReadGrantHistory: () => Promise<ExternalReadGrantRecord[]>;
   loadSubAgentSnapshot: () => Promise<SubAgentSnapshot>;
   loadObservations: (taskId: string) => Promise<unknown[]>;
   createTask: (request: CreateTaskRequest) => Promise<TaskBoardTask>;
@@ -110,6 +114,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
   subAgentParentTaskId: null,
   subAgentPlanSummary: null,
   subAgentLoaded: false,
+  externalReadGrantHistory: [],
 
   loadSnapshot: async () => {
     if (!hasTauriRuntime()) {
@@ -123,13 +128,27 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
     set({ loading: true });
     try {
       const snapshot = await taskBoardSnapshot();
+      const externalReadGrantHistory = await taskBoardExternalReadGrantHistory();
       set({
         tasks: snapshot.tasks,
         bindings: snapshot.bindings,
+        externalReadGrantHistory,
         loading: false,
         lastError: null });
     } catch (error) {
       set({ loading: false, lastError: errorText(error) });
+    }
+  },
+
+  loadExternalReadGrantHistory: async () => {
+    if (!hasTauriRuntime()) return get().externalReadGrantHistory;
+    try {
+      const externalReadGrantHistory = await taskBoardExternalReadGrantHistory();
+      set({ externalReadGrantHistory, lastError: null });
+      return externalReadGrantHistory;
+    } catch (error) {
+      set({ lastError: errorText(error) });
+      return get().externalReadGrantHistory;
     }
   },
 
@@ -200,12 +219,14 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
   grantExternalRead: async (taskId) => {
     const task = await taskBoardGrantExternalRead(taskId);
     await get().loadSnapshot();
+    await get().loadExternalReadGrantHistory();
     return task;
   },
 
   denyExternalRead: async (taskId, reason) => {
     const task = await taskBoardDenyExternalRead(taskId, reason);
     await get().loadSnapshot();
+    await get().loadExternalReadGrantHistory();
     return task;
   },
 

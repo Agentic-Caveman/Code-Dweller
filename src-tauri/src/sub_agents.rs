@@ -36,6 +36,12 @@ pub struct SubAgentContextPackage {
     #[serde(default)]
     pub retry_constraints: Option<RetryConstraints>,
     pub scoped_tools: Vec<String>,
+    /// §9.1 soul declarations surfaced to the worker (from SOUL_CAPABILITY_MATRIX):
+    /// the required deliverable style and evidence expectations for this soul.
+    #[serde(default)]
+    pub deliverable_style: String,
+    #[serde(default)]
+    pub evidence_expectations: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +140,20 @@ fn now() -> String {
 fn scoped_tools_for_soul(soul_id: &str) -> Vec<String> {
     use crate::soul_capability_matrix::soul_capability;
     if let Some(cap) = soul_capability(soul_id) {
+        // WS2/§9.4 runtime drift guard: the base grant must never include a tool
+        // the matrix explicitly forbids for this soul. This holds by construction
+        // (granted_tools and forbidden_tools are disjoint), so a violation means
+        // the matrix was authored inconsistently — caught in dev builds before a
+        // worker is handed a forbidden tool. Production consumer of `forbidden_tools`;
+        // the prose-drift direction is covered by test A.
+        debug_assert!(
+            !cap
+                .granted_tools
+                .iter()
+                .any(|tool| cap.forbidden_tools.contains(tool)),
+            "soul {} grants a forbidden tool (granted_tools ∩ forbidden_tools must be empty)",
+            cap.id,
+        );
         return cap
             .granted_tools
             .iter()
@@ -176,6 +196,22 @@ fn scoped_tools_for_task(soul_id: &str, artifact_write: bool) -> Vec<String> {
     } else {
         tools.retain(|t| !is_write_tool(t));
     }
+    // WS2/§9.4 runtime drift guard: the effective task grant must never exceed the
+    // soul's canonical permitted set (granted ∪ conditional artifact-write). A
+    // violation means scoping logic produced a tool the matrix never declared —
+    // caught in dev builds. Unknown souls have no matrix entry, so the guard is
+    // scoped to known souls.
+    debug_assert!(
+        crate::soul_capability_matrix::soul_capability(soul_id)
+            .map(|_| {
+                let permitted = crate::soul_capability_matrix::all_permitted_tools(soul_id);
+                tools.iter().all(|t| permitted.contains(&t.as_str()))
+            })
+            .unwrap_or(true),
+        "soul {} task grant {:?} exceeds all_permitted_tools",
+        soul_id,
+        tools,
+    );
     tools
 }
 
@@ -337,6 +373,16 @@ pub(crate) fn build_context_package(
     } else {
         metadata.scoped_tools.clone()
     };
+    // §9.1: surface the soul's declared deliverable style + evidence expectations
+    // to the worker. Empty for an unknown soul (no matrix entry).
+    let (deliverable_style, evidence_expectations) =
+        match crate::soul_capability_matrix::soul_capability(soul_id) {
+            Some(cap) => (
+                cap.deliverable_style.to_string(),
+                cap.evidence_expectations.to_string(),
+            ),
+            None => (String::new(), String::new()),
+        };
     Ok(SubAgentContextPackage {
         soul_file,
         task_description: task.description.clone(),
@@ -352,6 +398,8 @@ pub(crate) fn build_context_package(
         evidence_checks: metadata.evidence_checks.clone(),
         retry_constraints: metadata.retry_constraints.clone(),
         scoped_tools,
+        deliverable_style,
+        evidence_expectations,
     })
 }
 
@@ -1620,24 +1668,43 @@ mod ws2_capability_drift_tests {
         assert_grant_matches_matrix("REVIEWER");
     }
 
-    // ---------------------------------------------------------------------------
-    // Guard: no WS3 validation codes were added in this workstream.
-    // ---------------------------------------------------------------------------
+    // Required test 5: the task-scoped grant never exceeds the soul's canonical
+    // permitted set (granted ∪ conditional artifact-write) — both with and without
+    // an artifact-write scope. Mirrors the production debug_assert in
+    // scoped_tools_for_task.
     #[test]
-    fn no_ws3_preflight_function_exists() {
-        // If plan_preflight is implemented, WS3 landed — this test catches accidental
-        // scope creep. Remove this test only when WS3 is intentionally committed.
-        //
-        // We verify by checking the module path doesn't accidentally export a
-        // plan_preflight symbol. Since Rust won't compile a call to a nonexistent
-        // function, this test documents intent rather than calling the function.
-        // The real guard is the cargo build: if plan_preflight were added to
-        // task_board.rs, WS3 tests would be needed to cover it, which is a separate PR.
-        assert!(
-            true,
-            "WS3 guard: plan_preflight must not be implemented until WS3 is intentional."
-        );
+    fn scoped_task_tools_are_subset_of_all_permitted() {
+        use crate::soul_capability_matrix::all_permitted_tools;
+        for soul in ["CODING", "WRITER", "RESEARCH", "GENERALIST", "REVIEWER"] {
+            let permitted = all_permitted_tools(soul);
+            for artifact_write in [false, true] {
+                for tool in super::scoped_tools_for_task(soul, artifact_write) {
+                    assert!(
+                        permitted.contains(&tool.as_str()),
+                        "{soul} (artifact_write={artifact_write}) granted `{tool}` outside all_permitted_tools {permitted:?}"
+                    );
+                }
+            }
+        }
     }
+
+    // The forbidden-tools production invariant holds for every shipped soul:
+    // granted_tools never intersects forbidden_tools.
+    #[test]
+    fn granted_tools_never_intersect_forbidden() {
+        use crate::soul_capability_matrix::SOUL_CAPABILITY_MATRIX;
+        for cap in SOUL_CAPABILITY_MATRIX {
+            for tool in cap.granted_tools {
+                assert!(
+                    !cap.forbidden_tools.contains(tool),
+                    "{} grants forbidden tool `{}`",
+                    cap.id,
+                    tool
+                );
+            }
+        }
+    }
+
 }
 
 // ---------------------------------------------------------------------------

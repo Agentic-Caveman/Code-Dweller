@@ -1769,11 +1769,13 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const failureDecision = useTaskBoardStore((state) => state.failureDecision);
   const grantExternalRead = useTaskBoardStore((state) => state.grantExternalRead);
   const denyExternalRead = useTaskBoardStore((state) => state.denyExternalRead);
+  const externalReadGrantHistory = useTaskBoardStore((state) => state.externalReadGrantHistory);
   const setStatus = useTaskBoardStore((state) => state.setStatus);
   const meta = taskStatusMeta[task.status];
   const controls = taskCardControls(task);
   const live = task.status === "active" || task.status === "delegated";
   const StateIcon = meta.icon;
+  const taskExternalReadHistory = externalReadGrantHistory.filter((record) => record.taskId === task.taskId);
 
   const submitReject = () => {
     void rejectTask(task.taskId, rejectReason.trim() || "Rejected from task card");
@@ -1841,6 +1843,27 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           {task.agentic?.externalReadRequests?.length
             ? `: ${task.agentic.externalReadRequests.join(", ")}`
             : ""}
+        </div>
+      )}
+      {taskExternalReadHistory.length > 0 && (
+        <div
+          data-task-external-read-grant-history
+          className="mono mt-2 space-y-1 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-2 py-1.5 text-[9px] leading-[1.35] text-[var(--text-secondary)]"
+        >
+          {taskExternalReadHistory.map((record) => (
+            <div key={`${record.taskId}-${record.root}-${record.at}`} className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={cn(
+                  "font-semibold uppercase",
+                  record.decision === "granted" ? "text-[var(--status-green)]" : "text-[var(--status-red)]",
+                )}
+              >
+                {record.decision}
+              </span>
+              <span className="min-w-0 flex-1 truncate">{record.root}</span>
+              {record.approvedThisSession && <span className="text-[var(--status-green)]">session</span>}
+            </div>
+          ))}
         </div>
       )}
       <div className="mt-2 flex items-center gap-2">

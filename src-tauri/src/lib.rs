@@ -223,6 +223,7 @@ pub fn run() {
             task_board::task_board_reject_task,
             task_board::task_board_grant_external_read,
             task_board::task_board_deny_external_read,
+            task_board::task_board_external_read_grant_history,
             task_board::task_board_issue_binding,
             task_board::task_board_remove_task,
             task_board::task_board_run_probe,

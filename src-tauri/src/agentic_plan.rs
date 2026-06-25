@@ -595,6 +595,19 @@ pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
 
             // --- CAPABILITY_MISMATCH ---
             if let Some(cap) = cap {
+                // WS2/§9.1 authoring invariant: the soul's declared scalar
+                // capabilities (source_root_write / may_use_web_search /
+                // may_run_commands / write_scope) must agree with the canonical
+                // closed lists. This is a developer-facing consistency guard on
+                // the production preflight path (not user-repairable), so a
+                // mis-authored matrix is caught in dev builds before it ships.
+                debug_assert!(
+                    crate::soul_capability_matrix::soul_capability_consistency_error(cap)
+                        .is_none(),
+                    "soul capability matrix inconsistent: {}",
+                    crate::soul_capability_matrix::soul_capability_consistency_error(cap)
+                        .unwrap_or_default()
+                );
                 for input in &task.inputs {
                     let kind = input_kind_str(input);
                     if !cap.allowed_input_kinds.contains(&kind) {

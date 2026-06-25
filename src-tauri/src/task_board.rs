@@ -765,6 +765,18 @@ pub fn task_board_deny_external_read(
     Ok(next)
 }
 
+/// Read-only audit surface for the external-read grant ledger (Spec §5.4:
+/// grants must be "explicit and auditable"). Returns every recorded grant/denial
+/// with its decision, timestamp, and whether the (task, root) is currently
+/// approved this session. TaskStatus remains the authoritative execution state;
+/// this command only exposes the ledger and never mutates it.
+#[tauri::command]
+pub fn task_board_external_read_grant_history(
+    grants: State<'_, crate::external_read_grants::GrantRegistry>,
+) -> CommandResult<Vec<crate::external_read_grants::ExternalReadGrantRecord>> {
+    Ok(grants.history())
+}
+
 #[tauri::command]
 pub fn task_board_issue_binding(
     app: AppHandle,
@@ -1239,9 +1251,11 @@ fn build_subtask(
     // WS5: a correctly-authored external_read task (passed WS3 preflight) does
     // NOT spawn and does NOT fail — it materializes into a held waiting state and
     // records the external roots it requested, awaiting an explicit user grant.
+    // The requested roots are surfaced to the user; the held-vs-not decision uses
+    // the canonical predicate (true iff there is at least one such root).
     let external_read_requests =
         crate::external_read_grants::external_read_grant_roots(task);
-    let needs_grant = !external_read_requests.is_empty();
+    let needs_grant = crate::external_read_grants::task_needs_external_read_grant(task);
     let metadata = AgenticTaskMetadata {
         parent_task_id: Some(parent_task_id.to_string()),
         phase_id: Some(phase_id.to_string()),

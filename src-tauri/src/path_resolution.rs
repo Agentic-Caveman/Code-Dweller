@@ -1,4 +1,4 @@
-//! Path-resolution scaffolding for Task Board intake (Slice B).
+//! Path resolution for Task Board intake and agentic planner materialization.
 //!
 //! Model-authored paths are untrusted. CAVEMAN names what the user prompt gave
 //! it; the system resolves those names against disk and approved-root truth.

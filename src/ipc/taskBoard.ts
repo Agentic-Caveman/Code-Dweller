@@ -10,6 +10,7 @@ export const TASK_BOARD_COMMANDS = {
   failureDecision: "task_board_failure_decision",
   grantExternalRead: "task_board_grant_external_read",
   denyExternalRead: "task_board_deny_external_read",
+  externalReadGrantHistory: "task_board_external_read_grant_history",
   issueBinding: "task_board_issue_binding",
   removeTask: "task_board_remove_task",} as const;
 
@@ -197,6 +198,19 @@ export function taskBoardRejectTask(taskId: string, reason: string): Promise<Tas
 
 export function taskBoardFailureDecision(taskId: string, decision: FailureLaneDecision): Promise<TaskBoardTask> {
   return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.failureDecision, { taskId, decision });
+}
+
+/** One row of the read-only external-read grant ledger (Spec §5.4 auditable). */
+export interface ExternalReadGrantRecord {
+  taskId: string;
+  root: string;
+  decision: "granted" | "denied";
+  at: string;
+  approvedThisSession: boolean;
+}
+
+export function taskBoardExternalReadGrantHistory(): Promise<ExternalReadGrantRecord[]> {
+  return invoke<ExternalReadGrantRecord[]>(TASK_BOARD_COMMANDS.externalReadGrantHistory);
 }
 
 export function taskBoardGrantExternalRead(taskId: string): Promise<TaskBoardTask> {
