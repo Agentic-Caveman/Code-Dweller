@@ -1,7 +1,9 @@
 use crate::{
     agentic_evidence::{sanitize_content, sanitize_json_value},
     agentic_types::{ToolCoverageResult, ToolSkip},
-    autonomous::{broker_integrity_trusted, AutonomousEvaluationInput, AutonomousMode, AutonomousState},
+    autonomous::{
+        broker_integrity_trusted, AutonomousEvaluationInput, AutonomousMode, AutonomousState,
+    },
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
@@ -468,15 +470,12 @@ impl RedirectLoopTracker {
         effective_cwd: impl Into<String>,
         normalized_command: impl Into<String>,
     ) -> RedirectOccurrence {
-        if self
-            .seen
-            .insert((
-                self.loop_id.clone(),
-                agent_id.into(),
-                effective_cwd.into(),
-                normalized_command.into(),
-            ))
-        {
+        if self.seen.insert((
+            self.loop_id.clone(),
+            agent_id.into(),
+            effective_cwd.into(),
+            normalized_command.into(),
+        )) {
             RedirectOccurrence::First
         } else {
             RedirectOccurrence::Repeated
@@ -568,11 +567,9 @@ fn truncate_tool_output_value(value: Value) -> Value {
                 Value::String(format!("{}...[truncated {} chars]", kept, omitted))
             }
         }
-        Value::Array(arr) => Value::Array(
-            arr.into_iter()
-                .map(truncate_tool_output_value)
-                .collect(),
-        ),
+        Value::Array(arr) => {
+            Value::Array(arr.into_iter().map(truncate_tool_output_value).collect())
+        }
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(k, v)| (k, truncate_tool_output_value(v)))
@@ -632,6 +629,10 @@ pub(crate) async fn execute_call(
                 tool_result_parts_from_run_tool_result(&tool_name, Err(error), vault)
             } else if let Err(error) = ensure_active_binding_scope(board_state, &metadata) {
                 tool_result_parts_from_run_tool_result(&tool_name, Err(error), vault)
+            } else if let Some(rejection) =
+                run_command_semantic_rejection(&tool_name, &call.arguments)
+            {
+                run_command_repair_required_tool_result_parts(&rejection)
             } else {
                 // SEC-CLASSIFY-001A: classify the precise protected-boundary
                 // meaning of this call before consulting the autonomous gate.
@@ -680,7 +681,10 @@ pub(crate) async fn execute_call(
                             app.try_state::<PermissionBrokerState>().and_then(|broker| {
                                 // Debug-eval pre-approval is keyed by action class and is
                                 // not chat-scoped (a standing grant, not a per-command one).
-                                broker.check_standing(paths, &action_type, None).ok().flatten()
+                                broker
+                                    .check_standing(paths, &action_type, None)
+                                    .ok()
+                                    .flatten()
                             })
                         } else {
                             None
@@ -919,7 +923,7 @@ pub(crate) async fn execute_call(
     }
 
     if let Some(task_id) = &metadata.task_id {
-        if tool_name == "run_command" {
+        if tool_name == "run_command" && parts.permission != "repair-required" {
             if let Some(command_obs) = build_command_observation(
                 &call.arguments,
                 parts.output.as_ref(),
@@ -982,7 +986,7 @@ pub(crate) async fn execute_call(
         },
     )?;
 
-    if tool_name == "run_command" {
+    if tool_name == "run_command" && parts.permission != "repair-required" {
         if let Some(command_payload) =
             build_command_observation(&call.arguments, parts.output.as_ref(), parts.ok, &timestamp)
         {
@@ -1112,7 +1116,9 @@ fn debug_eval_preapproved(
 fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
     match parts.permission.as_str() {
         // Hard boundary / containment refusal: never prompted, never configurable.
-        "hard-denied" | "persistence-blocked" | "containment-denied" => "blocked",
+        "hard-denied" | "persistence-blocked" | "containment-denied" | "repair-required" => {
+            "blocked"
+        }
         // User or configured-policy denial.
         "denied" | "policy-denied" | "persistence-denied" => "denied",
         // Handed to the typed persistence broker for user review.
@@ -1131,6 +1137,48 @@ fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
     }
 }
 
+fn run_command_semantic_rejection(
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+) -> Option<crate::tool_input_repair::RunCommandSemanticRejection> {
+    if tool_name != "run_command" {
+        return None;
+    }
+    let command = args.get("command").and_then(Value::as_str)?;
+    let runtime = args
+        .get("runtime")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("powershell");
+    crate::tool_input_repair::validate_run_command_semantics(command, runtime)
+}
+
+fn run_command_repair_required_tool_result_parts(
+    rejection: &crate::tool_input_repair::RunCommandSemanticRejection,
+) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "repair-required",
+            "decision": "repair_required",
+            "status": "not_executed",
+            "originalCommand": rejection.original_command,
+            "activeRuntime": rejection.active_runtime,
+            "reason": rejection.reason,
+            "expectedCorrection": rejection.expected_correction,
+            "nativeToolAlternatives": rejection.native_tool_alternatives,
+            "instruction": rejection.message(),
+        })),
+        error: Some(rejection.message()),
+        permission: "repair-required".to_string(),
+        error_kind: Some("run-command-semantic-repair-required".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(true),
+    }
+}
+
 /// Canonical working directory for a `run_command` call. Resolution order:
 ///   1. `args["cwd"]` non-empty trimmed → absolute: use as-is; relative: join against source_root.
 ///   2. No cwd or empty → source_root.
@@ -1138,10 +1186,7 @@ fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
 /// This single helper drives all four cwd-dependent call sites: execution,
 /// redirect path rewriting, permission grant key, and redirect loop key. Using
 /// one source of truth prevents the previously separate calculations from drifting.
-fn effective_run_command_cwd(
-    args: &BTreeMap<String, Value>,
-    paths: &CodeDwellerPaths,
-) -> PathBuf {
+fn effective_run_command_cwd(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) -> PathBuf {
     if let Some(raw) = args.get("cwd").and_then(Value::as_str) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -1185,9 +1230,8 @@ fn permission_grant_key(
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    let cwd = crate::path_safety::normalize(
-        &effective_run_command_cwd(args, paths).to_string_lossy(),
-    );
+    let cwd =
+        crate::path_safety::normalize(&effective_run_command_cwd(args, paths).to_string_lossy());
     format!("{action_class}|cwd:{cwd}|cmd:{norm}")
 }
 
@@ -1776,11 +1820,9 @@ async fn intercept_host_persistence_command(
                         )
                         .await;
                         match outcome {
-                            Some(outcome) => persistence_resolved_tool_result_parts(
-                                &req,
-                                &request_id,
-                                &outcome,
-                            ),
+                            Some(outcome) => {
+                                persistence_resolved_tool_result_parts(&req, &request_id, &outcome)
+                            }
                             None => persistence_review_tool_result_parts(&req, &request_id),
                         }
                     }
@@ -2147,19 +2189,17 @@ fn agent_subprocess_error_tool_result_parts(
     error: crate::agent_subprocess::AgentSubprocessError,
 ) -> ToolResultParts {
     match error {
-        crate::agent_subprocess::AgentSubprocessError::OsSpawn { cause, .. } => {
-            ToolResultParts {
-                ok: false,
-                output: None,
-                error: Some(cause),
-                permission: "allowed".to_string(),
-                error_kind: Some("os-spawn-failure".to_string()),
-                failed_executable: None,
-                exit_code: None,
-                stderr: None,
-                recoverable: Some(false),
-            }
-        }
+        crate::agent_subprocess::AgentSubprocessError::OsSpawn { cause, .. } => ToolResultParts {
+            ok: false,
+            output: None,
+            error: Some(cause),
+            permission: "allowed".to_string(),
+            error_kind: Some("os-spawn-failure".to_string()),
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: Some(false),
+        },
         crate::agent_subprocess::AgentSubprocessError::Runtime(message) => ToolResultParts {
             ok: false,
             output: None,
@@ -2988,8 +3028,12 @@ fn rehydrate_json(value: &mut Value, vault: &crate::secret_vault::SecretVault) {
             let (rehydrated, _) = vault.rehydrate(text);
             *text = rehydrated;
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| rehydrate_json(item, vault)),
-        Value::Object(map) => map.values_mut().for_each(|item| rehydrate_json(item, vault)),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| rehydrate_json(item, vault)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| rehydrate_json(item, vault)),
         _ => {}
     }
 }
@@ -2997,16 +3041,32 @@ fn rehydrate_json(value: &mut Value, vault: &crate::secret_vault::SecretVault) {
 /// Rewrite a redirect's `args.path` to an absolute path using the effective run-command cwd.
 /// Returns `false` only when the path is relative, non-empty, but cannot be represented as
 /// a UTF-8 absolute path after joining — in which case the caller falls through to shell.
-fn resolve_redirect_cwd(redirect: &mut crate::router_redirect::ToolRedirect, args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) -> bool {
-    if let Some(path_val) = redirect.example.get("args").and_then(|a| a.get("path")).and_then(Value::as_str) {
+fn resolve_redirect_cwd(
+    redirect: &mut crate::router_redirect::ToolRedirect,
+    args: &BTreeMap<String, Value>,
+    paths: &CodeDwellerPaths,
+) -> bool {
+    if let Some(path_val) = redirect
+        .example
+        .get("args")
+        .and_then(|a| a.get("path"))
+        .and_then(Value::as_str)
+    {
         let path = std::path::Path::new(path_val);
         if !path.is_absolute() {
             let effective_cwd = effective_run_command_cwd(args, paths);
             let joined = effective_cwd.join(path);
             if joined.is_absolute() {
                 if let Some(joined_str) = joined.to_str() {
-                    if let Some(args_map) = redirect.example.get_mut("args").and_then(Value::as_object_mut) {
-                        args_map.insert("path".to_string(), serde_json::Value::String(joined_str.to_string()));
+                    if let Some(args_map) = redirect
+                        .example
+                        .get_mut("args")
+                        .and_then(Value::as_object_mut)
+                    {
+                        args_map.insert(
+                            "path".to_string(),
+                            serde_json::Value::String(joined_str.to_string()),
+                        );
                         return true;
                     }
                 }
@@ -3056,7 +3116,9 @@ async fn run_allowed_tool_parts(
                         // This catches `ls README.md` and other file/non-existent targets
                         // that the lexical classifier cannot verify statically.
                         if redirect.use_tool == "list_directory" {
-                            redirect.example.get("args")
+                            redirect
+                                .example
+                                .get("args")
                                 .and_then(|a| a.get("path"))
                                 .and_then(Value::as_str)
                                 .map(|p| std::path::Path::new(p).is_dir())
@@ -3078,14 +3140,8 @@ async fn run_allowed_tool_parts(
                             RedirectOccurrence::First => "redirect",
                             RedirectOccurrence::Repeated => "redirect_blocked",
                         };
-                        let _ = emit_redirect_event(
-                            app,
-                            paths,
-                            command,
-                            &redirect,
-                            decision,
-                            metadata,
-                        );
+                        let _ =
+                            emit_redirect_event(app, paths, command, &redirect, decision, metadata);
                         return match occurrence {
                             RedirectOccurrence::First => redirect_tool_result_parts(&redirect),
                             RedirectOccurrence::Repeated => {
@@ -3111,9 +3167,7 @@ async fn run_command_tool_result_parts(
     vault: &crate::secret_vault::SecretVault,
 ) -> ToolResultParts {
     match run_command(app, paths, args, metadata).await {
-        Ok(output) => {
-            tool_result_parts_from_run_tool_result("run_command", Ok(output), vault)
-        }
+        Ok(output) => tool_result_parts_from_run_tool_result("run_command", Ok(output), vault),
         Err(error) => agent_subprocess_error_tool_result_parts(error),
     }
 }
@@ -3659,17 +3713,17 @@ fn write_file(
     Ok(json!({ "path": path, "bytesWritten": content.len() }))
 }
 
-fn edit_file(
-    _paths: &CodeDwellerPaths,
-    args: &BTreeMap<String, Value>,
-) -> Result<Value, String> {
+fn edit_file(_paths: &CodeDwellerPaths, args: &BTreeMap<String, Value>) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let old_string = string_arg(args, "old_string")?;
     let new_string = string_arg(args, "new_string")?;
     let content = fs::read_to_string(&path).map_err(|e| format!("read file: {e}"))?;
     let count = content.matches(old_string.as_str()).count();
     if count == 0 {
-        return Err(format!("edit_file: old_string not found in {}", path.display()));
+        return Err(format!(
+            "edit_file: old_string not found in {}",
+            path.display()
+        ));
     }
     if count > 1 {
         return Err(format!(
@@ -4642,6 +4696,99 @@ fn detect_failed_tool_intent_expression(content: &str) -> Option<(String, String
     Some((line.to_string(), canonical))
 }
 
+/// Tag wrappers an open model may use to emit a tool call as text instead of a
+/// native `tool_calls` array (Gemma-style `<tool_code>`, Hermes/Qwen-style
+/// `<tool_call>`), including the common mismatched-close-tag form.
+const STRAY_TOOL_CALL_OPEN_TAGS: [&str; 2] = ["<tool_code>", "<tool_call>"];
+
+/// Detect a tool call the model emitted as a tag-wrapped JSON object in its
+/// visible content rather than as a native `tool_calls` entry, and lift it into a
+/// `NativeToolCallInput` so it can be normalized, input-repaired, and executed
+/// (CommandCode-style "repair and proceed" instead of reject-and-reprompt: open
+/// models tend to repeat a rejected malformed call rather than correct it).
+///
+/// Strictly scoped to the explicit `<tool_code>`/`<tool_call>` wrappers carrying a
+/// JSON object whose `name` is a registered tool, so it cannot misfire on prose or
+/// on report content that merely contains JSON.
+fn detect_tag_wrapped_native_call(content: &str) -> Option<NativeToolCallInput> {
+    let normalized = strip_complete_leading_think_blocks(&normalize_newlines(content));
+    let lower = normalized.to_ascii_lowercase();
+    let tag_end = STRAY_TOOL_CALL_OPEN_TAGS
+        .iter()
+        .filter_map(|tag| lower.find(tag).map(|index| index + tag.len()))
+        .min()?;
+    let json_slice = extract_first_json_object(&normalized[tag_end..])?;
+    let value: Value = serde_json::from_str(json_slice).ok()?;
+    let object = value.as_object()?;
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if name.is_empty()
+        || !registry()
+            .iter()
+            .any(|tool| tool.name.eq_ignore_ascii_case(&name))
+    {
+        return None;
+    }
+    // Arguments may be nested under `arguments`/`parameters`, or splayed as sibling
+    // keys of `name` (as in `{"name":"write_file","path":...,"content":...}`).
+    let arguments = object
+        .get("arguments")
+        .or_else(|| object.get("parameters"))
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut rest = object.clone();
+            rest.remove("name");
+            rest.remove("tool");
+            rest.remove("tool_name");
+            Value::Object(rest)
+        });
+    Some(NativeToolCallInput {
+        id: None,
+        call_type: Some("function".to_string()),
+        function: Some(NativeFunctionCall {
+            name: Some(name),
+            arguments: Some(arguments.to_string()),
+        }),
+    })
+}
+
+/// Return the first brace-balanced JSON object substring, honoring string literals
+/// and escapes so braces inside string values do not end the scan early.
+fn extract_first_json_object(content: &str) -> Option<&str> {
+    let start = content.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, &byte) in content.as_bytes()[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&content[start..start + offset + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn normalize_newlines(value: &str) -> String {
     value.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -5078,7 +5225,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(malformed.diagnostics.arbitration_result, "none");
-        assert!(malformed.diagnostics.envelope_parse_failure_reason.is_some());
+        assert!(malformed
+            .diagnostics
+            .envelope_parse_failure_reason
+            .is_some());
 
         let zero = collect_tool_calls(collect_input(
             "Here is the answer with no tool use.".to_string(),
@@ -5105,6 +5255,68 @@ mod tests {
         assert_eq!(result.source, "none");
         assert!(result.tool_calls.is_empty());
         assert!(result.format_error.is_none());
+    }
+
+    #[test]
+    fn tag_wrapped_native_call_is_lifted_and_executed() {
+        // The model emitted a native call as a `<tool_code>` text block (with the
+        // common mismatched `</tool_call>` close). It must be lifted into the
+        // native transport and executed, not rejected.
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn:
+                "<tool_code>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"Cargo.toml\"}}\n</tool_call>"
+                    .to_string(),
+            tools_enabled: true,
+            current_tool_nonce: None,
+            model_tool_transport_policy: ToolTransportPolicy::Native,
+            repair_failed_tool_intent: false,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "native");
+        assert_eq!(result.diagnostics.arbitration_result, "native-repaired");
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "read_file");
+        assert!(result.format_error.is_none());
+    }
+
+    #[test]
+    fn tag_wrapped_sibling_key_arguments_execute() {
+        // Arguments splayed as siblings of `name` (no nested `arguments` object),
+        // exactly as observed from the model: {"name":"write_file","path":...,...}.
+        let call = detect_tag_wrapped_native_call(
+            "<tool_code>\n{\"name\": \"write_file\", \"content\": \"hi\", \"path\": \"E:\\\\out.md\"}\n</tool_call>",
+        )
+        .expect("tag-wrapped call detected");
+        let function = call.function.expect("function present");
+        assert_eq!(function.name.as_deref(), Some("write_file"));
+        let args: Value = serde_json::from_str(function.arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(args.get("path").and_then(Value::as_str), Some("E:\\out.md"));
+        assert_eq!(args.get("content").and_then(Value::as_str), Some("hi"));
+        assert!(args.get("name").is_none());
+    }
+
+    #[test]
+    fn json_without_tag_wrapper_does_not_repair() {
+        // A report or message that merely contains a JSON object — no `<tool_code>`
+        // / `<tool_call>` tag — must NOT be force-executed (false-positive guard).
+        let result = collect_tool_calls(CollectToolCallsInput {
+            native_tool_calls: Vec::new(),
+            assistant_content_this_turn:
+                "Here is the config: {\"name\": \"read_file\", \"path\": \"Cargo.toml\"}"
+                    .to_string(),
+            tools_enabled: true,
+            current_tool_nonce: None,
+            model_tool_transport_policy: ToolTransportPolicy::Native,
+            repair_failed_tool_intent: false,
+            responses_path: false,
+        })
+        .unwrap();
+
+        assert_eq!(result.source, "none");
+        assert!(result.tool_calls.is_empty());
     }
 
     #[test]
@@ -5237,8 +5449,12 @@ mod tests {
         for target in [paths.boot.join("BOOT.md"), paths.cavemen.join("CODING.md")] {
             let mut args = BTreeMap::new();
             args.insert("path".to_string(), json!(target.to_string_lossy()));
-            let classified = crate::protected_boundary::classify_action("write_file", &args, &paths);
-            assert!(classified.protected_boundary, "{target:?} should be protected");
+            let classified =
+                crate::protected_boundary::classify_action("write_file", &args, &paths);
+            assert!(
+                classified.protected_boundary,
+                "{target:?} should be protected"
+            );
             assert!(
                 !classified.hard_deny,
                 "{target:?} must route through policy, not hard deny"
@@ -5377,7 +5593,8 @@ mod tests {
             .contains("definitely_not_a_real_command_12345"));
 
         let vault = crate::secret_vault::SecretVault::in_memory_for_test();
-        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output.clone()), &vault);
+        let parts =
+            tool_result_parts_from_run_tool_result("run_command", Ok(output.clone()), &vault);
         assert!(!parts.ok);
         assert_eq!(parts.permission, "allowed");
         assert_eq!(
@@ -5597,8 +5814,14 @@ mod tests {
         // distinct terminal statuses: review (awaiting user), blocked (hard, no
         // prompt), and denied (user/policy said no).
         for (parts, expected) in [
-            (persistence_review_tool_result_parts(&req, "persist-1"), "review"),
-            (persistence_blocked_tool_result_parts("ambiguous"), "blocked"),
+            (
+                persistence_review_tool_result_parts(&req, "persist-1"),
+                "review",
+            ),
+            (
+                persistence_blocked_tool_result_parts("ambiguous"),
+                "blocked",
+            ),
             (persistence_denied_tool_result_parts(&req), "denied"),
         ] {
             assert!(!parts.ok, "intercepted persistence must not report success");
@@ -6041,7 +6264,10 @@ mod tests {
             .expect("request with a forged origin still deserializes");
             let metadata = request.metadata.expect("metadata present");
             // The forged field never lands on the struct...
-            assert_eq!(metadata.origin, None, "wire origin {forged:?} must be dropped");
+            assert_eq!(
+                metadata.origin, None,
+                "wire origin {forged:?} must be dropped"
+            );
             // ...and the derived provenance is an agent origin, not the forged user one.
             let derived = metadata_origin(&metadata);
             assert!(
@@ -6143,7 +6369,10 @@ mod tests {
         assert!(!debug_eval_preapproved("action:debug-eval", None));
         // Only a real recorded grant (session or persisted) pre-approves it.
         assert!(debug_eval_preapproved("action:debug-eval", Some(Session)));
-        assert!(debug_eval_preapproved("action:debug-eval", Some(Persistent)));
+        assert!(debug_eval_preapproved(
+            "action:debug-eval",
+            Some(Persistent)
+        ));
         // The bypass is scoped to debug-eval and nothing else.
         assert!(!debug_eval_preapproved("action:write-file", Some(Session)));
     }
@@ -6311,11 +6540,19 @@ mod tests {
             }
         });
         let trunc_nested = truncate_tool_output_value(nested);
-        let arr_str = trunc_nested.get("array").unwrap().as_array().unwrap()[0].as_str().unwrap();
+        let arr_str = trunc_nested.get("array").unwrap().as_array().unwrap()[0]
+            .as_str()
+            .unwrap();
         assert!(arr_str.starts_with(&"B".repeat(8000)));
         assert!(arr_str.ends_with("...[truncated 1000 chars]"));
 
-        let obj_str = trunc_nested.get("obj").unwrap().get("key").unwrap().as_str().unwrap();
+        let obj_str = trunc_nested
+            .get("obj")
+            .unwrap()
+            .get("key")
+            .unwrap()
+            .as_str()
+            .unwrap();
         assert!(obj_str.starts_with(&"C".repeat(8000)));
         assert!(obj_str.ends_with("...[truncated 500 chars]"));
     }
@@ -6339,8 +6576,14 @@ mod tests {
         let paths = grant_key_paths();
         let class = "action:reversible-local";
 
-        let git_status = permission_grant_key("run_command", &run_command_args("git status"), class, &paths);
-        let git_log = permission_grant_key("run_command", &run_command_args("git log"), class, &paths);
+        let git_status = permission_grant_key(
+            "run_command",
+            &run_command_args("git status"),
+            class,
+            &paths,
+        );
+        let git_log =
+            permission_grant_key("run_command", &run_command_args("git log"), class, &paths);
         let date = permission_grant_key("run_command", &run_command_args("date"), class, &paths);
 
         // Distinct commands → distinct keys, and none collapses to the bare class.
@@ -6350,12 +6593,20 @@ mod tests {
         // Whitespace/case normalization makes equivalent spellings match.
         assert_eq!(
             git_status,
-            permission_grant_key("run_command", &run_command_args("GIT   status"), class, &paths)
+            permission_grant_key(
+                "run_command",
+                &run_command_args("GIT   status"),
+                class,
+                &paths
+            )
         );
         // runtime is display-only metadata and does NOT change the grant key.
         let mut with_runtime = run_command_args("git status");
         with_runtime.insert("runtime".to_string(), json!("bash"));
-        assert_eq!(git_status, permission_grant_key("run_command", &with_runtime, class, &paths));
+        assert_eq!(
+            git_status,
+            permission_grant_key("run_command", &with_runtime, class, &paths)
+        );
 
         // Non-run_command tools keep the bare action class as the grant key.
         assert_eq!(
@@ -6370,7 +6621,12 @@ mod tests {
         let class = "action:reversible-local";
 
         // No cwd → uses source_root → same key for both.
-        let key_no_cwd = permission_grant_key("run_command", &run_command_args("git status"), class, &paths);
+        let key_no_cwd = permission_grant_key(
+            "run_command",
+            &run_command_args("git status"),
+            class,
+            &paths,
+        );
 
         // Same command with different absolute cwds → different keys.
         let mut args_a = run_command_args("git status");
@@ -6379,7 +6635,10 @@ mod tests {
         args_b.insert("cwd".to_string(), json!(r"C:\repoB"));
         let key_a = permission_grant_key("run_command", &args_a, class, &paths);
         let key_b = permission_grant_key("run_command", &args_b, class, &paths);
-        assert_ne!(key_a, key_b, "different cwds must produce different grant keys");
+        assert_ne!(
+            key_a, key_b,
+            "different cwds must produce different grant keys"
+        );
         assert_ne!(key_a, key_no_cwd);
     }
 
@@ -6391,17 +6650,65 @@ mod tests {
     #[test]
     fn terminal_tool_status_distinguishes_denial_block_review_and_failure() {
         for permission in ["hard-denied", "persistence-blocked", "containment-denied"] {
-            assert_eq!(terminal_tool_status(&parts_with(permission, false)), "blocked");
+            assert_eq!(
+                terminal_tool_status(&parts_with(permission, false)),
+                "blocked"
+            );
         }
+        assert_eq!(
+            terminal_tool_status(&parts_with("repair-required", false)),
+            "blocked"
+        );
         for permission in ["denied", "policy-denied", "persistence-denied"] {
-            assert_eq!(terminal_tool_status(&parts_with(permission, false)), "denied");
+            assert_eq!(
+                terminal_tool_status(&parts_with(permission, false)),
+                "denied"
+            );
         }
-        assert_eq!(terminal_tool_status(&parts_with("persistence-review", false)), "review");
-        assert_eq!(terminal_tool_status(&parts_with("permission_timeout", false)), "cancelled");
-        assert_eq!(terminal_tool_status(&parts_with("permission_cancelled", false)), "cancelled");
+        assert_eq!(
+            terminal_tool_status(&parts_with("persistence-review", false)),
+            "review"
+        );
+        assert_eq!(
+            terminal_tool_status(&parts_with("permission_timeout", false)),
+            "cancelled"
+        );
+        assert_eq!(
+            terminal_tool_status(&parts_with("permission_cancelled", false)),
+            "cancelled"
+        );
         // Authorized command that failed at the OS/runtime layer (the `date` case).
-        assert_eq!(terminal_tool_status(&parts_with("granted", false)), "failed");
-        assert_eq!(terminal_tool_status(&parts_with("granted", true)), "success");
+        assert_eq!(
+            terminal_tool_status(&parts_with("granted", false)),
+            "failed"
+        );
+        assert_eq!(
+            terminal_tool_status(&parts_with("granted", true)),
+            "success"
+        );
+    }
+
+    #[test]
+    fn run_command_semantic_rejection_is_not_executed_or_rewritten() {
+        let command = r#"pwd && find . -maxdepth 2 -type f \( -name 'package.json' \)"#;
+        let mut args = run_command_args(command);
+        args.insert("runtime".to_string(), json!("powershell"));
+        let rejection = run_command_semantic_rejection("run_command", &args).expect("rejection");
+        let parts = run_command_repair_required_tool_result_parts(&rejection);
+
+        assert!(!parts.ok);
+        assert_eq!(parts.permission, "repair-required");
+        assert_eq!(terminal_tool_status(&parts), "blocked");
+        assert_eq!(parts.failed_executable, None);
+        assert_eq!(parts.exit_code, None);
+        assert_eq!(parts.stderr, None);
+        let output = parts.output.expect("repair output");
+        assert_eq!(output["status"], "not_executed");
+        assert_eq!(output["originalCommand"], command);
+        assert!(output["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Emit corrected tool calls"));
     }
 
     fn redirect_paths() -> CodeDwellerPaths {
@@ -6437,9 +6744,16 @@ mod tests {
             example: json!({ "tool": "list_directory", "args": { "path": "src" } }),
         };
         let mut args = BTreeMap::new();
-        args.insert("cwd".to_string(), Value::String(r"C:\work\project\sub".to_string()));
+        args.insert(
+            "cwd".to_string(),
+            Value::String(r"C:\work\project\sub".to_string()),
+        );
         assert!(resolve_redirect_cwd(&mut redirect, &args, &paths));
-        let expected = PathBuf::from(r"C:\work\project\sub").join("src").to_str().unwrap().to_string();
+        let expected = PathBuf::from(r"C:\work\project\sub")
+            .join("src")
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_eq!(redirect.example["args"]["path"], expected);
 
         // Case 3: relative path and relative cwd → joined against source_root
@@ -6452,7 +6766,13 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("cwd".to_string(), Value::String("sub".to_string()));
         assert!(resolve_redirect_cwd(&mut redirect, &args, &paths));
-        let expected = paths.source_root.join("sub").join("src").to_str().unwrap().to_string();
+        let expected = paths
+            .source_root
+            .join("sub")
+            .join("src")
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_eq!(redirect.example["args"]["path"], expected);
 
         // Case 4: already absolute path — left unchanged regardless of cwd.
@@ -6463,7 +6783,10 @@ mod tests {
             example: json!({ "tool": "list_directory", "args": { "path": r"C:\other\src" } }),
         };
         let mut args = BTreeMap::new();
-        args.insert("cwd".to_string(), Value::String(r"C:\work\project\sub".to_string()));
+        args.insert(
+            "cwd".to_string(),
+            Value::String(r"C:\work\project\sub".to_string()),
+        );
         assert!(resolve_redirect_cwd(&mut redirect, &args, &paths));
         assert_eq!(redirect.example["args"]["path"], r"C:\other\src");
     }
@@ -6497,9 +6820,6 @@ mod tests {
         // Empty / whitespace-only cwd → source_root.
         let mut args = BTreeMap::new();
         args.insert("cwd".to_string(), json!("  "));
-        assert_eq!(
-            effective_run_command_cwd(&args, &paths),
-            paths.source_root
-        );
+        assert_eq!(effective_run_command_cwd(&args, &paths), paths.source_root);
     }
 }

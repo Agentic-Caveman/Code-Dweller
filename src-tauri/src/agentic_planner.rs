@@ -132,7 +132,10 @@ fn json_only_directive() -> String {
         "Every task must use a worker soul such as RESEARCH, CODING, WRITER, or GENERALIST. Never assign CAVEMAN or REVIEWER as a worker.",
         "Do not create worker tasks whose only purpose is final completeness judgment, final verification, or deciding readiness for user review; CAVEMAN performs that review.",
         "Every task must declare its inputs as an \"inputs\" array (not \"sourceInputs\"). Each entry must have a \"kind\" field from: file_read, codebase_search, web_search, dependency, external_read.",
+        "Complete input examples: { \"kind\": \"file_read\", \"path\": \"package.json\" }; { \"kind\": \"codebase_search\", \"query\": \"auth OR login OR token\" }; { \"kind\": \"web_search\", \"query\": \"current release notes\" }; { \"kind\": \"dependency\", \"fromPhase\": \"phase_1\", \"deliverable\": \"findings.md\" }; { \"kind\": \"external_read\", \"path\": \"E:\\\\outside-root\\\\context.txt\", \"grantRequired\": true }.",
+        "Do not use { \"kind\": \"codebase_search\", \"keyword\": \"auth\" }; codebase_search requires query.",
         "Every task must declare its output as an \"output\" object with a \"kind\" field from: the_cave, source_root_write, none. Use \"the_cave\" for artifact/findings output. Do not use \"outputRoot\".",
+        "Complete output examples: { \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] }; { \"kind\": \"source_root_write\", \"path\": \"src/main.rs\" }; { \"kind\": \"none\", \"reason\": \"coordination only\" }.",
     ]
     .join("\n")
 }
@@ -746,6 +749,16 @@ Use file_read for repository files/manifests:
 Use dependency only for prior task deliverables:
 { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }"#;
 
+const CODEBASE_SEARCH_QUERY_CORRECTION: &str = r#"Your plan used codebase_search with keyword, but the schema requires query.
+
+Use:
+{ "kind": "codebase_search", "query": "auth OR login OR token" }
+
+Do not use:
+{ "kind": "codebase_search", "keyword": "auth" }
+
+Return a corrected full plan between %%PLAN_START%% and %%PLAN_END%%."#;
+
 fn build_planning_repair_context(
     user_request: &str,
     raw_response: &str,
@@ -754,14 +767,20 @@ fn build_planning_repair_context(
     let dependency_manifest_shape = raw_response.contains("\"kind\"")
         && raw_response.contains("\"dependency\"")
         && raw_response.contains("\"manifests\"");
+    let codebase_keyword_shape = raw_response.contains("\"kind\"")
+        && raw_response.contains("\"codebase_search\"")
+        && raw_response.contains("\"keyword\"")
+        && !raw_response.contains("\"query\"");
     PlanningRepairContext {
         original_user_request: user_request.to_string(),
         raw_response: raw_response.to_string(),
         parse_error: parse_error.to_string(),
-        failed_field_path: dependency_manifest_shape
+        failed_field_path: (dependency_manifest_shape || codebase_keyword_shape)
             .then(|| "phases[].tasks[].inputs[]".to_string()),
         actionable_schema_correction: if dependency_manifest_shape {
             DEPENDENCY_FILE_READ_CORRECTION.to_string()
+        } else if codebase_keyword_shape {
+            CODEBASE_SEARCH_QUERY_CORRECTION.to_string()
         } else {
             "Repair the plan JSON so it matches the planner schema, then resubmit it through normal plan intake.".to_string()
         },
@@ -1310,6 +1329,40 @@ mod tests {
         assert!(!context
             .actionable_schema_correction
             .contains("\"manifests\""));
+    }
+
+    #[test]
+    fn codebase_search_keyword_plan_is_rejected_with_query_repair_context() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Search auth code",
+                    "soul": "CODING",
+                    "completionCriteria": "Findings are written",
+                    "inputs": [{ "kind": "codebase_search", "keyword": "auth" }],
+                    "output": { "kind": "the_cave", "path": "findings.md" }
+                }]
+            }]
+        });
+
+        let error = normalize_plan_value(plan, "audit auth")
+            .expect_err("keyword must not be normalized to query");
+        let error_text = command_error_text(&error);
+        assert!(error_text.contains("query"), "{error_text}");
+
+        let raw = r#"{ "phases": [{ "tasks": [{ "inputs": [{ "kind": "codebase_search", "keyword": "auth" }] }] }] }"#;
+        let context = build_planning_repair_context("audit auth", raw, &error_text);
+        assert_eq!(
+            context.failed_field_path.as_deref(),
+            Some("phases[].tasks[].inputs[]")
+        );
+        assert!(context
+            .actionable_schema_correction
+            .contains(r#"{ "kind": "codebase_search", "query": "auth OR login OR token" }"#));
+        assert!(context
+            .actionable_schema_correction
+            .contains(r#"{ "kind": "codebase_search", "keyword": "auth" }"#));
     }
 
     #[test]

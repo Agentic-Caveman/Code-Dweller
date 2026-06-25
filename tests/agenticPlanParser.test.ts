@@ -52,10 +52,22 @@ describe("buildPromotionAttachment", () => {
       "{ \"kind\": \"file_read\", \"path\": \"bun.lock\" }",
       "{ \"kind\": \"file_read\", \"path\": \"src-tauri/Cargo.toml\" }",
       "",
+      "Use codebase_search for repository text/code search:",
+      "{ \"kind\": \"codebase_search\", \"query\": \"auth OR login OR token\" }",
+      "",
+      "Use web_search for live web research:",
+      "{ \"kind\": \"web_search\", \"query\": \"current release notes\" }",
+      "",
       "Use dependency only for a deliverable from an earlier task:",
       "{ \"kind\": \"dependency\", \"fromPhase\": \"phase_1\", \"deliverable\": \"findings.md\" }",
       "",
+      "Use external_read for explicitly granted paths outside approved roots:",
+      "{ \"kind\": \"external_read\", \"path\": \"E:\\\\outside-root\\\\context.txt\", \"grantRequired\": true }",
+      "",
       "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
+      "{ \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] }",
+      "{ \"kind\": \"source_root_write\", \"path\": \"src/main.rs\" }",
+      "{ \"kind\": \"none\", \"reason\": \"coordination only\" }",
     ].join("\n"));
   });
 
@@ -76,6 +88,22 @@ describe("buildPromotionAttachment", () => {
     expect(attachment).toContain('{ "kind": "file_read", "path": "src-tauri/Cargo.toml" }');
     expect(attachment).not.toContain('"manifests"');
     expect(attachment).not.toContain('{ "kind": "dependency", "manifests"');
+  });
+
+  test("shows complete examples for every planner input and output kind", () => {
+    for (const required of [
+      '{ "kind": "file_read", "path": "package.json" }',
+      '{ "kind": "codebase_search", "query": "auth OR login OR token" }',
+      '{ "kind": "web_search", "query": "current release notes" }',
+      '{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
+      '{ "kind": "external_read", "path": "E:\\\\outside-root\\\\context.txt", "grantRequired": true }',
+      '{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }',
+      '{ "kind": "source_root_write", "path": "src/main.rs" }',
+      '{ "kind": "none", "reason": "coordination only" }',
+    ]) {
+      expect(attachment).toContain(required);
+    }
+    expect(attachment).not.toContain('"keyword": "auth"');
   });
 });
 

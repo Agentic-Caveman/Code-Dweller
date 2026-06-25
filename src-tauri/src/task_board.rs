@@ -1468,6 +1468,34 @@ pub(crate) fn create_planning_parse_failure_parent(
     });
     let parent_id = parent.task_id.clone();
     let mut tasks = read_tasks(paths)?;
+    if let Some(existing) = tasks.iter_mut().find(|task| {
+        task.task_type.as_deref() == Some("agentic_parent")
+            && task.status == TaskStatus::NeedsPlanningReview
+            && task.description == description.trim()
+            && task
+                .agentic
+                .as_ref()
+                .and_then(|metadata| metadata.blocked_reason.as_deref())
+                == Some("plan_parse_error")
+    }) {
+        existing.intake_status = Some(TaskIntakeStatus::Failed);
+        existing.error = parent.error.clone();
+        existing.reviewer_notes = parent.reviewer_notes.clone();
+        if let Some(existing_metadata) = existing.agentic.as_mut() {
+            existing_metadata.executable = Some(false);
+            existing_metadata.blocked_reason = Some("plan_parse_error".to_string());
+            existing_metadata.planning_repair_context = parent
+                .agentic
+                .as_ref()
+                .and_then(|metadata| metadata.planning_repair_context.clone());
+        } else {
+            existing.agentic = parent.agentic;
+        }
+        let existing_id = existing.task_id.clone();
+        write_tasks(paths, &tasks)?;
+        emit_board_updated(app, paths)?;
+        return Ok(existing_id);
+    }
     tasks.push(parent);
     write_tasks(paths, &tasks)?;
     emit_board_updated(app, paths)?;

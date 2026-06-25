@@ -236,8 +236,6 @@ fn seed_cavemen_prompts(paths: &CodeDwellerPaths) -> CommandResult<Vec<PathBuf>>
     Ok(seeded)
 }
 
-
-
 // Exact prompt bodies the old `sub_agents::ensure_probe_souls()` used to write.
 // They are the ONLY bodies eligible for automatic replacement by the real
 // defaults — any other content is treated as user-authored and preserved.
@@ -317,10 +315,12 @@ Your response must contain a JSON block with this shape:
           "description": "Specific task description",
           "soul": "RESEARCH | CODING | WRITER | GENERALIST",
           "completionCriteria": "Specific, measurable definition of done",
-          "inputs": [
+            "inputs": [
             { "kind": "file_read", "path": "src-tauri/src/example.rs" },
-            { "kind": "codebase_search", "root": "source_root", "query": "search terms" },
-            { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }
+            { "kind": "codebase_search", "query": "auth OR login OR token" },
+            { "kind": "web_search", "query": "current release notes" },
+            { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+            { "kind": "external_read", "path": "E:\\outside-root\\context.txt", "grantRequired": true }
           ],
           "output": {
             "kind": "the_cave",
@@ -336,10 +336,10 @@ Your response must contain a JSON block with this shape:
 
 ## Input kinds (use exactly these kind values)
 - `file_read` — read a specific file by path (must be inside the source root)
-- `codebase_search` — search the codebase with a query string
-- `web_search` — search the web (only for souls that have a web tool)
-- `dependency` — consume a deliverable from a prior phase (use `fromPhase` + `deliverable`)
-- `external_read` — read a path outside approved roots (requires explicit grant, use `grantRequired: true`)
+- `codebase_search` — search the codebase with a query string: `{ "kind": "codebase_search", "query": "auth OR login OR token" }`
+- `web_search` — search the web (only for souls that have a web tool): `{ "kind": "web_search", "query": "current release notes" }`
+- `dependency` — consume a deliverable from a prior phase: `{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }`
+- `external_read` — read a path outside approved roots: `{ "kind": "external_read", "path": "E:\\outside-root\\context.txt", "grantRequired": true }`
 
 Do NOT use `sourceInputs` — that field name is deprecated. Use `inputs`.
 
@@ -347,6 +347,13 @@ Do NOT use `sourceInputs` — that field name is deprecated. Use `inputs`.
 - `the_cave` — write artifacts to the cave directory (default for most tasks)
 - `source_root_write` — edit source files directly (only for CODING tasks that must change code)
 - `none` — coordination-only task; produces no artifact (must be explicit and rare)
+
+Complete output examples:
+```json
+{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }
+{ "kind": "source_root_write", "path": "src/main.rs" }
+{ "kind": "none", "reason": "coordination only" }
+```
 
 Do NOT use `outputRoot` — that field name is deprecated. Use `output`.
 
@@ -578,7 +585,9 @@ mod tests {
         // Task artifact rule: three-case form — default to the_cave, explicit
         // destination uses the permission system, permission-control is hard deny.
         assert!(caveman.contains("when the user does not specify an output location"));
-        assert!(caveman.contains("Only permission/security-control mutation is an absolute hard deny"));
+        assert!(
+            caveman.contains("Only permission/security-control mutation is an absolute hard deny")
+        );
         assert!(
             !caveman.contains("<<"),
             "unreplaced path token left in CAVEMAN.md"

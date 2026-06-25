@@ -33,6 +33,7 @@ mod sub_agents;
 mod subscription;
 mod task_board;
 mod task_executor;
+mod tool_input_repair;
 mod tools;
 mod tts;
 mod viewport;

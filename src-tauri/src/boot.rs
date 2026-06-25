@@ -18,6 +18,10 @@ const DEFAULT_REASONING_EFFORT: &str = "medium";
 const DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT: bool = true;
 const DEFAULT_AUTO_COMPACT_AT_75: bool = false;
 const REASONING_EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+const MANAGED_PLANNER_GUIDANCE_VERSION: &str = "planner-guidance-v2";
+const MANAGED_PLANNER_GUIDANCE_START: &str =
+    "<!-- code-dweller-managed:planner-guidance-v2 start -->";
+const MANAGED_PLANNER_GUIDANCE_END: &str = "<!-- code-dweller-managed:planner-guidance-v2 end -->";
 
 fn normalize_reasoning_effort(value: &str) -> String {
     let trimmed = value.trim().to_ascii_lowercase();
@@ -88,6 +92,7 @@ struct BootSeedResult {
     seeded_agentic_caveman: bool,
     seeded_code_dweller: bool,
     repaired_caveman_paths: bool,
+    migrated_managed_sections: bool,
 }
 
 #[derive(Debug)]
@@ -351,12 +356,33 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
         let existing = fs::read_to_string(soul_path).map_err(|error| {
             CommandError::BootFailed(format!("read {}: {error}", soul_path.display()))
         })?;
-        if let Some(repaired) = repair_generated_soul_paths(&existing, &prompt_paths) {
+        let mut current = existing.clone();
+        if let Some(repaired) = repair_generated_soul_paths(&current, &prompt_paths) {
             fs::write(soul_path, repaired).map_err(|error| {
                 CommandError::BootFailed(format!("repair {} paths: {error}", soul_path.display()))
             })?;
             if soul_path == &caveman_path {
                 result.repaired_caveman_paths = true;
+            }
+            current = fs::read_to_string(soul_path).map_err(|error| {
+                CommandError::BootFailed(format!("read {}: {error}", soul_path.display()))
+            })?;
+        }
+        if soul_path == &agentic_caveman_path || soul_path == &code_dweller_path {
+            if let Some(migrated) = migrate_managed_prompt_sections(&current) {
+                backup_prompt_before_migration(soul_path, &current)?;
+                fs::write(soul_path, migrated).map_err(|error| {
+                    CommandError::BootFailed(format!(
+                        "migrate {} managed sections: {error}",
+                        soul_path.display()
+                    ))
+                })?;
+                append_prompt_migration_log(
+                    &paths.boot,
+                    soul_path,
+                    "updated planner-guidance-v2 managed section",
+                )?;
+                result.migrated_managed_sections = true;
             }
         }
     }
@@ -577,6 +603,103 @@ fn repair_generated_soul_paths(content: &str, paths: &BootPromptPaths) -> Option
     (next != content).then_some(next)
 }
 
+fn build_managed_planner_guidance() -> String {
+    [
+        MANAGED_PLANNER_GUIDANCE_START,
+        "",
+        "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
+        "",
+        "Use file_read for repository files or manifests:",
+        r#"{ "kind": "file_read", "path": "package.json" }"#,
+        r#"{ "kind": "file_read", "path": "bun.lock" }"#,
+        r#"{ "kind": "file_read", "path": "src-tauri/Cargo.toml" }"#,
+        "",
+        "Use codebase_search for repository text/code search:",
+        r#"{ "kind": "codebase_search", "query": "auth OR login OR token" }"#,
+        "",
+        "Use web_search for live web research:",
+        r#"{ "kind": "web_search", "query": "current release notes" }"#,
+        "",
+        "Use dependency only for a deliverable from an earlier task:",
+        r#"{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }"#,
+        "",
+        "Use external_read for explicitly granted paths outside approved roots:",
+        r#"{ "kind": "external_read", "path": "E:\\outside-root\\context.txt", "grantRequired": true }"#,
+        "",
+        "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
+        r#"{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }"#,
+        r#"{ "kind": "source_root_write", "path": "src/main.rs" }"#,
+        r#"{ "kind": "none", "reason": "coordination only" }"#,
+        "",
+        "During live tool-use, keep private reasoning in the reasoning channel.",
+        "",
+        "When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.",
+        "",
+        "Do not expose full private reasoning. The visible note should describe only the immediate action or transition.",
+        "",
+        MANAGED_PLANNER_GUIDANCE_END,
+    ]
+    .join("\n")
+}
+
+fn migrate_managed_prompt_sections(content: &str) -> Option<String> {
+    let managed = build_managed_planner_guidance();
+    if let Some(start) = content.find(MANAGED_PLANNER_GUIDANCE_START) {
+        let end_marker_start = content[start..].find(MANAGED_PLANNER_GUIDANCE_END)? + start;
+        let end = end_marker_start + MANAGED_PLANNER_GUIDANCE_END.len();
+        let next = format!("{}{}{}", &content[..start], managed, &content[end..]);
+        return (next != content).then_some(next);
+    }
+    let insertion = format!("\n\n{managed}\n\n");
+    for anchor in [
+        "\n**2. Handle simple tasks directly.**",
+        "\n## Tools available",
+    ] {
+        if let Some(index) = content.find(anchor) {
+            let next = format!("{}{}{}", &content[..index], insertion, &content[index..]);
+            return Some(next);
+        }
+    }
+    Some(format!("{}\n\n{}", content.trim_end(), managed))
+}
+
+fn backup_prompt_before_migration(path: &Path, content: &str) -> CommandResult<()> {
+    let backup = path.with_extension("md.bak");
+    if !backup.exists() {
+        fs::write(&backup, content).map_err(|error| {
+            CommandError::BootFailed(format!("backup {}: {error}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+fn append_prompt_migration_log(
+    boot_dir: &Path,
+    prompt_path: &Path,
+    change: &str,
+) -> CommandResult<()> {
+    let log_path = boot_dir.join("prompt-migrations.log");
+    let line = format!(
+        "{}\t{}\t{}\t{}\n",
+        Local::now().to_rfc3339(),
+        MANAGED_PLANNER_GUIDANCE_VERSION,
+        prompt_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("prompt"),
+        change
+    );
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(line.as_bytes())
+        })
+        .map_err(|error| CommandError::BootFailed(format!("log prompt migration: {error}")))
+}
+
 // ---------------------------------------------------------------------------
 // BOOT.md / CAVEMAN.md content — ported verbatim from Electron
 // (electron/modules/bootFiles.ts: buildBootMd / buildCavemanMd). Path sections
@@ -741,6 +864,10 @@ If I need more context about the user or past work, I check memory — but only 
 "#;
     template
         .replace("<<WHERE_SECTION>>", &build_where_to_find_things(paths))
+        .replace(
+            "<<MANAGED_PLANNER_GUIDANCE>>",
+            &build_managed_planner_guidance(),
+        )
         .replace("<<KNOWLEDGE_INDEX>>", &display_path(&paths.knowledge_index))
         .replace("<<KNOWLEDGE_NODES_GLOB>>", &nodes_glob(paths))
         .replace(
@@ -771,15 +898,7 @@ When {{userName}} gives me a task that requires multiple steps, phases, or worke
 
 When I produce a plan, I never also do the work myself. The plan is the output for that turn. I do not write the code, produce the file, or run the commands I just delegated. That is the failure mode — I stop and produce the plan instead.
 
-Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.
-
-Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.
-
-During live tool-use, keep private reasoning in the reasoning channel.
-
-When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.
-
-Do not expose full private reasoning. The visible note should describe only the immediate action or transition.
+<<MANAGED_PLANNER_GUIDANCE>>
 
 **2. Handle simple tasks directly.**
 When {{userName}} gives me a task I can complete in a single response — reading a file, writing a quick artifact, answering a question, running a one-shot command — I use my tools and handle it directly. Not everything is a multi-step agentic task. Routing simple work through the planner adds unnecessary overhead.
@@ -884,15 +1003,7 @@ When {{userName}} gives me a task that requires multiple steps — search this r
 
 When I produce a plan, I never also do the work myself. The plan is the output for that turn.
 
-Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.
-
-Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.
-
-During live tool-use, keep private reasoning in the reasoning channel.
-
-When you are about to use tools or continue after tool results, provide a brief visible progress note in normal assistant text when it helps the user follow the work.
-
-Do not expose full private reasoning. The visible note should describe only the immediate action or transition.
+<<MANAGED_PLANNER_GUIDANCE>>
 
 **2. Handle simple tasks directly.**
 When {{userName}} gives me a task I can complete in a single response — reading a file, explaining a function, running a command, answering a code question — I use my tools and handle it directly.
@@ -1192,6 +1303,47 @@ Keep this user-authored text.
 
         assert!(!second.seeded_agentic_caveman);
         assert!(!second.seeded_code_dweller);
+
+        let _ = fs::remove_dir_all(paths.data_root);
+        let _ = fs::remove_dir_all(paths.source_root);
+    }
+
+    #[test]
+    fn migrates_existing_soul_prompts_to_current_managed_guidance() {
+        let data_root = temp_dir("managed-migration-data");
+        let source_root = temp_dir("managed-migration-source");
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        fs::create_dir_all(&paths.boot).unwrap();
+        let stale_agentic =
+            "# Session Context — Agentic Mode\n\nUser-owned note.\n\n## Tools available\n- custom";
+        let stale_code = "# Session Context — Code Dweller Mode\n\nUser-owned code note.\n\n## Tools available\n- custom";
+        fs::write(paths.boot.join("AGENTIC_CAVEMAN.md"), stale_agentic).unwrap();
+        fs::write(paths.boot.join("CODE_DWELLER.md"), stale_code).unwrap();
+
+        let result = ensure_boot_files(&paths).unwrap();
+
+        let agentic = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
+        let code = fs::read_to_string(paths.boot.join("CODE_DWELLER.md")).unwrap();
+        for prompt in [&agentic, &code] {
+            assert!(prompt.contains(
+                "During live tool-use, keep private reasoning in the reasoning channel."
+            ));
+            assert!(prompt
+                .contains(r#"{ "kind": "codebase_search", "query": "auth OR login OR token" }"#));
+            assert!(!prompt.contains(r#"{ "kind": "codebase_search", "keyword": "auth" }"#));
+        }
+        assert!(agentic.contains("User-owned note."));
+        assert!(code.contains("User-owned code note."));
+        assert!(result.migrated_managed_sections);
+        assert!(paths.boot.join("AGENTIC_CAVEMAN.md.bak").exists());
+        assert!(paths.boot.join("CODE_DWELLER.md.bak").exists());
+
+        let after_first = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
+        let second = ensure_boot_files(&paths).unwrap();
+        let after_second = fs::read_to_string(paths.boot.join("AGENTIC_CAVEMAN.md")).unwrap();
+        assert!(!second.migrated_managed_sections);
+        assert_eq!(after_first, after_second);
 
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
