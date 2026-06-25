@@ -14,6 +14,11 @@
 // writes. Do NOT move conditional artifact-write tools into the base grant.
 // ---------------------------------------------------------------------------
 
+use serde::Deserialize;
+
+pub const BUNDLED_SOUL_CAPABILITY_JSON: &str =
+    include_str!("../config/souls/capability_matrix.json");
+
 pub struct SoulCapability {
     pub id: &'static str,
     /// Closed input kinds this soul may be assigned in a plan task.
@@ -141,7 +146,161 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
 
 /// Look up a soul's capability entry by id.
 pub fn soul_capability(id: &str) -> Option<&'static SoulCapability> {
+    debug_assert!(
+        assert_json_matrix_matches_runtime(BUNDLED_SOUL_CAPABILITY_JSON).is_ok(),
+        "canonical soul capability JSON drifted from the Rust-facing runtime mirror"
+    );
     SOUL_CAPABILITY_MATRIX.iter().find(|s| s.id == id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonCapabilityMatrix {
+    souls: Vec<JsonSoulCapability>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonSoulCapability {
+    id: String,
+    allowed_input_kinds: Vec<String>,
+    allowed_output_kinds: Vec<String>,
+    granted_tools: Vec<String>,
+    artifact_write_tools: Vec<String>,
+    forbidden_tools: Vec<String>,
+    write_scope: String,
+    source_root_write: bool,
+    may_use_web_search: bool,
+    may_run_commands: bool,
+    deliverable_style: String,
+    evidence_expectations: String,
+}
+
+pub fn assert_json_matrix_matches_runtime(json: &str) -> Result<(), String> {
+    let parsed: JsonCapabilityMatrix =
+        serde_json::from_str(json).map_err(|error| format!("parse capability JSON: {error}"))?;
+    if parsed.souls.len() != SOUL_CAPABILITY_MATRIX.len() {
+        return Err(format!(
+            "soul count drift: JSON has {}, runtime has {}",
+            parsed.souls.len(),
+            SOUL_CAPABILITY_MATRIX.len()
+        ));
+    }
+    for runtime in SOUL_CAPABILITY_MATRIX {
+        let json_soul = parsed
+            .souls
+            .iter()
+            .find(|soul| soul.id == runtime.id)
+            .ok_or_else(|| format!("missing JSON soul {}", runtime.id))?;
+        compare_list(
+            runtime.id,
+            "allowedInputKinds",
+            &json_soul.allowed_input_kinds,
+            runtime.allowed_input_kinds,
+        )?;
+        compare_list(
+            runtime.id,
+            "allowedOutputKinds",
+            &json_soul.allowed_output_kinds,
+            runtime.allowed_output_kinds,
+        )?;
+        compare_list(
+            runtime.id,
+            "grantedTools",
+            &json_soul.granted_tools,
+            runtime.granted_tools,
+        )?;
+        compare_list(
+            runtime.id,
+            "artifactWriteTools",
+            &json_soul.artifact_write_tools,
+            runtime.artifact_write_tools,
+        )?;
+        compare_list(
+            runtime.id,
+            "forbiddenTools",
+            &json_soul.forbidden_tools,
+            runtime.forbidden_tools,
+        )?;
+        compare_scalar(runtime.id, "writeScope", &json_soul.write_scope, runtime.write_scope)?;
+        compare_bool(
+            runtime.id,
+            "sourceRootWrite",
+            json_soul.source_root_write,
+            runtime.source_root_write,
+        )?;
+        compare_bool(
+            runtime.id,
+            "mayUseWebSearch",
+            json_soul.may_use_web_search,
+            runtime.may_use_web_search,
+        )?;
+        compare_bool(
+            runtime.id,
+            "mayRunCommands",
+            json_soul.may_run_commands,
+            runtime.may_run_commands,
+        )?;
+        compare_scalar(
+            runtime.id,
+            "deliverableStyle",
+            &json_soul.deliverable_style,
+            runtime.deliverable_style,
+        )?;
+        compare_scalar(
+            runtime.id,
+            "evidenceExpectations",
+            &json_soul.evidence_expectations,
+            runtime.evidence_expectations,
+        )?;
+    }
+    Ok(())
+}
+
+fn compare_list(
+    soul: &str,
+    field: &str,
+    json_values: &[String],
+    runtime_values: &[&str],
+) -> Result<(), String> {
+    let runtime = runtime_values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+    if json_values != runtime.as_slice() {
+        return Err(format!(
+            "{soul}.{field} drift: JSON {:?} != runtime {:?}",
+            json_values, runtime
+        ));
+    }
+    Ok(())
+}
+
+fn compare_scalar(
+    soul: &str,
+    field: &str,
+    json_value: &str,
+    runtime_value: &str,
+) -> Result<(), String> {
+    if json_value != runtime_value {
+        return Err(format!(
+            "{soul}.{field} drift: JSON {:?} != runtime {:?}",
+            json_value, runtime_value
+        ));
+    }
+    Ok(())
+}
+
+fn compare_bool(
+    soul: &str,
+    field: &str,
+    json_value: bool,
+    runtime_value: bool,
+) -> Result<(), String> {
+    if json_value != runtime_value {
+        return Err(format!(
+            "{soul}.{field} drift: JSON {:?} != runtime {:?}",
+            json_value, runtime_value
+        ));
+    }
+    Ok(())
 }
 
 /// All tools a soul is ever permitted to use (granted + conditional artifact-write).
@@ -249,5 +408,22 @@ mod tests {
             evidence_expectations: "y",
         };
         assert!(soul_capability_consistency_error(&bad).is_some());
+    }
+
+    #[test]
+    fn bundled_json_matrix_matches_runtime_matrix() {
+        assert_json_matrix_matches_runtime(BUNDLED_SOUL_CAPABILITY_JSON)
+            .expect("canonical JSON and Rust-facing matrix must not drift");
+    }
+
+    #[test]
+    fn intentional_json_matrix_mismatch_fails_drift_detection() {
+        let mismatched = BUNDLED_SOUL_CAPABILITY_JSON.replace(
+            "\"mayRunCommands\": true",
+            "\"mayRunCommands\": false",
+        );
+        let error = assert_json_matrix_matches_runtime(&mismatched)
+            .expect_err("intentional mismatch must fail the hard drift test");
+        assert!(error.contains("mayRunCommands"), "{error}");
     }
 }

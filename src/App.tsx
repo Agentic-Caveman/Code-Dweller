@@ -2187,10 +2187,29 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
               ))}
             </div>
           )}
+          {review.attemptLedger.length > 0 && (
+            <div data-review-attempt-ledger>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Attempt ledger</div>
+              {review.attemptLedger.map((entry, index) => (
+                <div key={`${entry.at}-${index}`} className="mb-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                  <div className="mono truncate text-[10px]">
+                    {entry.actor} {entry.decision}
+                    {entry.rejectionClass ? ` | ${entry.rejectionClass}` : ""}
+                    {entry.deltaFingerprint ? ` | ${entry.deltaFingerprint}` : ""}
+                  </div>
+                  {entry.correctionPacket?.requiredDelta?.length ? (
+                    <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                      {entry.correctionPacket.requiredDelta.join(" | ")}
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
           <ReviewDetailRow label="Evidence fingerprint" value={review.lastEvidenceFingerprint} />
           {!review.completionCriteria && !review.agentSummary && !review.reviewVerdict && !review.reviewerNotes &&
             !review.error && !review.blockedReason && review.expectedDeliverables.length === 0 &&
-            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && (
+            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && review.attemptLedger.length === 0 && (
             <div data-review-empty className="text-[10.5px] font-semibold text-[var(--text-muted)]">
               No review details recorded for this task yet.
             </div>

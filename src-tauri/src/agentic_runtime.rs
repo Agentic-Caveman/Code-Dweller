@@ -1210,6 +1210,27 @@ mod tests {
     }
 
     #[test]
+    fn worker_retry_context_is_latest_delta_only_not_attempt_ledger() {
+        let mut context = sample_context();
+        context.retry_constraints = Some(crate::agentic_types::RetryConstraints {
+            attempt: 2,
+            scope: Some(crate::agentic_types::RetryScope::LogicOnly),
+            preserve: vec!["keep accepted section".to_string()],
+            change_only: vec!["add the risk table".to_string()],
+            forbidden: vec!["do not rerun the audit".to_string()],
+            required_tools: Vec::new(),
+            reason: "Apply only the latest reviewer delta".to_string(),
+        });
+        let messages = build_worker_messages(&sample_task(), &context).unwrap();
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(serialized.contains("retryConstraints"));
+        assert!(serialized.contains("add the risk table"));
+        assert!(serialized.contains("do not rerun the audit"));
+        assert!(!serialized.contains("attemptLedger"));
+        assert!(!serialized.contains("priorRejectionHistory"));
+    }
+
+    #[test]
     fn worker_failure_finish_reasons_are_terminal_failures() {
         assert!(worker_outcome_failed(Some("abort")));
         assert!(worker_outcome_failed(Some("live_context_overflow")));

@@ -176,6 +176,7 @@ describe("failure lane decision wiring", () => {
     expect(appSource).toContain("data-task-failure-reason-input");
     expect(appSource).toContain("data-task-prerequisite-title-input");
     expect(appSource).toContain("data-task-prerequisite-criteria-input");
+    expect(appSource).toContain("data-review-attempt-ledger");
     expect(appSource).toContain("failureDecision(task.taskId");
   });
 });
@@ -201,6 +202,27 @@ function fullTask(): TaskBoardTask {
       phaseId: "phase_build",
       soulId: "CODING",
       reviewerVerdict: { decision: "reject", summary: "chart missing", findings: ["no chart svg"] },
+      attemptLedger: [
+        {
+          at: "2026-06-10T01:00:00Z",
+          actor: "REVIEWER",
+          decision: "reject",
+          summary: "chart missing",
+          modelCalled: true,
+          correctionPacket: {
+            status: "revise",
+            severity: "major",
+            acceptedWork: ["report body is usable"],
+            requiredDelta: ["add chart"],
+            doNotRedo: ["do not rewrite report body"],
+            nextWorkerInstruction: "Add only the missing chart.",
+          },
+          rejectionClass: "semantic_mismatch",
+          targetedFiles: ["report.html"],
+          requiredAction: "add_chart",
+          deltaFingerprint: "delta-1",
+        },
+      ],
       expectedDeliverables: [{ id: "report_html", kind: "file", path: "the_cave/report.html", description: "" }],
       evidenceChecks: [{ id: "report_exists", description: "file exists", severity: "hard_blocker", satisfied: false }],
       blockedReason: null,
@@ -223,6 +245,8 @@ describe("taskReviewDetails", () => {
     expect(details.lastEvidenceFingerprint).toBe("abc123");
     expect(details.soulId).toBe("CODING");
     expect(details.phaseId).toBe("phase_build");
+    expect(details.attemptLedger[0].correctionPacket?.requiredDelta).toEqual(["add chart"]);
+    expect(details.attemptLedger[0].deltaFingerprint).toBe("delta-1");
   });
 
   test("missing data yields nulls/empties, never invented values", () => {

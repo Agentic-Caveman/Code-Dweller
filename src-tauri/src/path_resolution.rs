@@ -162,8 +162,9 @@ pub struct DerivedOutput {
 /// the derived write scope. `output.kind` is authoritative and is the SINGLE
 /// source for the artifact destination — it is never inferred from source
 /// inputs:
-///   - omitted           → default to `the_cave` (the well-formed executable
-///     default; replaces the old uncreatable placeholder).
+///   - omitted           → low-level fallback to `the_cave`. Task
+///     materialization supplies a task-specific `the_cave` subfolder before
+///     calling this function; this branch is only a defensive resolver fallback.
 ///   - `the_cave`        → artifact write under `the_cave[/path]`; no source write.
 ///   - `source_root_write` → artifact write under `source_root[/path]`; source write.
 ///   - `none`            → no artifact destination and no write capability.
@@ -179,7 +180,8 @@ pub fn resolve_authored_output(
     source_root: &Path,
     approved_roots: &[PathBuf],
 ) -> Result<DerivedOutput, PathResolutionError> {
-    // Omitted output defaults to the_cave (WS4 default-to-the_cave).
+    // Defensive fallback only. The task-board materialization path turns an
+    // omitted executable output into a task-specific cave subfolder first.
     let kind = output
         .map(|o| o.kind.clone())
         .unwrap_or(OutputKind::TheCave);
@@ -383,10 +385,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(other);
     }
 
-    // WS4 Test B (derive level): omitted output defaults to the_cave with an
-    // artifact-write scope — replacing the old uncreatable placeholder.
+    // WS4 derive-level fallback: if a low-level caller still passes omitted
+    // output, it resolves to a creatable cave record instead of the historical
+    // uncreatable placeholder. Real task materialization uses a task-specific
+    // cave subfolder before reaching this function.
     #[test]
-    fn omitted_output_defaults_to_the_cave() {
+    fn omitted_output_low_level_fallback_is_creatable_cave_record() {
         let cave = temp_dir();
         let src = temp_dir();
         let derived =

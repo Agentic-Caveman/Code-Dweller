@@ -1,7 +1,7 @@
 use crate::{
     agentic_plan::{
         validate_and_preflight, DeliverableSpec, EvidenceRequirement, PhasePlan, PlanEnvelope,
-        TaskPlan, ValidationResult,
+        OutputKind, OutputSpec, TaskPlan, ValidationResult,
     },
     agentic_types::{
         AgenticTaskMetadata, BlockerType, DependencyContract, EvidenceCheck, EvidenceSeverity,
@@ -1197,8 +1197,16 @@ fn resolve_task_inputs(
     // WS4: derive the output root + write scope from the authored output.kind
     // alone (omitted → the_cave). The artifact destination is NOT inferred from
     // any source input.
+    let default_output;
+    let authored_output = match task.output.as_ref() {
+        Some(output) => Some(output),
+        None => {
+            default_output = default_omitted_output_for_task(task);
+            Some(&default_output)
+        }
+    };
     let derived =
-        resolve_authored_output(task.output.as_ref(), &paths.the_cave, &paths.source_root, &roots)?;
+        resolve_authored_output(authored_output, &paths.the_cave, &paths.source_root, &roots)?;
     let dependency_inputs = dep_names.iter().map(resolve_dependency_input).collect();
 
     Ok(ResolvedTaskInputs {
@@ -1209,6 +1217,43 @@ fn resolve_task_inputs(
         source_root_write: derived.source_root_write,
         artifact_write: derived.artifact_write,
     })
+}
+
+fn default_omitted_output_for_task(task: &TaskPlan) -> OutputSpec {
+    let slug = task_slug(&task.description);
+    let digest = sha256_hex(task.description.as_bytes());
+    let short = digest.get(..8).unwrap_or("00000000");
+    OutputSpec {
+        kind: OutputKind::TheCave,
+        path: Some(format!("agentic/{slug}-{short}")),
+        deliverables: Vec::new(),
+        reason: None,
+    }
+}
+
+fn task_slug(description: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in description.chars().flat_map(|ch| ch.to_lowercase()) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "task".to_string()
+    } else {
+        slug
+    }
 }
 
 fn dependency_contracts(task: &TaskPlan) -> Vec<DependencyContract> {
@@ -2148,6 +2193,16 @@ mod intake_tests {
         assert_eq!(resolved.write_scope, crate::agentic_types::WriteScope::DeclaredOutputRootOnly);
         assert!(!resolved.output_root.path.is_empty());
         assert!(crate::path_safety::contains(&paths.the_cave, std::path::Path::new(&resolved.output_root.path)));
+        assert_ne!(
+            std::path::Path::new(&resolved.output_root.path),
+            paths.the_cave.as_path(),
+            "omitted executable output defaults to a task-specific cave subfolder, not bare the_cave"
+        );
+        assert!(
+            resolved.output_root.path.contains("discover-schema"),
+            "task description should seed the default output folder: {}",
+            resolved.output_root.path
+        );
 
         let _ = fs::remove_dir_all(base);
     }
@@ -2254,7 +2309,22 @@ mod intake_tests {
         let resolved_a = resolve_task_inputs(&task_a, &paths).unwrap();
         let resolved_b = resolve_task_inputs(&task_b, &paths).unwrap();
 
-        assert_eq!(resolved_a.output_root.path, resolved_b.output_root.path);
+        assert!(crate::path_safety::contains(
+            &paths.the_cave,
+            std::path::Path::new(&resolved_a.output_root.path)
+        ));
+        assert!(crate::path_safety::contains(
+            &paths.the_cave,
+            std::path::Path::new(&resolved_b.output_root.path)
+        ));
+        assert_ne!(
+            resolved_a.output_root.path, resolved_b.output_root.path,
+            "different tasks receive isolated default cave folders"
+        );
+        assert!(resolved_a.output_root.path.contains("task-a"));
+        assert!(resolved_b.output_root.path.contains("task-b"));
+        assert!(!resolved_a.output_root.path.ends_with("a.rs"));
+        assert!(!resolved_b.output_root.path.ends_with("b.rs"));
         let _ = fs::remove_dir_all(base);
     }
 

@@ -5,9 +5,10 @@ use crate::{
     },
     agentic_types::{
         AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry, BlockerType,
-        DeliverableRecord, EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
+        CorrectionPacket, CorrectionPacketStatus, CorrectionSeverity, DeliverableRecord,
+        EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
         ExpectedDeliverableKind, InferenceFailureClass, PrerequisiteTaskRequest, RetryConstraints,
-        RetryScope, ReviewRetryState, ReviewerDecision, ReviewerVerdict,
+        RejectionClass, RetryScope, ReviewRetryState, ReviewerDecision, ReviewerVerdict,
     },
     commands::{CommandError, CommandResult},
     execution_stream::ExecutionEventType,
@@ -77,7 +78,6 @@ pub(crate) enum ReviewRouteAction {
     EscalatedFailureLane,
     AcceptedPartial,
     Abandoned,
-    RetryPreventedNoNewEvidence,
     ReviewCapReached,
 }
 
@@ -213,6 +213,7 @@ fn reviewer_rejection_count(task: &TaskBoardTask) -> u32 {
 fn push_reviewer_ledger(task: &mut TaskBoardTask, verdict: &ReviewerVerdict) {
     let metadata = ensure_metadata(task);
     metadata.reviewer_verdict = Some(verdict.clone());
+    let delta_fingerprint = delta_fingerprint(verdict);
     metadata.attempt_ledger.push(AttemptLedgerEntry {
         at: now(),
         actor: REVIEWER_SOUL.to_string(),
@@ -220,6 +221,11 @@ fn push_reviewer_ledger(task: &mut TaskBoardTask, verdict: &ReviewerVerdict) {
         summary: verdict.summary.clone(),
         model_called: true,
         retry_constraints: None,
+        correction_packet: verdict.correction_packet.clone(),
+        rejection_class: verdict.rejection_class.clone(),
+        targeted_files: verdict.targeted_files.clone(),
+        required_action: verdict.required_action.clone(),
+        delta_fingerprint,
     });
 }
 
@@ -254,16 +260,37 @@ pub(crate) fn normalize_reviewer_verdict(
         .map(|missing| sanitize_content(missing.trim()))
         .filter(|missing| !missing.is_empty())
         .collect();
+    verdict.targeted_files = verdict
+        .targeted_files
+        .into_iter()
+        .map(|path| sanitize_content(path.trim()))
+        .filter(|path| !path.is_empty())
+        .collect();
+    verdict.required_action = verdict
+        .required_action
+        .map(|action| sanitize_content(action.trim()))
+        .filter(|action| !action.is_empty());
+    if let Some(packet) = verdict.correction_packet.take() {
+        verdict.correction_packet = Some(normalize_correction_packet(packet)?);
+    }
 
     match verdict.decision {
         ReviewerDecision::Accept => {
             verdict.blocker_type = None;
         }
         ReviewerDecision::Reject => {
+            if verdict.rejection_class.is_none() {
+                verdict.rejection_class = Some(infer_rejection_class(
+                    &verdict,
+                    readiness_report,
+                    evidence,
+                ));
+            }
             if verdict.blocker_type.is_none() {
                 verdict.blocker_type =
                     Some(infer_blocker_type(&verdict, readiness_report, evidence));
             }
+            ensure_reject_packet(&mut verdict);
         }
         ReviewerDecision::AcceptPartial => {
             if verdict.blocker_type.is_none() {
@@ -277,6 +304,56 @@ pub(crate) fn normalize_reviewer_verdict(
         }
     }
     Ok(verdict)
+}
+
+fn normalize_correction_packet(mut packet: CorrectionPacket) -> CommandResult<CorrectionPacket> {
+    packet.accepted_work = packet
+        .accepted_work
+        .into_iter()
+        .map(|entry| sanitize_content(entry.trim()))
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    packet.required_delta = packet
+        .required_delta
+        .into_iter()
+        .map(|entry| sanitize_content(entry.trim()))
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    packet.do_not_redo = packet
+        .do_not_redo
+        .into_iter()
+        .map(|entry| sanitize_content(entry.trim()))
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    packet.next_worker_instruction = sanitize_content(packet.next_worker_instruction.trim());
+    if packet.status == CorrectionPacketStatus::Revise
+        && packet.required_delta.is_empty()
+        && packet.next_worker_instruction.is_empty()
+    {
+        return Err(CommandError::SubAgentFailed(
+            "reviewer revise packet requires requiredDelta or nextWorkerInstruction".to_string(),
+        ));
+    }
+    Ok(packet)
+}
+
+fn ensure_reject_packet(verdict: &mut ReviewerVerdict) {
+    if verdict.correction_packet.is_some() {
+        return;
+    }
+    let required_delta = if verdict.findings.is_empty() {
+        vec![verdict.summary.clone()]
+    } else {
+        verdict.findings.clone()
+    };
+    verdict.correction_packet = Some(CorrectionPacket {
+        status: CorrectionPacketStatus::Revise,
+        severity: CorrectionSeverity::Major,
+        accepted_work: Vec::new(),
+        required_delta,
+        do_not_redo: vec!["do not redo unrelated task scope".to_string()],
+        next_worker_instruction: verdict.summary.clone(),
+    });
 }
 
 fn infer_blocker_type(
@@ -332,6 +409,115 @@ fn infer_blocker_type(
     } else {
         BlockerType::QualityDefect
     }
+}
+
+fn infer_rejection_class(
+    verdict: &ReviewerVerdict,
+    readiness_report: &VerifierReport,
+    evidence: &DerivedEvidence,
+) -> RejectionClass {
+    if !evidence.dependency_evidence_present || !evidence.missing_dependencies.is_empty() {
+        return RejectionClass::DependencyUnavailable;
+    }
+    if !evidence.command_evidence_exists || !evidence.failed_commands.is_empty() {
+        return RejectionClass::ToolFailure;
+    }
+    if !evidence.source_inputs_read || !verdict.missing_evidence.is_empty() {
+        return RejectionClass::IncompleteEvidence;
+    }
+    if !evidence.deliverables_exist || !evidence.missing_deliverables.is_empty() {
+        return RejectionClass::MissingArtifact;
+    }
+    if !evidence.deliverables_parse_json_ok {
+        return RejectionClass::WrongFormat;
+    }
+    if !evidence.search_coverage_complete
+        || !evidence.skipped_large_file_handled
+        || !readiness_report
+            .coverage_status
+            .eq_ignore_ascii_case("COMPLETE")
+    {
+        return RejectionClass::ToolFailure;
+    }
+    let text = format!(
+        "{}\n{}\n{}",
+        verdict.summary,
+        verdict.findings.join("\n"),
+        verdict.missing_evidence.join("\n")
+    )
+    .to_ascii_lowercase();
+    if text.contains("permission") || text.contains("grant") || text.contains("denied") {
+        RejectionClass::PermissionBlocked
+    } else if text.contains("format") || text.contains("extension") || text.contains("json") {
+        RejectionClass::WrongFormat
+    } else if text.contains("scope") || text.contains("too narrow") || text.contains("too broad") {
+        RejectionClass::InsufficientScope
+    } else {
+        RejectionClass::SemanticMismatch
+    }
+}
+
+fn normalized_required_action(verdict: &ReviewerVerdict) -> Option<String> {
+    verdict
+        .required_action
+        .clone()
+        .or_else(|| {
+            verdict
+                .correction_packet
+                .as_ref()
+                .map(|packet| packet.required_delta.join(" "))
+        })
+        .map(|action| {
+            action
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|action| !action.is_empty())
+}
+
+pub(crate) fn delta_fingerprint(verdict: &ReviewerVerdict) -> Option<String> {
+    let class = verdict.rejection_class.as_ref()?;
+    let action = normalized_required_action(verdict)?;
+    let mut targeted_files = verdict
+        .targeted_files
+        .iter()
+        .map(|file| file.trim().to_ascii_lowercase())
+        .filter(|file| !file.is_empty())
+        .collect::<Vec<_>>();
+    targeted_files.sort();
+    targeted_files.dedup();
+    let input = json!({
+        "rejectionClass": class,
+        "targetedFiles": targeted_files,
+        "requiredAction": action,
+    });
+    let canonical = serde_json::to_vec(&input).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(canonical);
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn last_reviewer_delta_fingerprint(task: &TaskBoardTask) -> Option<String> {
+    task.agentic
+        .as_ref()?
+        .attempt_ledger
+        .iter()
+        .rev()
+        .find(|entry| entry.actor == REVIEWER_SOUL && entry.decision == "reject")
+        .and_then(|entry| entry.delta_fingerprint.clone())
+}
+
+fn rejection_class_retries_worker(class: Option<&RejectionClass>) -> bool {
+    matches!(
+        class,
+        Some(RejectionClass::WrongFormat)
+            | Some(RejectionClass::IncompleteEvidence)
+            | Some(RejectionClass::SemanticMismatch)
+            | Some(RejectionClass::InsufficientScope)
+            | Some(RejectionClass::MissingArtifact)
+    )
 }
 
 pub(crate) fn reviewer_evidence_fingerprint(
@@ -421,8 +607,30 @@ pub(crate) fn build_reviewer_messages(
         "verdictContract": {
             "decision": ["accept", "reject", "accept_partial", "abandon"],
             "blockerType": ["quality_defect", "missing_input", "tool_limitation", "dependency_missing", "scope_mismatch"],
+            "rejectionClass": [
+                "missing_artifact",
+                "wrong_format",
+                "incomplete_evidence",
+                "insufficient_scope",
+                "tool_failure",
+                "permission_blocked",
+                "dependency_unavailable",
+                "semantic_mismatch",
+                "acceptable_substitution"
+            ],
+            "targetedFiles": "artifact/source paths touched by the correction delta",
+            "requiredAction": "canonical verb phrase for the delta fingerprint",
+            "correctionPacket": {
+                "status": ["revise", "accepted", "escalate"],
+                "severity": ["format_only", "minor", "major", "blocking"],
+                "acceptedWork": ["substantive work the next worker must preserve"],
+                "requiredDelta": ["bounded changes the next worker must make"],
+                "doNotRedo": ["work the next worker must not repeat"],
+                "nextWorkerInstruction": "single focused instruction for the next attempt"
+            },
             "required": ["decision", "summary"],
-            "rejectRequiresBlockerType": true
+            "rejectRequiresBlockerType": true,
+            "rejectRequiresCorrectionPacket": true
         }
     });
     sanitize_json_value(&mut payload);
@@ -488,6 +696,25 @@ fn record_acceptance(task: &mut TaskBoardTask, summary: &str, partial: bool) {
 }
 
 fn quality_retry_constraints(verdict: &ReviewerVerdict, attempt: u32) -> RetryConstraints {
+    if let Some(packet) = &verdict.correction_packet {
+        return RetryConstraints {
+            attempt,
+            scope: verdict.scope.clone().or(Some(RetryScope::LogicOnly)),
+            preserve: packet.accepted_work.clone(),
+            change_only: packet.required_delta.clone(),
+            forbidden: packet.do_not_redo.clone(),
+            required_tools: if verdict.scope == Some(RetryScope::TransportOnly) {
+                vec!["write_file_chunked".to_string()]
+            } else {
+                Vec::new()
+            },
+            reason: if packet.next_worker_instruction.trim().is_empty() {
+                verdict.summary.clone()
+            } else {
+                packet.next_worker_instruction.clone()
+            },
+        };
+    }
     let mut retry = RetryConstraints {
         attempt,
         scope: verdict.scope.clone().or(Some(RetryScope::LogicOnly)),
@@ -541,7 +768,8 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
 
     let verdict = normalize_reviewer_verdict(verdict, readiness_report, evidence)?;
     let previous_rejections = reviewer_rejection_count(&tasks[index]);
-    let previous_fingerprint = tasks[index].last_evidence_fingerprint.clone();
+    let previous_delta_fingerprint = last_reviewer_delta_fingerprint(&tasks[index]);
+    let current_delta_fingerprint = delta_fingerprint(&verdict);
     let mut events = Vec::new();
 
     {
@@ -616,7 +844,7 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
                 }),
             ));
 
-            if blocker_type != BlockerType::QualityDefect {
+            if !rejection_class_retries_worker(verdict.rejection_class.as_ref()) {
                 transition_task_status(
                     &mut tasks[index],
                     TaskStatus::FailedPendingReview,
@@ -646,16 +874,17 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
                 });
             }
 
-            if previous_fingerprint
+            if previous_delta_fingerprint
                 .as_deref()
-                .is_some_and(|previous| previous == evidence_fingerprint)
+                .zip(current_delta_fingerprint.as_deref())
+                .is_some_and(|(previous, current)| previous == current)
             {
                 transition_task_status(
                     &mut tasks[index],
                     TaskStatus::FailedPendingReview,
                     Some(REVIEWER_SOUL.to_string()),
                 );
-                let reason = "retry prevented because reviewer saw no new evidence";
+                let reason = "same correction delta repeated; escalating to CAVEMAN";
                 tasks[index].reviewer_notes = Some(reason.to_string());
                 events.push(event(
                     ReviewerLaneEventType::RetryPreventedNoNewEvidence,
@@ -665,12 +894,12 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
                         "blockerType": blocker_type_str(blocker_type),
                         "decision": "retry_prevented",
                         "retryCount": previous_rejections,
-                        "evidenceFingerprint": evidence_fingerprint,
+                        "deltaFingerprint": current_delta_fingerprint,
                         "reason": reason,
                     }),
                 ));
                 return Ok(ReviewRouteOutcome {
-                    action: ReviewRouteAction::RetryPreventedNoNewEvidence,
+                    action: ReviewRouteAction::EscalatedFailureLane,
                     task: tasks[index].clone(),
                     events,
                 });
@@ -839,6 +1068,11 @@ pub(crate) fn apply_failure_lane_decision_to_tasks(
                     summary: reason.clone(),
                     model_called: false,
                     retry_constraints: Some(retry),
+                    correction_packet: None,
+                    rejection_class: None,
+                    targeted_files: Vec::new(),
+                    required_action: None,
+                    delta_fingerprint: None,
                 });
             tasks[index].blocker_type = Some(blocker_type);
             transition_task_status(
@@ -932,6 +1166,11 @@ pub(crate) fn apply_failure_lane_decision_to_tasks(
                     summary: reason.clone(),
                     model_called: false,
                     retry_constraints: None,
+                    correction_packet: None,
+                    rejection_class: None,
+                    targeted_files: Vec::new(),
+                    required_action: None,
+                    delta_fingerprint: None,
                 });
             transition_task_status(
                 &mut tasks[index],
@@ -1094,6 +1333,11 @@ pub(crate) fn resume_tasks_waiting_on_prerequisite(
                 summary: format!("resumed after prerequisite {prerequisite_task_id}"),
                 model_called: false,
                 retry_constraints: metadata.retry_constraints.clone(),
+                correction_packet: None,
+                rejection_class: None,
+                targeted_files: Vec::new(),
+                required_action: None,
+                delta_fingerprint: None,
             });
         }
         transition_task_status(
@@ -1756,6 +2000,7 @@ mod tests {
             failed_commands: Vec::new(),
             skipped_large_files_unhandled: Vec::new(),
             missing_dependencies: Vec::new(),
+            equivalent_deliverable_candidates: Vec::new(),
         }
     }
 
@@ -1771,6 +2016,41 @@ mod tests {
             forbidden: Vec::new(),
             missing_evidence: Vec::new(),
             required_prerequisite: None,
+            rejection_class: None,
+            targeted_files: Vec::new(),
+            required_action: None,
+            correction_packet: None,
+        }
+    }
+
+    trait VerdictRepairExt {
+        fn with_repair(
+            self,
+            rejection_class: RejectionClass,
+            targeted_files: &[&str],
+            required_action: &str,
+        ) -> ReviewerVerdict;
+    }
+
+    impl VerdictRepairExt for ReviewerVerdict {
+        fn with_repair(
+            mut self,
+            rejection_class: RejectionClass,
+            targeted_files: &[&str],
+            required_action: &str,
+        ) -> ReviewerVerdict {
+            self.rejection_class = Some(rejection_class);
+            self.targeted_files = targeted_files.iter().map(|file| file.to_string()).collect();
+            self.required_action = Some(required_action.to_string());
+            self.correction_packet = Some(CorrectionPacket {
+                status: CorrectionPacketStatus::Revise,
+                severity: CorrectionSeverity::Major,
+                accepted_work: vec!["keep usable prior work".to_string()],
+                required_delta: vec![required_action.to_string()],
+                do_not_redo: vec!["do not redo unrelated work".to_string()],
+                next_worker_instruction: format!("Apply only this delta: {required_action}"),
+            });
+            self
         }
     }
 
@@ -1807,6 +2087,131 @@ mod tests {
         assert_eq!(parsed.decision, ReviewerDecision::Reject);
         assert_eq!(parsed.blocker_type, Some(BlockerType::QualityDefect));
         assert_eq!(parsed.summary, "Needs polish");
+    }
+
+    #[test]
+    fn reviewer_repair_packet_round_trips_and_drives_retry_constraints() {
+        let parsed = parse_reviewer_verdict_json(
+            r#"{
+                "decision": "reject",
+                "summary": "Format is wrong but findings are usable",
+                "rejectionClass": "wrong_format",
+                "targetedFiles": ["findings.txt", "findings.md"],
+                "requiredAction": "convert_to_markdown",
+                "correctionPacket": {
+                    "status": "revise",
+                    "severity": "format_only",
+                    "acceptedWork": ["substantive findings in findings.txt satisfy the audit request"],
+                    "requiredDelta": ["convert findings.txt into findings.md", "preserve all evidence paths"],
+                    "doNotRedo": ["do not repeat the source audit"],
+                    "nextWorkerInstruction": "Use findings.txt as source material and produce findings.md."
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.rejection_class, Some(RejectionClass::WrongFormat));
+        assert_eq!(
+            parsed.correction_packet.as_ref().unwrap().required_delta,
+            vec![
+                "convert findings.txt into findings.md".to_string(),
+                "preserve all evidence paths".to_string()
+            ]
+        );
+
+        let retry = quality_retry_constraints(&parsed, 1);
+        assert_eq!(
+            retry.change_only,
+            vec![
+                "convert findings.txt into findings.md".to_string(),
+                "preserve all evidence paths".to_string()
+            ]
+        );
+        assert_eq!(retry.forbidden, vec!["do not repeat the source audit".to_string()]);
+        assert_eq!(
+            retry.reason,
+            "Use findings.txt as source material and produce findings.md."
+        );
+    }
+
+    #[test]
+    fn repeated_same_rejection_escalates_by_delta_fingerprint_not_evidence_fingerprint() {
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+        let first_verdict = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
+            .with_repair(RejectionClass::WrongFormat, &["findings.txt"], "convert_to_markdown");
+        let first_fingerprint = delta_fingerprint(&first_verdict).unwrap();
+        task.agentic.as_mut().unwrap().attempt_ledger.push(AttemptLedgerEntry {
+            at: "2026-06-05T00:00:00Z".to_string(),
+            actor: "REVIEWER".to_string(),
+            decision: "reject".to_string(),
+            summary: "first same reject".to_string(),
+            model_called: true,
+            retry_constraints: None,
+            correction_packet: first_verdict.correction_packet.clone(),
+            rejection_class: Some(RejectionClass::WrongFormat),
+            targeted_files: vec!["findings.txt".to_string()],
+            required_action: Some("convert_to_markdown".to_string()),
+            delta_fingerprint: Some(first_fingerprint),
+        });
+        task.last_evidence_fingerprint = Some("old-evidence".to_string());
+        let mut tasks = vec![task];
+
+        let second_verdict = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
+            .with_repair(RejectionClass::WrongFormat, &["findings.txt"], "convert_to_markdown");
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            second_verdict,
+            "new-evidence",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::EscalatedFailureLane);
+        assert_eq!(tasks[0].status, TaskStatus::FailedPendingReview);
+        assert!(tasks[0]
+            .reviewer_notes
+            .as_deref()
+            .unwrap()
+            .contains("same correction delta"));
+    }
+
+    #[test]
+    fn changed_evidence_does_not_block_focused_retry_when_delta_changes() {
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+        let prior = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
+            .with_repair(RejectionClass::WrongFormat, &["findings.txt"], "convert_to_markdown");
+        task.agentic.as_mut().unwrap().attempt_ledger.push(AttemptLedgerEntry {
+            at: "2026-06-05T00:00:00Z".to_string(),
+            actor: "REVIEWER".to_string(),
+            decision: "reject".to_string(),
+            summary: "prior reject".to_string(),
+            model_called: true,
+            retry_constraints: None,
+            correction_packet: prior.correction_packet.clone(),
+            rejection_class: Some(RejectionClass::WrongFormat),
+            targeted_files: vec!["findings.txt".to_string()],
+            required_action: Some("convert_to_markdown".to_string()),
+            delta_fingerprint: delta_fingerprint(&prior),
+        });
+        task.last_evidence_fingerprint = Some("same-evidence".to_string());
+        let mut tasks = vec![task];
+
+        let next = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
+            .with_repair(RejectionClass::SemanticMismatch, &["findings.md"], "add_risk_table");
+        let outcome = apply_reviewer_verdict_to_tasks(
+            &mut tasks,
+            "sub-1",
+            next,
+            "same-evidence",
+            &ready_report(),
+            &ready_evidence(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.action, ReviewRouteAction::QueuedRetry);
+        assert_eq!(tasks[0].status, TaskStatus::Queued);
     }
 
     #[test]
@@ -1849,6 +2254,11 @@ mod tests {
                 summary: "prior reject".to_string(),
                 model_called: true,
                 retry_constraints: None,
+                correction_packet: None,
+                rejection_class: None,
+                targeted_files: Vec::new(),
+                required_action: None,
+                delta_fingerprint: None,
             },
         );
         let mut tasks = vec![task];
@@ -1962,7 +2372,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_evidence_prevents_retry() {
+    fn identical_evidence_alone_does_not_prevent_focused_retry() {
         let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
         task.last_evidence_fingerprint = Some("same".to_string());
         let mut tasks = vec![task];
@@ -1977,15 +2387,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            outcome.action,
-            ReviewRouteAction::RetryPreventedNoNewEvidence
-        );
-        assert_eq!(tasks[0].status, TaskStatus::FailedPendingReview);
-        assert!(outcome
-            .events
-            .iter()
-            .any(|event| event.event_type == ReviewerLaneEventType::RetryPreventedNoNewEvidence));
+        assert_eq!(outcome.action, ReviewRouteAction::QueuedRetry);
+        assert_eq!(tasks[0].status, TaskStatus::Queued);
+        assert_eq!(tasks[0].last_evidence_fingerprint.as_deref(), Some("same"));
     }
 
     #[test]
@@ -2001,6 +2405,11 @@ mod tests {
                     summary: format!("reject {idx}"),
                     model_called: true,
                     retry_constraints: None,
+                    correction_packet: None,
+                    rejection_class: None,
+                    targeted_files: Vec::new(),
+                    required_action: None,
+                    delta_fingerprint: None,
                 },
             );
         }
@@ -2196,6 +2605,43 @@ mod tests {
         );
 
         assert!(result.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewer_messages_advertise_repair_packet_and_rejection_taxonomy() {
+        let packet = ReviewerEvidencePacket {
+            evidence: ready_evidence(),
+            readiness_report: ready_report(),
+            evidence_fingerprint: "fingerprint".to_string(),
+        };
+        let root = std::env::temp_dir().join(format!("cd-reviewer-contract-{}", std::process::id()));
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            root.clone(),
+            "test".to_string(),
+            root.join("src"),
+        );
+        let messages = build_reviewer_messages(
+            &paths,
+            &base_task("sub-1", TaskStatus::PendingAgentReview),
+            &packet,
+        )
+        .unwrap();
+        let serialized = serde_json::to_string(&messages).unwrap();
+
+        for required in [
+            "correctionPacket",
+            "requiredDelta",
+            "doNotRedo",
+            "nextWorkerInstruction",
+            "wrong_format",
+            "semantic_mismatch",
+            "acceptable_substitution",
+            "permission_blocked",
+            "dependency_unavailable",
+        ] {
+            assert!(serialized.contains(required), "missing reviewer contract term {required}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

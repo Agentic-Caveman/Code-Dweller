@@ -1459,6 +1459,10 @@ mod readiness_tests {
                 blocker_type: None,
                 missing_evidence: vec![],
                 required_prerequisite: None,
+                rejection_class: None,
+                targeted_files: vec![],
+                required_action: None,
+                correction_packet: None,
             });
 
         let mut sub2 = base_task("sub-2", TaskStatus::Completed);
@@ -1476,6 +1480,10 @@ mod readiness_tests {
                 blocker_type: None,
                 missing_evidence: vec![],
                 required_prerequisite: None,
+                rejection_class: None,
+                targeted_files: vec![],
+                required_action: None,
+                correction_packet: None,
             });
 
         let tasks = vec![parent, sub1, sub2];

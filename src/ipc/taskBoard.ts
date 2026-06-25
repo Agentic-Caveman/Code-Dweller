@@ -58,6 +58,43 @@ export interface ReviewerVerdict {
   forbidden?: string[];
   blockerType?: string | null;
   missingEvidence?: string[];
+  rejectionClass?: string | null;
+  targetedFiles?: string[];
+  requiredAction?: string | null;
+  correctionPacket?: CorrectionPacket | null;
+}
+
+export interface CorrectionPacket {
+  status: string;
+  severity: string;
+  acceptedWork: string[];
+  requiredDelta: string[];
+  doNotRedo: string[];
+  nextWorkerInstruction: string;
+}
+
+export interface RetryConstraints {
+  attempt: number;
+  scope?: string | null;
+  preserve: string[];
+  changeOnly: string[];
+  forbidden: string[];
+  requiredTools: string[];
+  reason: string;
+}
+
+export interface AttemptLedgerEntry {
+  at: string;
+  actor: string;
+  decision: string;
+  summary: string;
+  modelCalled: boolean;
+  retryConstraints?: RetryConstraints | null;
+  correctionPacket?: CorrectionPacket | null;
+  rejectionClass?: string | null;
+  targetedFiles?: string[];
+  requiredAction?: string | null;
+  deltaFingerprint?: string | null;
 }
 
 /** Agentic plan metadata mirrored from `agentic_types::AgenticTaskMetadata`.
@@ -69,6 +106,7 @@ export interface AgenticTaskMetadata {
   executable?: boolean | null;
   expectedDeliverables?: ExpectedDeliverable[];
   evidenceChecks?: EvidenceCheck[];
+  attemptLedger?: AttemptLedgerEntry[];
   reviewerVerdict?: ReviewerVerdict | null;
   blockedReason?: string | null;
   /** WS5 — external roots a held external_read task is requesting grant for. */

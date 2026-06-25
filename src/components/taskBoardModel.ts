@@ -23,7 +23,7 @@ import {
   UserCheck,
   type LucideIcon,
 } from "lucide-react";
-import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
+import type { AttemptLedgerEntry, TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 
 export type TaskTone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
 
@@ -196,6 +196,7 @@ export interface TaskReviewDetails {
   rejectionHistory: Array<{ rejectedAt: string; rejectedBy: string; reason: string }>;
   expectedDeliverables: Array<{ id: string; kind: string; path: string }>;
   evidenceChecks: Array<{ id: string; description: string; severity: string; satisfied: boolean }>;
+  attemptLedger: AttemptLedgerEntry[];
   lastEvidenceFingerprint: string | null;
   soulId: string | null;
   phaseId: string | null;
@@ -234,6 +235,7 @@ export function taskReviewDetails(task: TaskBoardTask): TaskReviewDetails {
       severity: entry.severity,
       satisfied: entry.satisfied,
     })),
+    attemptLedger: agentic?.attemptLedger ?? [],
     lastEvidenceFingerprint: presentText(task.lastEvidenceFingerprint),
     soulId: presentText(agentic?.soulId),
     phaseId: presentText(agentic?.phaseId),

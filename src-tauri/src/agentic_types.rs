@@ -173,6 +173,51 @@ pub struct RetryConstraints {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionClass {
+    MissingArtifact,
+    WrongFormat,
+    IncompleteEvidence,
+    InsufficientScope,
+    ToolFailure,
+    PermissionBlocked,
+    DependencyUnavailable,
+    SemanticMismatch,
+    AcceptableSubstitution,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionPacketStatus {
+    Revise,
+    Accepted,
+    Escalate,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionSeverity {
+    FormatOnly,
+    Minor,
+    Major,
+    Blocking,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectionPacket {
+    pub status: CorrectionPacketStatus,
+    pub severity: CorrectionSeverity,
+    #[serde(default)]
+    pub accepted_work: Vec<String>,
+    #[serde(default)]
+    pub required_delta: Vec<String>,
+    #[serde(default)]
+    pub do_not_redo: Vec<String>,
+    pub next_worker_instruction: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttemptLedgerEntry {
@@ -183,6 +228,16 @@ pub struct AttemptLedgerEntry {
     pub model_called: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_constraints: Option<RetryConstraints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_packet: Option<CorrectionPacket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_class: Option<RejectionClass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targeted_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -253,6 +308,14 @@ pub struct ReviewerVerdict {
     pub missing_evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_prerequisite: Option<PrerequisiteTaskRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_class: Option<RejectionClass>,
+    #[serde(default)]
+    pub targeted_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_packet: Option<CorrectionPacket>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
