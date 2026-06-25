@@ -1,7 +1,7 @@
 use crate::{
     agentic_plan::{
-        validate_plan, DeliverableSpec, EvidenceRequirement, PhasePlan, PlanEnvelope, TaskPlan,
-        ValidationResult,
+        validate_and_preflight, DeliverableSpec, EvidenceRequirement, PhasePlan, PlanEnvelope,
+        TaskPlan, ValidationResult,
     },
     agentic_types::{
         AgenticTaskMetadata, BlockerType, DependencyContract, EvidenceCheck, EvidenceSeverity,
@@ -1330,7 +1330,10 @@ pub(crate) fn intake_validated_plan(
     envelope: &PlanEnvelope,
 ) -> CommandResult<IntakeOutcome> {
     let souls = worker_soul_allowlist();
-    let validation = validate_plan(envelope, &souls);
+    // Parser/graph validation + WS3 plan preflight (capability / empty-inputs /
+    // dangling-deliverable). Preflight runs before any materialization below and,
+    // on failure, routes to needs_planning_review with zero subtasks created.
+    let validation = validate_and_preflight(envelope, &souls);
 
     // Validation failure → one non-executable needs_planning_review parent.
     if !validation.is_valid() {
@@ -1693,6 +1696,18 @@ mod intake_tests {
             description: desc.to_string(),
             soul: soul.to_string(),
             completion_criteria: criteria("does the thing"),
+            // WS3: these intake fixtures exercise materialization/registry
+            // mechanics, not authored-input richness. They declare the explicit
+            // coordination-only marker (output.kind == none) so plan preflight's
+            // EMPTY_INPUTS check passes — the minimal shape that satisfies
+            // preflight without perturbing output-root resolution (which WS4
+            // will generalize to default omitted outputs to the_cave).
+            output: Some(OutputSpec {
+                kind: OutputKind::None,
+                path: None,
+                deliverables: vec![],
+                reason: Some("test fixture: coordination-only".to_string()),
+            }),
             ..Default::default()
         }
     }
@@ -1865,6 +1880,36 @@ mod intake_tests {
     }
 
     #[test]
+    fn preflight_failure_produces_needs_review_and_no_subtasks() {
+        // WS3 Test E: a plan that passes parser/graph validation but fails plan
+        // preflight (RESEARCH cannot do web_search → CAPABILITY_MISMATCH) routes
+        // to needs_planning_review and materializes ZERO subtasks.
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        envelope.phases[0].tasks[0].inputs = vec![InputSpec::WebSearch {
+            query: "trending niches".to_string(),
+        }];
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        let codes = match outcome {
+            IntakeOutcome::NeedsPlanningReview {
+                validation_codes, ..
+            } => validation_codes,
+            other => panic!("expected NeedsPlanningReview, got {other:?}"),
+        };
+        assert!(
+            codes.contains(&"CAPABILITY_MISMATCH".to_string()),
+            "got codes {codes:?}"
+        );
+        let tasks = read_tasks(&paths).unwrap();
+        let subtasks = tasks
+            .iter()
+            .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .count();
+        assert_eq!(subtasks, 0, "no subtasks created when preflight fails");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn source_input_missing_does_not_spawn_executable_work() {
         let (base, paths) = temp_paths();
         let mut envelope = valid_envelope();
@@ -1896,6 +1941,13 @@ mod intake_tests {
         // A not-yet-created child of the_cave (which exists) is a valid output
         // root — validated by parent-exists, not self-existence (Resolution 8).
         let child = paths.the_cave.join("brand_revamp");
+        // Output is the_cave (not the coordination-only none marker), so WS3
+        // preflight requires a real input; the explicit output root means this
+        // codebase_search does not affect output-root resolution.
+        envelope.phases[1].tasks[0].inputs = vec![InputSpec::CodebaseSearch {
+            root: Some("source_root".to_string()),
+            query: "brand assets".to_string(),
+        }];
         envelope.phases[1].tasks[0].output = Some(OutputSpec {
             kind: OutputKind::TheCave,
             path: Some(child.to_string_lossy().to_string()),

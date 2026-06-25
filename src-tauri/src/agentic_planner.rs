@@ -632,7 +632,7 @@ where
     F: FnMut(Vec<Value>) -> Fut,
     Fut: std::future::Future<Output = CommandResult<String>>,
 {
-    let validation = crate::agentic_plan::validate_plan(&original, souls);
+    let validation = crate::agentic_plan::validate_and_preflight(&original, souls);
     if validation.is_valid() {
         return RepairOutcome {
             envelope: original,
@@ -667,7 +667,7 @@ where
             Ok(candidate) => candidate,
             Err(_) => continue,
         };
-        let revalidation = crate::agentic_plan::validate_plan(&candidate, souls);
+        let revalidation = crate::agentic_plan::validate_and_preflight(&candidate, souls);
         if revalidation.is_valid() {
             return RepairOutcome {
                 envelope: candidate,
@@ -1276,6 +1276,8 @@ mod tests {
             vec![plan_task("Build it", "CODING", "")],
         )]);
         let original_json = serde_json::to_string_pretty(&original).unwrap();
+        // The repaired plan must satisfy parser validation AND WS3 preflight, so
+        // the task carries a valid input (CODING may use codebase_search).
         let repaired = serde_json::json!({
             "phases": [{
                 "id": "phase_build",
@@ -1283,7 +1285,8 @@ mod tests {
                 "tasks": [{
                     "description": "Build it",
                     "soul": "CODING",
-                    "completionCriteria": "Report exists and renders"
+                    "completionCriteria": "Report exists and renders",
+                    "inputs": [{ "kind": "codebase_search", "query": "report" }]
                 }]
             }]
         })
@@ -1337,6 +1340,7 @@ mod tests {
             vec![plan_task("Build it", "CODING", "")],
         )]);
         let original_json = serde_json::to_string_pretty(&original).unwrap();
+        // Repaired plan must pass parser validation AND WS3 preflight.
         let repaired = serde_json::json!({
             "phases": [{
                 "id": "phase_build",
@@ -1344,7 +1348,8 @@ mod tests {
                 "tasks": [{
                     "description": "Build it",
                     "soul": "CODING",
-                    "completionCriteria": "Report exists and renders"
+                    "completionCriteria": "Report exists and renders",
+                    "inputs": [{ "kind": "codebase_search", "query": "report" }]
                 }]
             }]
         })
