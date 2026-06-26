@@ -30,6 +30,8 @@ export type ToolCallStatus =
   | "denied"
   // Hard boundary / containment refusal — never prompted (distinct from `denied`).
   | "blocked"
+  | "repairing"
+  | "repaired"
   // Handed to the typed persistence broker for user review.
   | "review"
   // Recoverable steering to a first-class native tool.
@@ -63,6 +65,7 @@ export interface ToolTargetView {
 
 export interface PermissionDetail {
   actionClass: string;
+  actionType?: string;
   decision?: string;
   scope?: string;
   userFacingTitle?: string;
@@ -91,6 +94,7 @@ export interface ToolCall {
   output?: ToolOutputView;
   error?: string;
   permission?: PermissionDetail;
+  origin?: string;
   startedAt?: string;
   updatedAt?: string;
   // Highest backend per-run seq applied to this row (TIMELINE-ORDER-001). Used
@@ -350,6 +354,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
     case "permissionRequested": {
       const permission: PermissionDetail = {
         actionClass: str(event.actionClass) ?? str(event.actionType) ?? "",
+        actionType: str(event.actionType),
         userFacingTitle: str(event.userFacingTitle),
         userFacingRisk: str(event.userFacingRisk),
         reason: str(event.reason),
@@ -486,6 +491,7 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
     output: "output" in event ? event.output : undefined,
     error: "error" in event ? event.error : undefined,
     permission: "permission" in event ? event.permission : undefined,
+    origin: "origin" in event ? str((event as unknown as Record<string, unknown>).origin) : undefined,
     startedAt: event.timestamp,
     updatedAt: event.timestamp,
     lastEventSeq: event.seq,
@@ -512,6 +518,7 @@ function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall 
     // PermissionDetail only ever comes from permissionRequested; the executed
     // event's bare permission string must not clobber the rich detail.
     permission: ("permission" in event && event.permission) || row.permission,
+    origin: ("origin" in event && str((event as unknown as Record<string, unknown>).origin)) || row.origin,
     runtime: ("runtime" in event && event.runtime) || row.runtime,
     output: ("output" in event && event.output) || row.output,
     error: ("error" in event && event.error) || row.error,

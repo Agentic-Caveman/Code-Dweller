@@ -2554,6 +2554,20 @@ function ActiveCavemanSession() {
     });
   }, [activeAssistantMessageId, isStreaming, streamingScrollTick]);
 
+  // Tool-only updates mutate messages[] without emitting token-stream ticks. If
+  // the user was already near the bottom, keep the bottom pinned through tool
+  // card insertion, checkpoint insertion, repair status changes, and final
+  // collapse. If they scrolled up, leave their viewport alone.
+  useEffect(() => {
+    if (!isStreaming) return;
+    if (pendingScrollTargetIdRef.current) return;
+    if (!stickToBottomRef.current) return;
+    requestAnimationFrame(() => {
+      const element = timelineRef.current;
+      if (element && stickToBottomRef.current) element.scrollTop = element.scrollHeight;
+    });
+  }, [visibleMessages, isStreaming]);
+
   // Generic auto-scroll: only when not generating, not anchoring, and the user
   // is already near the bottom.
   useEffect(() => {

@@ -633,6 +633,10 @@ pub(crate) async fn execute_call(
                 run_command_semantic_rejection(&tool_name, &call.arguments)
             {
                 run_command_repair_required_tool_result_parts(&rejection)
+            } else if let Some(rejection) =
+                native_tool_semantic_rejection(&tool_name, &call.arguments)
+            {
+                native_repair_required_tool_result_parts(&rejection)
             } else {
                 // SEC-CLASSIFY-001A: classify the precise protected-boundary
                 // meaning of this call before consulting the autonomous gate.
@@ -1116,9 +1120,8 @@ fn debug_eval_preapproved(
 fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
     match parts.permission.as_str() {
         // Hard boundary / containment refusal: never prompted, never configurable.
-        "hard-denied" | "persistence-blocked" | "containment-denied" | "repair-required" => {
-            "blocked"
-        }
+        "hard-denied" | "persistence-blocked" | "containment-denied" => "blocked",
+        "repair-required" => "repairing",
         // User or configured-policy denial.
         "denied" | "policy-denied" | "persistence-denied" => "denied",
         // Handed to the typed persistence broker for user review.
@@ -1172,6 +1175,105 @@ fn run_command_repair_required_tool_result_parts(
         error: Some(rejection.message()),
         permission: "repair-required".to_string(),
         error_kind: Some("run-command-semantic-repair-required".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(true),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NativeSemanticRejection {
+    tool_name: String,
+    path: String,
+    reason: String,
+    expected_correction: String,
+}
+
+impl NativeSemanticRejection {
+    fn message(&self) -> String {
+        format!(
+            "The requested {} call was not executed.\n\nReason: {}\n\nPath:\n{}\n\nExpected next step:\n{}\n\nEmit a corrected tool call. Do not resend this call unchanged.",
+            self.tool_name, self.reason, self.path, self.expected_correction
+        )
+    }
+}
+
+fn path_arg(args: &BTreeMap<String, Value>) -> Option<String> {
+    args.get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn native_tool_semantic_rejection(
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+) -> Option<NativeSemanticRejection> {
+    let path_text = path_arg(args)?;
+    let path = resolve_path(&path_text).ok()?;
+    let metadata = fs::metadata(&path).ok()?;
+    let path_display = path.to_string_lossy().to_string();
+    match tool_name {
+        "read_file" if metadata.is_dir() => Some(NativeSemanticRejection {
+            tool_name: tool_name.to_string(),
+            path: path_display,
+            reason: "read_file was given an existing directory path.".to_string(),
+            expected_correction: "Use list_directory for directory listing.".to_string(),
+        }),
+        "search_large_file" if metadata.is_dir() => Some(NativeSemanticRejection {
+            tool_name: tool_name.to_string(),
+            path: path_display,
+            reason: "search_large_file was given an existing directory path.".to_string(),
+            expected_correction: "Use search_files for directory-wide text search.".to_string(),
+        }),
+        "list_directory" if metadata.is_file() => Some(NativeSemanticRejection {
+            tool_name: tool_name.to_string(),
+            path: path_display,
+            reason: "list_directory was given an existing file path.".to_string(),
+            expected_correction: "Use read_file for file contents.".to_string(),
+        }),
+        "read_json" if metadata.is_file() => {
+            let is_json = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if is_json {
+                None
+            } else {
+                Some(NativeSemanticRejection {
+                    tool_name: tool_name.to_string(),
+                    path: path_display,
+                    reason: "read_json was given a file that does not have a .json extension."
+                        .to_string(),
+                    expected_correction:
+                        "Use read_file, or a format-aware reader for this file type.".to_string(),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn native_repair_required_tool_result_parts(
+    rejection: &NativeSemanticRejection,
+) -> ToolResultParts {
+    ToolResultParts {
+        ok: false,
+        output: Some(json!({
+            "permission": "repair-required",
+            "decision": "repair_required",
+            "status": "not_executed",
+            "toolName": rejection.tool_name,
+            "path": rejection.path,
+            "reason": rejection.reason,
+            "expectedCorrection": rejection.expected_correction,
+            "instruction": rejection.message(),
+        })),
+        error: Some(rejection.message()),
+        permission: "repair-required".to_string(),
+        error_kind: Some("native-tool-semantic-repair-required".to_string()),
         failed_executable: None,
         exit_code: None,
         stderr: None,
@@ -6657,7 +6759,7 @@ mod tests {
         }
         assert_eq!(
             terminal_tool_status(&parts_with("repair-required", false)),
-            "blocked"
+            "repairing"
         );
         for permission in ["denied", "policy-denied", "persistence-denied"] {
             assert_eq!(
@@ -6698,7 +6800,7 @@ mod tests {
 
         assert!(!parts.ok);
         assert_eq!(parts.permission, "repair-required");
-        assert_eq!(terminal_tool_status(&parts), "blocked");
+        assert_eq!(terminal_tool_status(&parts), "repairing");
         assert_eq!(parts.failed_executable, None);
         assert_eq!(parts.exit_code, None);
         assert_eq!(parts.stderr, None);
@@ -6709,6 +6811,36 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Emit corrected tool calls"));
+    }
+
+    #[test]
+    fn native_semantic_repair_only_for_provable_wrong_tool_cases() {
+        let root = std::env::temp_dir().join(format!("cd-native-repair-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("Cargo.toml");
+        fs::write(&file, "[package]\nname = \"x\"\n").unwrap();
+        let missing = root.join("missing.txt");
+
+        let dir_args = BTreeMap::from([("path".to_string(), json!(root.to_string_lossy()))]);
+        let file_args = BTreeMap::from([("path".to_string(), json!(file.to_string_lossy()))]);
+        let missing_args = BTreeMap::from([("path".to_string(), json!(missing.to_string_lossy()))]);
+
+        let read_dir = native_tool_semantic_rejection("read_file", &dir_args).unwrap();
+        assert!(read_dir.expected_correction.contains("list_directory"));
+
+        let search_dir = native_tool_semantic_rejection("search_large_file", &dir_args).unwrap();
+        assert!(search_dir.expected_correction.contains("search_files"));
+
+        let list_file = native_tool_semantic_rejection("list_directory", &file_args).unwrap();
+        assert!(list_file.expected_correction.contains("read_file"));
+
+        let read_non_json = native_tool_semantic_rejection("read_json", &file_args).unwrap();
+        assert!(read_non_json
+            .reason
+            .contains("does not have a .json extension"));
+
+        assert!(native_tool_semantic_rejection("read_file", &missing_args).is_none());
+        assert!(native_tool_semantic_rejection("list_directory", &missing_args).is_none());
     }
 
     fn redirect_paths() -> CodeDwellerPaths {

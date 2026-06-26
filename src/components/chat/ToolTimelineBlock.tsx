@@ -8,6 +8,7 @@ import {
   LoaderCircle,
   ShieldAlert,
   ShieldX,
+  Wrench,
   Terminal,
   XCircle,
 } from "lucide-react";
@@ -83,6 +84,16 @@ const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
     className: "border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] text-[var(--status-red)]",
     Icon: ShieldX,
   },
+  repairing: {
+    label: "repairing",
+    className: "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)]",
+    Icon: Wrench,
+  },
+  repaired: {
+    label: "repaired",
+    className: "border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] text-[var(--status-green)]",
+    Icon: CheckCircle2,
+  },
   review: {
     label: "under review",
     className: "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)]",
@@ -115,7 +126,7 @@ export function toolTargetEntries(target: ToolTargetView): DetailEntry[] {
   return [
     maybeEntry("summary", target.summary),
     maybeEntry("path", target.path),
-    maybeEntry("cwd", target.cwd),
+    maybeEntry("Runs from", target.cwd),
     maybeEntry("commandPreview", target.commandPreview, true),
     maybeEntry("url", target.url),
     maybeEntry("query", target.query),
@@ -152,8 +163,12 @@ function permissionEntries(tool: ToolCall): DetailEntry[] {
     maybeEntry("permissionRisk", permission.userFacingRisk),
     maybeEntry("permissionReason", permission.reason),
     maybeEntry("actionClass", permission.actionClass),
+    maybeEntry("actionType", permission.actionType),
     maybeEntry("decision", permission.decision),
     maybeEntry("scope", permission.scope),
+    maybeEntry("origin", tool.origin),
+    maybeEntry("requestId", tool.correlation.requestId),
+    maybeEntry("toolCallId", tool.toolCallId),
   ].filter((entry): entry is DetailEntry => entry !== null);
 }
 
@@ -199,16 +214,43 @@ function DetailList({ entries }: { entries: DetailEntry[] }) {
 }
 
 const LIVE_STATUSES = new Set<ToolCallStatus>(["pending", "running", "permission_required"]);
+const PRIMARY_OUTPUT_KEYS = new Set(["exit code", "matches", "entries", "use tool", "next step"]);
+
+function toolTitle(toolName: string): string {
+  if (toolName === "run_command") return "Run command";
+  if (toolName === "read_file") return "Read file";
+  if (toolName === "read_json") return "Read JSON";
+  if (toolName === "list_directory") return "List folder";
+  if (toolName === "search_large_file") return "Search large file";
+  return toolName.replace(/_/g, " ");
+}
+
+function primaryEntries(tool: ToolCall): DetailEntry[] {
+  const entries: Array<DetailEntry | null> = [];
+  if (tool.target.path) entries.push(maybeEntry("Path", tool.target.path));
+  if (tool.target.commandPreview) entries.push(maybeEntry("Command", tool.target.commandPreview, true));
+  if (tool.target.cwd) entries.push(maybeEntry("Runs from", tool.target.cwd));
+  if (tool.permission?.userFacingRisk) entries.push(maybeEntry("Risk", tool.permission.userFacingRisk));
+  entries.push(maybeEntry("Result", STATUS_META[tool.status].label));
+  if (tool.error) entries.push({ label: "Error", value: preview(tool.error, 240), pre: true, tone: "error" });
+  for (const entry of outputEntries(tool.output)) {
+    if (PRIMARY_OUTPUT_KEYS.has(entry.label)) entries.push(entry);
+  }
+  return entries.filter((entry): entry is DetailEntry => entry !== null);
+}
 
 function ToolRow({ tool }: { tool: ToolCall }) {
   const status = STATUS_META[tool.status];
   const Icon = status.Icon;
   const [open, setOpen] = useState(false);
-  const targetEntries = toolTargetEntries(tool.target);
-  const resultEntries = toolOutputEntries(tool);
-  const auditEntries = permissionEntries(tool);
+  const primary = primaryEntries(tool);
+  const rawEntries = [
+    ...toolTargetEntries(tool.target),
+    ...toolOutputEntries(tool),
+    ...permissionEntries(tool),
+  ];
   const Chevron = open ? ChevronDown : ChevronRight;
-  const summary = [tool.target.summary || tool.toolName, status.label, tool.runtime].filter(Boolean).join(" · ");
+  const summary = [toolTitle(tool.toolName), tool.target.summary || tool.toolName].filter(Boolean).join(" · ");
 
   return (
     <article
@@ -245,17 +287,17 @@ function ToolRow({ tool }: { tool: ToolCall }) {
           {tool.output.instruction ? <span className="ml-2">{tool.output.instruction}</span> : null}
         </div>
       )}
+      {!open && primary.length > 0 && (
+        <div className="border-t border-[var(--glass-border)] px-3 py-2">
+          <DetailList entries={primary} />
+        </div>
+      )}
       {open && (
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
-          <DetailList entries={targetEntries} />
-          <DetailList entries={resultEntries} />
-          <DetailList entries={auditEntries} />
+          <DetailList entries={primary} />
           <details className="mono mt-2 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.3)] px-2 py-1.5 text-[9.5px] text-[var(--text-muted)]">
-            <summary>Raw</summary>
-            <div className="mt-1 grid gap-1">
-              <span>tool name <span className="text-[var(--accent-cyan)]">{tool.toolName}</span></span>
-              <span>tool call id <span className="text-[var(--text-secondary)]">{tool.toolCallId}</span></span>
-            </div>
+            <summary>Raw/details</summary>
+            <DetailList entries={rawEntries} />
           </details>
         </div>
       )}
@@ -405,8 +447,27 @@ export function ToolTimelineBlock({
     if (item.kind === "toolGroup") lastToolGroupIndex = index;
   });
 
+  const toolCount = timeline.items.reduce((count, item) => count + (item.kind === "toolGroup" ? uniqueTools(item.tools).length : 0), 0);
+  const [taskOpen, setTaskOpen] = useState(streaming);
+  useEffect(() => {
+    if (answering || !streaming) setTaskOpen(false);
+    else setTaskOpen(true);
+  }, [answering, streaming]);
+  const TaskChevron = taskOpen ? ChevronDown : ChevronRight;
+
   return (
     <div data-tool-timeline-block="true" className="mb-3 flex min-w-0 flex-col gap-2">
+      <button
+        type="button"
+        data-tool-timeline-task-work="true"
+        onClick={() => setTaskOpen((value) => !value)}
+        className="mono inline-flex items-center gap-1.5 self-start text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+      >
+        <TaskChevron size={10} className="shrink-0" />
+        Task work · {toolCount} {toolCount === 1 ? "tool call" : "tool calls"}
+      </button>
+      {taskOpen && (
+        <div className="flex min-w-0 flex-col gap-2 border-l border-[var(--glass-border)] pl-3">
       {timeline.items.map((item, index) => {
         if (item.kind === "progress") {
           if (!/[^\s\x00]/.test(item.content)) return null;
@@ -427,6 +488,8 @@ export function ToolTimelineBlock({
 
         return <ToolGroup key={item.id} item={item} isLast={index === lastToolGroupIndex} streaming={streaming} answering={answering} />;
       })}
+        </div>
+      )}
     </div>
   );
 }
