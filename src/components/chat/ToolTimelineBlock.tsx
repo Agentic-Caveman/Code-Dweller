@@ -216,13 +216,13 @@ function DetailList({ entries }: { entries: DetailEntry[] }) {
 const LIVE_STATUSES = new Set<ToolCallStatus>(["pending", "running", "permission_required"]);
 const PRIMARY_OUTPUT_KEYS = new Set(["exit code", "matches", "entries", "use tool", "next step"]);
 
-function toolTitle(toolName: string): string {
-  if (toolName === "run_command") return "Run command";
-  if (toolName === "read_file") return "Read file";
-  if (toolName === "read_json") return "Read JSON";
-  if (toolName === "list_directory") return "List folder";
-  if (toolName === "search_large_file") return "Search large file";
-  return toolName.replace(/_/g, " ");
+function toolTitle(name: string): string {
+  if (name === "run_command") return "Run command";
+  if (name === "read_file") return "Read file";
+  if (name === "read_json") return "Read JSON";
+  if (name === "list_directory") return "List folder";
+  if (name === "search_large_file") return "Search large file";
+  return name.replace(/_/g, " ");
 }
 
 function primaryEntries(tool: ToolCall): DetailEntry[] {
@@ -296,7 +296,7 @@ function ToolRow({ tool }: { tool: ToolCall }) {
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
           <DetailList entries={primary} />
           <details className="mono mt-2 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.3)] px-2 py-1.5 text-[9.5px] text-[var(--text-muted)]">
-            <summary>Raw/details</summary>
+            <summary>Raw</summary>
             <DetailList entries={rawEntries} />
           </details>
         </div>
@@ -333,25 +333,18 @@ export function resolveToolGroupOpen({
 
 function ToolGroup({
   item,
-  isLast,
   streaming,
   answering,
 }: {
   item: { id: string; title: string; tools: ToolCall[] };
-  isLast: boolean;
   streaming: boolean;
   answering: boolean;
 }) {
   const tools = uniqueTools(item.tools);
   const isLive = tools.some((t) => LIVE_STATUSES.has(t.status));
-  // Auto state: a group is expanded only while it is the *active* step — it still
-  // has live work, or it is the latest step of a turn that is still streaming.
-  // It collapses to its title once the turn ends (image 2) or a later step
-  // supersedes it. Staying open through the streaming tail (rather than the bare
-  // terminal transition) is what stops a fast command from vanishing the instant
-  // you press Allow. Because this is derived from props, it cannot flicker across
-  // the finalize remount the way the old local `useState` did.
-  const auto = isLive || (streaming && isLast);
+  // Electron parity: only live child work opens automatically. Completed groups
+  // stay collapsed even while the parent Task Work section is open.
+  const auto = isLive;
   // A user click overrides the auto state; the choice is remembered at module
   // scope so it survives remounts.
   const [override, setOverride] = useState<boolean | undefined>(() =>
@@ -442,11 +435,6 @@ export function ToolTimelineBlock({
 }) {
   if (!timeline || timeline.items.length === 0) return null;
 
-  let lastToolGroupIndex = -1;
-  timeline.items.forEach((item, index) => {
-    if (item.kind === "toolGroup") lastToolGroupIndex = index;
-  });
-
   const toolCount = timeline.items.reduce((count, item) => count + (item.kind === "toolGroup" ? uniqueTools(item.tools).length : 0), 0);
   const [taskOpen, setTaskOpen] = useState(streaming);
   useEffect(() => {
@@ -468,7 +456,7 @@ export function ToolTimelineBlock({
       </button>
       {taskOpen && (
         <div className="flex min-w-0 flex-col gap-2 border-l border-[var(--glass-border)] pl-3">
-      {timeline.items.map((item, index) => {
+      {timeline.items.map((item) => {
         if (item.kind === "progress") {
           if (!/[^\s\x00]/.test(item.content)) return null;
           return (
@@ -486,7 +474,7 @@ export function ToolTimelineBlock({
           return <CheckpointRow key={item.id} checkpoint={item.checkpoint} />;
         }
 
-        return <ToolGroup key={item.id} item={item} isLast={index === lastToolGroupIndex} streaming={streaming} answering={answering} />;
+        return <ToolGroup key={item.id} item={item} streaming={streaming} answering={answering} />;
       })}
         </div>
       )}

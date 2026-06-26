@@ -57,7 +57,6 @@ describe("Phase 0 placeholder convention", () => {
     expect(inferenceRsSource).toContain("pub suppress_thinking: bool");
     expect(inferenceRsSource).toContain("fn no_think_mechanism_for_route");
     expect(inferenceRsSource).toContain('"chat_template_kwargs"');
-    expect(inferenceRsSource).toContain("prepend_control_token_to_latest_user");
   });
 
   test("browser task fixtures are marked as placeholders in their user-facing descriptions", () => {

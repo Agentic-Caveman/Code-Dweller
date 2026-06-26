@@ -1966,15 +1966,29 @@ async fn stream_chat_completion(
             }
             None => working_messages.clone(),
         };
-        let prepared = prepare_chat_tool_transport(
+        let guarded = prepare_chat_tool_transport_with_context_guard(
             &route,
             &model_facing_messages,
+            &working_messages,
             &tool_config,
             run_probe_result,
             Some(run_nonce.as_str()),
+            &params,
+            &mut tool_workspace,
         );
+        if let Some(checkpoint) = guarded.checkpoint.as_ref() {
+            working_messages = checkpoint.messages.clone();
+            emit_tool_workspace_checkpointed(app, paths, &request_id, &tool_workspace, checkpoint)?;
+        } else if guarded.checkpoint_attempted {
+            if let Some(skip) = tool_workspace.last_checkpoint_skip.clone() {
+                emit_tool_workspace_checkpoint_skipped(app, paths, &request_id, &tool_workspace, &skip)?;
+            }
+        }
+        let _prepared_tokens_before = guarded.prepared_tokens_before;
+        let prepared_tokens_after = guarded.prepared_tokens_after;
+        let prepared = guarded.prepared;
         if tool_loop_safety.pass_count > 0 {
-            let payload_tokens = estimate_payload_tokens(&prepared.messages);
+            let payload_tokens = prepared_tokens_after;
             charge_tool_workspace_pass(inference, payload_tokens);
             let inner = inference.inner.lock().unwrap();
             emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
@@ -2302,6 +2316,14 @@ struct PreparedChatTransport {
     buffer_visible_content: bool,
 }
 
+struct GuardedPreparedChatTransport {
+    prepared: PreparedChatTransport,
+    checkpoint: Option<ToolWorkspaceCheckpointResult>,
+    checkpoint_attempted: bool,
+    prepared_tokens_before: u32,
+    prepared_tokens_after: u32,
+}
+
 fn prepare_chat_tool_transport(
     route: &GenerationRoute,
     messages: &[Value],
@@ -2391,6 +2413,229 @@ fn default_chat_tool_transport_policy(route: &GenerationRoute) -> ToolTransportP
             ToolTransportPolicy::NativeOrEnvelope
         }
         GenerationRoute::Subscription { .. } => ToolTransportPolicy::Native,
+    }
+}
+
+fn estimate_prepared_request_tokens(
+    route: &GenerationRoute,
+    prepared: &PreparedChatTransport,
+    params: &GenerateParams,
+    allowed_tools: &[String],
+) -> u32 {
+    let mut tokens = estimate_payload_tokens(&prepared.messages);
+    if prepared.native_tools_enabled {
+        let body = chat_completion_request_body(
+            route,
+            &prepared.messages,
+            params,
+            prepared.native_tools_enabled,
+            allowed_tools,
+        );
+        if let Some(tools) = body.get("tools") {
+            tokens = tokens.saturating_add(estimate_text_tokens(&tools.to_string()));
+        }
+        if let Some(choice) = body.get("tool_choice") {
+            tokens = tokens.saturating_add(estimate_text_tokens(&choice.to_string()));
+        }
+    }
+    tokens
+}
+
+fn prepared_request_needs_checkpoint(prepared_tokens: u32, context_max: u32) -> bool {
+    context_max > 0 && prepared_tokens >= tool_workspace_checkpoint_threshold(context_max)
+}
+
+fn maybe_checkpoint_tool_workspace_for_pressure(
+    messages: Vec<Value>,
+    state: &mut ToolWorkspaceState,
+    route: &GenerationRoute,
+    context_max: u32,
+    pressure_tokens: u32,
+) -> Option<ToolWorkspaceCheckpointResult> {
+    let payload_tokens_before = estimate_payload_tokens(&messages);
+    let projected_tokens_before = pressure_tokens.max(payload_tokens_before);
+    state.projected_tokens = projected_tokens_before;
+    state.context_max = context_max;
+    state.checkpoint_threshold = tool_workspace_checkpoint_threshold(context_max);
+    state.target_tool_workspace_tokens =
+        calculate_tool_workspace_target(context_max, state.committed_baseline_tokens);
+    state.tool_workspace_tokens =
+        calculate_tool_workspace_tokens(projected_tokens_before, state.committed_baseline_tokens);
+    state.complete_pairs_in_working_messages = count_complete_tool_call_pairs(&messages);
+    state.last_checkpoint_skip = None;
+
+    let groups = find_complete_tool_call_groups(&messages);
+    if groups.is_empty() {
+        let has_open_or_incomplete = messages.iter().any(|message| assistant_tool_calls(message).is_some());
+        state.last_checkpoint_skip = Some(ToolWorkspaceCheckpointSkip {
+            reason: if has_open_or_incomplete {
+                "open_or_incomplete_groups".to_string()
+            } else {
+                "no_complete_groups".to_string()
+            },
+            projected_tokens: projected_tokens_before,
+            tool_workspace_tokens: state.tool_workspace_tokens,
+            target_tool_workspace_tokens: state.target_tool_workspace_tokens,
+            checkpoint_threshold: state.checkpoint_threshold,
+            complete_pairs: state.complete_pairs_in_working_messages,
+        });
+        return None;
+    }
+    if context_max == 0 || projected_tokens_before < state.checkpoint_threshold {
+        state.last_checkpoint_skip = Some(ToolWorkspaceCheckpointSkip {
+            reason: "below_global_context_pressure".to_string(),
+            projected_tokens: projected_tokens_before,
+            tool_workspace_tokens: state.tool_workspace_tokens,
+            target_tool_workspace_tokens: state.target_tool_workspace_tokens,
+            checkpoint_threshold: state.checkpoint_threshold,
+            complete_pairs: state.complete_pairs_in_working_messages,
+        });
+        return None;
+    }
+
+    checkpoint_tool_workspace_after_pressure(messages, state, route, projected_tokens_before)
+}
+
+fn checkpoint_tool_workspace_after_pressure(
+    messages: Vec<Value>,
+    state: &mut ToolWorkspaceState,
+    route: &GenerationRoute,
+    projected_tokens_before: u32,
+) -> Option<ToolWorkspaceCheckpointResult> {
+    let payload_tokens_before = estimate_payload_tokens(&messages);
+    let groups = find_complete_tool_call_groups(&messages);
+    let checkpoint_reason = "checkpoint_threshold";
+    let checkpoint_trigger = "context_pressure";
+
+    let mut best: Option<ToolWorkspaceCheckpointResult> = None;
+    for collapse_count in 1..=groups.len() {
+        let groups_to_collapse = &groups[..collapse_count];
+        let retained_groups = &groups[collapse_count..];
+        let collapsed_pairs = groups_to_collapse
+            .iter()
+            .map(|group| group.pair_count)
+            .sum::<u32>();
+        if collapsed_pairs == 0 {
+            continue;
+        }
+        let retained_pairs = retained_groups
+            .iter()
+            .map(|group| group.pair_count)
+            .sum::<u32>();
+        let compacted = remove_complete_tool_call_groups(&messages, groups_to_collapse);
+        let mut checkpoint_state = build_tool_workspace_checkpoint_state(
+            state,
+            &messages,
+            groups_to_collapse,
+            projected_tokens_before,
+            projected_tokens_before,
+            collapsed_pairs,
+            retained_pairs,
+            checkpoint_reason,
+            checkpoint_trigger,
+        );
+        let mut serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
+        let mut payload_tokens_after = estimate_payload_tokens(&serialized.messages);
+        let mut projected_tokens_after = payload_tokens_after;
+        checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
+        checkpoint_state.metrics.tool_workspace_tokens_after =
+            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
+        serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
+        payload_tokens_after = estimate_payload_tokens(&serialized.messages);
+        projected_tokens_after = payload_tokens_after;
+        checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
+        checkpoint_state.metrics.tool_workspace_tokens_after =
+            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
+        let result = ToolWorkspaceCheckpointResult {
+            messages: compacted,
+            checkpoint_state,
+            serialization: serialized.metadata,
+            collapsed_pairs,
+            retained_pairs,
+            payload_tokens_before,
+            payload_tokens_after,
+            projected_tokens_before,
+            projected_tokens_after,
+        };
+        let under_target = result
+            .checkpoint_state
+            .metrics
+            .tool_workspace_tokens_after
+            <= state.target_tool_workspace_tokens;
+        best = Some(result);
+        if under_target {
+            break;
+        }
+    }
+
+    let result = best?;
+    state.checkpoint_count = state.checkpoint_count.saturating_add(1);
+    state.collapsed_pairs = state.collapsed_pairs.saturating_add(result.collapsed_pairs);
+    state.active_checkpoint = Some(result.checkpoint_state.clone());
+    state.projected_tokens = result.projected_tokens_after;
+    state.tool_workspace_tokens =
+        calculate_tool_workspace_tokens(result.projected_tokens_after, state.committed_baseline_tokens);
+    state.complete_pairs_in_working_messages = count_complete_tool_call_pairs(&result.messages);
+    Some(result)
+}
+
+fn prepare_chat_tool_transport_with_context_guard(
+    route: &GenerationRoute,
+    model_facing_messages: &[Value],
+    checkpoint_source_messages: &[Value],
+    tool_config: &InferenceToolConfig,
+    probe_result: ToolTransportProbeResult,
+    run_nonce: Option<&str>,
+    params: &GenerateParams,
+    state: &mut ToolWorkspaceState,
+) -> GuardedPreparedChatTransport {
+    let prepared = prepare_chat_tool_transport(
+        route,
+        model_facing_messages,
+        tool_config,
+        probe_result,
+        run_nonce,
+    );
+    let prepared_tokens_before =
+        estimate_prepared_request_tokens(route, &prepared, params, &tool_config.allowed_tools);
+    let checkpoint_attempted = prepared_request_needs_checkpoint(prepared_tokens_before, route.context_max());
+    let checkpoint = if checkpoint_attempted {
+        maybe_checkpoint_tool_workspace_for_pressure(
+            checkpoint_source_messages.to_vec(),
+            state,
+            route,
+            route.context_max(),
+            prepared_tokens_before,
+        )
+    } else {
+        None
+    };
+    let prepared = match checkpoint.as_ref() {
+        Some(checkpoint) => {
+            let rebuilt_messages = serialize_tool_workspace_state_for_model(
+                &checkpoint.messages,
+                &checkpoint.checkpoint_state,
+                route,
+            )
+            .messages;
+            prepare_chat_tool_transport(
+                route,
+                &rebuilt_messages,
+                tool_config,
+                probe_result,
+                run_nonce,
+            )
+        }
+        None => prepared,
+    };
+    let prepared_tokens_after =
+        estimate_prepared_request_tokens(route, &prepared, params, &tool_config.allowed_tools);
+    GuardedPreparedChatTransport {
+        prepared,
+        checkpoint,
+        checkpoint_attempted,
+        prepared_tokens_before,
+        prepared_tokens_after,
     }
 }
 
@@ -5282,128 +5527,8 @@ fn maybe_checkpoint_tool_workspace(
     route: &GenerationRoute,
     context_max: u32,
 ) -> Option<ToolWorkspaceCheckpointResult> {
-    let payload_tokens_before = estimate_payload_tokens(&messages);
-    let projected_tokens_before = payload_tokens_before;
-    state.projected_tokens = projected_tokens_before;
-    state.context_max = context_max;
-    state.checkpoint_threshold = tool_workspace_checkpoint_threshold(context_max);
-    state.target_tool_workspace_tokens =
-        calculate_tool_workspace_target(context_max, state.committed_baseline_tokens);
-    state.tool_workspace_tokens =
-        calculate_tool_workspace_tokens(projected_tokens_before, state.committed_baseline_tokens);
-    state.complete_pairs_in_working_messages = count_complete_tool_call_pairs(&messages);
-    state.last_checkpoint_skip = None;
-
-    let groups = find_complete_tool_call_groups(&messages);
-    if groups.is_empty() {
-        let has_open_or_incomplete = messages.iter().any(|message| assistant_tool_calls(message).is_some());
-        state.last_checkpoint_skip = Some(ToolWorkspaceCheckpointSkip {
-            reason: if has_open_or_incomplete {
-                "open_or_incomplete_groups".to_string()
-            } else {
-                "no_complete_groups".to_string()
-            },
-            projected_tokens: projected_tokens_before,
-            tool_workspace_tokens: state.tool_workspace_tokens,
-            target_tool_workspace_tokens: state.target_tool_workspace_tokens,
-            checkpoint_threshold: state.checkpoint_threshold,
-            complete_pairs: state.complete_pairs_in_working_messages,
-        });
-        return None;
-    }
-    // Electron parity (electron/modules/inferenceModule.ts:1710): the checkpoint
-    // is triggered ONLY by global/projected context pressure crossing the
-    // threshold ratio. The tool-workspace target is the POST-trigger collapse
-    // goal (see the collapse loop below), never an independent trigger. Using
-    // `tool_workspace_tokens > target` as a trigger checkpointed after every
-    // couple of tool calls, gutting the working context and making the model
-    // restart its task ("I'll audit...") instead of continuing it.
-    let global_context_pressure =
-        context_max > 0 && projected_tokens_before >= state.checkpoint_threshold;
-    if !global_context_pressure {
-        state.last_checkpoint_skip = Some(ToolWorkspaceCheckpointSkip {
-            reason: "below_global_context_pressure".to_string(),
-            projected_tokens: projected_tokens_before,
-            tool_workspace_tokens: state.tool_workspace_tokens,
-            target_tool_workspace_tokens: state.target_tool_workspace_tokens,
-            checkpoint_threshold: state.checkpoint_threshold,
-            complete_pairs: state.complete_pairs_in_working_messages,
-        });
-        return None;
-    }
-    let checkpoint_reason = "checkpoint_threshold";
-    let checkpoint_trigger = "context_pressure";
-
-    let mut best: Option<ToolWorkspaceCheckpointResult> = None;
-    for collapse_count in 1..=groups.len() {
-        let groups_to_collapse = &groups[..collapse_count];
-        let retained_groups = &groups[collapse_count..];
-        let collapsed_pairs = groups_to_collapse
-            .iter()
-            .map(|group| group.pair_count)
-            .sum::<u32>();
-        if collapsed_pairs == 0 {
-            continue;
-        }
-        let retained_pairs = retained_groups
-            .iter()
-            .map(|group| group.pair_count)
-            .sum::<u32>();
-        let compacted = remove_complete_tool_call_groups(&messages, groups_to_collapse);
-        let mut checkpoint_state = build_tool_workspace_checkpoint_state(
-            state,
-            &messages,
-            groups_to_collapse,
-            projected_tokens_before,
-            projected_tokens_before,
-            collapsed_pairs,
-            retained_pairs,
-            checkpoint_reason,
-            checkpoint_trigger,
-        );
-        let mut serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
-        let mut payload_tokens_after = estimate_payload_tokens(&serialized.messages);
-        let mut projected_tokens_after = payload_tokens_after;
-        checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
-        checkpoint_state.metrics.tool_workspace_tokens_after =
-            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
-        serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
-        payload_tokens_after = estimate_payload_tokens(&serialized.messages);
-        projected_tokens_after = payload_tokens_after;
-        checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
-        checkpoint_state.metrics.tool_workspace_tokens_after =
-            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
-        let result = ToolWorkspaceCheckpointResult {
-            messages: compacted,
-            checkpoint_state,
-            serialization: serialized.metadata,
-            collapsed_pairs,
-            retained_pairs,
-            payload_tokens_before,
-            payload_tokens_after,
-            projected_tokens_before,
-            projected_tokens_after,
-        };
-        let under_target = result
-            .checkpoint_state
-            .metrics
-            .tool_workspace_tokens_after
-            <= state.target_tool_workspace_tokens;
-        best = Some(result);
-        if under_target {
-            break;
-        }
-    }
-
-    let result = best?;
-    state.checkpoint_count = state.checkpoint_count.saturating_add(1);
-    state.collapsed_pairs = state.collapsed_pairs.saturating_add(result.collapsed_pairs);
-    state.active_checkpoint = Some(result.checkpoint_state.clone());
-    state.projected_tokens = result.projected_tokens_after;
-    state.tool_workspace_tokens =
-        calculate_tool_workspace_tokens(result.projected_tokens_after, state.committed_baseline_tokens);
-    state.complete_pairs_in_working_messages = count_complete_tool_call_pairs(&result.messages);
-    Some(result)
+    let pressure_tokens = estimate_payload_tokens(&messages);
+    maybe_checkpoint_tool_workspace_for_pressure(messages, state, route, context_max, pressure_tokens)
 }
 
 fn serialize_tool_workspace_state_for_model(
@@ -7817,6 +7942,76 @@ mod tests {
         assert_eq!(skip.reason, "below_global_context_pressure");
         assert!(skip.tool_workspace_tokens > skip.target_tool_workspace_tokens);
         assert!(skip.projected_tokens < skip.checkpoint_threshold);
+    }
+
+    #[test]
+    fn prepared_request_pressure_checkpoints_before_send_even_when_raw_messages_are_below_threshold() {
+        let mut messages = checkpoint_test_messages();
+        messages[3]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            "older evidence ".repeat(1_400)
+        ));
+        messages[5]["content"] = Value::String(format!(
+            "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
+            "newer evidence ".repeat(150)
+        ));
+        let route = GenerationRoute::Local {
+            model_id: "test-local".to_string(),
+            endpoint: "http://localhost.test/v1/chat/completions".to_string(),
+            context_max: 8192,
+            chat_template: None,
+        };
+        let config = InferenceToolConfig {
+            enabled: true,
+            model_tool_transport_policy: Some(ToolTransportPolicy::NativeOrEnvelope),
+            metadata: None,
+            allowed_tools: Vec::new(),
+        };
+        let raw_tokens = estimate_payload_tokens(&messages);
+        assert!(
+            raw_tokens < tool_workspace_checkpoint_threshold(route.context_max()),
+            "fixture must reproduce the live bug: raw working messages are below checkpoint threshold"
+        );
+
+        let prepared_without_guard = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            Some("tool-nonce-test"),
+        );
+        let prepared_tokens = estimate_prepared_request_tokens(
+            &route,
+            &prepared_without_guard,
+            &GenerateParams::default(),
+            &config.allowed_tools,
+        );
+        assert!(
+            prepared_tokens >= tool_workspace_checkpoint_threshold(route.context_max()),
+            "prepared request/native tool overhead should enter the safety band"
+        );
+
+        let baseline_tokens = estimate_payload_tokens(&messages[..2]);
+        let mut state = initial_tool_workspace_state(&messages[..2], route.context_max(), baseline_tokens);
+        state.tool_calls_executed = 2;
+        let guarded = prepare_chat_tool_transport_with_context_guard(
+            &route,
+            &messages,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            Some("tool-nonce-test"),
+            &GenerateParams::default(),
+            &mut state,
+        );
+
+        assert!(guarded.checkpoint.is_some(), "prepared pressure must checkpoint before HTTP send");
+        assert!(guarded.prepared_tokens_before >= tool_workspace_checkpoint_threshold(route.context_max()));
+        assert!(guarded.prepared_tokens_after < route.context_max());
+        assert!(guarded.prepared_tokens_after < guarded.prepared_tokens_before);
+        assert!(
+            count_complete_tool_call_pairs(&guarded.prepared.messages) < count_complete_tool_call_pairs(&messages)
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tauri::{AppHandle, Manager, State};
@@ -41,6 +41,26 @@ const RAW_ARGUMENT_KEY: &str = concat!("_", "raw");
 const MAX_TOOL_STRING_CHARS: usize = 8_000;
 const MAX_REDIRECT_CANDIDATE_EVENTS_PER_TASK: usize = 32;
 const MAX_REDIRECT_CANDIDATE_SCOPES: usize = 128;
+
+#[derive(Debug, Clone)]
+struct PendingToolRepair {
+    original_tool_call_id: String,
+    repair_group_id: String,
+    native_tool_alternatives: HashSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolRepairResolution {
+    original_tool_call_id: String,
+    repair_group_id: String,
+    repaired_by_tool_call_id: String,
+}
+
+static PENDING_TOOL_REPAIRS: OnceLock<Mutex<HashMap<String, PendingToolRepair>>> = OnceLock::new();
+
+fn pending_tool_repairs() -> &'static Mutex<HashMap<String, PendingToolRepair>> {
+    PENDING_TOOL_REPAIRS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 const TOOL_NAMES: &[&str] = &[
     "read_file",
@@ -949,6 +969,21 @@ pub(crate) async fn execute_call(
         let _ = crate::task_board::append_observation(paths, task_id, &obs);
     }
 
+    let mut repair_group_id = None;
+    let mut repairs_tool_call_id = None;
+    let mut repaired_by_tool_call_id = None;
+    let repair_resolution = if parts.permission == "repair-required" {
+        repair_group_id = record_pending_tool_repair(&metadata, &tool_call_id, &parts);
+        None
+    } else {
+        resolve_pending_tool_repair(&metadata, &tool_name, &tool_call_id, &parts)
+    };
+    if let Some(resolution) = repair_resolution.as_ref() {
+        repair_group_id = Some(resolution.repair_group_id.clone());
+        repairs_tool_call_id = Some(resolution.original_tool_call_id.clone());
+        repaired_by_tool_call_id = Some(resolution.repaired_by_tool_call_id.clone());
+    }
+
     emit_execution_event(
         app,
         paths,
@@ -986,9 +1021,36 @@ pub(crate) async fn execute_call(
                 "exitCode": parts.exit_code,
                 "stderr": parts.stderr,
                 "recoverable": parts.recoverable,
+                "repairGroupId": repair_group_id,
+                "repairsToolCallId": repairs_tool_call_id,
+                "repairedByToolCallId": repaired_by_tool_call_id,
             }),
         },
     )?;
+
+    if let Some(resolution) = repair_resolution {
+        emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::ToolExecuted,
+                payload: json!({
+                    "toolName": "run_command",
+                    "toolCallId": resolution.original_tool_call_id,
+                    "ok": true,
+                    "origin": origin_label,
+                    "status": "repaired",
+                    "timestamp": timestamp,
+                    "contentRole": "tool",
+                    "requestId": metadata.request_id,
+                    "taskId": metadata.task_id,
+                    "hostMessageId": metadata.host_message_id,
+                    "repairGroupId": resolution.repair_group_id,
+                    "repairedByToolCallId": resolution.repaired_by_tool_call_id,
+                }),
+            },
+        )?;
+    }
 
     if tool_name == "run_command" && parts.permission != "repair-required" {
         if let Some(command_payload) =
@@ -1138,6 +1200,78 @@ fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
             }
         }
     }
+}
+
+fn repair_correlation_key(metadata: &ToolExecutionMetadata) -> Option<String> {
+    metadata
+        .request_id
+        .as_ref()
+        .or(metadata.task_id.as_ref())
+        .or(metadata.host_message_id.as_ref())
+        .cloned()
+}
+
+fn repair_group_id_for(tool_call_id: &str) -> String {
+    format!("repair:{tool_call_id}")
+}
+
+fn native_repair_alternatives(parts: &ToolResultParts) -> HashSet<String> {
+    parts
+        .output
+        .as_ref()
+        .and_then(|output| output.get("nativeToolAlternatives"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn record_pending_tool_repair(
+    metadata: &ToolExecutionMetadata,
+    tool_call_id: &str,
+    parts: &ToolResultParts,
+) -> Option<String> {
+    if parts.permission != "repair-required" {
+        return None;
+    }
+    let key = repair_correlation_key(metadata)?;
+    let repair_group_id = repair_group_id_for(tool_call_id);
+    let repair = PendingToolRepair {
+        original_tool_call_id: tool_call_id.to_string(),
+        repair_group_id: repair_group_id.clone(),
+        native_tool_alternatives: native_repair_alternatives(parts),
+    };
+    if let Ok(mut pending) = pending_tool_repairs().lock() {
+        pending.insert(key, repair);
+    }
+    Some(repair_group_id)
+}
+
+fn resolve_pending_tool_repair(
+    metadata: &ToolExecutionMetadata,
+    tool_name: &str,
+    tool_call_id: &str,
+    parts: &ToolResultParts,
+) -> Option<ToolRepairResolution> {
+    if !parts.ok || tool_name == "run_command" {
+        return None;
+    }
+    let key = repair_correlation_key(metadata)?;
+    let mut pending = pending_tool_repairs().lock().ok()?;
+    let repair = pending.get(&key)?;
+    if !repair.native_tool_alternatives.is_empty()
+        && !repair.native_tool_alternatives.contains(tool_name)
+    {
+        return None;
+    }
+    let repair = pending.remove(&key)?;
+    Some(ToolRepairResolution {
+        original_tool_call_id: repair.original_tool_call_id,
+        repair_group_id: repair.repair_group_id,
+        repaired_by_tool_call_id: tool_call_id.to_string(),
+    })
 }
 
 fn run_command_semantic_rejection(
@@ -5868,6 +6002,53 @@ mod tests {
             terminal_tool_status(&parts_with("permission_cancelled", false)),
             "cancelled"
         );
+    }
+
+    #[test]
+    fn semantic_repair_state_resolves_original_row_from_later_native_success() {
+        if let Ok(mut pending) = pending_tool_repairs().lock() {
+            pending.clear();
+        }
+        let metadata = ToolExecutionMetadata {
+            request_id: Some("repair-request-1".to_string()),
+            host_message_id: Some("assistant-repair-1".to_string()),
+            ..Default::default()
+        };
+        let mut repair_required = parts_with("repair-required", false);
+        repair_required.output = Some(json!({
+            "nativeToolAlternatives": ["search_files"],
+            "instruction": "Use search_files instead."
+        }));
+
+        let repair_group_id =
+            record_pending_tool_repair(&metadata, "rejected-call-1", &repair_required)
+                .expect("repair should be recorded");
+        assert_eq!(repair_group_id, "repair:rejected-call-1");
+        assert!(resolve_pending_tool_repair(
+            &metadata,
+            "read_file",
+            "wrong-native-call",
+            &parts_with("granted", true),
+        )
+        .is_none());
+
+        let resolution = resolve_pending_tool_repair(
+            &metadata,
+            "search_files",
+            "corrected-call-1",
+            &parts_with("granted", true),
+        )
+        .expect("compatible native success should repair original row");
+        assert_eq!(resolution.original_tool_call_id, "rejected-call-1");
+        assert_eq!(resolution.repair_group_id, "repair:rejected-call-1");
+        assert_eq!(resolution.repaired_by_tool_call_id, "corrected-call-1");
+        assert!(resolve_pending_tool_repair(
+            &metadata,
+            "search_files",
+            "corrected-call-2",
+            &parts_with("granted", true),
+        )
+        .is_none());
     }
 
     #[test]

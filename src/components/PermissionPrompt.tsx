@@ -184,7 +184,7 @@ export function PermissionPromptCard({
         <PermissionDetailList title="target" entries={view.targetDetails} />
         <details className="mb-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-3 py-2">
           <summary className="mono cursor-pointer text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
-            Raw/details
+            Raw
           </summary>
           <div className="mt-3">
             <PermissionDetailList title="audit" entries={view.auditDetails} />

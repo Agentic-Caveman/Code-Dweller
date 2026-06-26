@@ -95,6 +95,9 @@ export interface ToolCall {
   error?: string;
   permission?: PermissionDetail;
   origin?: string;
+  repairGroupId?: string;
+  repairsToolCallId?: string;
+  repairedByToolCallId?: string;
   startedAt?: string;
   updatedAt?: string;
   // Highest backend per-run seq applied to this row (TIMELINE-ORDER-001). Used
@@ -139,6 +142,7 @@ const TERMINAL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
   "failed",
   "denied",
   "blocked",
+  "repaired",
   "review",
   "redirect",
   "cancelled",
@@ -245,6 +249,9 @@ type NormalizedToolEventBody =
       runtime?: string;
       output?: ToolOutputView;
       error?: string;
+      repairGroupId?: string;
+      repairsToolCallId?: string;
+      repairedByToolCallId?: string;
       correlation: ToolCorrelation;
       timestamp?: string;
     };
@@ -395,6 +402,9 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         runtime: str(event.runtime),
         output: asOutputView(event.outputView),
         error: str(event.error),
+        repairGroupId: str(event.repairGroupId),
+        repairsToolCallId: str(event.repairsToolCallId),
+        repairedByToolCallId: str(event.repairedByToolCallId),
         correlation,
         timestamp,
       });
@@ -492,6 +502,9 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
     error: "error" in event ? event.error : undefined,
     permission: "permission" in event ? event.permission : undefined,
     origin: "origin" in event ? str((event as unknown as Record<string, unknown>).origin) : undefined,
+    repairGroupId: "repairGroupId" in event ? event.repairGroupId : undefined,
+    repairsToolCallId: "repairsToolCallId" in event ? event.repairsToolCallId : undefined,
+    repairedByToolCallId: "repairedByToolCallId" in event ? event.repairedByToolCallId : undefined,
     startedAt: event.timestamp,
     updatedAt: event.timestamp,
     lastEventSeq: event.seq,
@@ -522,6 +535,9 @@ function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall 
     runtime: ("runtime" in event && event.runtime) || row.runtime,
     output: ("output" in event && event.output) || row.output,
     error: ("error" in event && event.error) || row.error,
+    repairGroupId: ("repairGroupId" in event && event.repairGroupId) || row.repairGroupId,
+    repairsToolCallId: ("repairsToolCallId" in event && event.repairsToolCallId) || row.repairsToolCallId,
+    repairedByToolCallId: ("repairedByToolCallId" in event && event.repairedByToolCallId) || row.repairedByToolCallId,
     updatedAt: event.timestamp ?? row.updatedAt,
     lastEventSeq,
   };

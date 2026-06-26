@@ -16,12 +16,13 @@
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
 import { useChatHistoryStore } from "./chatHistoryStore";
-import { useStreamingMessageStore } from "./streamingMessageStore";
+import { subscribeReasoningProgress, useStreamingMessageStore } from "./streamingMessageStore";
 import { submitOrdered } from "../lib/timelineSequencer";
 import {
   applyToolEvent,
   ensureTimeline,
   findToolCall,
+  flushProgress,
   normalizeExecutionEvent,
   type NormalizedToolEvent,
   type ToolTimelineHost,
@@ -30,6 +31,7 @@ import {
 import { useCodeModeStore } from "./codeModeStore";
 
 let unlisten: UnlistenFn | null = null;
+let unlistenReasoningProgress: (() => void) | null = null;
 
 // toolCallId -> hostMessageId, populated from events that carry the backend
 // hostMessageId (started/permissionRequested/executed) so later resolution
@@ -99,6 +101,29 @@ function applyEvent(event: NormalizedToolEvent): void {
   });
 }
 
+function applyReasoningProgress(hostMessageId: string, snippets: string[]): void {
+  if (snippets.length === 0) return;
+  useChatHistoryStore.setState((state) => {
+    const index = state.messages.findIndex((message) => message.id === hostMessageId);
+    if (index < 0) return {};
+    const message = state.messages[index];
+    let timeline = ensureTimeline(message.toolTimeline, {
+      messageId: hostMessageId,
+      source: state.interactionMode === "code" ? "code" : "chat",
+      requestId: state.activeRequestId ?? undefined,
+    });
+    for (const snippet of snippets) timeline = flushProgress(timeline, snippet);
+    const messages = state.messages.slice();
+    messages[index] = { ...message, toolTimeline: timeline };
+    return { messages };
+  });
+}
+
+function ensureReasoningProgressSubscription(): void {
+  if (unlistenReasoningProgress) return;
+  unlistenReasoningProgress = subscribeReasoningProgress(applyReasoningProgress);
+}
+
 /** Single ingestion path: decode a raw execution event and apply it. Used by
  *  the live subscription and exercised directly by tests. */
 export function ingestExecutionEvent(event: ExecutionEvent): void {
@@ -108,6 +133,7 @@ export function ingestExecutionEvent(event: ExecutionEvent): void {
 }
 
 export async function ensureToolTimelineSubscription(): Promise<void> {
+  ensureReasoningProgressSubscription();
   if (unlisten) return;
   unlisten = await listenExecutionEvents((event: ExecutionEvent) => {
     // Order tool events against the assistant token stream per run
@@ -135,9 +161,13 @@ export function resetToolTimelineAssemblerState(): void {
   hostByToolCall.clear();
 }
 
+ensureReasoningProgressSubscription();
+
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     unlisten?.();
     unlisten = null;
+    unlistenReasoningProgress?.();
+    unlistenReasoningProgress = null;
   });
 }
