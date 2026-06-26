@@ -1032,156 +1032,49 @@ pub(crate) async fn generate_internal(
     .await
 }
 
-/// Build the standalone, non-streaming `echo_test` probe request body. Kept pure
-/// (no I/O, no shared state) so the probe's request shape is unit-testable.
+/// Classify a model's tool-call transport from the chat-template capabilities
+/// that `llama-server` reports at `/props` (captured once at load and threaded in
+/// here as `chat_template_caps`).
 ///
-/// The body asks the model to call `echo_test` natively and carries the strict
-/// text-envelope instructions as a fallback, exactly like a real tool turn —
-/// but it is a single `stream: false` request, NOT the tool loop.
-fn probe_request_body(route: &GenerationRoute, nonce: &str) -> Value {
-    let allowed_tools = vec!["echo_test".to_string()];
-    let messages = vec![
-        json!({
-            "role": "system",
-            "content": tools::build_tool_transport_instructions(
-                nonce,
-                &ToolTransportPolicy::NativeOrEnvelope,
-                &allowed_tools,
-            )
-        }),
-        json!({
-            "role": "user",
-            "content": "Probe tool transport. Call echo_test with {\"value\":\"ok\"}. Return no prose unless no tool transport works."
-        }),
-    ];
-    let params = GenerateParams {
-        temperature: Some(0.0),
-        max_tokens: Some(128),
-        ..GenerateParams::default()
+/// This is the deterministic, inference-free replacement for the old `echo_test`
+/// generation probe. `llama-server` parses the model's Jinja chat template and
+/// tells us directly whether it emits native `tool_calls` — the exact fact the
+/// echo probe tried (and, for reasoning models, failed) to discover by generating
+/// against a 128-token budget. It mirrors how llama.cpp/Ollama derive transport:
+/// read the template, don't ask the model to perform.
+///
+/// Mapping:
+/// - `supports_tool_calls` / `supports_tools` true -> `Native`.
+/// - caps present but no native tool support -> `TextEnvelope` (the Code Dweller
+///   text-envelope fallback, i.e. llama.cpp "generic" mode).
+/// - caps absent (older `llama-server`, or `/props` fetch failed) -> `Unknown`,
+///   which is never persisted and leaves the prompt policy at native-or-envelope.
+fn classify_transport_from_caps(caps: Option<&Value>) -> ToolTransportProbeResult {
+    let Some(caps) = caps else {
+        return ToolTransportProbeResult::Unknown;
     };
-    // Build the base request WITHOUT native tools so the generic builder does not
-    // attach the empty registry `echo_test` schema or a `tool_choice` field. The
-    // probe then attaches its own Electron-equivalent `echo_test` schema (the
-    // `value` string property + `required: ["value"]`) and omits `tool_choice`,
-    // so a native-capable model is not falsely classified `unsupported`.
-    let mut body = chat_completion_request_body(route, &messages, &params, false, &allowed_tools);
-    body["stream"] = json!(false);
-    body["tools"] = probe_tool_schema();
-    if let Value::Object(map) = &mut body {
-        map.remove("stream_options");
-        // No `tool_choice`: Electron's probe lets the model decide, and forcing a
-        // call can poison the classification for strict-schema models.
-        map.remove("tool_choice");
+    let flag = |key: &str| caps.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if flag("supports_tool_calls") || flag("supports_tools") {
+        ToolTransportProbeResult::Native
+    } else {
+        ToolTransportProbeResult::TextEnvelope
     }
-    body
 }
 
-/// The probe-only `echo_test` tool schema. Mirrors Electron's
-/// `runLocalToolUseProbe` schema exactly (object with a required `value` string).
-/// This is intentionally independent of the normal-request registry schema so the
-/// probe never depends on the registry `echo_test` definition.
-fn probe_tool_schema() -> Value {
-    json!([{
-        "type": "function",
-        "function": {
-            "name": "echo_test",
-            "description": "Internal no-op probe tool.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "type": "string",
-                        "description": "Probe value. Must be ok."
-                    }
-                },
-                "required": ["value"]
-            }
-        }
-    }])
-}
-
-/// Classify a non-streaming probe response message (`choices[0].message`) using
-/// the SAME shared transport arbitration as real generations — but with the
-/// response only. No tool is executed; this is pure (response → classification).
-/// Mirrors Electron's probe mapping (native / text-envelope / unknown / unsupported).
-fn classify_probe_response(message: &Value, nonce: &str) -> CommandResult<ToolTransportProbeResult> {
-    let native_tool_calls: Vec<NativeToolCallInput> = message
-        .get("tool_calls")
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
-    let content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let arbitration = tools::collect_tool_calls(CollectToolCallsInput {
-        native_tool_calls,
-        assistant_content_this_turn: content,
-        tools_enabled: true,
-        current_tool_nonce: Some(nonce.to_string()),
-        model_tool_transport_policy: ToolTransportPolicy::NativeOrEnvelope,
-        repair_failed_tool_intent: false,
-        responses_path: false,
-    })?;
-    Ok(match arbitration.source.as_str() {
-        "native" => ToolTransportProbeResult::Native,
-        "text-envelope" => ToolTransportProbeResult::TextEnvelope,
-        _ if arbitration.format_error.is_some() => ToolTransportProbeResult::Unknown,
-        _ => ToolTransportProbeResult::Unsupported,
-    })
-}
-
-/// Run the documented `echo_test` tool-transport probe as a single non-streaming
-/// request to the active local sidecar, then classify its transport capability.
+/// The current transport-classifier contract version. Bump this whenever the
+/// classification logic changes in a way that could alter the result for the same
+/// model+runtime. A persisted result tagged with an older (or missing) version is
+/// treated as repair-eligible rather than authoritative, so the current classifier
+/// can replace a stale/poisoned result.
 ///
-/// This is the Electron-equivalent standalone probe: it does NOT enter the tool
-/// loop (`generate_internal`), execute `echo_test`, run B4/B5/B6, emit chat/tool
-/// events, or mutate any shared inference/token/context state. It only performs
-/// one HTTP round-trip and arbitrates the response.
-async fn probe_tool_transport_for_profile(
-    route: &GenerationRoute,
-) -> CommandResult<ToolTransportProbeResult> {
-    let nonce = format!("tool-nonce-{}", Uuid::new_v4());
-    let body = probe_request_body(route, &nonce);
-    let response = crate::http_client::shared_client()
-        .post(route.endpoint())
-        .header("content-type", "application/json")
-        .timeout(std::time::Duration::from_secs(15))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| {
-            CommandError::InferenceFailed(format!("tool-transport probe request: {error}"))
-        })?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        return Err(CommandError::InferenceFailed(format!(
-            "tool-transport probe HTTP {status}: {text}"
-        )));
-    }
-    let parsed: Value = response.json().await.map_err(|error| {
-        CommandError::InferenceFailed(format!("tool-transport probe parse: {error}"))
-    })?;
-    let message = parsed
-        .pointer("/choices/0/message")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    classify_probe_response(&message, &nonce)
-}
-
-/// The current probe request/classifier contract version. Bump this whenever the
-/// probe request body or the response classifier changes in a way that could
-/// alter the classification of the same model+runtime. A persisted result tagged
-/// with an older (or missing) version is treated as repair-eligible rather than
-/// authoritative, so a corrected probe can replace a stale/poisoned result.
-///
-/// v2: probe sends the Electron-equivalent `echo_test` schema (required `value`
-/// string) and omits `tool_choice`. v1 (or missing) sent an empty schema with
-/// `tool_choice: "auto"`, which could falsely classify native models as
-/// `unsupported`.
-pub(crate) const PROBE_CONTRACT_VERSION: u32 = 2;
+/// v3: transport is derived statically from `llama-server`'s `/props`
+/// `chat_template_caps` (`supports_tool_calls`), not from an `echo_test`
+/// generation. This supersedes every echo-probe-era entry — including the false
+/// `unsupported` results the 128-token probe produced for reasoning models that
+/// emit their tool call only after a reasoning preamble.
+/// v2: probe sent the Electron-equivalent `echo_test` schema and omitted
+/// `tool_choice`. v1 (or missing) sent an empty schema with `tool_choice: "auto"`.
+pub(crate) const PROBE_CONTRACT_VERSION: u32 = 3;
 
 /// How a persisted probe entry should be treated on load (Electron parity plus
 /// the stale-`unsupported` repair policy).
@@ -1248,13 +1141,16 @@ struct RepairOutcome {
 /// Decide what to do with a repair probe result given the prior cached result.
 ///
 /// - `unknown`/error never persists and is never an anomaly (retry-safe).
-/// - A `unsupported` -> `native`/`text-envelope` flip under the same tuple is an
-///   anomaly: it means the prior `unsupported` was wrong. Persist the corrected
-///   result and surface a diagnostic.
-/// - Any other confirmed result persists normally without an anomaly.
+/// - A `unsupported` -> `native`/`text-envelope` flip is only an anomaly when the
+///   prior result came from a *current-version* cache entry (`previous_from_stale_version`
+///   is false): under the current classifier that flip means the prior result was
+///   genuinely wrong. When the prior came from a stale/old-version entry it is the
+///   expected contract-version migration repairing a poisoned result, not a defect.
+/// - Any confirmed result persists normally with the current contract version.
 fn repair_outcome(
     previous: ToolTransportProbeResult,
     fresh: ToolTransportProbeResult,
+    previous_from_stale_version: bool,
 ) -> RepairOutcome {
     if fresh == ToolTransportProbeResult::Unknown {
         return RepairOutcome {
@@ -1262,7 +1158,8 @@ fn repair_outcome(
             anomaly: false,
         };
     }
-    let anomaly = previous == ToolTransportProbeResult::Unsupported
+    let anomaly = !previous_from_stale_version
+        && previous == ToolTransportProbeResult::Unsupported
         && matches!(
             fresh,
             ToolTransportProbeResult::Native | ToolTransportProbeResult::TextEnvelope
@@ -1283,19 +1180,29 @@ pub(crate) async fn run_tool_transport_probe_if_needed(
     app: AppHandle,
     model_id: String,
     runtime_build: Option<String>,
+    chat_template_caps: Option<Value>,
 ) {
     if model_id.trim().is_empty() {
+        eprintln!("[ToolTransport] Probe entry skipped: empty model id.");
         return;
     }
-    let (Some(paths), Some(sidecar), Some(inference)) = (
+    eprintln!(
+        "[ToolTransport] Probe entry for model '{}' (runtime build: {}).",
+        model_id,
+        runtime_build.as_deref().unwrap_or("<none>")
+    );
+    let (Some(paths), Some(inference)) = (
         app.try_state::<CodeDwellerPaths>(),
-        app.try_state::<LlamaSidecarState>(),
         app.try_state::<InferenceState>(),
     ) else {
+        eprintln!(
+            "[ToolTransport] Probe for model '{}' skipped: app state (paths/inference) \
+             unavailable.",
+            model_id
+        );
         return;
     };
     let paths = paths.inner();
-    let sidecar = sidecar.inner();
     let inference = inference.inner();
 
     // Classify the persisted probe entry against the current probe contract
@@ -1306,56 +1213,70 @@ pub(crate) async fn run_tool_transport_probe_if_needed(
     let profile =
         crate::model_profiles::load_model_profile_sync(paths, &model_id).unwrap_or_default();
     let decision = evaluate_probe_cache(&profile, &model_id, runtime_build.as_deref());
+    eprintln!(
+        "[ToolTransport] Probe cache decision for model '{}': {:?} (persisted toolTransport: {:?}, \
+         lastToolProbeAt: {:?}).",
+        model_id, decision, profile.tool_transport, profile.last_tool_probe_at
+    );
 
-    // The result to repair against when the probe runs. `Trust` short-circuits.
-    let previous = match decision {
+    // The result to repair against when the probe runs, plus whether it came from
+    // a stale/old-version cache entry (a flip away from such an entry is the
+    // expected migration repair, not a defect). `Trust` short-circuits.
+    let (previous, previous_from_stale_version) = match decision {
         ProbeCacheDecision::Trust(result) => {
+            eprintln!(
+                "[ToolTransport] Probe short-circuited for model '{}': trusting cached '{}'. \
+                 No fresh probe this load.",
+                model_id,
+                result.as_str()
+            );
             set_active_tool_probe_result(inference, result);
             return;
         }
         ProbeCacheDecision::AcceptUnsupportedRepairEligible => {
             // Do not block the user: surface `unsupported` now, repair in the
-            // background. If the corrected probe still says `unsupported`, the
-            // cache is left unchanged.
+            // background. This entry is current-version, so a flip away from it
+            // is a genuine defect (not a stale-version migration).
             set_active_tool_probe_result(inference, ToolTransportProbeResult::Unsupported);
-            ToolTransportProbeResult::Unsupported
+            (ToolTransportProbeResult::Unsupported, false)
         }
         ProbeCacheDecision::StaleRepairNeeded(prior) => {
             // Surface the prior result as temporary degraded behavior while the
-            // corrected probe repairs it. Marked repair-needed so the next real
-            // tool-capable request waits for the repair before falling back to
-            // this value for that run only. Never treated as authoritative.
+            // current classifier repairs it. The entry is old/missing-version, so
+            // a flip away from it is the expected contract-version migration.
             mark_stale_probe_result_repair_needed(inference, prior);
-            prior
+            (prior, true)
         }
-        ProbeCacheDecision::Fresh => ToolTransportProbeResult::Unknown,
+        ProbeCacheDecision::Fresh => (ToolTransportProbeResult::Unknown, false),
     };
 
-    // Only probe a live local sidecar that is serving this exact model.
-    let route = match resolve_route(sidecar, inference, false) {
-        Ok(route) => route,
-        Err(_) => return,
-    };
-    match &route {
-        GenerationRoute::Local { model_id: route_model_id, .. } if *route_model_id == model_id => {}
-        _ => return,
-    }
-
-    let result = match probe_tool_transport_for_profile(&route).await {
-        Ok(result) => result,
-        Err(error) => {
+    // Derive transport statically from the chat-template capabilities that
+    // `llama-server` reported at `/props` for this load. No generation, no token
+    // budget, no reasoning-channel trap — `llama-server` already parsed the
+    // template and told us whether the model emits native `tool_calls`.
+    let result = classify_transport_from_caps(chat_template_caps.as_ref());
+    match result {
+        ToolTransportProbeResult::Unknown => {
             eprintln!(
-                "[ToolTransport] Local tool-use probe failed: {}",
-                error_message(&error)
+                "[ToolTransport] No chat_template_caps for model '{}' (older llama-server or \
+                 /props unavailable); transport left unknown, prompt policy stays \
+                 native-or-envelope.",
+                model_id
             );
-            ToolTransportProbeResult::Unknown
         }
-    };
+        _ => {
+            eprintln!(
+                "[ToolTransport] Classified model '{}' as '{}' from chat_template_caps.",
+                model_id,
+                result.as_str()
+            );
+        }
+    }
 
     // `unknown` (probe failure/timeout) is never terminal: it must not be
     // persisted (which would poison the cache as a permanent `unsupported`/
     // unknown) and must not change a previously surfaced result mid-life.
-    let outcome = repair_outcome(previous, result);
+    let outcome = repair_outcome(previous, result, previous_from_stale_version);
     if result != ToolTransportProbeResult::Unknown {
         set_active_tool_probe_result(inference, result);
     } else {
@@ -1365,12 +1286,24 @@ pub(crate) async fn run_tool_transport_probe_if_needed(
         clear_probe_repair_needed(inference);
     }
     if outcome.anomaly {
-        // A same-tuple flip from `unsupported` to a working transport means the
-        // probe/cache/classifier (or the compatibility tuple) was wrong. Surface
-        // it rather than silently burying the previous bad result.
+        // A flip from `unsupported` to a working transport under a *current-version*
+        // cache entry means the classifier (or the compatibility tuple) was wrong.
+        // Surface it rather than silently burying the previous bad result.
         eprintln!(
-            "[ToolTransport] Probe repair flipped cached '{}' -> '{}' for model '{}' under the same compatibility tuple; \
-             this indicates a Code Dweller probe/cache/classifier defect or an incomplete tuple.",
+            "[ToolTransport] Classifier flipped current-version cached '{}' -> '{}' for model '{}' under the same compatibility tuple; \
+             this indicates a Code Dweller classifier defect or an incomplete tuple.",
+            previous.as_str(),
+            result.as_str(),
+            model_id
+        );
+    } else if previous_from_stale_version
+        && previous != result
+        && result != ToolTransportProbeResult::Unknown
+    {
+        // Expected migration: a stale/old-version entry (e.g. an echo-probe-era
+        // `unsupported`) replaced by the current classifier's result. Not a defect.
+        eprintln!(
+            "[ToolTransport] Migrated stale cached '{}' -> '{}' for model '{}' under the current classifier contract.",
             previous.as_str(),
             result.as_str(),
             model_id
@@ -2013,9 +1946,19 @@ async fn stream_chat_completion(
         accumulated_reasoning_length =
             accumulated_reasoning_length.saturating_add(pass.done.reasoning_length);
 
+        // The markup parser suppresses any tag-wrapped tool call (e.g. <tool_code>)
+        // from the visible stream and captures it separately. Append it to the
+        // arbitration input only — never to the displayed content — so transport
+        // repair can lift it into the native transport without the raw wrapper ever
+        // being shown to the user.
+        let arbitration_content = if pass.generated_tool_markup.trim().is_empty() {
+            pass.generated_content.clone()
+        } else {
+            format!("{}\n{}", pass.generated_content, pass.generated_tool_markup)
+        };
         let mut arbitration = tools::collect_tool_calls(CollectToolCallsInput {
             native_tool_calls: pass.native_tool_calls.clone(),
-            assistant_content_this_turn: pass.generated_content.clone(),
+            assistant_content_this_turn: arbitration_content.clone(),
             tools_enabled: prepared.tools_enabled,
             current_tool_nonce: prepared.nonce.clone(),
             model_tool_transport_policy: prepared.policy.clone(),
@@ -2038,7 +1981,13 @@ async fn stream_chat_completion(
                 _ => {}
             }
         }
-        tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
+        tools::emit_tool_transport_diagnostic(
+            app,
+            paths,
+            &arbitration,
+            pass.done.finish_reason.as_deref(),
+            Some(pass.generated_reasoning.as_str()),
+        )?;
         record_transport_diagnostics(inference, arbitration.diagnostics.clone());
 
         if prepared.buffer_visible_content {
@@ -2088,7 +2037,19 @@ async fn stream_chat_completion(
                     generated_content: "Tool loop stopped because repeated malformed tool calls were not producing executable progress.".to_string(),
                 });
             }
-            working_messages.push(tool_format_correction_message(error));
+            append_intervention_message(
+                &mut working_messages,
+                paths,
+                &request_id,
+                tool_config
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.host_message_id.as_deref()),
+                &route,
+                "tool_repair_nudge",
+                "tool_format_error",
+                tool_format_correction_message(error),
+            );
             continue;
         }
 
@@ -2108,7 +2069,19 @@ async fn stream_chat_completion(
                             command_failure_no_recovery_error(failure),
                         ));
                     }
-                    working_messages.push(recovery_directive_message(failure));
+                    append_intervention_message(
+                        &mut working_messages,
+                        paths,
+                        &request_id,
+                        tool_config
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.host_message_id.as_deref()),
+                        &route,
+                        "no_progress_nudge",
+                        "command_failure_recovery",
+                        recovery_directive_message(failure),
+                    );
                     continue;
                 }
             }
@@ -2122,7 +2095,19 @@ async fn stream_chat_completion(
             {
                 update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
                 if !tool_loop_no_progress_exhausted(&tool_loop_safety) {
-                    working_messages.push(zero_tool_continuation_directive());
+                    append_intervention_message(
+                        &mut working_messages,
+                        paths,
+                        &request_id,
+                        tool_config
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.host_message_id.as_deref()),
+                        &route,
+                        "tool_loop_continuation",
+                        "unfinished_continuation_without_tool_call",
+                        zero_tool_continuation_directive(),
+                    );
                     continue;
                 }
             }
@@ -2157,18 +2142,19 @@ async fn stream_chat_completion(
             &mut redirect_tracker,
         )
         .await?;
+        let consumed_calls = consumed_tool_calls(&arbitration.tool_calls, &tool_messages);
         let redundancy_nudges = collect_retrieval_redundancy_nudges(
             app,
             paths,
             &mut redundancy_detector,
             &request_id,
-            &arbitration.tool_calls,
+            &consumed_calls.iter().copied().cloned().collect::<Vec<_>>(),
             &tool_messages,
         )?;
         let latest_tool_messages = tool_messages.clone();
         tool_workspace.tool_calls_executed = tool_workspace
             .tool_calls_executed
-            .saturating_add(arbitration.tool_calls.len() as u32);
+            .saturating_add(consumed_calls.len() as u32);
         let assistant_content = if arbitration.diagnostics.envelope_suppressed_from_display {
             prepared
                 .nonce
@@ -2191,7 +2177,7 @@ async fn stream_chat_completion(
         update_tool_loop_safety_state(
             &mut tool_loop_safety,
             &assistant_content,
-            &arbitration.tool_calls,
+            &consumed_calls.iter().copied().cloned().collect::<Vec<_>>(),
             &tool_messages,
             false,
         );
@@ -2199,7 +2185,7 @@ async fn stream_chat_completion(
         working_messages.push(json!({
             "role": "assistant",
             "content": assistant_content,
-            "tool_calls": openai_tool_calls_from_normalized(&arbitration.tool_calls),
+            "tool_calls": openai_tool_calls_from_consumed(&consumed_calls),
         }));
         working_messages.extend(tool_messages);
         // B6: a fired redundancy streak injects a soft nudge as the next user turn
@@ -2220,7 +2206,7 @@ async fn stream_chat_completion(
                     inference,
                     &route,
                     &criterion,
-                    &arbitration.tool_calls,
+                    &consumed_calls.iter().copied().cloned().collect::<Vec<_>>(),
                     &latest_tool_messages,
                     &working_messages,
                     tool_workspace.active_checkpoint.as_ref(),
@@ -2362,7 +2348,12 @@ fn prepare_chat_tool_transport(
         policy,
         tools_enabled,
         native_tools_enabled,
-        buffer_visible_content: tools_enabled,
+        // Buffer only when an envelope is actually in the prompt and must be
+        // stripped from the displayed text (Electron parity:
+        // `bufferVisibleContent` is true only for envelope/unknown policies). Under
+        // pure `native` there is no envelope to strip, so stream tokens live
+        // instead of withholding the whole answer until the pass completes.
+        buffer_visible_content: envelope_allowed,
     }
 }
 
@@ -2642,7 +2633,62 @@ fn prepare_chat_tool_transport_with_context_guard(
 struct ChatCompletionPassResult {
     done: InferenceDonePayload,
     generated_content: String,
+    generated_reasoning: String,
+    generated_tool_markup: String,
     native_tool_calls: Vec<NativeToolCallInput>,
+}
+
+fn is_blocking_tool_result(result: &ToolExecutionResult) -> bool {
+    if matches!(
+        result.permission.as_str(),
+        "permission-required"
+            | "denied"
+            | "denied-with-context"
+            | "policy-denied"
+            | "repair-required"
+            | "waiting-for-user-context"
+            | "blocked"
+            | "hard-denied"
+            | "permission_timeout"
+            | "permission_cancelled"
+    ) {
+        return true;
+    }
+    !result.ok
+        && matches!(
+            result.error_kind.as_deref(),
+            Some("command_failed")
+                | Some("execution-error")
+                | Some("run-command-semantic-repair-required")
+                | Some("native-tool-semantic-repair-required")
+        )
+}
+
+fn consumed_tool_calls<'a>(
+    tool_calls: &'a [NormalizedToolCall],
+    tool_messages: &[Value],
+) -> Vec<&'a NormalizedToolCall> {
+    let consumed_ids = tool_messages
+        .iter()
+        .filter_map(|message| message.get("tool_call_id").and_then(Value::as_str))
+        .collect::<HashSet<_>>();
+    tool_calls
+        .iter()
+        .filter(|call| consumed_ids.contains(call.id.as_str()))
+        .collect()
+}
+
+fn append_intervention_message(
+    working_messages: &mut Vec<Value>,
+    _paths: &CodeDwellerPaths,
+    _request_id: &str,
+    _host_message_id: Option<&str>,
+    _route: &GenerationRoute,
+    _intervention_kind: &str,
+    _trigger: &str,
+    message: Value,
+) {
+    working_messages.push(message);
 }
 
 async fn stream_chat_completion_once(
@@ -2666,7 +2712,6 @@ async fn stream_chat_completion_once(
         native_tools_enabled,
         &allowed_tools,
     );
-
     let mut request = client
         .post(route.endpoint())
         .header("content-type", "application/json")
@@ -2712,8 +2757,16 @@ async fn stream_chat_completion_once(
     let mut generated_reasoning = String::new();
     let mut generated_tool_calls = String::new();
     let mut native_tool_calls = ChatToolCallAccumulator::default();
-    let mut assistant_output_markup =
-        assistant_output_parser_for_route(route, params.suppress_thinking);
+    let caps = analyze_reasoning_template(route.chat_template());
+    let suppression_effective = params.suppress_thinking && caps.suppression_kwarg.is_some();
+    let mut assistant_output_markup = match (caps.open_delimiter.clone(), caps.close_delimiter.clone()) {
+        (Some(open), Some(close)) => AssistantOutputMarkupParser::with_reasoning_delimiters(
+            open,
+            close,
+            caps.prefills_reasoning && !suppression_effective,
+        ),
+        _ => AssistantOutputMarkupParser::default(),
+    };
     let mut finish_reason = None;
     let mut usage = FrontierUsage::default();
     let mut completed = false;
@@ -2828,6 +2881,8 @@ async fn stream_chat_completion_once(
             route: route.name().to_string(),
         },
         generated_content,
+        generated_reasoning,
+        generated_tool_markup: assistant_output_markup.take_tool_markup(),
         native_tool_calls: native_tool_calls.complete(),
     })
 }
@@ -2913,6 +2968,7 @@ fn no_think_mechanism_for_template(template: Option<&str>) -> NoThinkMechanism {
         .unwrap_or(NoThinkMechanism::None)
 }
 
+#[cfg(test)]
 fn assistant_output_parser_for_route(
     route: &GenerationRoute,
     suppress_thinking: bool,
@@ -2928,8 +2984,6 @@ fn assistant_output_parser_for_route(
         _ => AssistantOutputMarkupParser::default(),
     }
 }
-
-
 
 // Split messages into an Anthropic-style system string + role-filtered messages.
 fn split_system_messages(messages: &[Value]) -> (String, Vec<Value>) {
@@ -3181,7 +3235,19 @@ async fn stream_subscription_responses(
                             command_failure_no_recovery_error(failure),
                         ));
                     }
-                    working_messages.push(recovery_directive_message(failure));
+                    append_intervention_message(
+                        &mut working_messages,
+                        paths,
+                        &request_id,
+                        tool_config
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.host_message_id.as_deref()),
+                        &route,
+                        "no_progress_nudge",
+                        "command_failure_recovery",
+                        recovery_directive_message(failure),
+                    );
                     continue;
                 }
             }
@@ -3194,7 +3260,19 @@ async fn stream_subscription_responses(
             {
                 update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
                 if !tool_loop_no_progress_exhausted(&tool_loop_safety) {
-                    working_messages.push(zero_tool_continuation_directive());
+                    append_intervention_message(
+                        &mut working_messages,
+                        paths,
+                        &request_id,
+                        tool_config
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.host_message_id.as_deref()),
+                        &route,
+                        "tool_loop_continuation",
+                        "unfinished_continuation_without_tool_call",
+                        zero_tool_continuation_directive(),
+                    );
                     continue;
                 }
             }
@@ -3222,9 +3300,10 @@ async fn stream_subscription_responses(
             &mut redirect_tracker,
         )
         .await?;
+        let consumed_calls = consumed_tool_calls(&pass.tool_calls, &tool_messages);
         tool_workspace.tool_calls_executed = tool_workspace
             .tool_calls_executed
-            .saturating_add(pass.tool_calls.len() as u32);
+            .saturating_add(consumed_calls.len() as u32);
         let command_failure = latest_failed_run_command(&tool_messages);
         if let Some(failure) = command_failure.as_ref() {
             if !failure.recoverable {
@@ -3237,7 +3316,7 @@ async fn stream_subscription_responses(
         update_tool_loop_safety_state(
             &mut tool_loop_safety,
             &pass.generated_content,
-            &pass.tool_calls,
+            &consumed_calls.iter().copied().cloned().collect::<Vec<_>>(),
             &tool_messages,
             false,
         );
@@ -3245,7 +3324,7 @@ async fn stream_subscription_responses(
         working_messages.push(json!({
             "role": "assistant",
             "content": pass.generated_content,
-            "tool_calls": openai_tool_calls_from_normalized(&pass.tool_calls),
+            "tool_calls": openai_tool_calls_from_consumed(&consumed_calls),
         }));
         working_messages.extend(tool_messages);
         if let Some(checkpoint) = maybe_checkpoint_tool_workspace(
@@ -3437,7 +3516,13 @@ async fn stream_subscription_responses_once(
         repair_failed_tool_intent: false,
         responses_path: true,
     })?;
-    tools::emit_tool_transport_diagnostic(app, paths, &arbitration)?;
+    tools::emit_tool_transport_diagnostic(
+        app,
+        paths,
+        &arbitration,
+        finish_reason.as_deref(),
+        Some(generated_reasoning.as_str()),
+    )?;
     Ok(SubscriptionPassResult {
         done: InferenceDonePayload {
             request_id,
@@ -3981,11 +4066,15 @@ async fn execute_normalized_tool_calls(
             },
         };
         let content = model_facing_tool_result_content(&result, budget_chars);
+        let stop_after_this_call = is_blocking_tool_result(&result);
         tool_messages.push(json!({
             "role": "tool",
             "tool_call_id": call.id,
             "content": content,
         }));
+        if stop_after_this_call {
+            break;
+        }
     }
     Ok(tool_messages)
 }
@@ -4033,7 +4122,7 @@ fn collect_retrieval_redundancy_nudges(
     Ok(nudges)
 }
 
-fn openai_tool_calls_from_normalized(tool_calls: &[NormalizedToolCall]) -> Vec<Value> {
+fn openai_tool_calls_from_consumed(tool_calls: &[&NormalizedToolCall]) -> Vec<Value> {
     tool_calls
         .iter()
         .map(|call| {
@@ -5334,6 +5423,18 @@ async fn declare_tool_loop_criterion(
     let user_objective = latest_user_objective(working_messages)?;
     let objective = truncate_inline(&user_objective, TOOL_CRITERION_OBJECTIVE_CHARS);
     let messages = build_criterion_declaration_messages(&objective);
+    for message in messages.iter().cloned() {
+        append_intervention_message(
+            &mut Vec::new(),
+            paths,
+            request_id,
+            None,
+            route,
+            "checkpoint_notice",
+            "criterion_declaration",
+            message,
+        );
+    }
     for _ in 0..2 {
         let content = match run_local_auxiliary_json_inference(
             inference,
@@ -5414,6 +5515,18 @@ async fn run_pre_checkpoint_criterion_self_check(
     let messages = build_criterion_self_check_messages(criterion, &evidence, &checkpoint_json);
     let self_check_id = format!("sc-{}", Uuid::new_v4());
     let raw_evidence_preview = truncate_inline(&evidence.raw_evidence, 900);
+    for message in messages.iter().cloned() {
+        append_intervention_message(
+            &mut Vec::new(),
+            paths,
+            request_id,
+            None,
+            route,
+            "checkpoint_notice",
+            "criterion_self_check",
+            message,
+        );
+    }
 
     let result = match run_local_auxiliary_json_inference(inference, route, messages, TOOL_CRITERION_SELF_CHECK_MAX_TOKENS).await {
         Ok(content) => match parse_json_object(&content) {
@@ -5491,6 +5604,18 @@ async fn generate_criterion_satisfied_final_answer(
 ) -> CommandResult<InternalInferenceOutcome> {
     let objective = latest_user_objective(original_messages).unwrap_or_else(|| criterion.user_objective.clone());
     let final_messages = build_criterion_final_answer_messages(&objective, criterion, self_check);
+    for message in final_messages.iter().cloned() {
+        append_intervention_message(
+            &mut Vec::new(),
+            paths,
+            request_id,
+            None,
+            route,
+            "final_answer_prompt",
+            "criterion_satisfied_final_answer",
+            message,
+        );
+    }
     let final_params = GenerateParams {
         max_tokens: Some(
             params
@@ -6501,6 +6626,7 @@ fn error_message(error: &CommandError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::ToolTransportSource;
 
     // SEC-NARRATION-001: a multibyte UTF-8 character split across stream chunks
     // must survive intact (no U+FFFD). Feeding one byte at a time is the worst
@@ -6743,6 +6869,69 @@ mod tests {
         }
     }
 
+    fn tool_result(permission: &str, ok: bool, error_kind: Option<&str>) -> ToolExecutionResult {
+        ToolExecutionResult {
+            ok,
+            tool_name: "run_command".to_string(),
+            tool_call_id: "call-a".to_string(),
+            permission: permission.to_string(),
+            output: None,
+            error: None,
+            content_role: "tool".to_string(),
+            instruction_boundary: "tool-output-not-user-instruction".to_string(),
+            error_kind: error_kind.map(str::to_string),
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+            timestamp: "2026-06-26T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn blocking_tool_outcomes_stop_same_response_consumption() {
+        for result in [
+            tool_result("permission-required", false, None),
+            tool_result("repair-required", false, Some("run-command-semantic-repair-required")),
+            tool_result("denied-with-context", false, None),
+            tool_result("allowed", false, Some("command_failed")),
+        ] {
+            assert!(is_blocking_tool_result(&result));
+        }
+        assert!(!is_blocking_tool_result(&tool_result("allowed", true, None)));
+    }
+
+    #[test]
+    fn consumed_tool_calls_exclude_later_same_response_calls() {
+        let calls = vec![
+            NormalizedToolCall {
+                id: "call-a".to_string(),
+                name: "run_command".to_string(),
+                arguments: Default::default(),
+                source: ToolTransportSource::Native,
+                raw: None,
+                repair: None,
+            },
+            NormalizedToolCall {
+                id: "call-b".to_string(),
+                name: "read_file".to_string(),
+                arguments: Default::default(),
+                source: ToolTransportSource::Native,
+                raw: None,
+                repair: None,
+            },
+        ];
+        let messages = vec![json!({
+            "role": "tool",
+            "tool_call_id": "call-a",
+            "content": "{}",
+        })];
+        let consumed = consumed_tool_calls(&calls, &messages);
+        assert_eq!(consumed.len(), 1);
+        assert_eq!(consumed[0].id, "call-a");
+        assert_eq!(openai_tool_calls_from_consumed(&consumed).len(), 1);
+    }
+
     #[test]
     fn native_probe_suppresses_envelope_syntax_and_nonce() {
         let route = local_route();
@@ -6763,9 +6952,10 @@ mod tests {
         assert!(matches!(prepared.policy, ToolTransportPolicy::Native));
         assert!(prepared.native_tools_enabled);
         // No nonce and no envelope injection — the early prompt is untouched.
-        // Visible content is still buffered so narration between tool calls persists.
+        // With no envelope to strip, visible content streams live rather than being
+        // buffered until the pass completes (Electron parity).
         assert!(prepared.nonce.is_none());
-        assert!(prepared.buffer_visible_content);
+        assert!(!prepared.buffer_visible_content);
         let system = prepared.messages[0]
             .get("content")
             .and_then(Value::as_str)
@@ -6873,87 +7063,32 @@ mod tests {
     }
 
     #[test]
-    fn probe_request_is_standalone_non_streaming_with_echo_tool_only() {
-        let route = local_route();
-        let body = probe_request_body(&route, "tool-nonce-probe");
-
-        // Standalone, non-streaming request — NOT the streaming tool loop.
-        assert_eq!(body.get("stream").and_then(Value::as_bool), Some(false));
-        assert!(body.get("stream_options").is_none());
-
-        // Only the echo_test tool schema is offered. Electron parity: the probe
-        // does NOT force the call (no `tool_choice`), so a strict-schema model is
-        // not pushed into a malformed call that would poison classification.
-        let tools = body
-            .get("tools")
-            .and_then(Value::as_array)
-            .expect("probe offers a tools array");
-        assert_eq!(tools.len(), 1);
+    fn classify_transport_from_caps_maps_each_outcome() {
+        // Native: llama-server reports the template emits native tool_calls.
+        let native = json!({ "supports_tool_calls": true, "supports_tools": true });
         assert_eq!(
-            tools[0].pointer("/function/name").and_then(Value::as_str),
-            Some("echo_test")
-        );
-        assert!(body.get("tool_choice").is_none());
-
-        // The transport instructions ride in the system message; the user turn
-        // asks for a native echo_test call.
-        let messages = body
-            .get("messages")
-            .and_then(Value::as_array)
-            .expect("probe carries messages");
-        let system = messages[0].get("content").and_then(Value::as_str).unwrap_or_default();
-        assert!(system.contains("echo_test"));
-        assert!(system.contains("CODE_DWELLER_TOOL_CALLS"));
-        assert!(system.contains("tool-nonce-probe"));
-        assert!(messages[1]
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("echo_test"));
-    }
-
-    #[test]
-    fn classify_probe_response_maps_each_transport_outcome() {
-        let nonce = "tool-nonce-probe";
-        // Native tool call in the response message.
-        let native = json!({
-            "tool_calls": [{
-                "id": "call-1",
-                "type": "function",
-                "function": { "name": "echo_test", "arguments": "{\"value\":\"ok\"}" }
-            }]
-        });
-        assert_eq!(
-            classify_probe_response(&native, nonce).unwrap(),
+            classify_transport_from_caps(Some(&native)),
             ToolTransportProbeResult::Native
         );
 
-        // Strict text-envelope in the visible content.
-        let envelope = json!({
-            "content": format!(
-                "<<<CODE_DWELLER_TOOL_CALLS:{nonce}>>>\n[{{\"name\":\"echo_test\",\"arguments\":{{\"value\":\"ok\"}}}}]\n<<<END_CODE_DWELLER_TOOL_CALLS:{nonce}>>>"
-            )
-        });
+        // `supports_tools` alone (no `supports_tool_calls`) still counts as native.
+        let tools_only = json!({ "supports_tools": true });
         assert_eq!(
-            classify_probe_response(&envelope, nonce).unwrap(),
+            classify_transport_from_caps(Some(&tools_only)),
+            ToolTransportProbeResult::Native
+        );
+
+        // Caps present but no native tool support → text-envelope fallback.
+        let no_native = json!({ "supports_tool_calls": false, "supports_system_role": true });
+        assert_eq!(
+            classify_transport_from_caps(Some(&no_native)),
             ToolTransportProbeResult::TextEnvelope
         );
 
-        // Plain prose, no transport at all → unsupported.
-        let prose = json!({ "content": "Sure, here is the answer." });
+        // No caps at all (older llama-server / props unavailable) → unknown,
+        // which is never persisted and leaves policy at native-or-envelope.
         assert_eq!(
-            classify_probe_response(&prose, nonce).unwrap(),
-            ToolTransportProbeResult::Unsupported
-        );
-
-        // Malformed envelope (detected but unparseable) → unknown.
-        let malformed = json!({
-            "content": format!(
-                "<<<CODE_DWELLER_TOOL_CALLS:{nonce}>>>\nnot valid json\n<<<END_CODE_DWELLER_TOOL_CALLS:{nonce}>>>"
-            )
-        });
-        assert_eq!(
-            classify_probe_response(&malformed, nonce).unwrap(),
+            classify_transport_from_caps(None),
             ToolTransportProbeResult::Unknown
         );
     }
@@ -7055,6 +7190,7 @@ mod tests {
         let outcome = repair_outcome(
             ToolTransportProbeResult::Unsupported,
             ToolTransportProbeResult::Unknown,
+            false,
         );
         assert!(!outcome.persist);
         assert!(!outcome.anomaly);
@@ -7062,17 +7198,31 @@ mod tests {
 
     #[test]
     fn repair_flip_unsupported_to_native_persists_and_flags_anomaly() {
+        // Current-version `unsupported` -> `native`: a genuine classifier defect.
         let outcome = repair_outcome(
             ToolTransportProbeResult::Unsupported,
             ToolTransportProbeResult::Native,
+            false,
         );
         assert!(outcome.persist);
         assert!(outcome.anomaly);
+
+        // Same flip but from a stale/old-version entry: the expected contract
+        // migration (e.g. echo-probe-era `unsupported`), persisted WITHOUT anomaly.
+        let migration = repair_outcome(
+            ToolTransportProbeResult::Unsupported,
+            ToolTransportProbeResult::Native,
+            true,
+        );
+        assert!(migration.persist);
+        assert!(!migration.anomaly);
+
         // A confirmed result that did not flip away from `unsupported` persists
         // without raising an anomaly.
         let steady = repair_outcome(
             ToolTransportProbeResult::Unsupported,
             ToolTransportProbeResult::Unsupported,
+            false,
         );
         assert!(steady.persist);
         assert!(!steady.anomaly);
@@ -7124,43 +7274,6 @@ mod tests {
         let (result, repair_needed) = active_probe_snapshot(&inference);
         assert_eq!(result, ToolTransportProbeResult::Unsupported);
         assert!(!repair_needed);
-    }
-
-    #[test]
-    fn probe_request_body_matches_electron_echo_test_schema() {
-        let body = probe_request_body(&local_route(), "tool-nonce-probe");
-        let tools = body.get("tools").and_then(Value::as_array).expect("tools array");
-        assert_eq!(tools.len(), 1);
-        let function = tools[0].get("function").expect("function object");
-        assert_eq!(
-            function.get("name").and_then(Value::as_str),
-            Some("echo_test")
-        );
-        let params = function.get("parameters").expect("parameters object");
-        assert_eq!(params.get("type").and_then(Value::as_str), Some("object"));
-        // Electron parity: a required `value` string property.
-        let value = params
-            .pointer("/properties/value")
-            .expect("value property present");
-        assert_eq!(value.get("type").and_then(Value::as_str), Some("string"));
-        let required = params
-            .get("required")
-            .and_then(Value::as_array)
-            .expect("required array");
-        assert_eq!(required, &vec![json!("value")]);
-    }
-
-    #[test]
-    fn probe_request_body_omits_tool_choice_and_keeps_decode_params() {
-        let body = probe_request_body(&local_route(), "tool-nonce-probe");
-        // Electron's probe does not force a tool call.
-        assert!(body.get("tool_choice").is_none());
-        assert_eq!(body.get("stream").and_then(Value::as_bool), Some(false));
-        assert_eq!(body.get("max_tokens").and_then(Value::as_u64), Some(128));
-        assert_eq!(
-            body.get("temperature").and_then(Value::as_f64),
-            Some(0.0)
-        );
     }
 
     #[test]

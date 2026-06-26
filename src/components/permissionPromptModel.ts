@@ -10,7 +10,8 @@ export type PermissionPromptDetail = {
 export type PermissionPromptView = {
   title: string;
   risk: string;
-  reason: string;
+  agentIntent: string | null;
+  assessment: string;
   targetDetails: PermissionPromptDetail[];
   auditDetails: PermissionPromptDetail[];
   verifiedFacts: string[];
@@ -91,7 +92,8 @@ export function buildPermissionPromptView(
   return {
     title: str(request.userFacingTitle) ?? MISSING_TITLE,
     risk: risk.risk,
-    reason: str(request.reason) ?? MISSING_REASON,
+    agentIntent: str(request.agentIntent) ?? null,
+    assessment: str(request.reason) ?? MISSING_REASON,
     targetDetails: targets.length > 0 ? targets : [{ label: "targetView", value: MISSING_TARGET }],
     verifiedFacts: [
       actionClass ? `Code Dweller classifies this as ${actionClass.replace(/^action:/, "").replace(/-/g, " ")}.` : null,

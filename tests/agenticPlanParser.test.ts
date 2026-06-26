@@ -4,6 +4,7 @@ import {
   PLAN_START,
   buildPromotionAttachment,
   routePlannerResponse,
+  routePlannerResponseWithReasoningRecovery,
   stripPlanDelimitedRegion,
 } from "../src/lib/agenticPlanParser";
 
@@ -165,6 +166,36 @@ describe("routePlannerResponse", () => {
     if (route.kind === "plan") {
       expect(route.chat).toBe("");
     }
+  });
+});
+
+describe("routePlannerResponseWithReasoningRecovery", () => {
+  const plan = `${PLAN_START}\n{ "goal": "ship it", "phases": [] }\n${PLAN_END}`;
+
+  test("visible plan still routes normally", () => {
+    const route = routePlannerResponseWithReasoningRecovery(`visible\n${plan}`, "private text");
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") expect(route.planText).toContain('"phases"');
+  });
+
+  test("bounded plan inside reasoningContent routes for promoted turns", () => {
+    const route = routePlannerResponseWithReasoningRecovery("", `thinking\n${plan}\nmore thinking`);
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") {
+      expect(route.planText).toContain('"goal"');
+      expect(route.chat).toBe("");
+    }
+  });
+
+  test("arbitrary reasoningContent without a bounded plan does not route", () => {
+    const route = routePlannerResponseWithReasoningRecovery("", "private reasoning only");
+    expect(route.kind).toBe("converse");
+    if (route.kind === "converse") expect(route.chat).toBe("");
+  });
+
+  test("partial reasoningContent plan marker does not route", () => {
+    const route = routePlannerResponseWithReasoningRecovery("", `${PLAN_START}\n{ "phases": [] }`);
+    expect(route.kind).toBe("converse");
   });
 });
 

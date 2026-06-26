@@ -103,6 +103,15 @@ export interface PlannerConverseRoute {
 
 export type PlannerRoute = PlannerPlanRoute | PlannerConverseRoute;
 
+function extractBoundedPlanBlock(raw: string): string | null {
+  const startIdx = raw.indexOf(PLAN_START);
+  if (startIdx === -1) return null;
+  const innerStart = startIdx + PLAN_START.length;
+  const endIdx = raw.indexOf(PLAN_END, innerStart);
+  if (endIdx === -1) return null;
+  return raw.slice(startIdx, endIdx + PLAN_END.length);
+}
+
 /**
  * Route a (possibly noisy) model response. Presence of the start delimiter is
  * the artifact: with it, the turn was a plan (even if the inner JSON later fails
@@ -121,6 +130,17 @@ export function routePlannerResponse(raw: string): PlannerRoute {
   const after = endIdx === -1 ? "" : raw.slice(endIdx + PLAN_END.length);
   const chat = `${before}\n${after}`.replace(/\n{3,}/g, "\n\n").trim();
   return { kind: "plan", planText, chat };
+}
+
+export function routePlannerResponseWithReasoningRecovery(
+  visibleContent: string,
+  reasoningContent: string,
+): PlannerRoute {
+  const visibleRoute = routePlannerResponse(visibleContent);
+  if (visibleRoute.kind === "plan") return visibleRoute;
+  const boundedReasoningPlan = extractBoundedPlanBlock(reasoningContent);
+  if (!boundedReasoningPlan) return visibleRoute;
+  return routePlannerResponse(boundedReasoningPlan);
 }
 
 /**

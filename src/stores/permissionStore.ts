@@ -25,6 +25,7 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   toolCallId?: string;
   userFacingTitle?: string;
   userFacingRisk?: string;
+  agentIntent?: string;
   reason?: string;
   targetView?: ToolTargetView;
   hostRequestId?: string;

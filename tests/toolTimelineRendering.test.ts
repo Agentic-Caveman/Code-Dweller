@@ -217,6 +217,26 @@ describe("ToolTimelineBlock rendering", () => {
     expect(waitingMarkup).toContain("waiting");
   });
 
+  test("semantic repair-required rows render as needs correction, not active repairing", () => {
+    const timeline = timelineFor("repairing");
+    const tool = timeline.items.find((item) => item.kind === "toolGroup")!.tools[0];
+    tool.output = {
+      useTool: "search_files",
+      instruction: "Use search_files instead of a POSIX shell command.",
+    };
+
+    const markup = renderToStaticMarkup(createElement(ToolTimelineBlock, { timeline, streaming: true }));
+    expect(markup).toContain('data-tool-status="repairing"');
+    expect(markup).toContain("needs correction");
+    expect(markup).not.toContain(">repairing<");
+  });
+
+  test("repaired rows still render as repaired", () => {
+    const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
+    expect(source).toContain('repaired: {');
+    expect(source).toContain('label: "repaired"');
+  });
+
   test("a superseded group and latest completed group both collapse mid-stream", () => {
     const timeline: ToolTimeline = {
       schemaVersion: 1,

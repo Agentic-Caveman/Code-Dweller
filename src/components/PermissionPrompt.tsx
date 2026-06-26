@@ -153,8 +153,17 @@ export function PermissionPromptCard({
 
         <div className="mb-4 grid gap-2 text-[12.5px] leading-[1.55]">
           <p data-permission-risk="true" className="m-0 whitespace-pre-wrap text-[var(--accent-gold)]">{view.risk}</p>
-          <p data-permission-reason="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-            The agent says this is trying to: {view.reason}
+          {view.agentIntent ? (
+            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+              The agent says this is trying to: {view.agentIntent}
+            </p>
+          ) : (
+            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+              No agent intent was provided.
+            </p>
+          )}
+          <p data-permission-assessment="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+            Code Dweller assessment: {view.assessment}
           </p>
           {view.verifiedFacts.map((fact) => (
             <p key={fact} data-permission-verified-fact="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">

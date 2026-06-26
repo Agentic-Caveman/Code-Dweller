@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import {
   appendToLastUserPayloadMessage,
   buildPayloadMessages,
+  finalizeVisibleAssistantContent,
   isReasoningOnlyEmptyStop,
   serializeSessionMessages,
   toModelHistory,
@@ -52,7 +53,7 @@ describe("agentic send routing source contracts", () => {
   });
 
   test("the streamed reply is routed, with the plan going to intake-only", () => {
-    expect(storeSource).toContain("routePlannerResponse(run.content)");
+    expect(storeSource).toContain("routePlannerResponseWithReasoningRecovery(run.content, finalStreamReasoning)");
     expect(storeSource).toContain("agenticPlanIntake({");
     expect(storeSource).toContain("describePlanResponse(planResponse)");
   });
@@ -100,6 +101,44 @@ describe("assistant finalization guards", () => {
         route: "local",
       },
     })).toBe(false);
+  });
+
+  test("reasoning-only output finalizes to a visible fallback instead of blank ready", () => {
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "",
+      reasoningContent: "private reasoning only",
+      stopped: false,
+      hasValidRoutedPlan: false,
+    })).toEqual({
+      content: "The model did not produce a visible final answer. Code Dweller stopped instead of saving an empty response.",
+      fallbackGenerated: true,
+    });
+  });
+
+  test("tool-loop failure finalizes to a visible fallback instead of blank ready", () => {
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "",
+      reasoningContent: "",
+      stopped: false,
+      hasValidRoutedPlan: false,
+      toolTimelineItems: 1,
+    }).content).toContain("no final answer");
+  });
+
+  test("normal assistant content and valid routed plan avoid fallback", () => {
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "Visible answer.",
+      reasoningContent: "private reasoning",
+      stopped: false,
+      hasValidRoutedPlan: false,
+    })).toEqual({ content: "Visible answer.", fallbackGenerated: false });
+
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "",
+      reasoningContent: "private plan wrapper",
+      stopped: false,
+      hasValidRoutedPlan: true,
+    })).toEqual({ content: "", fallbackGenerated: false });
   });
 });
 

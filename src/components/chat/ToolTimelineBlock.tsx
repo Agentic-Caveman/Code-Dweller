@@ -85,7 +85,7 @@ const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
     Icon: ShieldX,
   },
   repairing: {
-    label: "repairing",
+    label: "needs correction",
     className: "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)]",
     Icon: Wrench,
   },
@@ -213,7 +213,7 @@ function DetailList({ entries }: { entries: DetailEntry[] }) {
   );
 }
 
-const LIVE_STATUSES = new Set<ToolCallStatus>(["pending", "running", "permission_required"]);
+const LIVE_STATUSES = new Set<ToolCallStatus>(["pending", "running", "permission_required", "repairing"]);
 const PRIMARY_OUTPUT_KEYS = new Set(["exit code", "matches", "entries", "use tool", "next step"]);
 
 function toolTitle(name: string): string {
