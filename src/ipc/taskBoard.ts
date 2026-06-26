@@ -8,6 +8,9 @@ export const TASK_BOARD_COMMANDS = {
   verifyTask: "task_board_verify_task",
   rejectTask: "task_board_reject_task",
   failureDecision: "task_board_failure_decision",
+  grantExternalRead: "task_board_grant_external_read",
+  denyExternalRead: "task_board_deny_external_read",
+  externalReadGrantHistory: "task_board_external_read_grant_history",
   issueBinding: "task_board_issue_binding",
   removeTask: "task_board_remove_task",} as const;
 
@@ -19,6 +22,7 @@ export type TaskStatus =
   | "pending_agent_review"
   | "failed_pending_review"
   | "pending_user_review"
+  | "blocked_pending_external_read_grant"
   | "completed"
   | "failed"
   | "cancelled";
@@ -54,6 +58,51 @@ export interface ReviewerVerdict {
   forbidden?: string[];
   blockerType?: string | null;
   missingEvidence?: string[];
+  rejectionClass?: string | null;
+  targetedFiles?: string[];
+  requiredAction?: string | null;
+  correctionPacket?: CorrectionPacket | null;
+}
+
+export interface CorrectionPacket {
+  status: string;
+  severity: string;
+  acceptedWork: string[];
+  requiredDelta: string[];
+  doNotRedo: string[];
+  nextWorkerInstruction: string;
+}
+
+export interface RetryConstraints {
+  attempt: number;
+  scope?: string | null;
+  preserve: string[];
+  changeOnly: string[];
+  forbidden: string[];
+  requiredTools: string[];
+  reason: string;
+}
+
+export interface AttemptLedgerEntry {
+  at: string;
+  actor: string;
+  decision: string;
+  summary: string;
+  modelCalled: boolean;
+  retryConstraints?: RetryConstraints | null;
+  correctionPacket?: CorrectionPacket | null;
+  rejectionClass?: string | null;
+  targetedFiles?: string[];
+  requiredAction?: string | null;
+  deltaFingerprint?: string | null;
+}
+
+export interface PlanningRepairContext {
+  originalUserRequest: string;
+  rawResponse: string;
+  parseError: string;
+  failedFieldPath?: string | null;
+  actionableSchemaCorrection: string;
 }
 
 /** Agentic plan metadata mirrored from `agentic_types::AgenticTaskMetadata`.
@@ -65,9 +114,13 @@ export interface AgenticTaskMetadata {
   executable?: boolean | null;
   expectedDeliverables?: ExpectedDeliverable[];
   evidenceChecks?: EvidenceCheck[];
+  attemptLedger?: AttemptLedgerEntry[];
   reviewerVerdict?: ReviewerVerdict | null;
   blockedReason?: string | null;
+  /** WS5 — external roots a held external_read task is requesting grant for. */
+  externalReadRequests?: string[];
   scopedTools?: string[];
+  planningRepairContext?: PlanningRepairContext | null;
 }
 
 export interface PhaseRecord {
@@ -192,6 +245,27 @@ export function taskBoardRejectTask(taskId: string, reason: string): Promise<Tas
 
 export function taskBoardFailureDecision(taskId: string, decision: FailureLaneDecision): Promise<TaskBoardTask> {
   return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.failureDecision, { taskId, decision });
+}
+
+/** One row of the read-only external-read grant ledger (Spec §5.4 auditable). */
+export interface ExternalReadGrantRecord {
+  taskId: string;
+  root: string;
+  decision: "granted" | "denied";
+  at: string;
+  approvedThisSession: boolean;
+}
+
+export function taskBoardExternalReadGrantHistory(): Promise<ExternalReadGrantRecord[]> {
+  return invoke<ExternalReadGrantRecord[]>(TASK_BOARD_COMMANDS.externalReadGrantHistory);
+}
+
+export function taskBoardGrantExternalRead(taskId: string): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.grantExternalRead, { taskId });
+}
+
+export function taskBoardDenyExternalRead(taskId: string, reason: string): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.denyExternalRead, { taskId, reason });
 }
 
 export function taskBoardIssueBinding(agentId: string, taskId: string): Promise<BindingSnapshot> {

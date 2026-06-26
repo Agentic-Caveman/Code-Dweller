@@ -45,7 +45,7 @@ pub struct ResolvedSourceInput {
     pub kind_matches: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedOutputRoot {
     pub path: String,
@@ -66,7 +66,21 @@ pub struct ResolvedDependencyInput {
     pub available: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// WS4 derived runtime write scope. Backend-derived from the planner-authored
+/// `output.kind`; never planner-authored. A worker may write only within its
+/// declared output root; `None` means no artifact write is authorized at all.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteScope {
+    /// Writes are confined to the task's declared output root (the_cave for
+    /// `the_cave`, or the source-root-nested output path for `source_root_write`).
+    DeclaredOutputRootOnly,
+    /// No artifact write authorized (output.kind == none).
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedTaskInputs {
     #[serde(default)]
@@ -74,6 +88,18 @@ pub struct ResolvedTaskInputs {
     pub output_root: ResolvedOutputRoot,
     #[serde(default)]
     pub dependency_inputs: Vec<ResolvedDependencyInput>,
+    // --- WS4 derived write scope (from authored output.kind) ---
+    /// Derived write confinement for this task.
+    #[serde(default)]
+    pub write_scope: WriteScope,
+    /// Whether the task may write inside the source root (output.kind ==
+    /// source_root_write). Only CODING qualifies; enforced by the WS2 matrix.
+    #[serde(default)]
+    pub source_root_write: bool,
+    /// Whether the task may produce any artifact at all (output.kind != none).
+    /// When false, no write tool is granted to the worker.
+    #[serde(default)]
+    pub artifact_write: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -147,6 +173,51 @@ pub struct RetryConstraints {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionClass {
+    MissingArtifact,
+    WrongFormat,
+    IncompleteEvidence,
+    InsufficientScope,
+    ToolFailure,
+    PermissionBlocked,
+    DependencyUnavailable,
+    SemanticMismatch,
+    AcceptableSubstitution,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionPacketStatus {
+    Revise,
+    Accepted,
+    Escalate,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionSeverity {
+    FormatOnly,
+    Minor,
+    Major,
+    Blocking,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectionPacket {
+    pub status: CorrectionPacketStatus,
+    pub severity: CorrectionSeverity,
+    #[serde(default)]
+    pub accepted_work: Vec<String>,
+    #[serde(default)]
+    pub required_delta: Vec<String>,
+    #[serde(default)]
+    pub do_not_redo: Vec<String>,
+    pub next_worker_instruction: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttemptLedgerEntry {
@@ -157,6 +228,16 @@ pub struct AttemptLedgerEntry {
     pub model_called: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_constraints: Option<RetryConstraints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_packet: Option<CorrectionPacket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_class: Option<RejectionClass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targeted_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -227,6 +308,14 @@ pub struct ReviewerVerdict {
     pub missing_evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_prerequisite: Option<PrerequisiteTaskRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_class: Option<RejectionClass>,
+    #[serde(default)]
+    pub targeted_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_packet: Option<CorrectionPacket>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -279,6 +368,12 @@ pub struct AgenticTaskMetadata {
     pub reviewer_verdict: Option<ReviewerVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    /// WS5 — external roots this task requested grant for. Populated at intake
+    /// when the task holds at `blocked_pending_external_read_grant`; surfaced to
+    /// the grant/deny UI so the user can see exactly which out-of-root path is
+    /// being requested. Empty for every non-`external_read` task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_read_requests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane_state: Option<AgentLaneRecord>,
     #[serde(default)]
@@ -293,6 +388,10 @@ pub struct AgenticTaskMetadata {
     /// Free-text intake triage notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intake_notes: Option<String>,
+    /// Non-executable planning-review repair context. Present only for failed
+    /// planner intake cards; never consumed as executable task data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning_repair_context: Option<PlanningRepairContext>,
     /// Who authored the canonical `task.completion_criteria`. Delegation and
     /// CAVEMAN slot-0 runs require `"CAVEMAN"` (the ratification gate) — never
     /// inferred from the criteria string merely existing.
@@ -316,14 +415,27 @@ impl Default for AgenticTaskMetadata {
             deliverables: Vec::new(),
             reviewer_verdict: None,
             blocked_reason: None,
+            external_read_requests: Vec::new(),
             lane_state: None,
             scoped_tools: Vec::new(),
             proposed_completion_criteria: None,
             intended_soul_id: None,
             intake_notes: None,
+            planning_repair_context: None,
             completion_criteria_source: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanningRepairContext {
+    pub original_user_request: String,
+    pub raw_response: String,
+    pub parse_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_field_path: Option<String>,
+    pub actionable_schema_correction: String,
 }
 
 /// One acceptance-rubric line: a criterion and the condition under which it

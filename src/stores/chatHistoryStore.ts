@@ -35,7 +35,7 @@ import {
 
 import { agenticPlanIntake, describePlanResponse } from "../ipc/agenticPlanner";
 import { buildTaskStateContext, looksLikeTaskStateFollowUp, shouldUseAgenticPlanning } from "../lib/agenticTrigger";
-import { buildPromotionAttachment, routePlannerResponse, stripPlanDelimitedRegion } from "../lib/agenticPlanParser";
+import { buildPromotionAttachment, routePlannerResponseWithReasoningRecovery, stripPlanDelimitedRegion } from "../lib/agenticPlanParser";
 import { isModeNoticeText, modeNoticeText } from "../lib/modeTheme";
 
 import {
@@ -58,6 +58,50 @@ export type InteractionMode = "caveman" | "agentic" | "code";
 export type SmartPasteSource = "native" | "context-menu";
 export type SmartPasteAttachmentMode = "context" | "summary";
 export type SmartPasteRagFallbackReason = "under-threshold" | "no-embedding-model" | "code-paste" | "embedding-failed";
+
+export function isReasoningOnlyEmptyStop(run: Pick<InferenceStreamRun, "content" | "reasoningContent" | "toolCallContent" | "done">): boolean {
+  const finishReason = run.done?.finishReason?.toLowerCase();
+  return (
+    finishReason === "stop" &&
+    run.content.trim().length === 0 &&
+    run.reasoningContent.trim().length > 0 &&
+    run.toolCallContent.trim().length === 0 &&
+    (run.done?.contentLength ?? 0) === 0 &&
+    (run.done?.toolCallLength ?? 0) === 0 &&
+    (run.done?.reasoningLength ?? run.reasoningContent.length) > 0
+  );
+}
+
+export const EMPTY_ASSISTANT_FALLBACK =
+  "The model did not produce a visible final answer. Code Dweller stopped instead of saving an empty response.";
+
+export function finalizeVisibleAssistantContent({
+  visibleContent,
+  reasoningContent,
+  stopped,
+  hasValidRoutedPlan,
+  toolTimelineItems = 0,
+}: {
+  visibleContent: string;
+  reasoningContent: string;
+  stopped: boolean;
+  hasValidRoutedPlan: boolean;
+  toolTimelineItems?: number;
+}): { content: string; fallbackGenerated: boolean } {
+  if (stopped || hasValidRoutedPlan || visibleContent.trim().length > 0) {
+    return { content: visibleContent, fallbackGenerated: false };
+  }
+  if (toolTimelineItems > 0) {
+    return {
+      content: "The tool loop ended with no final answer. Code Dweller stopped instead of saving an empty response.",
+      fallbackGenerated: true,
+    };
+  }
+  if (reasoningContent.trim().length > 0) {
+    return { content: EMPTY_ASSISTANT_FALLBACK, fallbackGenerated: true };
+  }
+  return { content: EMPTY_ASSISTANT_FALLBACK, fallbackGenerated: true };
+}
 
 export interface SmartPasteRagChunk {
   id: string;
@@ -1142,8 +1186,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
       // Promote-on-signal routing: a completed promoted turn either carries a
       // delimited plan (→ backend intake) or is clean prose (→ ordinary chat).
-      // Routing reads the artifact off the full raw run content.
-      const planRoute = promotionAttached && !stopped ? routePlannerResponse(run.content) : null;
+      // Visible content wins. If visible content has no plan, recover only a
+      // closed planner protocol block from reasoningContent.
+      const planRoute = promotionAttached && !stopped
+        ? routePlannerResponseWithReasoningRecovery(run.content, finalStreamReasoning)
+        : null;
       if (planRoute?.kind === "plan") {
         // Strip the plan JSON from the bubble. Show any prose the model wrote
         // outside the delimiters immediately, then intake the plan and append a
@@ -1202,12 +1249,21 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       // Converse (or a non-promoted turn): render normally. When promotion was
       // attached, strip any stray/partial delimiters so an aborted plan never
       // leaves raw markers in the bubble.
-      const finalContent = promotionAttached ? stripPlanDelimitedRegion(finalStreamContent) : finalStreamContent;
+      const finalToolTimelineItems =
+        get().messages.find((message) => message.id === assistantMessage.id)?.toolTimeline?.items.length ?? 0;
+      const strippedContent = promotionAttached ? stripPlanDelimitedRegion(finalStreamContent) : finalStreamContent;
+      const finalizedContent = finalizeVisibleAssistantContent({
+        visibleContent: strippedContent,
+        reasoningContent: finalStreamReasoning,
+        stopped,
+        hasValidRoutedPlan: false,
+        toolTimelineItems: finalToolTimelineItems,
+      });
       set((state) => ({
         messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
           ...message,
           status: stopped ? "stopped" : "ready",
-          content: finalContent,
+          content: finalizedContent.content,
           reasoningContent: finalStreamReasoning,
           ...generationMetrics })),
         activeRequestId: null,

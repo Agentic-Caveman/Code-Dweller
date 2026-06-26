@@ -59,6 +59,24 @@ describe("PermissionPrompt rich backend fields", () => {
     expect(markup).not.toContain(">read file<");
   });
 
+  test("backend fallback reason is app assessment, not agent-authored intent", () => {
+    const markup = renderToStaticMarkup(
+      createElement(PermissionPromptCard, {
+        activeRequest: {
+          ...richRequest,
+          reason: "command effect could not be classified",
+          agentIntent: undefined,
+        } as PermissionRequestEvent,
+        respondToPermission: async () => undefined,
+      }),
+    );
+
+    expect(markup).not.toContain("The agent says this is trying to: command effect could not be classified");
+    expect(markup).toContain("No agent intent was provided");
+    expect(markup).toContain("Code Dweller assessment");
+    expect(markup).toContain("command effect could not be classified");
+  });
+
   test("missing backend-rich fields produce explicit fallback and a diagnostic", () => {
     const diagnostics: string[] = [];
     const view = buildPermissionPromptView(
@@ -73,7 +91,7 @@ describe("PermissionPrompt rich backend fields", () => {
 
     expect(view.title).toBe("Missing permission title");
     expect(view.risk).toBe("Missing permission risk");
-    expect(view.reason).toBe("Missing permission reason");
+    expect(view.assessment).toBe("Missing permission reason");
     expect(view.missingFields).toEqual(["userFacingTitle", "userFacingRisk", "reason", "targetView"]);
     expect(diagnostics).toEqual([
       "[permission-prompt] Missing backend-rich permission fields: userFacingTitle, userFacingRisk, reason, targetView",

@@ -20,6 +20,7 @@
 //! non-executable `needs_planning_review` item; validation failures go through
 //! intake's own needs-review path; resolution failures create nothing.
 
+use crate::agentic_types::PlanningRepairContext;
 use crate::{
     agentic_plan::PlanEnvelope,
     autonomous::AutonomousState,
@@ -130,6 +131,11 @@ fn json_only_directive() -> String {
         "Do not use markdown fences. Do not explain. Do not call tools. Do not describe what you would do.",
         "Every task must use a worker soul such as RESEARCH, CODING, WRITER, or GENERALIST. Never assign CAVEMAN or REVIEWER as a worker.",
         "Do not create worker tasks whose only purpose is final completeness judgment, final verification, or deciding readiness for user review; CAVEMAN performs that review.",
+        "Every task must declare its inputs as an \"inputs\" array (not \"sourceInputs\"). Each entry must have a \"kind\" field from: file_read, codebase_search, web_search, dependency, external_read.",
+        "Complete input examples: { \"kind\": \"file_read\", \"path\": \"package.json\" }; { \"kind\": \"codebase_search\", \"query\": \"auth OR login OR token\" }; { \"kind\": \"web_search\", \"query\": \"current release notes\" }; { \"kind\": \"dependency\", \"fromPhase\": \"phase_1\", \"deliverable\": \"findings.md\" }; { \"kind\": \"external_read\", \"path\": \"E:\\\\outside-root\\\\context.txt\", \"grantRequired\": true }.",
+        "Do not use { \"kind\": \"codebase_search\", \"keyword\": \"auth\" }; codebase_search requires query.",
+        "Every task must declare its output as an \"output\" object with a \"kind\" field from: the_cave, source_root_write, none. Use \"the_cave\" for artifact/findings output. Do not use \"outputRoot\".",
+        "Complete output examples: { \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] }; { \"kind\": \"source_root_write\", \"path\": \"src/main.rs\" }; { \"kind\": \"none\", \"reason\": \"coordination only\" }.",
     ]
     .join("\n")
 }
@@ -289,7 +295,9 @@ fn synthesize_phase_identity(phase: &mut Map<String, Value>, index: usize) {
     if !has_id {
         let id = match phase.get("phase") {
             Some(Value::Number(number)) => format!("phase_{number}"),
-            Some(Value::String(text)) if !text.trim().is_empty() => format!("phase_{}", text.trim()),
+            Some(Value::String(text)) if !text.trim().is_empty() => {
+                format!("phase_{}", text.trim())
+            }
             _ => format!("phase_{}", index + 1),
         };
         phase.insert("id".to_string(), Value::String(id));
@@ -314,6 +322,87 @@ fn normalize_task(task: &mut Map<String, Value>) {
             criteria_to_object(criteria),
         );
     }
+
+    // --- WS1: back-compat translation of old authored field names → canonical ---
+    // If no canonical `inputs` present, translate old `sourceInputs` and
+    // `dependencyInputs` into the canonical `inputs[]` shape.
+    let has_inputs = task
+        .get("inputs")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_inputs {
+        let mut combined: Vec<Value> = Vec::new();
+        // Old sourceInputs: [{kind:"path",named:X}, {kind:"search",scope:X}]
+        let old_sources = task
+            .remove("sourceInputs")
+            .or_else(|| task.remove("source_inputs"));
+        if let Some(Value::Array(sources)) = old_sources {
+            for s in sources {
+                let translated = match s.get("kind").and_then(Value::as_str) {
+                    Some("path") => s
+                        .get("named")
+                        .and_then(Value::as_str)
+                        .map(|p| json!({ "kind": "file_read", "path": p })),
+                    Some("search") => s
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .map(|q| json!({ "kind": "codebase_search", "query": q })),
+                    _ => None,
+                };
+                if let Some(v) = translated {
+                    combined.push(v);
+                }
+            }
+        }
+        // Old dependencyInputs: [{fromPhase:X, deliverable:Y}]
+        let old_deps = task
+            .remove("dependencyInputs")
+            .or_else(|| task.remove("dependency_inputs"));
+        if let Some(Value::Array(deps)) = old_deps {
+            for d in deps {
+                if let (Some(fp), Some(del)) = (
+                    d.get("fromPhase").and_then(Value::as_str),
+                    d.get("deliverable").and_then(Value::as_str),
+                ) {
+                    combined
+                        .push(json!({ "kind": "dependency", "fromPhase": fp, "deliverable": del }));
+                }
+            }
+        }
+        if !combined.is_empty() {
+            task.insert("inputs".to_string(), Value::Array(combined));
+        }
+    } else {
+        // Inputs present in canonical form — discard stale legacy keys.
+        task.remove("sourceInputs");
+        task.remove("source_inputs");
+        task.remove("dependencyInputs");
+        task.remove("dependency_inputs");
+    }
+
+    // Translate old outputRoot → canonical output (if new output absent).
+    let has_output = task.contains_key("output");
+    if !has_output {
+        let old_root = task
+            .remove("outputRoot")
+            .or_else(|| task.remove("output_root"));
+        if let Some(root) = old_root {
+            let named = root
+                .get("named")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !named.is_empty() {
+                task.insert(
+                    "output".to_string(),
+                    json!({ "kind": "the_cave", "path": named }),
+                );
+            }
+        }
+    } else {
+        task.remove("outputRoot");
+        task.remove("output_root");
+    }
+
     // Electron skill emits `deliverables: ["name"]`; the envelope wants
     // `expectedDeliverables: [{ id, kind }]`. Only fill it when the planner did
     // not already provide expectedDeliverables.
@@ -550,7 +639,7 @@ where
     F: FnMut(Vec<Value>) -> Fut,
     Fut: std::future::Future<Output = CommandResult<String>>,
 {
-    let validation = crate::agentic_plan::validate_plan(&original, souls);
+    let validation = crate::agentic_plan::validate_and_preflight(&original, souls);
     if validation.is_valid() {
         return RepairOutcome {
             envelope: original,
@@ -569,11 +658,10 @@ where
         repair_count += 1;
         // The repair prompt always carries the ORIGINAL authored plan plus the
         // CURRENT error set (Electron parity).
-        let messages =
-            match build_repair_messages(paths, &original_plan_json, &last_errors, mode) {
-                Ok(messages) => messages,
-                Err(_) => continue,
-            };
+        let messages = match build_repair_messages(paths, &original_plan_json, &last_errors, mode) {
+            Ok(messages) => messages,
+            Err(_) => continue,
+        };
         let raw = match repair_infer(messages).await {
             Ok(raw) => raw,
             Err(_) => continue,
@@ -585,7 +673,7 @@ where
             Ok(candidate) => candidate,
             Err(_) => continue,
         };
-        let revalidation = crate::agentic_plan::validate_plan(&candidate, souls);
+        let revalidation = crate::agentic_plan::validate_and_preflight(&candidate, souls);
         if revalidation.is_valid() {
             return RepairOutcome {
                 envelope: candidate,
@@ -620,7 +708,13 @@ fn surface_parse_failure(
     reason: &str,
     raw: &str,
 ) -> AgenticPlanResponse {
-    let parent = create_planning_parse_failure_parent(app, paths, user_request, reason);
+    let parent = create_planning_parse_failure_parent(
+        app,
+        paths,
+        user_request,
+        reason,
+        Some(build_planning_repair_context(user_request, raw, reason)),
+    );
     let _ = emit_task_event(
         app,
         paths,
@@ -645,6 +739,52 @@ fn surface_parse_failure(
         ));
     }
     response
+}
+
+const DEPENDENCY_FILE_READ_CORRECTION: &str = r#"The plan used dependency for repository files/manifests.
+
+Use file_read for repository files/manifests:
+{ "kind": "file_read", "path": "package.json" }
+
+Use dependency only for prior task deliverables:
+{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }"#;
+
+const CODEBASE_SEARCH_QUERY_CORRECTION: &str = r#"Your plan used codebase_search with keyword, but the schema requires query.
+
+Use:
+{ "kind": "codebase_search", "query": "auth OR login OR token" }
+
+Do not use:
+{ "kind": "codebase_search", "keyword": "auth" }
+
+Return a corrected full plan between %%PLAN_START%% and %%PLAN_END%%."#;
+
+fn build_planning_repair_context(
+    user_request: &str,
+    raw_response: &str,
+    parse_error: &str,
+) -> PlanningRepairContext {
+    let dependency_manifest_shape = raw_response.contains("\"kind\"")
+        && raw_response.contains("\"dependency\"")
+        && raw_response.contains("\"manifests\"");
+    let codebase_keyword_shape = raw_response.contains("\"kind\"")
+        && raw_response.contains("\"codebase_search\"")
+        && raw_response.contains("\"keyword\"")
+        && !raw_response.contains("\"query\"");
+    PlanningRepairContext {
+        original_user_request: user_request.to_string(),
+        raw_response: raw_response.to_string(),
+        parse_error: parse_error.to_string(),
+        failed_field_path: (dependency_manifest_shape || codebase_keyword_shape)
+            .then(|| "phases[].tasks[].inputs[]".to_string()),
+        actionable_schema_correction: if dependency_manifest_shape {
+            DEPENDENCY_FILE_READ_CORRECTION.to_string()
+        } else if codebase_keyword_shape {
+            CODEBASE_SEARCH_QUERY_CORRECTION.to_string()
+        } else {
+            "Repair the plan JSON so it matches the planner schema, then resubmit it through normal plan intake.".to_string()
+        },
+    }
 }
 
 #[tauri::command]
@@ -714,9 +854,15 @@ pub async fn agentic_plan_request(
     };
 
     // 2-6. Extract → normalize → repair → validated intake → ignition.
-    let response =
-        process_planner_output(&app, &paths, &raw, &user_request, request.host_message_id.as_deref(), request.mode.as_deref())
-            .await?;
+    let response = process_planner_output(
+        &app,
+        &paths,
+        &raw,
+        &user_request,
+        request.host_message_id.as_deref(),
+        request.mode.as_deref(),
+    )
+    .await?;
     // Keep the unused binding lint honest: executor_state participates through
     // wake_from_app's app-state lookup; reference it so the dependency is explicit.
     let _ = executor_state;
@@ -1055,6 +1201,11 @@ mod tests {
     }
 
     #[test]
+    fn extraction_rejects_malformed_plan_json_when_plan_attempted() {
+        assert!(extract_json_object_with_key("{ \"phases\": [ }", "phases").is_none());
+    }
+
+    #[test]
     fn normalizes_electron_skill_shape_into_envelope() {
         let plan = serde_json::json!({
             "phases": [
@@ -1157,6 +1308,64 @@ mod tests {
     }
 
     #[test]
+    fn dependency_manifests_parse_failure_gets_actionable_repair_context() {
+        let raw = r#"{ "phases": [{ "tasks": [{ "inputs": [{ "kind": "dependency", "manifests": ["package.json"] }] }] }] }"#;
+        let context =
+            build_planning_repair_context("Fix live regression", raw, "missing field `fromPhase`");
+
+        assert_eq!(context.original_user_request, "Fix live regression");
+        assert_eq!(context.raw_response, raw);
+        assert!(context.parse_error.contains("fromPhase"));
+        assert_eq!(
+            context.failed_field_path.as_deref(),
+            Some("phases[].tasks[].inputs[]")
+        );
+        assert!(context
+            .actionable_schema_correction
+            .contains("Use file_read for repository files/manifests"));
+        assert!(context.actionable_schema_correction.contains(
+            r#"{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }"#
+        ));
+        assert!(!context
+            .actionable_schema_correction
+            .contains("\"manifests\""));
+    }
+
+    #[test]
+    fn codebase_search_keyword_plan_is_rejected_with_query_repair_context() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Search auth code",
+                    "soul": "CODING",
+                    "completionCriteria": "Findings are written",
+                    "inputs": [{ "kind": "codebase_search", "keyword": "auth" }],
+                    "output": { "kind": "the_cave", "path": "findings.md" }
+                }]
+            }]
+        });
+
+        let error = normalize_plan_value(plan, "audit auth")
+            .expect_err("keyword must not be normalized to query");
+        let error_text = command_error_text(&error);
+        assert!(error_text.contains("query"), "{error_text}");
+
+        let raw = r#"{ "phases": [{ "tasks": [{ "inputs": [{ "kind": "codebase_search", "keyword": "auth" }] }] }] }"#;
+        let context = build_planning_repair_context("audit auth", raw, &error_text);
+        assert_eq!(
+            context.failed_field_path.as_deref(),
+            Some("phases[].tasks[].inputs[]")
+        );
+        assert!(context
+            .actionable_schema_correction
+            .contains(r#"{ "kind": "codebase_search", "query": "auth OR login OR token" }"#));
+        assert!(context
+            .actionable_schema_correction
+            .contains(r#"{ "kind": "codebase_search", "keyword": "auth" }"#));
+    }
+
+    #[test]
     fn repair_prompt_contains_original_plan_and_localized_errors() {
         let original = r#"{ "phases": [] }"#;
         let errors = vec![
@@ -1194,6 +1403,8 @@ mod tests {
             vec![plan_task("Build it", "CODING", "")],
         )]);
         let original_json = serde_json::to_string_pretty(&original).unwrap();
+        // The repaired plan must satisfy parser validation AND WS3 preflight, so
+        // the task carries a valid input (CODING may use codebase_search).
         let repaired = serde_json::json!({
             "phases": [{
                 "id": "phase_build",
@@ -1201,7 +1412,8 @@ mod tests {
                 "tasks": [{
                     "description": "Build it",
                     "soul": "CODING",
-                    "completionCriteria": "Report exists and renders"
+                    "completionCriteria": "Report exists and renders",
+                    "inputs": [{ "kind": "codebase_search", "query": "report" }]
                 }]
             }]
         })
@@ -1255,6 +1467,7 @@ mod tests {
             vec![plan_task("Build it", "CODING", "")],
         )]);
         let original_json = serde_json::to_string_pretty(&original).unwrap();
+        // Repaired plan must pass parser validation AND WS3 preflight.
         let repaired = serde_json::json!({
             "phases": [{
                 "id": "phase_build",
@@ -1262,7 +1475,8 @@ mod tests {
                 "tasks": [{
                     "description": "Build it",
                     "soul": "CODING",
-                    "completionCriteria": "Report exists and renders"
+                    "completionCriteria": "Report exists and renders",
+                    "inputs": [{ "kind": "codebase_search", "query": "report" }]
                 }]
             }]
         })
@@ -1357,5 +1571,115 @@ mod tests {
             .iter()
             .any(|error| error.code() == "DANGLING_DEPENDENCY"));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    // -----------------------------------------------------------------------
+    // WS1: normalize_task back-compat translation tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn normalize_task_translates_old_source_inputs_to_inputs() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Old format task",
+                    "soul": "CODING",
+                    "completionCriteria": "done",
+                    "sourceInputs": [
+                        { "kind": "path", "named": "src/lib.rs" },
+                        { "kind": "search", "scope": "fn main" }
+                    ],
+                    "outputRoot": { "named": "/some/output/path" }
+                }]
+            }]
+        });
+        let envelope = normalize_plan_value(plan, "test").expect("envelope");
+        let task = &envelope.phases[0].tasks[0];
+        assert_eq!(
+            task.inputs.len(),
+            2,
+            "sourceInputs should be translated into inputs[]"
+        );
+        assert!(
+            matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/lib.rs")
+        );
+        assert!(
+            matches!(&task.inputs[1], crate::agentic_plan::InputSpec::CodebaseSearch { query, .. } if query == "fn main")
+        );
+        let out = task.output.as_ref().expect("output");
+        assert!(matches!(out.kind, crate::agentic_plan::OutputKind::TheCave));
+        assert_eq!(out.path.as_deref(), Some("/some/output/path"));
+    }
+
+    #[test]
+    fn normalize_task_translates_old_dependency_inputs_to_inputs() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Old dep format",
+                    "soul": "WRITER",
+                    "completionCriteria": "done",
+                    "dependencyInputs": [
+                        { "fromPhase": "phase_0", "deliverable": "findings.md" }
+                    ]
+                }]
+            }]
+        });
+        let envelope = normalize_plan_value(plan, "test").expect("envelope");
+        let task = &envelope.phases[0].tasks[0];
+        assert_eq!(task.inputs.len(), 1);
+        assert!(
+            matches!(&task.inputs[0], crate::agentic_plan::InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_0" && deliverable == "findings.md")
+        );
+    }
+
+    #[test]
+    fn normalize_task_preserves_canonical_inputs_when_already_present() {
+        // If `inputs` is already in canonical form, old field names are discarded.
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Canonical task",
+                    "soul": "RESEARCH",
+                    "completionCriteria": "done",
+                    "inputs": [
+                        { "kind": "file_read", "path": "src/main.rs" }
+                    ],
+                    "sourceInputs": [
+                        { "kind": "path", "named": "src/old.rs" }
+                    ],
+                    "output": { "kind": "the_cave", "path": "research/x" }
+                }]
+            }]
+        });
+        let envelope = normalize_plan_value(plan, "test").expect("envelope");
+        let task = &envelope.phases[0].tasks[0];
+        // Only the canonical `inputs` entry should survive; `sourceInputs` discarded.
+        assert_eq!(task.inputs.len(), 1);
+        assert!(
+            matches!(&task.inputs[0], crate::agentic_plan::InputSpec::FileRead { path } if path == "src/main.rs")
+        );
+    }
+
+    #[test]
+    fn json_only_directive_describes_canonical_schema() {
+        let directive = json_only_directive();
+        assert!(
+            directive.contains("\"inputs\""),
+            "directive must mention inputs"
+        );
+        assert!(
+            directive.contains("\"output\""),
+            "directive must mention output"
+        );
+        // The directive may mention outputRoot only to deprecate it.
+        assert!(
+            !directive.contains("outputRoot") || directive.to_lowercase().contains("do not use"),
+            "directive must not instruct use of outputRoot"
+        );
     }
 }

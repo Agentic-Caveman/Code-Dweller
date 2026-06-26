@@ -153,7 +153,28 @@ export function PermissionPromptCard({
 
         <div className="mb-4 grid gap-2 text-[12.5px] leading-[1.55]">
           <p data-permission-risk="true" className="m-0 whitespace-pre-wrap text-[var(--accent-gold)]">{view.risk}</p>
-          <p data-permission-reason="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">{view.reason}</p>
+          {view.agentIntent ? (
+            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+              The agent says this is trying to: {view.agentIntent}
+            </p>
+          ) : (
+            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+              No agent intent was provided.
+            </p>
+          )}
+          <p data-permission-assessment="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+            Code Dweller assessment: {view.assessment}
+          </p>
+          {view.verifiedFacts.map((fact) => (
+            <p key={fact} data-permission-verified-fact="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+              {fact}
+            </p>
+          ))}
+          {view.uncertainty && (
+            <p data-permission-uncertainty="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+              {view.uncertainty}
+            </p>
+          )}
           {view.missingFields.length > 0 && (
             <p data-permission-missing-fields="true" className="m-0 text-[11px] font-semibold text-[var(--status-amber)]">
               Missing backend fields: {view.missingFields.join(", ")}
@@ -170,7 +191,14 @@ export function PermissionPromptCard({
         </div>
 
         <PermissionDetailList title="target" entries={view.targetDetails} />
-        <PermissionDetailList title="audit" entries={view.auditDetails} />
+        <details className="mb-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-3 py-2">
+          <summary className="mono cursor-pointer text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+            Raw
+          </summary>
+          <div className="mt-3">
+            <PermissionDetailList title="audit" entries={view.auditDetails} />
+          </div>
+        </details>
 
         {!activeRequest.persistenceReview && (
           <label

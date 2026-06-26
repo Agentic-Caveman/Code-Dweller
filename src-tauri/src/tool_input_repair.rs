@@ -159,7 +159,10 @@ impl ValidationIssue {
                 )
             }
             IssueKind::DegenerateMarkdownPath => {
-                format!("{}: path contains a degenerate markdown auto-link", self.path)
+                format!(
+                    "{}: path contains a degenerate markdown auto-link",
+                    self.path
+                )
             }
         }
     }
@@ -175,6 +178,161 @@ pub enum RepairOutcome {
     /// Args could not be made valid; carries the remaining validator issues used
     /// to build the model-readable retry message.
     Unrepairable { issues: Vec<ValidationIssue> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCommandSemanticRejection {
+    pub original_command: String,
+    pub active_runtime: String,
+    pub reason: String,
+    pub expected_correction: String,
+    pub native_tool_alternatives: Vec<String>,
+}
+
+impl RunCommandSemanticRejection {
+    pub fn message(&self) -> String {
+        let alternatives = if self.native_tool_alternatives.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nNative tool alternatives:\n{}",
+                self.native_tool_alternatives
+                    .iter()
+                    .map(|tool| format!("- {tool}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        format!(
+            "The requested run_command was not executed.\n\nReason: {}\n\nOriginal command:\n{}\n\nActive runtime/shell:\n{}\n\nExpected next step:\n{}{}\n\nEmit corrected tool calls. Do not resend this command unchanged.",
+            self.reason,
+            self.original_command,
+            self.active_runtime,
+            self.expected_correction,
+            alternatives
+        )
+    }
+}
+
+pub fn validate_run_command_semantics(
+    command: &str,
+    runtime: &str,
+) -> Option<RunCommandSemanticRejection> {
+    let runtime_lower = runtime.trim().to_ascii_lowercase();
+    let command_lower = command.to_ascii_lowercase();
+    let is_powershell = runtime_lower.contains("powershell") || runtime_lower == "pwsh";
+    if !is_powershell {
+        return None;
+    }
+
+    if uses_posix_syntax_in_powershell(&command_lower) {
+        return Some(run_command_rejection(
+            command,
+            runtime,
+            "the command uses POSIX/Bash syntax, but the active runtime is Windows PowerShell.",
+            "Use native tools for file discovery/search/listing: list_directory for directory listing, search_files for code/text search, and read_file for file contents. Or emit a PowerShell-compatible command.",
+            native_alternatives_for_command(&command_lower),
+        ));
+    }
+
+    if command_lower.contains("get-childitem") && command_lower.contains("-maxdepth") {
+        return Some(run_command_rejection(
+            command,
+            runtime,
+            "the active PowerShell runtime does not support Get-ChildItem -MaxDepth.",
+            "Use native list_directory/search_files tools, or emit a PowerShell-compatible command that does not use -MaxDepth.",
+            vec!["list_directory".to_string(), "search_files".to_string()],
+        ));
+    }
+
+    let alternatives = native_alternatives_for_command(&command_lower);
+    if !alternatives.is_empty() && command_primary_purpose_is_file_inspection(&command_lower) {
+        return Some(run_command_rejection(
+            command,
+            runtime,
+            "the command is basic file discovery, directory listing, file reading, or text search that should use native tools.",
+            "Use the native tool that matches the operation instead of run_command.",
+            alternatives,
+        ));
+    }
+
+    None
+}
+
+fn run_command_rejection(
+    command: &str,
+    runtime: &str,
+    reason: &str,
+    expected_correction: &str,
+    native_tool_alternatives: Vec<String>,
+) -> RunCommandSemanticRejection {
+    RunCommandSemanticRejection {
+        original_command: command.to_string(),
+        active_runtime: runtime.to_string(),
+        reason: reason.to_string(),
+        expected_correction: expected_correction.to_string(),
+        native_tool_alternatives,
+    }
+}
+
+fn uses_posix_syntax_in_powershell(command_lower: &str) -> bool {
+    command_lower.contains(" && ")
+        || command_lower.contains(" || ")
+        || command_lower.contains("find . -maxdepth")
+        || command_lower.contains(r"\(")
+        || command_lower.contains(r"\)")
+        || command_lower.contains(" -name ")
+        || command_lower.contains(" -type ")
+        || command_lower.contains(" -o ")
+        || starts_with_any_command(command_lower, &["grep", "sed", "awk", "xargs", "cat"])
+}
+
+fn command_primary_purpose_is_file_inspection(command_lower: &str) -> bool {
+    starts_with_any_command(
+        command_lower,
+        &[
+            "ls",
+            "dir",
+            "tree",
+            "find",
+            "grep",
+            "rg",
+            "cat",
+            "type",
+            "get-childitem",
+            "select-string",
+        ],
+    )
+}
+
+fn native_alternatives_for_command(command_lower: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    if starts_with_any_command(command_lower, &["ls", "dir", "tree", "get-childitem"])
+        || command_lower.contains("find . -maxdepth")
+    {
+        tools.push("list_directory".to_string());
+    }
+    if starts_with_any_command(command_lower, &["grep", "rg", "select-string"])
+        || command_lower.contains(" -name ")
+    {
+        tools.push("search_files".to_string());
+    }
+    if starts_with_any_command(command_lower, &["cat", "type"]) {
+        tools.push("read_file".to_string());
+    }
+    tools.sort();
+    tools.dedup();
+    tools
+}
+
+fn starts_with_any_command(command_lower: &str, commands: &[&str]) -> bool {
+    let trimmed = command_lower.trim_start();
+    commands.iter().any(|command| {
+        trimmed == *command
+            || trimmed.starts_with(&format!("{command} "))
+            || trimmed.starts_with(&format!("{command}.exe "))
+    })
 }
 
 fn json_type_name(value: &Value) -> &'static str {
@@ -230,7 +388,10 @@ fn summarize_args(args: &BTreeMap<String, Value>) -> String {
         .iter()
         .map(|(key, value)| {
             if is_sensitive_field(key) {
-                (key.clone(), json!(format!("<{} omitted>", json_type_name(value))))
+                (
+                    key.clone(),
+                    json!(format!("<{} omitted>", json_type_name(value))),
+                )
             } else {
                 (key.clone(), value.clone())
             }
@@ -306,8 +467,10 @@ pub fn repair_tool_call(
 ) -> RepairOutcome {
     let original_args_summary = summarize_args(args);
     let issues_before = collect_issues(args, definition);
-    let validation_errors_before: Vec<String> =
-        issues_before.iter().map(ValidationIssue::describe).collect();
+    let validation_errors_before: Vec<String> = issues_before
+        .iter()
+        .map(ValidationIssue::describe)
+        .collect();
 
     let mut repairs: Vec<ToolInputRepair> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -421,7 +584,9 @@ fn apply_shape_repairs(
                     repairs.push(ToolInputRepair {
                         path: issue.path.clone(),
                         repair_kind: RepairKind::ParseJsonArrayString,
-                        reason: "Argument was a JSON array encoded as a string; parsed to a real array.".to_string(),
+                        reason:
+                            "Argument was a JSON array encoded as a string; parsed to a real array."
+                                .to_string(),
                         original_value_summary: original,
                         final_value_summary: final_summary,
                     });
@@ -477,7 +642,9 @@ fn apply_shape_repairs(
         repairs.push(ToolInputRepair {
             path: issue.path.clone(),
             repair_kind: RepairKind::UnwrapDegenerateMarkdownPathLink,
-            reason: "Path field contained a degenerate markdown auto-link; unwrapped to the plain path.".to_string(),
+            reason:
+                "Path field contained a degenerate markdown auto-link; unwrapped to the plain path."
+                    .to_string(),
             original_value_summary: original,
             final_value_summary: final_summary,
         });
@@ -695,7 +862,8 @@ fn command_resembles_file_inspection(command: &str) -> bool {
     let executable = basename(first).to_ascii_lowercase();
     matches!(
         executable.as_str(),
-        "cat" | "less"
+        "cat"
+            | "less"
             | "more"
             | "head"
             | "tail"
@@ -763,7 +931,10 @@ mod tests {
         let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
         match outcome {
             RepairOutcome::Unrepairable { issues, .. } => {
-                assert!(input.contains_key("path"), "required null must not be omitted");
+                assert!(
+                    input.contains_key("path"),
+                    "required null must not be omitted"
+                );
                 assert!(issues.iter().any(|issue| issue.path == "path"));
             }
             other => panic!("expected unrepairable, got {other:?}"),
@@ -782,14 +953,17 @@ mod tests {
             ("content", json!("c")),
             ("edges", json!("[\"a\",\"b\"]")),
         ]);
-        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        let outcome = repair_tool_call(
+            "knowledge_write",
+            &mut input,
+            &definition("knowledge_write"),
+        );
         match outcome {
             RepairOutcome::Repaired(report) => {
                 assert_eq!(input.get("edges"), Some(&json!(["a", "b"])));
-                assert!(report
-                    .repairs
-                    .iter()
-                    .any(|r| r.repair_kind == RepairKind::ParseJsonArrayString && r.path == "edges"));
+                assert!(report.repairs.iter().any(|r| r.repair_kind
+                    == RepairKind::ParseJsonArrayString
+                    && r.path == "edges"));
                 assert!(!report
                     .repairs
                     .iter()
@@ -810,7 +984,11 @@ mod tests {
             ("content", json!("c")),
             ("edges", json!("just-one")),
         ]);
-        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        let outcome = repair_tool_call(
+            "knowledge_write",
+            &mut input,
+            &definition("knowledge_write"),
+        );
         match outcome {
             RepairOutcome::Repaired(_) => {
                 assert_eq!(input.get("edges"), Some(&json!(["just-one"])));
@@ -838,7 +1016,11 @@ mod tests {
             ("content", json!("c")),
             ("edges", json!({ "items": ["a", "b"] })),
         ]);
-        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        let outcome = repair_tool_call(
+            "knowledge_write",
+            &mut input,
+            &definition("knowledge_write"),
+        );
         match outcome {
             RepairOutcome::Repaired(report) => {
                 assert_eq!(input.get("edges"), Some(&json!(["a", "b"])));
@@ -861,7 +1043,11 @@ mod tests {
             ("content", json!("c")),
             ("edges", json!({ "value": "a" })),
         ]);
-        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        let outcome = repair_tool_call(
+            "knowledge_write",
+            &mut input,
+            &definition("knowledge_write"),
+        );
         assert!(matches!(outcome, RepairOutcome::Repaired(_)));
         assert_eq!(input.get("edges"), Some(&json!(["a"])));
     }
@@ -877,7 +1063,11 @@ mod tests {
             ("content", json!("c")),
             ("edges", json!({ "a": 1, "b": 2 })),
         ]);
-        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        let outcome = repair_tool_call(
+            "knowledge_write",
+            &mut input,
+            &definition("knowledge_write"),
+        );
         match outcome {
             RepairOutcome::Unrepairable { issues, .. } => {
                 assert!(input.get("edges").unwrap().is_object());
@@ -889,10 +1079,7 @@ mod tests {
 
     #[test]
     fn path_markdown_auto_link_unwraps_only_degenerate_path_case() {
-        let mut input = args(&[(
-            "path",
-            json!("/Users/x/proj/[notes.md](http://notes.md)"),
-        )]);
+        let mut input = args(&[("path", json!("/Users/x/proj/[notes.md](http://notes.md)"))]);
         let outcome = repair_tool_call("read_file", &mut input, &definition("read_file"));
         match outcome {
             RepairOutcome::Repaired(report) => {
@@ -920,7 +1107,10 @@ mod tests {
         // content is not a path field: even a degenerate-looking link stays.
         let mut input = args(&[
             ("path", json!("notes.md")),
-            ("content", json!("see [notes.md](http://notes.md) for details")),
+            (
+                "content",
+                json!("see [notes.md](http://notes.md) for details"),
+            ),
         ]);
         let outcome = repair_tool_call("write_file", &mut input, &definition("write_file"));
         assert!(matches!(outcome, RepairOutcome::Valid));
@@ -959,8 +1149,11 @@ mod tests {
     fn read_range_relational_default_is_surfaced_as_non_error_note() {
         // read_large_file_range: startLine without endLine -> endLine defaulted.
         let mut input = args(&[("path", json!("big.log")), ("startLine", json!(10))]);
-        let outcome =
-            repair_tool_call("read_large_file_range", &mut input, &definition("read_large_file_range"));
+        let outcome = repair_tool_call(
+            "read_large_file_range",
+            &mut input,
+            &definition("read_large_file_range"),
+        );
         match outcome {
             RepairOutcome::Repaired(report) => {
                 assert_eq!(input.get("endLine"), Some(&json!(210)));
@@ -982,7 +1175,11 @@ mod tests {
         // read_file_range requires startLine AND endLine; providing only one
         // is resolved by the relational default rather than rejected.
         let mut input = args(&[("path", json!("a.rs")), ("startLine", json!(5))]);
-        let outcome = repair_tool_call("read_file_range", &mut input, &definition("read_file_range"));
+        let outcome = repair_tool_call(
+            "read_file_range",
+            &mut input,
+            &definition("read_file_range"),
+        );
         match outcome {
             RepairOutcome::Repaired(_) => {
                 assert_eq!(input.get("endLine"), Some(&json!(205)));
@@ -1006,6 +1203,50 @@ mod tests {
     }
 
     #[test]
+    fn powershell_rejects_posix_file_discovery_before_execution() {
+        let command = r#"pwd && find . -maxdepth 2 -type f \( -name 'package.json' \)"#;
+        let rejection = validate_run_command_semantics(command, "powershell").expect("must reject");
+
+        assert_eq!(rejection.original_command, command);
+        assert_eq!(rejection.active_runtime, "powershell");
+        assert!(rejection.reason.contains("POSIX/Bash syntax"));
+        assert!(rejection.expected_correction.contains("list_directory"));
+        assert!(rejection.expected_correction.contains("search_files"));
+        assert!(rejection
+            .message()
+            .contains("The requested run_command was not executed."));
+    }
+
+    #[test]
+    fn powershell_rejects_unsupported_get_child_item_max_depth() {
+        let rejection = validate_run_command_semantics(
+            "Get-ChildItem -Recurse -MaxDepth 2 -File",
+            "powershell",
+        )
+        .expect("must reject");
+
+        assert!(rejection.reason.contains("Get-ChildItem -MaxDepth"));
+        assert!(rejection
+            .expected_correction
+            .contains("does not use -MaxDepth"));
+    }
+
+    #[test]
+    fn powershell_recommends_native_tools_for_obvious_file_inspection() {
+        let rejection = validate_run_command_semantics("dir src", "powershell").expect("reject");
+
+        assert!(rejection.reason.contains("native tools"));
+        assert!(rejection
+            .native_tool_alternatives
+            .contains(&"list_directory".to_string()));
+    }
+
+    #[test]
+    fn valid_powershell_command_is_not_semantically_rejected() {
+        assert!(validate_run_command_semantics("Get-Location", "powershell").is_none());
+    }
+
+    #[test]
     fn model_readable_failure_is_not_a_raw_validator_blob() {
         let mut input = args(&[
             ("nodeId", json!("n1")),
@@ -1015,7 +1256,11 @@ mod tests {
             ("content", json!("c")),
             ("edges", json!({ "a": 1, "b": 2 })),
         ]);
-        let outcome = repair_tool_call("knowledge_write", &mut input, &definition("knowledge_write"));
+        let outcome = repair_tool_call(
+            "knowledge_write",
+            &mut input,
+            &definition("knowledge_write"),
+        );
         let RepairOutcome::Unrepairable { issues, .. } = outcome else {
             panic!("expected unrepairable");
         };
@@ -1034,10 +1279,7 @@ mod tests {
         // A repaired command with a long, sensitive value: telemetry must not
         // carry the raw value and summaries must be bounded.
         let long_command = "x".repeat(5_000);
-        let mut input = args(&[
-            ("command", json!(long_command)),
-            ("cwd", Value::Null),
-        ]);
+        let mut input = args(&[("command", json!(long_command)), ("cwd", Value::Null)]);
         let outcome = repair_tool_call("run_command", &mut input, &definition("run_command"));
         let RepairOutcome::Repaired(report) = outcome else {
             panic!("expected repaired");

@@ -4,24 +4,107 @@ import {
   PLAN_START,
   buildPromotionAttachment,
   routePlannerResponse,
+  routePlannerResponseWithReasoningRecovery,
   stripPlanDelimitedRegion,
 } from "../src/lib/agenticPlanParser";
 
 describe("buildPromotionAttachment", () => {
   const attachment = buildPromotionAttachment();
 
-  test("carries the delimiter protocol and the plan skeleton", () => {
-    expect(attachment).toContain(PLAN_START);
-    expect(attachment).toContain(PLAN_END);
-    expect(attachment).toContain('"phases"');
-    expect(attachment).toContain('"soul": "CODING"');
+  test("emits the approved active chat-stream promotion nudge exactly", () => {
+    expect(attachment).toBe([
+      "This request looks like it might be suitable for task-board planning.",
+      "",
+      "Use the normal response path when that fits the request.",
+      "",
+      "Use the available live tools as usual when memory, repository, file, or project context is needed.",
+      "",
+      `When the request is suitable for task-board planning and the work is ready to hand off to task-board workers, you must include a task-board plan as one JSON object wrapped EXACTLY in ${PLAN_START} and ${PLAN_END}.`,
+      "",
+      `Text outside those delimiters is normal conversation. Only the JSON between the delimiters is parsed as a plan. A response without ${PLAN_START} is a normal assistant response, not a plan failure.`,
+      "",
+      PLAN_START,
+      "{",
+      "\"goal\": \"one sentence\",",
+      "\"phases\": [",
+      "{",
+      "\"phase\": 1,",
+      "\"label\": \"short label\",",
+      "\"tasks\": [",
+      "{",
+      "\"id\": \"t1\",",
+      "\"description\": \"what the worker does\",",
+      "\"soul\": \"CODING | RESEARCH | WRITER | GENERALIST\",",
+      "\"completionCriteria\": \"specific, measurable definition of done\",",
+      "\"inputs\": [],",
+      "\"output\": { \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] },",
+      "\"dependsOn\": []",
+      "}",
+      "]",
+      "}",
+      "]",
+      "}",
+      PLAN_END,
+      "",
+      "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
+      "",
+      "Use file_read for repository files or manifests:",
+      "{ \"kind\": \"file_read\", \"path\": \"package.json\" }",
+      "{ \"kind\": \"file_read\", \"path\": \"bun.lock\" }",
+      "{ \"kind\": \"file_read\", \"path\": \"src-tauri/Cargo.toml\" }",
+      "",
+      "Use codebase_search for repository text/code search:",
+      "{ \"kind\": \"codebase_search\", \"query\": \"auth OR login OR token\" }",
+      "",
+      "Use web_search for live web research:",
+      "{ \"kind\": \"web_search\", \"query\": \"current release notes\" }",
+      "",
+      "Use dependency only for a deliverable from an earlier task:",
+      "{ \"kind\": \"dependency\", \"fromPhase\": \"phase_1\", \"deliverable\": \"findings.md\" }",
+      "",
+      "Use external_read for explicitly granted paths outside approved roots:",
+      "{ \"kind\": \"external_read\", \"path\": \"E:\\\\outside-root\\\\context.txt\", \"grantRequired\": true }",
+      "",
+      "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
+      "{ \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] }",
+      "{ \"kind\": \"source_root_write\", \"path\": \"src/main.rs\" }",
+      "{ \"kind\": \"none\", \"reason\": \"coordination only\" }",
+    ].join("\n"));
   });
 
-  test("is one-directional — never names the converse alternative", () => {
-    const lower = attachment.toLowerCase();
-    expect(lower).not.toContain("if it's a conversation");
-    expect(lower).not.toContain("just answer");
-    expect(lower).not.toContain("otherwise");
+  test("does not include standalone planner contract text", () => {
+    expect(attachment).not.toContain("AGENTIC PLANNING RESPONSE CONTRACT");
+    expect(attachment).not.toContain("Do not call tools");
+    expect(attachment).not.toContain("Do not explain");
+    expect(attachment).not.toContain("Return exactly one JSON object and nothing else");
+    expect(attachment).not.toContain("Do NOT use outputRoot or sourceInputs");
+  });
+
+  test("shows dependency shape and routes repository manifests through file_read", () => {
+    expect(attachment).toContain(
+      '{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
+    );
+    expect(attachment).toContain('{ "kind": "file_read", "path": "package.json" }');
+    expect(attachment).toContain('{ "kind": "file_read", "path": "bun.lock" }');
+    expect(attachment).toContain('{ "kind": "file_read", "path": "src-tauri/Cargo.toml" }');
+    expect(attachment).not.toContain('"manifests"');
+    expect(attachment).not.toContain('{ "kind": "dependency", "manifests"');
+  });
+
+  test("shows complete examples for every planner input and output kind", () => {
+    for (const required of [
+      '{ "kind": "file_read", "path": "package.json" }',
+      '{ "kind": "codebase_search", "query": "auth OR login OR token" }',
+      '{ "kind": "web_search", "query": "current release notes" }',
+      '{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
+      '{ "kind": "external_read", "path": "E:\\\\outside-root\\\\context.txt", "grantRequired": true }',
+      '{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }',
+      '{ "kind": "source_root_write", "path": "src/main.rs" }',
+      '{ "kind": "none", "reason": "coordination only" }',
+    ]) {
+      expect(attachment).toContain(required);
+    }
+    expect(attachment).not.toContain('"keyword": "auth"');
   });
 });
 
@@ -38,6 +121,14 @@ describe("routePlannerResponse", () => {
     // Routing keys on the delimiter artifact, never on JSON-looking content.
     const route = routePlannerResponse('I could return { "phases": [] } but let me clarify first.');
     expect(route.kind).toBe("converse");
+  });
+
+  test("malformed JSON only routes to plan intake when delimiters are present", () => {
+    const route = routePlannerResponse(`${PLAN_START}\n{ "phases": [ }\n${PLAN_END}`);
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") {
+      expect(route.planText).toBe('{ "phases": [ }');
+    }
   });
 
   test("a delimited plan is extracted and routes to intake", () => {
@@ -75,6 +166,36 @@ describe("routePlannerResponse", () => {
     if (route.kind === "plan") {
       expect(route.chat).toBe("");
     }
+  });
+});
+
+describe("routePlannerResponseWithReasoningRecovery", () => {
+  const plan = `${PLAN_START}\n{ "goal": "ship it", "phases": [] }\n${PLAN_END}`;
+
+  test("visible plan still routes normally", () => {
+    const route = routePlannerResponseWithReasoningRecovery(`visible\n${plan}`, "private text");
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") expect(route.planText).toContain('"phases"');
+  });
+
+  test("bounded plan inside reasoningContent routes for promoted turns", () => {
+    const route = routePlannerResponseWithReasoningRecovery("", `thinking\n${plan}\nmore thinking`);
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") {
+      expect(route.planText).toContain('"goal"');
+      expect(route.chat).toBe("");
+    }
+  });
+
+  test("arbitrary reasoningContent without a bounded plan does not route", () => {
+    const route = routePlannerResponseWithReasoningRecovery("", "private reasoning only");
+    expect(route.kind).toBe("converse");
+    if (route.kind === "converse") expect(route.chat).toBe("");
+  });
+
+  test("partial reasoningContent plan marker does not route", () => {
+    const route = routePlannerResponseWithReasoningRecovery("", `${PLAN_START}\n{ "phases": [] }`);
+    expect(route.kind).toBe("converse");
   });
 });
 

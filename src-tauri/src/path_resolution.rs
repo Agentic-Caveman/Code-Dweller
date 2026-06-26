@@ -1,4 +1,4 @@
-//! Path-resolution scaffolding for Task Board intake (Slice B).
+//! Path resolution for Task Board intake and agentic planner materialization.
 //!
 //! Model-authored paths are untrusted. CAVEMAN names what the user prompt gave
 //! it; the system resolves those names against disk and approved-root truth.
@@ -14,9 +14,9 @@
 //! - **Dependency inputs** stay relationships until the upstream producer is
 //!   accepted; they resolve to inline evidence or a real path later.
 
-use crate::agentic_plan::{DependencyInputName, OutputRootName, SourceInputName};
+use crate::agentic_plan::{DependencyInputName, OutputKind, OutputSpec, SourceInputName};
 use crate::agentic_types::{
-    ResolvedDependencyInput, ResolvedInputKind, ResolvedOutputRoot, ResolvedSourceInput,
+    ResolvedDependencyInput, ResolvedInputKind, ResolvedOutputRoot, ResolvedSourceInput, WriteScope,
 };
 use std::path::{Path, PathBuf};
 
@@ -29,8 +29,6 @@ pub enum PathResolutionError {
     SourceUnreadable { named: String },
     /// The resolved source input is outside every approved root.
     SourceOutsideApprovedRoot { named: String },
-    /// The output root's parent directory does not exist.
-    OutputParentMissing { named: String },
     /// The output root resolves outside every approved root.
     OutputOutsideApprovedRoot { named: String },
 }
@@ -42,7 +40,6 @@ impl PathResolutionError {
             PathResolutionError::SourceMissing { .. } => "source_input_missing",
             PathResolutionError::SourceUnreadable { .. } => "source_input_unreadable",
             PathResolutionError::SourceOutsideApprovedRoot { .. } => "source_outside_approved_root",
-            PathResolutionError::OutputParentMissing { .. } => "output_parent_missing",
             PathResolutionError::OutputOutsideApprovedRoot { .. } => "output_outside_approved_root",
         }
     }
@@ -57,9 +54,6 @@ impl PathResolutionError {
             }
             PathResolutionError::SourceOutsideApprovedRoot { named } => {
                 format!("source input is outside an approved root: {named}")
-            }
-            PathResolutionError::OutputParentMissing { named } => {
-                format!("output root parent does not exist: {named}")
             }
             PathResolutionError::OutputOutsideApprovedRoot { named } => {
                 format!("output root is outside an approved root: {named}")
@@ -153,68 +147,120 @@ pub fn resolve_source_input(
     }
 }
 
-/// Resolve a model-named output root. Validated by parent-exists +
-/// inside-approved-root + creatable — never by self-existence (Resolution 8).
-/// `default_dir` supplies the fallback directory (typically
-/// `sourceInputs[0].resolved`) when the planner left `outputRoot` null and a
-/// single deliverable lands directly there (Resolution 3).
-pub fn resolve_output_root(
-    output: Option<&OutputRootName>,
-    default_dir: Option<&Path>,
+/// WS4: the validated output root plus the write scope derived from the
+/// planner-authored `output.kind`. All four are backend-derived — the planner
+/// authors only `output`, never these resolved/derived fields.
+#[derive(Debug, Clone)]
+pub struct DerivedOutput {
+    pub root: ResolvedOutputRoot,
+    pub source_root_write: bool,
+    pub artifact_write: bool,
+    pub write_scope: WriteScope,
+}
+
+/// WS4: resolve the planner-authored `output` into a validated output root and
+/// the derived write scope. `output.kind` is authoritative and is the SINGLE
+/// source for the artifact destination — it is never inferred from source
+/// inputs:
+///   - omitted           → low-level fallback to `the_cave`. Task
+///     materialization supplies a task-specific `the_cave` subfolder before
+///     calling this function; this branch is only a defensive resolver fallback.
+///   - `the_cave`        → artifact write under `the_cave[/path]`; no source write.
+///   - `source_root_write` → artifact write under `source_root[/path]`; source write.
+///   - `none`            → no artifact destination and no write capability.
+///
+/// A nested authored `path` under an approved root is creatable via
+/// `create_dir_all` semantics (intermediate dirs are created on first write),
+/// so it does not need its parent to exist yet. Capability validation (e.g.
+/// RESEARCH may not use `source_root_write`) is performed earlier by WS3 plan
+/// preflight; this function trusts the kind it is given.
+pub fn resolve_authored_output(
+    output: Option<&OutputSpec>,
+    the_cave: &Path,
+    source_root: &Path,
+    approved_roots: &[PathBuf],
+) -> Result<DerivedOutput, PathResolutionError> {
+    // Defensive fallback only. The task-board materialization path turns an
+    // omitted executable output into a task-specific cave subfolder first.
+    let kind = output
+        .map(|o| o.kind.clone())
+        .unwrap_or(OutputKind::TheCave);
+    let authored_path = output.and_then(|o| o.path.as_deref());
+
+    match kind {
+        OutputKind::None => Ok(DerivedOutput {
+            // A valid no-write record: a well-formed, readiness-passing record
+            // with NO artifact destination. `artifact_write` false withholds all
+            // write tools downstream, so nothing is ever written.
+            root: ResolvedOutputRoot {
+                path: String::new(),
+                parent_exists: true,
+                approved_root: true,
+                creatable: true,
+            },
+            source_root_write: false,
+            artifact_write: false,
+            write_scope: WriteScope::None,
+        }),
+        OutputKind::TheCave => Ok(DerivedOutput {
+            root: resolve_output_target(
+                &authored_target(the_cave, authored_path),
+                approved_roots,
+            )?,
+            source_root_write: false,
+            artifact_write: true,
+            write_scope: WriteScope::DeclaredOutputRootOnly,
+        }),
+        OutputKind::SourceRootWrite => Ok(DerivedOutput {
+            root: resolve_output_target(
+                &authored_target(source_root, authored_path),
+                approved_roots,
+            )?,
+            source_root_write: true,
+            artifact_write: true,
+            write_scope: WriteScope::DeclaredOutputRootOnly,
+        }),
+    }
+}
+
+/// Join an authored output `path` onto its kind's base root. An absolute
+/// authored path is used as-is (it must still land inside an approved root); a
+/// relative path is nested under the base (the_cave or source_root).
+fn authored_target(base: &Path, path: Option<&str>) -> PathBuf {
+    match path.map(str::trim).filter(|p| !p.is_empty()) {
+        None => base.to_path_buf(),
+        Some(p) => {
+            let candidate = PathBuf::from(p);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                base.join(candidate)
+            }
+        }
+    }
+}
+
+/// Validate that an output target lands inside an approved root and return a
+/// creatable record. WS4 uses `create_dir_all` semantics: a not-yet-existing
+/// nested path under an approved root is creatable, so its parent need not
+/// already exist. Containment is checked against the deepest existing ancestor
+/// (the shared path-safety primitive handles the not-yet-created remainder).
+fn resolve_output_target(
+    target: &Path,
     approved_roots: &[PathBuf],
 ) -> Result<ResolvedOutputRoot, PathResolutionError> {
-    // Determine the named/target path. When the planner named nothing, fall
-    // back to the default directory.
-    let (named, target): (String, PathBuf) = match output {
-        Some(root) => (root.named.clone(), PathBuf::from(root.named.trim())),
-        None => match default_dir {
-            Some(dir) => (dir.to_string_lossy().to_string(), dir.to_path_buf()),
-            None => {
-                // No output root and no default: nothing to validate. Treat as
-                // an empty, creatable, in-root placeholder so the task record is
-                // still well-formed; downstream tasks with no writes are valid.
-                return Ok(ResolvedOutputRoot {
-                    path: String::new(),
-                    parent_exists: false,
-                    approved_root: true,
-                    creatable: false,
-                });
-            }
-        },
-    };
-
-    let parent = target.parent().map(Path::to_path_buf);
-    let parent_exists = parent.as_deref().map(Path::exists).unwrap_or(false);
-
-    // Approved-root check: if the target exists, check it directly; otherwise
-    // check the parent (the child is created on first write — Resolution 8).
-    let containment_target: &Path = if target.exists() {
-        &target
-    } else {
-        parent.as_deref().unwrap_or(&target)
-    };
-    let approved_root = inside_approved_root(containment_target, approved_roots);
-    if !approved_root {
-        return Err(PathResolutionError::OutputOutsideApprovedRoot { named });
+    if !inside_approved_root(target, approved_roots) {
+        return Err(PathResolutionError::OutputOutsideApprovedRoot {
+            named: target.to_string_lossy().to_string(),
+        });
     }
-    if !parent_exists {
-        return Err(PathResolutionError::OutputParentMissing { named });
-    }
-
-    let resolved = if target.exists() {
-        target.canonicalize().unwrap_or(target.clone())
-    } else {
-        // Resolve the parent and re-attach the not-yet-created leaf.
-        match (parent.as_deref(), target.file_name()) {
-            (Some(p), Some(leaf)) => p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).join(leaf),
-            _ => target.clone(),
-        }
-    };
-
+    // Canonicalize the existing portion; an unresolved nested remainder is left
+    // as authored (it is created on first write).
+    let resolved = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
     Ok(ResolvedOutputRoot {
         path: resolved.to_string_lossy().to_string(),
-        parent_exists,
-        approved_root,
+        parent_exists: true,
+        approved_root: true,
         creatable: true,
     })
 }
@@ -291,33 +337,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(other);
     }
 
-    #[test]
-    fn output_root_parent_exists_allows_non_existing_child() {
-        let root = temp_dir();
-        // Child does not exist yet; parent (root) does.
-        let child = root.join("brand_revamp");
-        let output = OutputRootName {
-            named: child.to_string_lossy().to_string(),
-        };
-        let resolved =
-            resolve_output_root(Some(&output), None, &[root.clone()]).expect("resolves");
-        assert!(resolved.parent_exists);
-        assert!(resolved.approved_root);
-        assert!(resolved.creatable);
-        assert!(!child.exists(), "child must not be created at resolution");
-        let _ = std::fs::remove_dir_all(root);
+    fn the_cave_output(path: Option<&str>) -> OutputSpec {
+        OutputSpec {
+            kind: OutputKind::TheCave,
+            path: path.map(str::to_string),
+            deliverables: vec![],
+            reason: None,
+        }
     }
 
+    // WS4: a relative authored path nests under the_cave and is creatable via
+    // create_dir_all semantics — the deep parent need not pre-exist (this is the
+    // case the old `output_root_missing_parent_fails` rejected).
     #[test]
-    fn output_root_missing_parent_fails() {
-        let root = temp_dir();
-        let nested = root.join("missing_parent").join("child");
-        let output = OutputRootName {
-            named: nested.to_string_lossy().to_string(),
+    fn the_cave_nested_relative_path_is_creatable() {
+        let cave = temp_dir();
+        let src = temp_dir();
+        let output = the_cave_output(Some("audits/tauri-pentest/ipc"));
+        let derived =
+            resolve_authored_output(Some(&output), &cave, &src, &[cave.clone(), src.clone()])
+                .expect("resolves");
+        assert!(derived.root.parent_exists);
+        assert!(derived.root.approved_root);
+        assert!(derived.root.creatable);
+        assert!(derived.artifact_write);
+        assert!(!derived.source_root_write);
+        assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
+        assert!(derived.root.path.contains("audits"));
+        assert!(!Path::new(&derived.root.path).exists(), "not created at resolution");
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(src);
+    }
+
+    // WS4: an absolute authored path outside every approved root is rejected.
+    #[test]
+    fn output_outside_approved_root_fails() {
+        let cave = temp_dir();
+        let src = temp_dir();
+        let other = temp_dir();
+        let output = the_cave_output(Some(&other.join("x").to_string_lossy()));
+        let err =
+            resolve_authored_output(Some(&output), &cave, &src, &[cave.clone(), src.clone()])
+                .unwrap_err();
+        assert_eq!(err.code(), "output_outside_approved_root");
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(src);
+        let _ = std::fs::remove_dir_all(other);
+    }
+
+    // WS4 derive-level fallback: if a low-level caller still passes omitted
+    // output, it resolves to a creatable cave record instead of the historical
+    // uncreatable placeholder. Real task materialization uses a task-specific
+    // cave subfolder before reaching this function.
+    #[test]
+    fn omitted_output_low_level_fallback_is_creatable_cave_record() {
+        let cave = temp_dir();
+        let src = temp_dir();
+        let derived =
+            resolve_authored_output(None, &cave, &src, &[cave.clone(), src.clone()]).expect("resolves");
+        assert!(derived.root.creatable);
+        assert!(derived.root.parent_exists);
+        assert!(derived.artifact_write);
+        assert!(!derived.source_root_write);
+        assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
+        // Destination is the_cave, never empty/placeholder.
+        assert!(!derived.root.path.is_empty());
+        assert!(crate::path_safety::contains(&cave, Path::new(&derived.root.path)));
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(src);
+    }
+
+    // WS4 Test C (derive level): output.kind none yields a valid no-write record
+    // (passes readiness) with no artifact destination and no write capability.
+    #[test]
+    fn output_none_is_valid_no_write_record() {
+        let cave = temp_dir();
+        let src = temp_dir();
+        let output = OutputSpec {
+            kind: OutputKind::None,
+            path: None,
+            deliverables: vec![],
+            reason: Some("coordination-only".to_string()),
         };
-        let err = resolve_output_root(Some(&output), None, &[root.clone()]).unwrap_err();
-        assert_eq!(err.code(), "output_parent_missing");
-        let _ = std::fs::remove_dir_all(root);
+        let derived =
+            resolve_authored_output(Some(&output), &cave, &src, &[cave.clone(), src.clone()])
+                .expect("resolves");
+        assert!(!derived.artifact_write);
+        assert!(!derived.source_root_write);
+        assert_eq!(derived.write_scope, WriteScope::None);
+        // Valid record: passes the readiness gate (parent_exists/approved/creatable),
+        // but has no artifact destination.
+        assert!(derived.root.parent_exists);
+        assert!(derived.root.approved_root);
+        assert!(derived.root.creatable);
+        assert!(derived.root.path.is_empty(), "no artifact destination");
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(src);
+    }
+
+    // WS4 Test E (derive level): source_root_write derives a source-write scope
+    // rooted under source_root, not the_cave.
+    #[test]
+    fn source_root_write_derives_source_scope() {
+        let cave = temp_dir();
+        let src = temp_dir();
+        let output = OutputSpec {
+            kind: OutputKind::SourceRootWrite,
+            path: Some("src/generated".to_string()),
+            deliverables: vec![],
+            reason: None,
+        };
+        let derived =
+            resolve_authored_output(Some(&output), &cave, &src, &[cave.clone(), src.clone()])
+                .expect("resolves");
+        assert!(derived.source_root_write);
+        assert!(derived.artifact_write);
+        assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
+        assert!(crate::path_safety::contains(&src, Path::new(&derived.root.path)));
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(src);
     }
 
     // SEC-PATHSAFE-001 wiring: an approved root spelled with a different case and
@@ -387,5 +525,94 @@ mod tests {
         assert!(!resolved.available);
         assert!(resolved.path.is_none());
         assert_eq!(resolved.from_phase, "phase_discover");
+    }
+
+    // WS4 Test A: Worked Examples §2–§7 resolve output correctly
+    #[test]
+    fn test_worked_examples_output_resolution() {
+        let cave = temp_dir();
+        let src = temp_dir();
+        let roots = [cave.clone(), src.clone()];
+
+        // §2 CODING audit: Output{kind: the_cave, path: audits/tauri-pentest/ipc}
+        let spec_s2 = OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("audits/tauri-pentest/ipc".to_string()),
+            deliverables: vec!["findings.md".to_string(), "evidence.json".to_string()],
+            reason: None,
+        };
+        let derived_s2 = resolve_authored_output(Some(&spec_s2), &cave, &src, &roots).expect("s2");
+        assert!(derived_s2.artifact_write);
+        assert!(!derived_s2.source_root_write);
+        assert_eq!(derived_s2.write_scope, WriteScope::DeclaredOutputRootOnly);
+        assert!(derived_s2.root.path.contains("audits/tauri-pentest/ipc"));
+
+        // §3 RESEARCH local: Output{kind: the_cave, path: research/toolcall-emit}
+        let spec_s3 = OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("research/toolcall-emit".to_string()),
+            deliverables: vec!["findings.md".to_string()],
+            reason: None,
+        };
+        let derived_s3 = resolve_authored_output(Some(&spec_s3), &cave, &src, &roots).expect("s3");
+        assert!(derived_s3.artifact_write);
+        assert!(!derived_s3.source_root_write);
+        assert_eq!(derived_s3.write_scope, WriteScope::DeclaredOutputRootOnly);
+        assert!(derived_s3.root.path.contains("research/toolcall-emit"));
+
+        // §4 WRITER report: Output{kind: the_cave, path: audits/tauri-pentest}
+        let spec_s4 = OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("audits/tauri-pentest".to_string()),
+            deliverables: vec!["report.md".to_string()],
+            reason: None,
+        };
+        let derived_s4 = resolve_authored_output(Some(&spec_s4), &cave, &src, &roots).expect("s4");
+        assert!(derived_s4.artifact_write);
+        assert!(!derived_s4.source_root_write);
+        assert_eq!(derived_s4.write_scope, WriteScope::DeclaredOutputRootOnly);
+        assert!(derived_s4.root.path.contains("audits/tauri-pentest"));
+
+        // §5 GENERALIST synth: Output{kind: the_cave, path: audits/tauri-pentest/synthesis}
+        let spec_s5 = OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("audits/tauri-pentest/synthesis".to_string()),
+            deliverables: vec!["themes.md".to_string()],
+            reason: None,
+        };
+        let derived_s5 = resolve_authored_output(Some(&spec_s5), &cave, &src, &roots).expect("s5");
+        assert!(derived_s5.artifact_write);
+        assert!(!derived_s5.source_root_write);
+        assert_eq!(derived_s5.write_scope, WriteScope::DeclaredOutputRootOnly);
+        assert!(derived_s5.root.path.contains("audits/tauri-pentest/synthesis"));
+
+        // §6 external_read: Output{kind: the_cave, path: research/controller-divergence}
+        let spec_s6 = OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("research/controller-divergence".to_string()),
+            deliverables: vec!["diff.md".to_string()],
+            reason: None,
+        };
+        let derived_s6 = resolve_authored_output(Some(&spec_s6), &cave, &src, &roots).expect("s6");
+        assert!(derived_s6.artifact_write);
+        assert!(!derived_s6.source_root_write);
+        assert_eq!(derived_s6.write_scope, WriteScope::DeclaredOutputRootOnly);
+        assert!(derived_s6.root.path.contains("research/controller-divergence"));
+
+        // §7 output:none: Output{kind: none}
+        let spec_s7 = OutputSpec {
+            kind: OutputKind::None,
+            path: None,
+            deliverables: vec![],
+            reason: Some("coordination-only".to_string()),
+        };
+        let derived_s7 = resolve_authored_output(Some(&spec_s7), &cave, &src, &roots).expect("s7");
+        assert!(!derived_s7.artifact_write);
+        assert!(!derived_s7.source_root_write);
+        assert_eq!(derived_s7.write_scope, WriteScope::None);
+        assert!(derived_s7.root.path.is_empty());
+
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(src);
     }
 }

@@ -152,6 +152,7 @@ pub struct DerivedEvidence {
     pub failed_commands: Vec<String>,
     pub skipped_large_files_unhandled: Vec<String>,
     pub missing_dependencies: Vec<String>,
+    pub equivalent_deliverable_candidates: Vec<String>,
 }
 
 pub fn derive_evidence(
@@ -177,6 +178,7 @@ pub fn derive_evidence(
     let mut failed_commands = Vec::new();
     let mut skipped_large_files_unhandled = Vec::new();
     let mut missing_dependencies = Vec::new();
+    let mut equivalent_deliverable_candidates = Vec::new();
 
     let observations = read_observations(paths, &task.task_id)?;
     if !observations.is_empty() {
@@ -197,6 +199,13 @@ pub fn derive_evidence(
             deliverables_exist = false;
             claimed_artifacts_real = false;
             missing_deliverables.push(deliverable.path.clone());
+            if let Some(candidate) = equivalent_deliverable_candidate(&path) {
+                equivalent_deliverable_candidates.push(format!(
+                    "{} -> {}",
+                    path.to_string_lossy(),
+                    candidate.to_string_lossy()
+                ));
+            }
             continue;
         }
         
@@ -382,7 +391,29 @@ pub fn derive_evidence(
         failed_commands,
         skipped_large_files_unhandled,
         missing_dependencies,
+        equivalent_deliverable_candidates,
     })
+}
+
+fn equivalent_deliverable_candidate(expected_path: &Path) -> Option<PathBuf> {
+    let dir = expected_path.parent()?;
+    let expected_stem = expected_path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let expected_path_string = expected_path.to_string_lossy().to_string();
+    let mut candidates = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|candidate| candidate.is_file())
+        .filter(|candidate| candidate.to_string_lossy() != expected_path_string)
+        .filter(|candidate| {
+            candidate
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_ascii_lowercase() == expected_stem)
+                .unwrap_or(false)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates.into_iter().next()
 }
 
 // ---------------------------------------------------------------------------
@@ -403,13 +434,24 @@ pub struct VerifierReport {
 
 pub fn verify_evidence(task: &TaskBoardTask, evidence: &DerivedEvidence) -> VerifierReport {
     let mut hard_blockers = Vec::new();
-    let soft_findings = Vec::new();
+    let mut soft_findings = Vec::new();
     let mut missing_evidence = Vec::new();
 
     // Missing output artifact
     if !evidence.deliverables_exist {
         for missing in &evidence.missing_deliverables {
-            hard_blockers.push(format!("Output artifact missing: {}", missing));
+            let has_equivalent = evidence
+                .equivalent_deliverable_candidates
+                .iter()
+                .any(|candidate| candidate.starts_with(&format!("{missing} -> ")));
+            if has_equivalent {
+                soft_findings.push(format!(
+                    "Output artifact missing but candidate equivalent exists for reviewer decision: {}",
+                    missing
+                ));
+            } else {
+                hard_blockers.push(format!("Output artifact missing: {}", missing));
+            }
             missing_evidence.push(missing.clone());
         }
     }
@@ -633,6 +675,7 @@ mod tests {
                     inline_evidence: Some("observedSchema".to_string()),
                     available: true,
                 }],
+                ..Default::default()
             }),
             evidence_checks: Vec::new(),
             ..AgenticTaskMetadata::default()
@@ -777,6 +820,83 @@ mod tests {
         let report_cov = verify_evidence(&task_cov, &evidence_cov);
         assert!(!report_cov.review_ready);
         assert!(report_cov.hard_blockers.iter().any(|b| b.contains("coverage was incomplete")));
+    }
+
+    #[test]
+    fn equivalent_deliverable_candidate_reaches_reviewer_as_evidence_not_hard_blocker() {
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-equivalent";
+        let expected_path = paths.the_cave.join("findings.md");
+        let equivalent_path = paths.the_cave.join("findings.txt");
+        fs::write(&equivalent_path, "same findings, wrong extension").unwrap();
+
+        let task = TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: "Convert audit findings into markdown".to_string(),
+            status: TaskStatus::PendingAgentReview,
+            created: "2026-06-05T00:00:00Z".to_string(),
+            source: "test".to_string(),
+            host_message_id: None,
+            locked_at: None,
+            assigned_agent: Some("WRITER".to_string()),
+            priority: None,
+            error: None,
+            task_type: None,
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: Some(AgenticTaskMetadata {
+                expected_deliverables: vec![ExpectedDeliverable {
+                    id: "findings".to_string(),
+                    kind: ExpectedDeliverableKind::File,
+                    path: expected_path.to_string_lossy().to_string(),
+                    description: "Markdown findings".to_string(),
+                }],
+                ..AgenticTaskMetadata::default()
+            }),
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        };
+        let obs_file = paths.tasks.join("observations").join(format!("{}.jsonl", task_id));
+        let obs = json!({
+            "type": "tool_executed",
+            "toolName": "read_file",
+            "arguments": { "path": equivalent_path.to_string_lossy().to_string() },
+            "ok": true
+        });
+        fs::write(&obs_file, format!("{obs}\n")).unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert!(!evidence.deliverables_exist);
+        assert_eq!(
+            evidence.equivalent_deliverable_candidates,
+            vec![format!(
+                "{} -> {}",
+                expected_path.to_string_lossy(),
+                equivalent_path.to_string_lossy()
+            )]
+        );
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(
+            report.review_ready,
+            "equivalent artifact candidates go to REVIEWER, not a mechanical hard block: {:?}",
+            report.hard_blockers
+        );
+        assert!(report
+            .soft_findings
+            .iter()
+            .any(|finding| finding.contains("candidate equivalent")));
     }
 }
 

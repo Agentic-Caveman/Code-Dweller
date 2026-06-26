@@ -334,6 +334,59 @@ describe("recoverable redirect trace", () => {
     expect(row.output?.useTool).toBe("list_directory");
     expect(row.output?.instruction).toContain("Call list_directory");
   });
+
+  test("repair resolution updates the rejected row while corrected native call remains normal", () => {
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(
+      timeline,
+      startedPending("repair-call-1", "run_command", {
+        commandPreview: "find src -name '*.ts'",
+        summary: "Rejected POSIX search command",
+      }),
+    );
+    timeline = applyRawEvent(
+      timeline,
+      executed("repair-call-1", "run_command", "repairing", {
+        outputView: {
+          useTool: "search_files",
+          instruction: "Use search_files instead of a POSIX shell command.",
+        },
+        repairGroupId: "repair-group-1",
+      }),
+    );
+    timeline = applyRawEvent(
+      timeline,
+      startedPending("native-call-1", "search_files", {
+        query: "*.ts",
+        summary: "Searched TypeScript files",
+      }),
+    );
+    timeline = applyRawEvent(
+      timeline,
+      executed("native-call-1", "search_files", "success", {
+        repairGroupId: "repair-group-1",
+        repairsToolCallId: "repair-call-1",
+      }),
+    );
+    timeline = applyRawEvent(
+      timeline,
+      executed("repair-call-1", "run_command", "repaired", {
+        repairGroupId: "repair-group-1",
+        repairedByToolCallId: "native-call-1",
+      }),
+    );
+
+    const rejected = findToolCall(timeline, "repair-call-1")!;
+    const corrected = findToolCall(timeline, "native-call-1")!;
+    expect(rejected.status).toBe("repaired");
+    expect(rejected.repairGroupId).toBe("repair-group-1");
+    expect(rejected.repairedByToolCallId).toBe("native-call-1");
+    expect(rejected.output?.useTool).toBe("search_files");
+    expect(corrected.status).toBe("success");
+    expect(corrected.repairsToolCallId).toBe("repair-call-1");
+    expect(countToolRows(timeline, "repair-call-1")).toBe(1);
+    expect(countToolRows(timeline, "native-call-1")).toBe(1);
+  });
 });
 
 describe("tool workspace checkpoints", () => {
@@ -540,6 +593,31 @@ describe("live assembler moves pre-tool prose OUT of model-facing content", () =
     expect(progressItems(finalized.toolTimeline!).map((item) => item.content)).toEqual([prose]);
     expect(finalized.content).toBe("");
     expect(JSON.stringify(toModelHistory([finalized]))).not.toContain(prose);
+  });
+
+  test("safe reasoning progress streams into multiple Task Work narration rows without a tool event", () => {
+    const hostId = "assistant-live-reasoning";
+    setupHost(hostId);
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+
+    streaming.appendReasoning("Read the renderer tests first.\n");
+    streaming.appendReasoning("Read the renderer tests first.\n");
+    streaming.appendReasoning("Check the store subscription next.\n");
+    streaming.appendReasoning("<think>private chain of thought with hidden details</think>\n");
+    streaming.appendReasoning("Thinking:\n");
+    streaming.appendReasoning(
+      "Verify this line is far too long to be a compact action-facing update because it keeps elaborating on hidden intermediate reasoning instead of a concise task step.\n",
+    );
+
+    const timeline = hostMessage(hostId).toolTimeline!;
+    expect(progressItems(timeline).map((item) => item.content)).toEqual([
+      "Read the renderer tests first.",
+      "Check the store subscription next.",
+    ]);
+    expect(JSON.stringify(timeline)).not.toContain("private chain of thought");
+    expect(JSON.stringify(timeline)).not.toContain("Thinking:");
+    expect(JSON.stringify(timeline)).not.toContain("far too long");
   });
 });
 

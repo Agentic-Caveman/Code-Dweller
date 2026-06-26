@@ -30,6 +30,8 @@ export type ToolCallStatus =
   | "denied"
   // Hard boundary / containment refusal — never prompted (distinct from `denied`).
   | "blocked"
+  | "repairing"
+  | "repaired"
   // Handed to the typed persistence broker for user review.
   | "review"
   // Recoverable steering to a first-class native tool.
@@ -63,6 +65,7 @@ export interface ToolTargetView {
 
 export interface PermissionDetail {
   actionClass: string;
+  actionType?: string;
   decision?: string;
   scope?: string;
   userFacingTitle?: string;
@@ -91,6 +94,10 @@ export interface ToolCall {
   output?: ToolOutputView;
   error?: string;
   permission?: PermissionDetail;
+  origin?: string;
+  repairGroupId?: string;
+  repairsToolCallId?: string;
+  repairedByToolCallId?: string;
   startedAt?: string;
   updatedAt?: string;
   // Highest backend per-run seq applied to this row (TIMELINE-ORDER-001). Used
@@ -135,6 +142,7 @@ const TERMINAL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
   "failed",
   "denied",
   "blocked",
+  "repaired",
   "review",
   "redirect",
   "cancelled",
@@ -241,6 +249,9 @@ type NormalizedToolEventBody =
       runtime?: string;
       output?: ToolOutputView;
       error?: string;
+      repairGroupId?: string;
+      repairsToolCallId?: string;
+      repairedByToolCallId?: string;
       correlation: ToolCorrelation;
       timestamp?: string;
     };
@@ -350,6 +361,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
     case "permissionRequested": {
       const permission: PermissionDetail = {
         actionClass: str(event.actionClass) ?? str(event.actionType) ?? "",
+        actionType: str(event.actionType),
         userFacingTitle: str(event.userFacingTitle),
         userFacingRisk: str(event.userFacingRisk),
         reason: str(event.reason),
@@ -390,6 +402,9 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         runtime: str(event.runtime),
         output: asOutputView(event.outputView),
         error: str(event.error),
+        repairGroupId: str(event.repairGroupId),
+        repairsToolCallId: str(event.repairsToolCallId),
+        repairedByToolCallId: str(event.repairedByToolCallId),
         correlation,
         timestamp,
       });
@@ -486,6 +501,10 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
     output: "output" in event ? event.output : undefined,
     error: "error" in event ? event.error : undefined,
     permission: "permission" in event ? event.permission : undefined,
+    origin: "origin" in event ? str((event as unknown as Record<string, unknown>).origin) : undefined,
+    repairGroupId: "repairGroupId" in event ? event.repairGroupId : undefined,
+    repairsToolCallId: "repairsToolCallId" in event ? event.repairsToolCallId : undefined,
+    repairedByToolCallId: "repairedByToolCallId" in event ? event.repairedByToolCallId : undefined,
     startedAt: event.timestamp,
     updatedAt: event.timestamp,
     lastEventSeq: event.seq,
@@ -512,9 +531,13 @@ function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall 
     // PermissionDetail only ever comes from permissionRequested; the executed
     // event's bare permission string must not clobber the rich detail.
     permission: ("permission" in event && event.permission) || row.permission,
+    origin: ("origin" in event && str((event as unknown as Record<string, unknown>).origin)) || row.origin,
     runtime: ("runtime" in event && event.runtime) || row.runtime,
     output: ("output" in event && event.output) || row.output,
     error: ("error" in event && event.error) || row.error,
+    repairGroupId: ("repairGroupId" in event && event.repairGroupId) || row.repairGroupId,
+    repairsToolCallId: ("repairsToolCallId" in event && event.repairsToolCallId) || row.repairsToolCallId,
+    repairedByToolCallId: ("repairedByToolCallId" in event && event.repairedByToolCallId) || row.repairedByToolCallId,
     updatedAt: event.timestamp ?? row.updatedAt,
     lastEventSeq,
   };

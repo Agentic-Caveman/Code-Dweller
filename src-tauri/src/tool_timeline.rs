@@ -50,6 +50,8 @@ pub enum ToolCallStatus {
     Failed,
     Denied,
     Blocked,
+    Repairing,
+    Repaired,
     Review,
     Redirect,
     Cancelled,

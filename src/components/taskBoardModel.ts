@@ -17,12 +17,13 @@ import {
   CircleX,
   Clock,
   FileQuestion,
+  KeyRound,
   Play,
   SearchCheck,
   UserCheck,
   type LucideIcon,
 } from "lucide-react";
-import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
+import type { AttemptLedgerEntry, TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 
 export type TaskTone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
 
@@ -87,6 +88,16 @@ export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
     cardClass: "border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)]",
     accentClass: "text-[var(--status-amber)]",
   },
+  // WS5 — waiting for an external-read grant. Deliberately NOT red: this is a
+  // waiting state, not a failure and not under review. Amber/gold "awaiting
+  // approval", distinct from FAILURE REVIEW (red) and AGENT/USER REVIEW.
+  blocked_pending_external_read_grant: {
+    label: "AWAITING GRANT",
+    tone: "amber",
+    icon: KeyRound,
+    cardClass: "border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)]",
+    accentClass: "text-[var(--status-amber)]",
+  },
   completed: {
     label: "COMPLETED",
     tone: "green",
@@ -123,6 +134,7 @@ export function taskStatusOrder(status: TaskStatus): number {
     "pending_agent_review",
     "failed_pending_review",
     "pending_user_review",
+    "blocked_pending_external_read_grant",
     "completed",
     "failed",
     "cancelled",
@@ -145,13 +157,21 @@ export interface TaskCardControls {
   abandonFailure: boolean;
   /** taskBoardFailureDecision(...insert_prerequisite) — failed pending review only. */
   insertPrerequisite: boolean;
-  /** taskBoardRemoveTask — safe archive for terminal states only. */
+  /** agenticPlanIntake — planning-review repair context only. */
+  repairPlan: boolean;
+  /** taskBoardRemoveTask — safe archive for terminal/planning-review states. */
   archive: boolean;
+  /** taskBoardGrantExternalRead — held external_read grant only (WS5). */
+  grantExternalRead: boolean;
+  /** taskBoardDenyExternalRead — held external_read grant only (WS5). */
+  denyExternalRead: boolean;
   /** Activity/details modal — always available. */
   details: true;
 }
 
-export function taskCardControls(task: Pick<TaskBoardTask, "status">): TaskCardControls {
+export function taskCardControls(
+  task: Pick<TaskBoardTask, "status"> & Partial<Pick<TaskBoardTask, "agentic">>,
+): TaskCardControls {
   const status = task.status;
   return {
     cancel: status === "queued" || status === "active" || status === "delegated",
@@ -161,7 +181,10 @@ export function taskCardControls(task: Pick<TaskBoardTask, "status">): TaskCardC
     acceptPartialFailure: status === "failed_pending_review",
     abandonFailure: status === "failed_pending_review",
     insertPrerequisite: status === "failed_pending_review",
-    archive: isTerminalTaskStatus(status),
+    repairPlan: status === "needs_planning_review" && Boolean(task.agentic?.planningRepairContext),
+    archive: isTerminalTaskStatus(status) || status === "needs_planning_review",
+    grantExternalRead: status === "blocked_pending_external_read_grant",
+    denyExternalRead: status === "blocked_pending_external_read_grant",
     details: true,
   };
 }
@@ -178,10 +201,18 @@ export interface TaskReviewDetails {
   rejectionHistory: Array<{ rejectedAt: string; rejectedBy: string; reason: string }>;
   expectedDeliverables: Array<{ id: string; kind: string; path: string }>;
   evidenceChecks: Array<{ id: string; description: string; severity: string; satisfied: boolean }>;
+  attemptLedger: AttemptLedgerEntry[];
   lastEvidenceFingerprint: string | null;
   soulId: string | null;
   phaseId: string | null;
   parentTaskId: string | null;
+  planningRepairContext: {
+    originalUserRequest: string;
+    rawResponse: string;
+    parseError: string;
+    failedFieldPath: string | null;
+    actionableSchemaCorrection: string;
+  } | null;
 }
 
 function presentText(value: string | null | undefined): string | null {
@@ -216,9 +247,19 @@ export function taskReviewDetails(task: TaskBoardTask): TaskReviewDetails {
       severity: entry.severity,
       satisfied: entry.satisfied,
     })),
+    attemptLedger: agentic?.attemptLedger ?? [],
     lastEvidenceFingerprint: presentText(task.lastEvidenceFingerprint),
     soulId: presentText(agentic?.soulId),
     phaseId: presentText(agentic?.phaseId),
     parentTaskId: presentText(agentic?.parentTaskId),
+    planningRepairContext: agentic?.planningRepairContext
+      ? {
+          originalUserRequest: agentic.planningRepairContext.originalUserRequest,
+          rawResponse: agentic.planningRepairContext.rawResponse,
+          parseError: agentic.planningRepairContext.parseError,
+          failedFieldPath: presentText(agentic.planningRepairContext.failedFieldPath),
+          actionableSchemaCorrection: agentic.planningRepairContext.actionableSchemaCorrection,
+        }
+      : null,
   };
 }

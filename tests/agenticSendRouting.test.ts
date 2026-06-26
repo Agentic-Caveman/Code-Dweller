@@ -11,6 +11,8 @@ import { readFileSync } from "node:fs";
 import {
   appendToLastUserPayloadMessage,
   buildPayloadMessages,
+  finalizeVisibleAssistantContent,
+  isReasoningOnlyEmptyStop,
   serializeSessionMessages,
   toModelHistory,
   type ChatTimelineMessage,
@@ -40,8 +42,18 @@ describe("agentic send routing source contracts", () => {
     expect(storeSource).not.toContain("agenticPlanRequest({");
   });
 
+  test("active chat-stream promotion cannot include the standalone JSON-only directive", () => {
+    const plannerSource = readFileSync("src-tauri/src/agentic_planner.rs", "utf-8");
+    expect(plannerSource).toContain("fn json_only_directive()");
+    expect(plannerSource).toContain("build_planner_messages");
+    expect(plannerSource).toContain("build_repair_messages");
+    expect(storeSource).not.toContain("json_only_directive");
+    expect(storeSource).not.toContain("AGENTIC PLANNING RESPONSE CONTRACT");
+    expect(storeSource).not.toContain("Return exactly one JSON object and nothing else");
+  });
+
   test("the streamed reply is routed, with the plan going to intake-only", () => {
-    expect(storeSource).toContain("routePlannerResponse(run.content)");
+    expect(storeSource).toContain("routePlannerResponseWithReasoningRecovery(run.content, finalStreamReasoning)");
     expect(storeSource).toContain("agenticPlanIntake({");
     expect(storeSource).toContain("describePlanResponse(planResponse)");
   });
@@ -55,6 +67,78 @@ describe("agentic send routing source contracts", () => {
     const plannerIpc = readFileSync("src/ipc/agenticPlanner.ts", "utf-8");
     expect(plannerIpc).not.toContain("CAVEMAN.md");
     expect(plannerIpc).not.toContain("task.taskId");
+  });
+});
+
+describe("assistant finalization guards", () => {
+  test("reasoning-only empty stop is not a successful assistant completion", () => {
+    expect(isReasoningOnlyEmptyStop({
+      content: "",
+      reasoningContent: "private chain of thought",
+      toolCallContent: "",
+      done: {
+        requestId: "chat-1",
+        finishReason: "stop",
+        contentLength: 0,
+        reasoningLength: 24,
+        toolCallLength: 0,
+        maxTokens: null,
+        route: "local",
+      },
+    })).toBe(true);
+
+    expect(isReasoningOnlyEmptyStop({
+      content: "Visible answer.",
+      reasoningContent: "private chain of thought",
+      toolCallContent: "",
+      done: {
+        requestId: "chat-1",
+        finishReason: "stop",
+        contentLength: 15,
+        reasoningLength: 24,
+        toolCallLength: 0,
+        maxTokens: null,
+        route: "local",
+      },
+    })).toBe(false);
+  });
+
+  test("reasoning-only output finalizes to a visible fallback instead of blank ready", () => {
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "",
+      reasoningContent: "private reasoning only",
+      stopped: false,
+      hasValidRoutedPlan: false,
+    })).toEqual({
+      content: "The model did not produce a visible final answer. Code Dweller stopped instead of saving an empty response.",
+      fallbackGenerated: true,
+    });
+  });
+
+  test("tool-loop failure finalizes to a visible fallback instead of blank ready", () => {
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "",
+      reasoningContent: "",
+      stopped: false,
+      hasValidRoutedPlan: false,
+      toolTimelineItems: 1,
+    }).content).toContain("no final answer");
+  });
+
+  test("normal assistant content and valid routed plan avoid fallback", () => {
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "Visible answer.",
+      reasoningContent: "private reasoning",
+      stopped: false,
+      hasValidRoutedPlan: false,
+    })).toEqual({ content: "Visible answer.", fallbackGenerated: false });
+
+    expect(finalizeVisibleAssistantContent({
+      visibleContent: "",
+      reasoningContent: "private plan wrapper",
+      stopped: false,
+      hasValidRoutedPlan: true,
+    })).toEqual({ content: "", fallbackGenerated: false });
   });
 });
 

@@ -10,9 +10,12 @@ export type PermissionPromptDetail = {
 export type PermissionPromptView = {
   title: string;
   risk: string;
-  reason: string;
+  agentIntent: string | null;
+  assessment: string;
   targetDetails: PermissionPromptDetail[];
   auditDetails: PermissionPromptDetail[];
+  verifiedFacts: string[];
+  uncertainty: string | null;
   missingFields: string[];
 };
 
@@ -36,11 +39,22 @@ function targetDetails(targetView: unknown): PermissionPromptDetail[] {
   return [
     detail("summary", target.summary),
     detail("path", target.path),
-    detail("cwd", target.cwd),
-    detail("commandPreview", target.commandPreview, true),
+    detail("Runs from", target.cwd),
+    detail("Command", target.commandPreview, true),
     detail("url", target.url),
     detail("query", target.query),
   ].filter((entry): entry is PermissionPromptDetail => entry !== null);
+}
+
+function plainRisk(value: string): { risk: string; uncertainty: string | null } {
+  const lower = value.toLowerCase();
+  if (lower.includes("opaque") || lower.includes("encoded") || lower.includes("piped-down")) {
+    return {
+      risk: "Code Dweller cannot clearly classify this command.",
+      uncertainty: "It may use shell features that make its effect harder to verify.",
+    };
+  }
+  return { risk: value, uncertainty: null };
 }
 
 export function permissionMissingFields(request: PermissionRequestEvent): string[] {
@@ -73,12 +87,18 @@ export function buildPermissionPromptView(
   if (diagnostic) logPermissionMissingFields(missingFields, diagnostic);
   const targets = targetDetails(request.targetView);
   const actionClass = str(request.actionClass) ?? request.actionType;
+  const risk = plainRisk(str(request.userFacingRisk) ?? MISSING_RISK);
 
   return {
     title: str(request.userFacingTitle) ?? MISSING_TITLE,
-    risk: str(request.userFacingRisk) ?? MISSING_RISK,
-    reason: str(request.reason) ?? MISSING_REASON,
+    risk: risk.risk,
+    agentIntent: str(request.agentIntent) ?? null,
+    assessment: str(request.reason) ?? MISSING_REASON,
     targetDetails: targets.length > 0 ? targets : [{ label: "targetView", value: MISSING_TARGET }],
+    verifiedFacts: [
+      actionClass ? `Code Dweller classifies this as ${actionClass.replace(/^action:/, "").replace(/-/g, " ")}.` : null,
+    ].filter((entry): entry is string => entry !== null),
+    uncertainty: risk.uncertainty,
     auditDetails: [
       detail("toolName", request.toolName),
       detail("toolCallId", request.toolCallId),
@@ -88,6 +108,7 @@ export function buildPermissionPromptView(
       // person approving can see who requested the protected action.
       detail("origin", request.origin),
       detail("requestId", request.requestId),
+      detail("rawRisk", request.userFacingRisk),
     ].filter((entry): entry is PermissionPromptDetail => entry !== null),
     missingFields,
   };

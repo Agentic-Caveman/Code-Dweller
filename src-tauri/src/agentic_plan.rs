@@ -17,6 +17,62 @@ use std::collections::{HashMap, HashSet};
 // PlanEnvelope wire types
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Canonical authored input/output types (WS1)
+// ---------------------------------------------------------------------------
+
+/// Closed set of authored input kinds. Each kind maps to a specific resolver
+/// path and real tool — no freeform scope strings. Back-compat ingest of old
+/// `SourceInputName` shapes happens in the normalization layer (agentic_planner.rs)
+/// before these types are deserialized.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputSpec {
+    FileRead { path: String },
+    CodebaseSearch {
+        #[serde(default)]
+        root: Option<String>,
+        query: String,
+    },
+    WebSearch { query: String },
+    Dependency {
+        #[serde(rename = "fromPhase")]
+        from_phase: String,
+        deliverable: String,
+    },
+    ExternalRead {
+        path: String,
+        #[serde(rename = "grantRequired", default)]
+        grant_required: bool,
+    },
+}
+
+/// Where a task's artifacts land. Authored by the planner; the backend derives
+/// `ResolvedOutputRoot` from this — never the reverse.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    TheCave,
+    SourceRootWrite,
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSpec {
+    pub kind: OutputKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// PlanEnvelope wire types
+// ---------------------------------------------------------------------------
+
 /// The full plan CAVEMAN emits. Serde-compatible with the `PlanEnvelope` wire
 /// shape in `AgenticFlow_Integrated_Spec_v2.md`.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -59,12 +115,14 @@ pub struct TaskPlan {
     pub soul: String,
     #[serde(default)]
     pub completion_criteria: CompletionCriteria,
+    /// Canonical authored inputs (WS1). Old `sourceInputs`/`dependencyInputs`
+    /// are translated into this field by the normalization layer before deserialization.
     #[serde(default)]
-    pub source_inputs: Vec<SourceInputName>,
+    pub inputs: Vec<InputSpec>,
+    /// Canonical authored output (WS1). Old `outputRoot` is translated into
+    /// this field by the normalization layer before deserialization.
     #[serde(default)]
-    pub output_root: Option<OutputRootName>,
-    #[serde(default)]
-    pub dependency_inputs: Vec<DependencyInputName>,
+    pub output: Option<OutputSpec>,
     #[serde(default)]
     pub expected_deliverables: Vec<DeliverableSpec>,
     #[serde(default)]
@@ -79,13 +137,6 @@ pub struct TaskPlan {
 pub enum SourceInputName {
     Path { named: String },
     Search { scope: String },
-}
-
-/// The write-to destination named by CAVEMAN.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutputRootName {
-    pub named: String,
 }
 
 /// A prior task's artifact this task depends on. A relationship at plan time;
@@ -156,6 +207,33 @@ pub enum ValidationError {
     DuplicatePhaseId { phase_id: String },
     #[serde(rename_all = "camelCase")]
     EmptyNonDependentPhase { phase_id: String },
+    // --- WS3 plan-preflight codes (repairable R1) ---
+    /// A task's authored input kind or output mode is not permitted for its
+    /// assigned soul (checked against the WS2 soul capability matrix). `reason`
+    /// carries the deterministic, soul-specific repair instruction.
+    #[serde(rename_all = "camelCase")]
+    CapabilityMismatch {
+        phase_id: String,
+        task_description: String,
+        reason: String,
+    },
+    /// An executable task has no usable authored input and is not an explicit
+    /// coordination-only task (`output.kind: "none"`).
+    #[serde(rename_all = "camelCase")]
+    EmptyInputs {
+        phase_id: String,
+        task_description: String,
+    },
+    /// A dependency input references a deliverable that no task in the named
+    /// producing phase declares (or the phase cannot supply it). Authored-graph
+    /// check only — runtime artifacts are not inspected here.
+    #[serde(rename_all = "camelCase")]
+    DanglingDeliverable {
+        phase_id: String,
+        task_description: String,
+        from_phase: String,
+        deliverable: String,
+    },
 }
 
 impl ValidationError {
@@ -169,6 +247,9 @@ impl ValidationError {
             ValidationError::CircularDependency { .. } => "CIRCULAR_DEPENDENCY",
             ValidationError::DuplicatePhaseId { .. } => "DUPLICATE_PHASE_ID",
             ValidationError::EmptyNonDependentPhase { .. } => "EMPTY_NON_DEPENDENT_PHASE",
+            ValidationError::CapabilityMismatch { .. } => "CAPABILITY_MISMATCH",
+            ValidationError::EmptyInputs { .. } => "EMPTY_INPUTS",
+            ValidationError::DanglingDeliverable { .. } => "DANGLING_DELIVERABLE",
         }
     }
 }
@@ -197,6 +278,15 @@ pub(crate) fn validation_error_message(error: &ValidationError) -> String {
         ),
         ValidationError::EmptyNonDependentPhase { phase_id } => format!(
             "{phase_id} has dependsOn null or empty and no tasks.\n    Fix: add at least one task, or make it depend on another phase if it is intended to be populated dynamically."
+        ),
+        ValidationError::CapabilityMismatch { phase_id, task_description, reason } => format!(
+            "task \"{task_description}\" in {phase_id} cannot run with its assigned soul.\n    {reason}"
+        ),
+        ValidationError::EmptyInputs { phase_id, task_description } => format!(
+            "task \"{task_description}\" in {phase_id} has no usable inputs.\n    Fix: add at least one input (file_read or codebase_search), or add a dependency input from a prior phase. Only a genuinely artifact-free task may instead declare output.kind \"none\" to mark itself coordination-only."
+        ),
+        ValidationError::DanglingDeliverable { phase_id, task_description, from_phase, deliverable } => format!(
+            "task \"{task_description}\" in {phase_id} depends on deliverable \"{deliverable}\" from {from_phase}, but no task in {from_phase} declares it.\n    Fix: declare \"{deliverable}\" as an output deliverable of a task in {from_phase}, or correct the dependency reference."
         ),
     }
 }
@@ -354,6 +444,249 @@ pub fn validate_plan(plan: &PlanEnvelope, registered_souls: &[String]) -> Valida
     } else {
         ValidationResult::invalid(errors)
     }
+}
+
+// ---------------------------------------------------------------------------
+// WS3 — Plan preflight (capability + input/deliverable authored-graph checks)
+//
+// A NAMED stage that runs AFTER parser/graph validation (`validate_plan`) and
+// BEFORE task materialization. It validates the AUTHORED plan only against the
+// WS2 soul capability matrix and the authored deliverable graph. It never
+// resolves runtime grants, allocates output roots, mutates readiness, creates
+// board states, or spawns workers. Its failures are repairable R1 errors
+// (`CAPABILITY_MISMATCH`, `EMPTY_INPUTS`, `DANGLING_DELIVERABLE`) each carrying
+// a deterministic repair instruction via `validation_error_message`.
+// ---------------------------------------------------------------------------
+
+/// Stable kind string for an authored input (mirrors the serde `kind` tag and
+/// the soul matrix `allowed_input_kinds` strings).
+fn input_kind_str(input: &InputSpec) -> &'static str {
+    match input {
+        InputSpec::FileRead { .. } => "file_read",
+        InputSpec::CodebaseSearch { .. } => "codebase_search",
+        InputSpec::WebSearch { .. } => "web_search",
+        InputSpec::Dependency { .. } => "dependency",
+        InputSpec::ExternalRead { .. } => "external_read",
+    }
+}
+
+/// Stable kind string for an authored output mode (mirrors the matrix
+/// `allowed_output_kinds` strings).
+fn output_kind_str(kind: &OutputKind) -> &'static str {
+    match kind {
+        OutputKind::TheCave => "the_cave",
+        OutputKind::SourceRootWrite => "source_root_write",
+        OutputKind::None => "none",
+    }
+}
+
+/// Whether an authored input is structurally complete enough to count as a real
+/// input. Authored-shape check only — no disk access, no path resolution. A
+/// malformed input (e.g. an `external_read` or `file_read` with an empty path,
+/// or a `dependency` missing its phase/deliverable) does not count, so a task
+/// whose only input is malformed fails `EMPTY_INPUTS`.
+fn input_is_structurally_valid(input: &InputSpec) -> bool {
+    match input {
+        InputSpec::FileRead { path } => !path.trim().is_empty(),
+        InputSpec::CodebaseSearch { query, .. } => !query.trim().is_empty(),
+        InputSpec::WebSearch { query } => !query.trim().is_empty(),
+        InputSpec::Dependency {
+            from_phase,
+            deliverable,
+        } => !from_phase.trim().is_empty() && !deliverable.trim().is_empty(),
+        InputSpec::ExternalRead { path, .. } => !path.trim().is_empty(),
+    }
+}
+
+/// Deterministic repair instruction for a disallowed input kind on a soul.
+fn capability_input_reason(soul: &str, kind: &str) -> String {
+    match kind {
+        "web_search" => format!(
+            "Fix: input kind web_search requires a granted web tool, which {soul} does not have. Remove the web_search input, or assign a soul with a granted web tool (none is currently granted)."
+        ),
+        other => format!(
+            "Fix: input kind {other} is not permitted for {soul}. Use one of {soul}'s allowed input kinds, or reassign the task to a capable soul."
+        ),
+    }
+}
+
+/// Deterministic repair instruction for a disallowed output mode on a soul.
+fn capability_output_reason(soul: &str, kind: &str) -> String {
+    match kind {
+        "source_root_write" => format!(
+            "Fix: output.kind source_root_write requires source-root write capability, which {soul} lacks. Use output.kind \"the_cave\", or assign CODING for source edits."
+        ),
+        other => format!(
+            "Fix: output.kind {other} is not permitted for {soul}. Use one of {soul}'s allowed output kinds, or reassign the task."
+        ),
+    }
+}
+
+/// Run plan preflight on an already-parsed, schema-valid plan. Returns a
+/// `ValidationResult` whose errors are the WS3 repairable codes. Pure: no I/O,
+/// no resolution, no side effects. Capability checks consult the WS2 soul
+/// capability matrix; a task whose soul is absent from the matrix is skipped for
+/// capability (that case is `INVALID_SOUL`, already reported by `validate_plan`).
+pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
+    use crate::soul_capability_matrix::soul_capability;
+    let mut errors: Vec<ValidationError> = Vec::new();
+
+    // Build the authored deliverable index + phase shape for DANGLING_DELIVERABLE.
+    let mut all_phase_ids: HashSet<String> = HashSet::new();
+    let mut phases_with_tasks: HashSet<String> = HashSet::new();
+    let mut declared: HashMap<String, HashSet<String>> = HashMap::new();
+    for phase in &plan.phases {
+        let pid = phase.id.trim().to_string();
+        all_phase_ids.insert(pid.clone());
+        if !phase.tasks.is_empty() {
+            phases_with_tasks.insert(pid.clone());
+        }
+        let entry = declared.entry(pid).or_default();
+        for task in &phase.tasks {
+            if let Some(output) = &task.output {
+                for d in &output.deliverables {
+                    let d = d.trim();
+                    if !d.is_empty() {
+                        entry.insert(d.to_string());
+                    }
+                }
+            }
+            for d in &task.expected_deliverables {
+                let id = d.id.trim();
+                if !id.is_empty() {
+                    entry.insert(id.to_string());
+                }
+                if let Some(p) = &d.path {
+                    if let Some(name) = p.trim().rsplit(['/', '\\']).next() {
+                        let name = name.trim();
+                        if !name.is_empty() {
+                            entry.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for phase in &plan.phases {
+        let phase_id = phase.id.trim().to_string();
+        for task in &phase.tasks {
+            let task_desc = task.description.trim().to_string();
+            let cap = soul_capability(task.soul.trim().to_uppercase().as_str());
+
+            // --- EMPTY_INPUTS ---
+            // An executable task must have at least one structurally-valid input,
+            // unless it is explicitly coordination-only (output.kind == none).
+            // A dependency input counts as a valid input, so dependency-only
+            // tasks pass here naturally.
+            let valid_input_count = task
+                .inputs
+                .iter()
+                .filter(|i| input_is_structurally_valid(i))
+                .count();
+            let output_is_none =
+                matches!(task.output.as_ref().map(|o| &o.kind), Some(OutputKind::None));
+            if valid_input_count == 0 && !output_is_none {
+                errors.push(ValidationError::EmptyInputs {
+                    phase_id: phase_id.clone(),
+                    task_description: task_desc.clone(),
+                });
+            }
+
+            // --- CAPABILITY_MISMATCH ---
+            if let Some(cap) = cap {
+                // WS2/§9.1 authoring invariant: the soul's declared scalar
+                // capabilities (source_root_write / may_use_web_search /
+                // may_run_commands / write_scope) must agree with the canonical
+                // closed lists. This is a developer-facing consistency guard on
+                // the production preflight path (not user-repairable), so a
+                // mis-authored matrix is caught in dev builds before it ships.
+                debug_assert!(
+                    crate::soul_capability_matrix::soul_capability_consistency_error(cap)
+                        .is_none(),
+                    "soul capability matrix inconsistent: {}",
+                    crate::soul_capability_matrix::soul_capability_consistency_error(cap)
+                        .unwrap_or_default()
+                );
+                for input in &task.inputs {
+                    let kind = input_kind_str(input);
+                    if !cap.allowed_input_kinds.contains(&kind) {
+                        errors.push(ValidationError::CapabilityMismatch {
+                            phase_id: phase_id.clone(),
+                            task_description: task_desc.clone(),
+                            reason: capability_input_reason(cap.id, kind),
+                        });
+                    }
+                }
+                if let Some(output) = &task.output {
+                    let okind = output_kind_str(&output.kind);
+                    if !cap.allowed_output_kinds.contains(&okind) {
+                        errors.push(ValidationError::CapabilityMismatch {
+                            phase_id: phase_id.clone(),
+                            task_description: task_desc.clone(),
+                            reason: capability_output_reason(cap.id, okind),
+                        });
+                    }
+                }
+            }
+
+            // --- DANGLING_DELIVERABLE ---
+            for input in &task.inputs {
+                if let InputSpec::Dependency {
+                    from_phase,
+                    deliverable,
+                } = input
+                {
+                    let fp = from_phase.trim();
+                    let dv = deliverable.trim();
+                    if fp.is_empty() || dv.is_empty() {
+                        // Structural; surfaced via EMPTY_INPUTS when it is the
+                        // sole input. Not a deliverable-graph error.
+                        continue;
+                    }
+                    let exists = all_phase_ids.contains(fp);
+                    let authored = phases_with_tasks.contains(fp);
+                    let declared_here = declared.get(fp).is_some_and(|s| s.contains(dv));
+                    // Flag only when the named phase cannot supply the
+                    // deliverable: it does not exist at all, or it is authored
+                    // with tasks none of which declare the deliverable. A
+                    // deferred (empty-tasks) phase is populated later — its
+                    // deliverables are unknown now, so it is not flagged.
+                    if !exists || (authored && !declared_here) {
+                        errors.push(ValidationError::DanglingDeliverable {
+                            phase_id: phase_id.clone(),
+                            task_description: task_desc.clone(),
+                            from_phase: fp.to_string(),
+                            deliverable: dv.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        ValidationResult::valid()
+    } else {
+        ValidationResult::invalid(errors)
+    }
+}
+
+/// Parser/graph validation followed by plan preflight. Parser errors are
+/// returned first (preflight assumes a structurally-sound, soul-valid plan); a
+/// structurally-valid plan is then preflighted. This is the single entry the
+/// intake/materialization chokepoint and the repair loop call, so both stages'
+/// R1 errors are repairable and neither can let a capability/input/deliverable
+/// mistake reach materialization.
+pub fn validate_and_preflight(
+    plan: &PlanEnvelope,
+    registered_souls: &[String],
+) -> ValidationResult {
+    let base = validate_plan(plan, registered_souls);
+    if !base.is_valid() {
+        return base;
+    }
+    plan_preflight(plan)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -615,5 +948,542 @@ mod tests {
             "trimmed ids must match: {:?}",
             result.errors
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // WS1: canonical schema deserialization tests (worked examples §2–§7)
+    // -----------------------------------------------------------------------
+
+    fn parse_task(json: &str) -> TaskPlan {
+        serde_json::from_str(json).expect("task json")
+    }
+
+    #[test]
+    fn ws1_section2_coding_audit_deserializes() {
+        let task = parse_task(r#"{
+            "id": "audit-ipc", "soul": "CODING",
+            "description": "Audit Tauri IPC command handlers.",
+            "completionCriteria": { "summary": "Every handler reviewed." },
+            "inputs": [
+                { "kind": "codebase_search", "root": "source_root", "query": "tauri::command shell Command path traversal" },
+                { "kind": "file_read", "path": "src-tauri/src/sub_agents.rs" }
+            ],
+            "output": { "kind": "the_cave", "path": "audits/tauri-pentest/ipc", "deliverables": ["findings.md", "evidence.json"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.inputs[0], InputSpec::CodebaseSearch { query, .. } if query.contains("tauri")));
+        assert!(matches!(&task.inputs[1], InputSpec::FileRead { path } if path.contains("sub_agents")));
+        let out = task.output.unwrap();
+        assert_eq!(out.kind, OutputKind::TheCave);
+        assert_eq!(out.path.as_deref(), Some("audits/tauri-pentest/ipc"));
+        assert_eq!(out.deliverables, vec!["findings.md", "evidence.json"]);
+    }
+
+    #[test]
+    fn ws1_section3_research_local_deserializes() {
+        let task = parse_task(r#"{
+            "id": "research-toolcall-emit", "soul": "RESEARCH",
+            "description": "Determine why native tool-call transport emits cleanly.",
+            "completionCriteria": { "summary": "Explanation citing file:line." },
+            "inputs": [
+                { "kind": "codebase_search", "root": "source_root", "query": "finishReason tool transport arbitration native envelope" },
+                { "kind": "file_read", "path": "src-tauri/src/messaging.rs" }
+            ],
+            "output": { "kind": "the_cave", "path": "research/toolcall-emit", "deliverables": ["findings.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.output, Some(o) if o.kind == OutputKind::TheCave));
+    }
+
+    #[test]
+    fn ws1_section4_writer_dependency_deserializes() {
+        let task = parse_task(r#"{
+            "id": "compile-report", "soul": "WRITER",
+            "description": "Compile the penetration-test report.",
+            "completionCriteria": { "summary": "Single report.md with severity table." },
+            "inputs": [
+                { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+                { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "evidence.json" }
+            ],
+            "output": { "kind": "the_cave", "path": "audits/tauri-pentest", "deliverables": ["report.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.inputs[0], InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_1" && deliverable == "findings.md"));
+        assert!(matches!(&task.inputs[1], InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_2" && deliverable == "evidence.json"));
+    }
+
+    #[test]
+    fn ws1_section5_generalist_synth_deserializes() {
+        let task = parse_task(r#"{
+            "id": "synthesize-themes", "soul": "GENERALIST",
+            "description": "Cluster audit outputs into cross-cutting themes.",
+            "completionCriteria": { "summary": "themes.md listing each theme." },
+            "inputs": [
+                { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+                { "kind": "dependency", "fromPhase": "phase_3", "deliverable": "deps-report.md" }
+            ],
+            "output": { "kind": "the_cave", "path": "audits/tauri-pentest/synthesis", "deliverables": ["themes.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+    }
+
+    #[test]
+    fn ws1_section6_external_read_deserializes() {
+        let task = parse_task(r#"{
+            "id": "compare-controller", "soul": "RESEARCH",
+            "description": "Compare tool-call emission between repos.",
+            "completionCriteria": { "summary": "Diff with causal delta named." },
+            "inputs": [
+                { "kind": "codebase_search", "root": "source_root", "query": "tool transport emit arbitration" },
+                { "kind": "external_read", "path": "E:\\code_dweller_controller", "grantRequired": true }
+            ],
+            "output": { "kind": "the_cave", "path": "research/controller-divergence", "deliverables": ["diff.md"] }
+        }"#);
+        assert_eq!(task.inputs.len(), 2);
+        assert!(matches!(&task.inputs[1], InputSpec::ExternalRead { path, grant_required }
+            if path.contains("controller") && *grant_required));
+    }
+
+    #[test]
+    fn ws1_section7_output_none_deserializes() {
+        let task = parse_task(r#"{
+            "id": "gate-phase", "soul": "GENERALIST",
+            "description": "Confirm all phase-2 producers reported.",
+            "completionCriteria": { "summary": "All phase_2 deliverables present." },
+            "inputs": [
+                { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "evidence.json" }
+            ],
+            "output": { "kind": "none", "reason": "coordination-only task; no worker artifact expected" }
+        }"#);
+        let out = task.output.unwrap();
+        assert_eq!(out.kind, OutputKind::None);
+        assert_eq!(out.reason.as_deref(), Some("coordination-only task; no worker artifact expected"));
+    }
+
+    #[test]
+    fn ws1_back_compat_source_inputs_translates_via_normalize() {
+        // Old `sourceInputs` + `outputRoot` format must survive the normalization
+        // layer before reaching serde. Direct deserialization of the raw old
+        // format should result in empty inputs/output (normalization handles it
+        // at the JSON level, not here). This test verifies the canonical fields
+        // accept the worked-example JSON as produced by the normalization layer.
+        let task = parse_task(r#"{
+            "inputs": [{ "kind": "file_read", "path": "src/lib.rs" }],
+            "output": { "kind": "the_cave", "path": "audits/x" }
+        }"#);
+        assert_eq!(task.inputs.len(), 1);
+        assert!(matches!(&task.output, Some(o) if o.kind == OutputKind::TheCave));
+    }
+
+    // -----------------------------------------------------------------------
+    // WS3: plan preflight (capability / empty-inputs / dangling-deliverable)
+    // -----------------------------------------------------------------------
+
+    fn pf_phase(id: &str, depends_on: Option<&str>, tasks: Vec<TaskPlan>) -> PhasePlan {
+        PhasePlan {
+            id: id.to_string(),
+            description: format!("phase {id}"),
+            depends_on: depends_on.map(str::to_string),
+            completion_criteria: criteria("phase criteria"),
+            tasks,
+        }
+    }
+
+    fn envelope(phases: Vec<PhasePlan>) -> PlanEnvelope {
+        PlanEnvelope {
+            phases,
+            ..Default::default()
+        }
+    }
+
+    /// A coherent multi-phase audit plan exercising the §2–§7 worked-example
+    /// shapes with dependencies wired to declared deliverables. Used to prove
+    /// all valid worked examples pass preflight unchanged (WS3 Test A).
+    fn worked_examples_plan() -> PlanEnvelope {
+        envelope(vec![
+            // §2 CODING read-only audit → declares findings.md + evidence.json.
+            pf_phase(
+                "phase_1",
+                None,
+                vec![parse_task(
+                    r#"{
+                    "soul": "CODING",
+                    "description": "Audit Tauri IPC command handlers.",
+                    "completionCriteria": { "summary": "Every handler reviewed." },
+                    "inputs": [
+                        { "kind": "codebase_search", "root": "source_root", "query": "tauri::command path traversal" },
+                        { "kind": "file_read", "path": "src-tauri/src/sub_agents.rs" }
+                    ],
+                    "output": { "kind": "the_cave", "path": "audits/ipc", "deliverables": ["findings.md", "evidence.json"] }
+                }"#,
+                )],
+            ),
+            // §3 RESEARCH local-only → declares research.md.
+            pf_phase(
+                "phase_2",
+                None,
+                vec![parse_task(
+                    r#"{
+                    "soul": "RESEARCH",
+                    "description": "Determine why native tool-call transport emits cleanly.",
+                    "completionCriteria": { "summary": "Explanation citing file:line." },
+                    "inputs": [
+                        { "kind": "codebase_search", "root": "source_root", "query": "finishReason transport arbitration" },
+                        { "kind": "file_read", "path": "src-tauri/src/messaging.rs" }
+                    ],
+                    "output": { "kind": "the_cave", "path": "research/emit", "deliverables": ["research.md"] }
+                }"#,
+                )],
+            ),
+            // §4 WRITER report from dependencies (phase_1 deliverables).
+            pf_phase(
+                "phase_3",
+                Some("phase_1"),
+                vec![parse_task(
+                    r#"{
+                    "soul": "WRITER",
+                    "description": "Compile the penetration-test report.",
+                    "completionCriteria": { "summary": "Single report.md with severity table." },
+                    "inputs": [
+                        { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+                        { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "evidence.json" }
+                    ],
+                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] }
+                }"#,
+                )],
+            ),
+            // §5 GENERALIST synthesis from phase_1 + phase_2 deliverables.
+            pf_phase(
+                "phase_4",
+                Some("phase_1"),
+                vec![parse_task(
+                    r#"{
+                    "soul": "GENERALIST",
+                    "description": "Cluster audit outputs into cross-cutting themes.",
+                    "completionCriteria": { "summary": "themes.md listing each theme." },
+                    "inputs": [
+                        { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+                        { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "research.md" }
+                    ],
+                    "output": { "kind": "the_cave", "path": "audits/synthesis", "deliverables": ["themes.md"] }
+                }"#,
+                )],
+            ),
+            // §6 external_read correctly authored (grant handling is WS5).
+            pf_phase(
+                "phase_5",
+                None,
+                vec![parse_task(
+                    r#"{
+                    "soul": "RESEARCH",
+                    "description": "Compare tool-call emission between repos.",
+                    "completionCriteria": { "summary": "Diff with causal delta named." },
+                    "inputs": [
+                        { "kind": "codebase_search", "root": "source_root", "query": "tool transport emit" },
+                        { "kind": "external_read", "path": "E:\\code_dweller_controller", "grantRequired": true }
+                    ],
+                    "output": { "kind": "the_cave", "path": "research/divergence", "deliverables": ["diff.md"] }
+                }"#,
+                )],
+            ),
+            // §7 explicit coordination-only task (output.kind == none).
+            pf_phase(
+                "phase_6",
+                Some("phase_1"),
+                vec![parse_task(
+                    r#"{
+                    "soul": "GENERALIST",
+                    "description": "Confirm all phase_1 producers reported.",
+                    "completionCriteria": { "summary": "All phase_1 deliverables present." },
+                    "inputs": [
+                        { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "evidence.json" }
+                    ],
+                    "output": { "kind": "none", "reason": "coordination-only task; no worker artifact expected" }
+                }"#,
+                )],
+            ),
+        ])
+    }
+
+    // Test A — every valid worked example (§2–§7) passes preflight unchanged.
+    #[test]
+    fn ws3_worked_examples_pass_preflight() {
+        let result = plan_preflight(&worked_examples_plan());
+        assert!(
+            result.is_valid(),
+            "worked examples must pass preflight, got {:?}",
+            result.errors
+        );
+        // And the combined entry passes too (parser validation + preflight).
+        let combined = validate_and_preflight(&worked_examples_plan(), &souls());
+        assert!(combined.is_valid(), "got {:?}", combined.errors);
+    }
+
+    // Test B / §8.1 — web_search on RESEARCH → CAPABILITY_MISMATCH.
+    #[test]
+    fn ws3_section81_web_search_on_research_is_capability_mismatch() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "RESEARCH",
+                "description": "Research trending niches.",
+                "completionCriteria": { "summary": "Top niches listed." },
+                "inputs": [ { "kind": "web_search", "query": "etsy trending niches" } ],
+                "output": { "kind": "the_cave", "path": "research/etsy" }
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"CAPABILITY_MISMATCH".to_string()));
+        // web_search is a structurally-valid input, so this is NOT EMPTY_INPUTS.
+        assert!(!codes(&result).contains(&"EMPTY_INPUTS".to_string()));
+    }
+
+    // Test B / §8.2 — source_root_write on WRITER → CAPABILITY_MISMATCH.
+    #[test]
+    fn ws3_section82_source_write_on_writer_is_capability_mismatch() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "WRITER",
+                "description": "Patch the parser.",
+                "completionCriteria": { "summary": "Patch applied." },
+                "inputs": [ { "kind": "file_read", "path": "src/patch.ts" } ],
+                "output": { "kind": "source_root_write", "path": "src/patch.ts" }
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"CAPABILITY_MISMATCH".to_string()));
+    }
+
+    // Test B / §8.3 — dependency on an undeclared deliverable → DANGLING_DELIVERABLE.
+    #[test]
+    fn ws3_section83_undeclared_dependency_is_dangling_deliverable() {
+        let plan = envelope(vec![
+            pf_phase(
+                "phase_1",
+                None,
+                vec![parse_task(
+                    r#"{
+                    "soul": "CODING",
+                    "description": "Audit handlers.",
+                    "completionCriteria": { "summary": "Reviewed." },
+                    "inputs": [ { "kind": "file_read", "path": "src-tauri/src/sub_agents.rs" } ],
+                    "output": { "kind": "the_cave", "path": "audits/ipc", "deliverables": ["findings.md"] }
+                }"#,
+                )],
+            ),
+            pf_phase(
+                "phase_2",
+                Some("phase_1"),
+                vec![parse_task(
+                    r#"{
+                    "soul": "WRITER",
+                    "description": "Write report.",
+                    "completionCriteria": { "summary": "report.md produced." },
+                    "inputs": [ { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "summary.json" } ],
+                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] }
+                }"#,
+                )],
+            ),
+        ]);
+        let result = plan_preflight(&plan);
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"DANGLING_DELIVERABLE".to_string()));
+    }
+
+    // Test C — a correctly-authored external_read passes preflight (no grant
+    // request, no board state — that is entirely WS5).
+    #[test]
+    fn ws3_external_read_well_formed_passes_preflight() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "RESEARCH",
+                "description": "Compare repos.",
+                "completionCriteria": { "summary": "Diff named." },
+                "inputs": [
+                    { "kind": "codebase_search", "root": "source_root", "query": "emit" },
+                    { "kind": "external_read", "path": "E:\\code_dweller_controller", "grantRequired": true }
+                ],
+                "output": { "kind": "the_cave", "path": "research/diff", "deliverables": ["diff.md"] }
+            }"#,
+            )],
+        )]);
+        assert!(plan_preflight(&plan).is_valid());
+    }
+
+    // Test D — a malformed external_read (empty path) is not a usable input;
+    // when it is the only input the task fails preflight (EMPTY_INPUTS).
+    #[test]
+    fn ws3_external_read_malformed_fails_preflight() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "RESEARCH",
+                "description": "Compare repos.",
+                "completionCriteria": { "summary": "Diff named." },
+                "inputs": [ { "kind": "external_read", "path": "   ", "grantRequired": true } ],
+                "output": { "kind": "the_cave", "path": "research/diff" }
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(!result.is_valid(), "malformed external_read must fail preflight");
+        assert!(codes(&result).contains(&"EMPTY_INPUTS".to_string()));
+    }
+
+    // Test F (no WS4) — a task with valid inputs and OMITTED output passes
+    // preflight; preflight neither injects nor defaults an output (default-to-
+    // the_cave is WS4). Omitted output is simply not an EMPTY_INPUTS trigger.
+    #[test]
+    fn ws3_omitted_output_with_valid_input_passes_preflight() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "CODING",
+                "description": "Inspect a file.",
+                "completionCriteria": { "summary": "Inspected." },
+                "inputs": [ { "kind": "file_read", "path": "src-tauri/src/lib.rs" } ]
+            }"#,
+            )],
+        )]);
+        let parsed = &plan.phases[0].tasks[0];
+        assert!(parsed.output.is_none(), "fixture: output omitted");
+        assert!(plan_preflight(&plan).is_valid());
+    }
+
+    // EMPTY_INPUTS — a task with neither inputs nor an explicit none-output
+    // marker (the 2026-06-23 incident shape) fails preflight.
+    #[test]
+    fn ws3_no_inputs_and_no_marker_is_empty_inputs() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "CODING",
+                "description": "Do something.",
+                "completionCriteria": { "summary": "Done." },
+                "inputs": [],
+                "output": { "kind": "the_cave", "path": "audits/x" }
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(codes(&result).contains(&"EMPTY_INPUTS".to_string()));
+    }
+
+    // EMPTY_INPUTS exception — an explicit coordination-only task (output none)
+    // with no inputs passes preflight.
+    #[test]
+    fn ws3_output_none_with_no_inputs_passes_preflight() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "GENERALIST",
+                "description": "Gate.",
+                "completionCriteria": { "summary": "Gate passed." },
+                "inputs": [],
+                "output": { "kind": "none", "reason": "coordination-only" }
+            }"#,
+            )],
+        )]);
+        assert!(plan_preflight(&plan).is_valid());
+    }
+
+    // A dependency on a deferred (empty-tasks) phase is NOT dangling: the
+    // producing phase is populated later, so its deliverables are unknown now.
+    #[test]
+    fn ws3_dependency_on_deferred_phase_is_not_dangling() {
+        let plan = envelope(vec![
+            pf_phase("phase_1", None, vec![]), // deferred: populated later
+            pf_phase(
+                "phase_2",
+                Some("phase_1"),
+                vec![parse_task(
+                    r#"{
+                    "soul": "WRITER",
+                    "description": "Write report.",
+                    "completionCriteria": { "summary": "report.md produced." },
+                    "inputs": [ { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "anything.md" } ],
+                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] }
+                }"#,
+                )],
+            ),
+        ]);
+        assert!(
+            plan_preflight(&plan).is_valid(),
+            "deferred-phase dependency must not be flagged dangling"
+        );
+    }
+
+    // Guard (no WS3 over-reach): preflight does not touch the EMPTY_NON_DEPENDENT
+    // parser code or any non-WS3 code — those remain owned by validate_plan.
+    #[test]
+    fn ws3_preflight_emits_only_ws3_codes() {
+        // Build a plan that is parser-valid but preflight-invalid in three ways.
+        let plan = envelope(vec![
+            pf_phase(
+                "phase_1",
+                None,
+                vec![parse_task(
+                    r#"{
+                    "soul": "RESEARCH",
+                    "description": "Bad web research.",
+                    "completionCriteria": { "summary": "x" },
+                    "inputs": [ { "kind": "web_search", "query": "q" } ],
+                    "output": { "kind": "the_cave", "path": "r" }
+                }"#,
+                )],
+            ),
+        ]);
+        let allowed: HashSet<&str> =
+            ["CAPABILITY_MISMATCH", "EMPTY_INPUTS", "DANGLING_DELIVERABLE"]
+                .into_iter()
+                .collect();
+        for code in codes(&plan_preflight(&plan)) {
+            assert!(allowed.contains(code.as_str()), "unexpected code {code}");
+        }
+    }
+
+    // WS4 Test D — RESEARCH may not author output.kind source_root_write; the
+    // capability matrix forbids it, so preflight rejects it as CAPABILITY_MISMATCH
+    // (the write scope is never even derived for a forbidden output kind).
+    #[test]
+    fn ws4_research_source_root_write_is_capability_mismatch() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "soul": "RESEARCH",
+                "description": "Try to patch source.",
+                "completionCriteria": { "summary": "patched" },
+                "inputs": [ { "kind": "file_read", "path": "src-tauri/src/lib.rs" } ],
+                "output": { "kind": "source_root_write", "path": "src/x.rs" }
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"CAPABILITY_MISMATCH".to_string()));
     }
 }

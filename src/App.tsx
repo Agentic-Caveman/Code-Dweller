@@ -80,7 +80,6 @@ import { ErrorNotification } from "./components/ErrorNotification";
 import { FirstRunFlow } from "./components/FirstRunFlow";
 import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
 import { HintEngine } from "./components/HintEngine";
-import { KnowledgeGraphPanel } from "./components/KnowledgeGraphPanel";
 import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPanel";
 import { ProtectedBoundaryPolicyPanel } from "./components/ProtectedBoundaryPolicyPanel";
 import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
@@ -111,6 +110,7 @@ import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type 
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
 import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
+import { agenticPlanRequest } from "./ipc/agenticPlanner";
 import { formatGenerationDuration } from "./lib/chatGenerationMetrics";
 import { userMessageDisplay } from "./lib/chatMessageDisplay";
 import {
@@ -1625,6 +1625,12 @@ function TaskBoardDrawer({
       empty: "No tasks awaiting your review.",
     },
     {
+      id: "blocked_pending_external_read_grant",
+      label: "Awaiting External-Read Grant",
+      statuses: ["blocked_pending_external_read_grant"],
+      empty: "No tasks awaiting external-read approval.",
+    },
+    {
       id: "terminal",
       label: "Completed / Failed / Cancelled",
       statuses: ["completed", "failed", "cancelled"],
@@ -1758,15 +1764,20 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const [failureReason, setFailureReason] = useState("");
   const [prerequisiteTitle, setPrerequisiteTitle] = useState("");
   const [prerequisiteCriteria, setPrerequisiteCriteria] = useState("");
+  const [repairingPlan, setRepairingPlan] = useState(false);
   const removeTask = useTaskBoardStore((state) => state.removeTask);
   const verifyTask = useTaskBoardStore((state) => state.verifyTask);
   const rejectTask = useTaskBoardStore((state) => state.rejectTask);
   const failureDecision = useTaskBoardStore((state) => state.failureDecision);
+  const grantExternalRead = useTaskBoardStore((state) => state.grantExternalRead);
+  const denyExternalRead = useTaskBoardStore((state) => state.denyExternalRead);
+  const externalReadGrantHistory = useTaskBoardStore((state) => state.externalReadGrantHistory);
   const setStatus = useTaskBoardStore((state) => state.setStatus);
   const meta = taskStatusMeta[task.status];
   const controls = taskCardControls(task);
   const live = task.status === "active" || task.status === "delegated";
   const StateIcon = meta.icon;
+  const taskExternalReadHistory = externalReadGrantHistory.filter((record) => record.taskId === task.taskId);
 
   const submitReject = () => {
     void rejectTask(task.taskId, rejectReason.trim() || "Rejected from task card");
@@ -1800,6 +1811,38 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
     setPrerequisiteTitle("");
     setPrerequisiteCriteria("");
   };
+  const submitPlanningRepair = async () => {
+    const context = task.agentic?.planningRepairContext;
+    if (!context || repairingPlan) return;
+    setRepairingPlan(true);
+    try {
+      await agenticPlanRequest({
+        userRequest: [
+          "Repair and replan this malformed task-board plan.",
+          "",
+          "Original user request:",
+          context.originalUserRequest,
+          "",
+          "Parse/intake error:",
+          context.parseError,
+          "",
+          context.failedFieldPath ? `Failed field/path: ${context.failedFieldPath}` : "",
+          "",
+          "Actionable schema correction:",
+          context.actionableSchemaCorrection,
+          "",
+          "Raw failed planner response:",
+          context.rawResponse,
+        ].filter(Boolean).join("\n"),
+        hostMessageId: task.hostMessageId ?? task.taskId,
+        mode: "agentic",
+      });
+      await useTaskBoardStore.getState().loadSnapshot();
+      await removeTask(task.taskId);
+    } finally {
+      setRepairingPlan(false);
+    }
+  };
 
   return (
     <>
@@ -1825,6 +1868,38 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         </span>
       </div>
       <div data-task-title className="line-clamp-2 text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{task.description}</div>
+      {task.status === "blocked_pending_external_read_grant" && (
+        <div
+          data-task-external-read-grant-notice
+          className="mono mt-2 rounded-[6px] border border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)] px-2 py-1 text-[9.5px] font-semibold leading-[1.4] text-[var(--status-amber)]"
+        >
+          Waiting for external-read approval
+          {task.agentic?.externalReadRequests?.length
+            ? `: ${task.agentic.externalReadRequests.join(", ")}`
+            : ""}
+        </div>
+      )}
+      {taskExternalReadHistory.length > 0 && (
+        <div
+          data-task-external-read-grant-history
+          className="mono mt-2 space-y-1 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-2 py-1.5 text-[9px] leading-[1.35] text-[var(--text-secondary)]"
+        >
+          {taskExternalReadHistory.map((record) => (
+            <div key={`${record.taskId}-${record.root}-${record.at}`} className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={cn(
+                  "font-semibold uppercase",
+                  record.decision === "granted" ? "text-[var(--status-green)]" : "text-[var(--status-red)]",
+                )}
+              >
+                {record.decision}
+              </span>
+              <span className="min-w-0 flex-1 truncate">{record.root}</span>
+              {record.approvedThisSession && <span className="text-[var(--status-green)]">session</span>}
+            </div>
+          ))}
+        </div>
+      )}
       <div className="mt-2 flex items-center gap-2">
         <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-secondary)]">
           {task.assignedAgent ? `${task.assignedAgent} · ` : ""}
@@ -1921,6 +1996,40 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.32)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
           >
             <Plus size={12} />
+          </button>
+        )}
+        {controls.repairPlan && (
+          <button
+            type="button"
+            title="Repair and replan"
+            data-task-planning-repair-button
+            disabled={repairingPlan}
+            onClick={() => void submitPlanningRepair()}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(77,184,200,0.32)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw size={12} />
+          </button>
+        )}
+        {controls.grantExternalRead && (
+          <button
+            type="button"
+            title="Grant external-read access and resume"
+            data-task-grant-external-read-button
+            onClick={() => void grantExternalRead(task.taskId)}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
+          >
+            <Check size={12} />
+          </button>
+        )}
+        {controls.denyExternalRead && (
+          <button
+            type="button"
+            title="Deny external-read access"
+            data-task-deny-external-read-button
+            onClick={() => void denyExternalRead(task.taskId, "External-read access denied by user")}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+          >
+            <X size={12} />
           </button>
         )}
         {controls.archive && (
@@ -2091,6 +2200,22 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <ReviewDetailRow label="Reviewer notes" value={review.reviewerNotes} />
           <ReviewDetailRow label="Error" value={review.error} tone="red" />
           <ReviewDetailRow label="Blocked reason" value={review.blockedReason} tone="red" />
+          {review.planningRepairContext && (
+            <div data-planning-repair-context>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Planning repair</div>
+              <div className="text-[10.5px] font-semibold leading-[1.45] text-[var(--text-secondary)]">
+                {review.planningRepairContext.parseError}
+              </div>
+              {review.planningRepairContext.failedFieldPath && (
+                <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">
+                  {review.planningRepairContext.failedFieldPath}
+                </div>
+              )}
+              <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-[6px] border border-[var(--glass-border)] bg-[rgba(3,8,14,0.32)] p-2 text-[10px] leading-[1.45] text-[var(--text-secondary)]">
+                {review.planningRepairContext.actionableSchemaCorrection}
+              </pre>
+            </div>
+          )}
           {review.expectedDeliverables.length > 0 && (
             <div data-review-deliverables>
               <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Expected deliverables</div>
@@ -2124,10 +2249,30 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
               ))}
             </div>
           )}
+          {review.attemptLedger.length > 0 && (
+            <div data-review-attempt-ledger>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Attempt ledger</div>
+              {review.attemptLedger.map((entry, index) => (
+                <div key={`${entry.at}-${index}`} className="mb-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                  <div className="mono truncate text-[10px]">
+                    {entry.actor} {entry.decision}
+                    {entry.rejectionClass ? ` | ${entry.rejectionClass}` : ""}
+                    {entry.deltaFingerprint ? ` | ${entry.deltaFingerprint}` : ""}
+                  </div>
+                  {entry.correctionPacket?.requiredDelta?.length ? (
+                    <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                      {entry.correctionPacket.requiredDelta.join(" | ")}
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
           <ReviewDetailRow label="Evidence fingerprint" value={review.lastEvidenceFingerprint} />
           {!review.completionCriteria && !review.agentSummary && !review.reviewVerdict && !review.reviewerNotes &&
             !review.error && !review.blockedReason && review.expectedDeliverables.length === 0 &&
-            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && (
+            review.evidenceChecks.length === 0 && review.rejectionHistory.length === 0 && review.attemptLedger.length === 0 &&
+            !review.planningRepairContext && (
             <div data-review-empty className="text-[10.5px] font-semibold text-[var(--text-muted)]">
               No review details recorded for this task yet.
             </div>
@@ -2408,6 +2553,20 @@ function ActiveCavemanSession() {
       streamingScrollTick();
     });
   }, [activeAssistantMessageId, isStreaming, streamingScrollTick]);
+
+  // Tool-only updates mutate messages[] without emitting token-stream ticks. If
+  // the user was already near the bottom, keep the bottom pinned through tool
+  // card insertion, checkpoint insertion, repair status changes, and final
+  // collapse. If they scrolled up, leave their viewport alone.
+  useEffect(() => {
+    if (!isStreaming) return;
+    if (pendingScrollTargetIdRef.current) return;
+    if (!stickToBottomRef.current) return;
+    requestAnimationFrame(() => {
+      const element = timelineRef.current;
+      if (element && stickToBottomRef.current) element.scrollTop = element.scrollHeight;
+    });
+  }, [visibleMessages, isStreaming]);
 
   // Generic auto-scroll: only when not generating, not anchoring, and the user
   // is already near the bottom.
@@ -5572,7 +5731,6 @@ function SettingsBody() {
       <MessagingSettingsCard />
       <SessionTrashSettingsCard />
       <DataPortabilitySettingsCard />
-      <KnowledgeGraphPanel />
       <SettingsCard title="Permissions" sub={`Standing permissions ${agentName} has been granted.`}>
         <PermsList />
         <AutonomousPreApprovalPanel />
@@ -5629,7 +5787,7 @@ function TtsSettingsCard() {
   };
 
   return (
-    <SettingsCard title="TTS" sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
+    <SettingsCard title={<span className="inline-flex items-center gap-2">TTS <PlaceholderBadge /></span>} sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
       <span
         className="hidden"
         data-tts-settings-section="true"
@@ -5707,19 +5865,7 @@ function TtsSettingsCard() {
 }
 
 function SessionTrashSettingsCard() {
-  const settings = useSessionTrash().settings;
-  const trashedSessions = useSessionTrash().trashedSessions;
-  const lastResult = useSessionTrash().lastResult;
-  const refresh = useSessionTrash().refresh;
-  const refreshSettings = useSessionTrash().refreshSettings;
-  const setAutoPurge = useSessionTrash().setAutoPurge;
-  const runAutoPurge = useSessionTrash().runAutoPurge;
-
-  useEffect(() => {
-    void refreshSettings().catch(() => undefined);
-    void refresh().catch(() => undefined);
-  }, [refresh, refreshSettings]);
-
+  const { settings, trashedSessions, lastResult, setAutoPurge, runAutoPurge } = useSessionTrash();
   const days = settings.autoPurgeDays;
 
   return (
@@ -5934,7 +6080,8 @@ function MessagingSettingsCard() {
   const [allowlistAccount, setAllowlistAccount] = useState("whatsapp-group:family");
 
   useEffect(() => {
-    void refresh().catch(() => undefined);
+    const id = setTimeout(() => void refresh().catch(() => undefined), 0);
+    return () => clearTimeout(id);
   }, [refresh]);
 
   const bridgeCards = messagingBridgeOrder
@@ -5944,7 +6091,7 @@ function MessagingSettingsCard() {
   const expandedWarning = bridgeCards.every((bridge) => bridge?.allowlistExpansionWarning.includes("not recommended"));
 
   return (
-    <SettingsCard title="Messaging Bridges" sub="Phone and chat bridges run through the Rust-managed Node sidecar.">
+    <SettingsCard title={<span className="inline-flex items-center gap-2">Messaging Bridges <PlaceholderBadge /></span>} sub="Phone and chat bridges run through the Rust-managed Node sidecar.">
       <span
         className="hidden"
         data-messaging-settings-section="true"
@@ -6091,7 +6238,7 @@ function MessagingSettingsCard() {
   );
 }
 
-function SettingsCard({ title, sub, danger = false, children }: { title: string; sub?: string; danger?: boolean; children: ReactNode }) {
+function SettingsCard({ title, sub, danger = false, children }: { title: ReactNode; sub?: string; danger?: boolean; children: ReactNode }) {
   return (
     <Card danger={danger} className="mb-4 px-[18px] py-4">
       <div className="mb-3.5">
@@ -6115,7 +6262,8 @@ function AutonomousModeRows() {
   const agentName = preferences?.agentName?.trim() || "The agent";
 
   useEffect(() => {
-    void load();
+    const id = setTimeout(() => void load(), 0);
+    return () => clearTimeout(id);
   }, [load]);
 
   const enabled = snapshot?.enabled ?? false;
@@ -6421,7 +6569,8 @@ function PermsList() {
   const perms = Object.entries(standing).sort(([left], [right]) => left.localeCompare(right));
 
   useEffect(() => {
-    void initialize().catch(() => undefined);
+    const id = setTimeout(() => void initialize().catch(() => undefined), 0);
+    return () => clearTimeout(id);
   }, [initialize]);
 
   return (

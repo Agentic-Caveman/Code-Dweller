@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 type StreamingListener = () => void;
+type ReasoningProgressListener = (messageId: string, snippets: string[]) => void;
 
 export interface StreamTailChunk {
   id: number;
@@ -26,6 +27,7 @@ interface StreamingMessageStore {
   // items. Everything before it is display/session narration and must NOT enter
   // model-facing history; everything after it is the curated final answer.
   flushedContentLength: number;
+  flushedReasoningLength: number;
   startStream: (messageId: string) => void;
   appendContent: (token: string) => void;
   appendReasoning: (token: string) => void;
@@ -34,6 +36,7 @@ interface StreamingMessageStore {
   // Move all not-yet-flushed prose into a returned segment (for a progress
   // item) and advance the watermark. Returns "" when there is nothing new.
   commitProgressFlush: () => string;
+  commitReasoningProgressFlush: () => string[];
   // Content after the last flush = the model-facing curated answer.
   modelFacingContent: () => string;
   stopStream: () => void;
@@ -51,11 +54,77 @@ let nextChunkId = 0;
 let visualFramePending = false;
 let visualFrameHandle: number | null = null;
 const listenersByMessage = new Map<string, Set<StreamingListener>>();
+const reasoningProgressListeners = new Set<ReasoningProgressListener>();
 const MAX_RECENT_TAIL_CHUNKS = 8;
+const MAX_REASONING_PROGRESS_ROWS = 24;
+let reasoningProgressSeen = new Set<string>();
+let reasoningProgressRowCount = 0;
 
 function unflushedContent(): string {
   const { flushedContentLength } = useStreamingMessageStore.getState();
   return activeContent.slice(flushedContentLength);
+}
+
+function unflushedReasoning(): string {
+  const { flushedReasoningLength } = useStreamingMessageStore.getState();
+  return activeReasoningContent.slice(flushedReasoningLength);
+}
+
+function normalizeReasoningProgress(line: string): string {
+  return line.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+export function safeReasoningProgressSnippets(reasoning: string): string[] {
+  const lines = reasoning
+    .replace(/<\/?think>/gi, "\n")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line) => !/^<\/?think>$/i.test(line))
+    .filter((line) => !/^(thinking|reasoning)\s*:?\s*$/i.test(line));
+  return lines
+    .filter((line) => {
+      if (line.length > 180) return false;
+      if (line.split(/\s+/).length > 18) return false;
+      if (!/[.!?]$/.test(line)) return false;
+      if (/\b(private|hidden|chain[-\s]?of[-\s]?thought|internal reasoning)\b/i.test(line)) return false;
+      return /^(need|inspect|read|search|check|verify|run|look|open|list|find|use)\b/i.test(line);
+    })
+    .map((line) => line.replace(/\s+/g, " ").trim());
+}
+
+export function interToolProgressFromReasoning(reasoning: string): string {
+  return safeReasoningProgressSnippets(reasoning).slice(-3).join("\n");
+}
+
+function consumeReasoningProgressSnippets(): string[] {
+  const segment = unflushedReasoning();
+  if (!segment) return [];
+  const snippets: string[] = [];
+  for (const snippet of safeReasoningProgressSnippets(segment)) {
+    if (reasoningProgressRowCount >= MAX_REASONING_PROGRESS_ROWS) break;
+    const normalized = normalizeReasoningProgress(snippet);
+    if (!normalized || reasoningProgressSeen.has(normalized)) continue;
+    reasoningProgressSeen.add(normalized);
+    reasoningProgressRowCount += 1;
+    snippets.push(snippet);
+  }
+  if (snippets.length > 0 || segment.includes("\n")) {
+    useStreamingMessageStore.setState({ flushedReasoningLength: activeReasoningContent.length });
+  }
+  return snippets;
+}
+
+function emitReasoningProgress(messageId: string): void {
+  if (reasoningProgressListeners.size === 0) return;
+  const snippets = useStreamingMessageStore.getState().commitReasoningProgressFlush();
+  if (snippets.length === 0) return;
+  for (const listener of [...reasoningProgressListeners]) listener(messageId, snippets);
+}
+
+export function subscribeReasoningProgress(listener: ReasoningProgressListener): () => void {
+  reasoningProgressListeners.add(listener);
+  return () => reasoningProgressListeners.delete(listener);
 }
 
 function emitMessage(messageId: string): void {
@@ -163,9 +232,11 @@ export function notifyStreamingMessage(
 ): void {
   const activeMessageId = useStreamingMessageStore.getState().activeMessageId;
   if (activeMessageId !== messageId) return;
+  const previousReasoningContent = activeReasoningContent;
   activeContent = content;
   activeReasoningContent = reasoningContent;
   scheduleVisualFlush();
+  if (activeReasoningContent !== previousReasoningContent) emitReasoningProgress(messageId);
 }
 
 export function getStreamingMessageProvider(messageId: string): StreamingMessageProvider {
@@ -203,10 +274,13 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
   reasoningContent: "",
   status: "idle",
   flushedContentLength: 0,
+  flushedReasoningLength: 0,
   startStream: (messageId) => {
     cancelVisualFrame();
     activeContent = "";
     activeReasoningContent = "";
+    reasoningProgressSeen = new Set<string>();
+    reasoningProgressRowCount = 0;
     resetVisualState();
     set({
       activeMessageId: messageId,
@@ -214,6 +288,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
       reasoningContent: "",
       status: "streaming",
       flushedContentLength: 0,
+      flushedReasoningLength: 0,
     });
     emitMessage(messageId);
   },
@@ -231,9 +306,14 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
   getProvider: getStreamingMessageProvider,
   commitProgressFlush: () => {
     const { activeMessageId, flushedContentLength } = get();
-    if (activeContent.length <= flushedContentLength) return "";
-    const prose = activeContent.slice(flushedContentLength);
-    set({ flushedContentLength: activeContent.length });
+    const visibleProse = activeContent.slice(flushedContentLength);
+    const reasoningProse = interToolProgressFromReasoning(unflushedReasoning());
+    if (!visibleProse && !reasoningProse) return "";
+    const prose = visibleProse || reasoningProse;
+    set({
+      flushedContentLength: activeContent.length,
+      flushedReasoningLength: activeReasoningContent.length,
+    });
     cancelVisualFrame();
     displayedContent = "";
     stableContent = "";
@@ -242,6 +322,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
     if (activeMessageId) emitMessage(activeMessageId);
     return prose;
   },
+  commitReasoningProgressFlush: consumeReasoningProgressSnippets,
   modelFacingContent: () => {
     return unflushedContent();
   },
@@ -259,6 +340,8 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
     cancelVisualFrame();
     activeContent = "";
     activeReasoningContent = "";
+    reasoningProgressSeen = new Set<string>();
+    reasoningProgressRowCount = 0;
     resetVisualState();
     set({
       activeMessageId: null,
@@ -266,6 +349,7 @@ export const useStreamingMessageStore = create<StreamingMessageStore>((set, get)
       reasoningContent: "",
       status: "idle",
       flushedContentLength: 0,
+      flushedReasoningLength: 0,
     });
     if (messageId) emitMessage(messageId);
   },

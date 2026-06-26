@@ -40,7 +40,6 @@ export interface GenerateParams {
 
 export type NoThinkMechanism =
   | { kind: "template_kwarg"; name: string }
-  | { kind: "control_token"; token: string }
   | { kind: "none" };
 
 export interface InferenceStatus {

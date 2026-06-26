@@ -59,10 +59,13 @@ export function ProtectedBoundaryPolicyPanel() {
 
   useEffect(() => {
     let active = true;
-    void protectedPolicyGetState().then((next) => {
-      if (active) setState(next);
-    });
+    const id = setTimeout(() => {
+      void protectedPolicyGetState().then((next) => {
+        if (active) setState(next);
+      });
+    }, 0);
     return () => {
+      clearTimeout(id);
       active = false;
     };
   }, []);

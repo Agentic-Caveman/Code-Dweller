@@ -36,6 +36,12 @@ pub struct SubAgentContextPackage {
     #[serde(default)]
     pub retry_constraints: Option<RetryConstraints>,
     pub scoped_tools: Vec<String>,
+    /// §9.1 soul declarations surfaced to the worker (from SOUL_CAPABILITY_MATRIX):
+    /// the required deliverable style and evidence expectations for this soul.
+    #[serde(default)]
+    pub deliverable_style: String,
+    #[serde(default)]
+    pub evidence_expectations: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,22 +132,87 @@ fn now() -> String {
     Local::now().to_rfc3339()
 }
 
+/// Returns the base runtime tool grant for a soul in an agentic task context.
+/// Derived from SOUL_CAPABILITY_MATRIX `granted_tools` (WS2). The matrix also
+/// declares `artifact_write_tools` which are granted only when the task's
+/// derived output scope authorizes an artifact write — see
+/// `scoped_tools_for_task` (WS4).
 fn scoped_tools_for_soul(soul_id: &str) -> Vec<String> {
-    match soul_id {
-        "CODING" => vec![
-            "read_file",
-            "write_file",
-            "write_file_chunked",
-            "run_command",
-        ],
-        "WRITER" => vec!["read_file", "write_file", "write_file_chunked"],
-        "RESEARCH" => vec!["read_file", "read_json", "search_files"],
-        REVIEWER_SOUL => vec!["read_file", "read_json"],
-        _ => vec!["read_file"],
+    use crate::soul_capability_matrix::soul_capability;
+    if let Some(cap) = soul_capability(soul_id) {
+        // WS2/§9.4 runtime drift guard: the base grant must never include a tool
+        // the matrix explicitly forbids for this soul. This holds by construction
+        // (granted_tools and forbidden_tools are disjoint), so a violation means
+        // the matrix was authored inconsistently — caught in dev builds before a
+        // worker is handed a forbidden tool. Production consumer of `forbidden_tools`;
+        // the prose-drift direction is covered by test A.
+        debug_assert!(
+            !cap
+                .granted_tools
+                .iter()
+                .any(|tool| cap.forbidden_tools.contains(tool)),
+            "soul {} grants a forbidden tool (granted_tools ∩ forbidden_tools must be empty)",
+            cap.id,
+        );
+        return cap
+            .granted_tools
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     }
-    .into_iter()
-    .map(ToString::to_string)
-    .collect()
+    // Unknown soul: safe minimum grant.
+    vec!["read_file".to_string()]
+}
+
+/// Write-file tools whose grant is governed by the derived artifact-write scope.
+fn is_write_tool(tool: &str) -> bool {
+    matches!(tool, "write_file" | "write_file_chunked" | "edit_file")
+}
+
+/// WS4: the effective runtime tool grant for a task = the soul's matrix base
+/// grant adjusted by the task's derived output write scope (the WS2↔WS4
+/// invariant becoming active). A soul *declaring* artifact-write capability does
+/// NOT automatically receive a write tool — both conditions must hold:
+///   - the matrix permits the write (base `granted_tools` or `artifact_write_tools`), AND
+///   - the task's `output.kind` authorizes an artifact write (`artifact_write`).
+///
+/// When the derived scope authorizes an artifact write, the matrix-declared
+/// conditional `artifact_write_tools` (e.g. RESEARCH/GENERALIST `write_file_chunked`)
+/// are added. When it does not (`output.kind: "none"`), all write tools are
+/// withheld — even from souls whose base grant lists them (CODING/WRITER).
+/// The write *location* (the_cave vs source_root) is carried by the resolved
+/// output root, not by the tool identity.
+fn scoped_tools_for_task(soul_id: &str, artifact_write: bool) -> Vec<String> {
+    use crate::soul_capability_matrix::soul_capability;
+    let mut tools = scoped_tools_for_soul(soul_id);
+    if artifact_write {
+        if let Some(cap) = soul_capability(soul_id) {
+            for tool in cap.artifact_write_tools {
+                if !tools.iter().any(|t| t == tool) {
+                    tools.push(tool.to_string());
+                }
+            }
+        }
+    } else {
+        tools.retain(|t| !is_write_tool(t));
+    }
+    // WS2/§9.4 runtime drift guard: the effective task grant must never exceed the
+    // soul's canonical permitted set (granted ∪ conditional artifact-write). A
+    // violation means scoping logic produced a tool the matrix never declared —
+    // caught in dev builds. Unknown souls have no matrix entry, so the guard is
+    // scoped to known souls.
+    debug_assert!(
+        crate::soul_capability_matrix::soul_capability(soul_id)
+            .map(|_| {
+                let permitted = crate::soul_capability_matrix::all_permitted_tools(soul_id);
+                tools.iter().all(|t| permitted.contains(&t.as_str()))
+            })
+            .unwrap_or(true),
+        "soul {} task grant {:?} exceeds all_permitted_tools",
+        soul_id,
+        tools,
+    );
+    tools
 }
 
 /// Prepare-and-bind a worker sub-agent for a task. Slice C scope: this resolves
@@ -291,10 +362,27 @@ pub(crate) fn build_context_package(
         CommandError::SubAgentFailed(format!("read soul {}: {error}", soul_path.display()))
     })?;
     let scoped_tools = if metadata.scoped_tools.is_empty() {
-        scoped_tools_for_soul(soul_id)
+        // WS4: write tools are granted only when the task's derived output scope
+        // authorizes an artifact write (output.kind != none).
+        let artifact_write = metadata
+            .resolved_inputs
+            .as_ref()
+            .map(|inputs| inputs.artifact_write)
+            .unwrap_or(false);
+        scoped_tools_for_task(soul_id, artifact_write)
     } else {
         metadata.scoped_tools.clone()
     };
+    // §9.1: surface the soul's declared deliverable style + evidence expectations
+    // to the worker. Empty for an unknown soul (no matrix entry).
+    let (deliverable_style, evidence_expectations) =
+        match crate::soul_capability_matrix::soul_capability(soul_id) {
+            Some(cap) => (
+                cap.deliverable_style.to_string(),
+                cap.evidence_expectations.to_string(),
+            ),
+            None => (String::new(), String::new()),
+        };
     Ok(SubAgentContextPackage {
         soul_file,
         task_description: task.description.clone(),
@@ -310,9 +398,25 @@ pub(crate) fn build_context_package(
         evidence_checks: metadata.evidence_checks.clone(),
         retry_constraints: metadata.retry_constraints.clone(),
         scoped_tools,
+        deliverable_style,
+        evidence_expectations,
     })
 }
 
+/// Pre-spawn readiness gate for a materialized executable subtask. Checks the
+/// genuine, still-reachable failure causes: a source input that is missing /
+/// out-of-root / wrong-kind, or a dependency artifact not yet produced.
+///
+/// WS6: the obsolete `output_root_unavailable` branch was removed. It only ever
+/// fired on the pre-WS4 placeholder record
+/// (`{ path:"", parent_exists:false, creatable:false }`) emitted when an
+/// executable task could not determine an output destination. WS4 deleted that
+/// placeholder: `resolve_authored_output` now returns a creatable record for
+/// every authored output mode (`the_cave`/`source_root_write`/`none`) and errors
+/// out (aborting intake) when an output is genuinely outside an approved root, so
+/// no materialized task can carry a non-creatable output root. The branch was
+/// therefore provably unreachable. Output-destination correctness is now owned by
+/// WS4 routing; this gate no longer second-guesses it.
 pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'static str> {
     let inputs = metadata.resolved_inputs.as_ref()?;
     for input in &inputs.source_inputs {
@@ -325,12 +429,6 @@ pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'stat
         if !input.kind_matches {
             return Some("source_input_wrong_kind");
         }
-    }
-    if !inputs.output_root.parent_exists
-        || !inputs.output_root.approved_root
-        || !inputs.output_root.creatable
-    {
-        return Some("output_root_unavailable");
     }
     if inputs
         .dependency_inputs
@@ -991,6 +1089,7 @@ mod readiness_tests {
             source_inputs: vec![ok_source()],
             output_root: ok_output(),
             dependency_inputs: Vec::new(),
+            ..Default::default()
         });
         assert!(readiness_failure(&meta).is_none());
     }
@@ -1003,6 +1102,7 @@ mod readiness_tests {
             source_inputs: vec![source],
             output_root: ok_output(),
             dependency_inputs: Vec::new(),
+            ..Default::default()
         });
         assert_eq!(readiness_failure(&meta), Some("source_input_missing"));
     }
@@ -1019,11 +1119,61 @@ mod readiness_tests {
                 inline_evidence: None,
                 available: false,
             }],
+            ..Default::default()
         });
         assert_eq!(
             readiness_failure(&meta),
             Some("dependency_artifact_unavailable")
         );
+    }
+
+    // WS6 Test H — an explicit `output.kind:"none"` record (WS4 shape: empty
+    // path, all flags true) passes readiness and is never killed by the removed
+    // placeholder gate. This is the incident-proofing invariant: a declared
+    // no-output task spawns.
+    #[test]
+    fn ws6_output_none_record_passes_readiness() {
+        let none_output = ResolvedOutputRoot {
+            path: String::new(),
+            parent_exists: true,
+            approved_root: true,
+            creatable: true,
+        };
+        let meta = metadata_with(ResolvedTaskInputs {
+            source_inputs: vec![ok_source()],
+            output_root: none_output,
+            dependency_inputs: Vec::new(),
+            ..Default::default()
+        });
+        assert!(
+            readiness_failure(&meta).is_none(),
+            "declared no-output task must pass readiness, not output_root_unavailable"
+        );
+    }
+
+    // WS6 Test I — the obsolete placeholder readiness path is gone: there is no
+    // input for which readiness returns `output_root_unavailable`. Genuine source
+    // and dependency checks still fire; the output-root branch does not exist.
+    #[test]
+    fn ws6_no_output_root_unavailable_path_remains() {
+        // Even a deliberately empty/blank output-root record (which the pre-WS4
+        // placeholder would have flagged) no longer yields a readiness failure —
+        // the only remaining failures are genuine source/dependency causes.
+        let blank_output = ResolvedOutputRoot {
+            path: String::new(),
+            parent_exists: false,
+            approved_root: false,
+            creatable: false,
+        };
+        let meta = metadata_with(ResolvedTaskInputs {
+            source_inputs: vec![ok_source()],
+            output_root: blank_output,
+            dependency_inputs: Vec::new(),
+            ..Default::default()
+        });
+        // Source + dependency are fine, and the output-root branch is removed, so
+        // readiness passes — proving no `output_root_unavailable` path survives.
+        assert_eq!(readiness_failure(&meta), None);
     }
 
     #[test]
@@ -1309,6 +1459,10 @@ mod readiness_tests {
                 blocker_type: None,
                 missing_evidence: vec![],
                 required_prerequisite: None,
+                rejection_class: None,
+                targeted_files: vec![],
+                required_action: None,
+                correction_packet: None,
             });
 
         let mut sub2 = base_task("sub-2", TaskStatus::Completed);
@@ -1326,11 +1480,308 @@ mod readiness_tests {
                 blocker_type: None,
                 missing_evidence: vec![],
                 required_prerequisite: None,
+                rejection_class: None,
+                targeted_files: vec![],
+                required_action: None,
+                correction_packet: None,
             });
 
         let tasks = vec![parent, sub1, sub2];
         let agg = super::aggregate_accepted_results(&tasks, "parent-1");
         assert_eq!(agg.len(), 2);
         assert!(agg[0].task_id == "sub-1" || agg[0].task_id == "sub-2");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WS2 — Capability drift tests (mandatory, Spec §9.4)
+//
+// Test A: no soul prose/default claims a tool that is in that soul's
+//         `forbidden_tools` list in the matrix.
+// Test B: scoped_tools_for_soul(soul) returns only tools declared in the
+//         matrix `granted_tools` for that soul — no undeclared grants.
+//
+// Additional focused tests:
+// - RESEARCH no longer claims tavily_search or web search.
+// - GENERALIST has an explicit scoped-tools arm (not the default ["read_file"]).
+// - Each worker soul's runtime grant matches the matrix exactly.
+// - REVIEWER runtime grant is preserved and matches the matrix.
+// - No WS3 validation codes or preflight functions were introduced here.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod ws2_capability_drift_tests {
+    use crate::soul_capability_matrix::{soul_capability, SOUL_CAPABILITY_MATRIX};
+    use crate::soul_defaults::{CODING_MD, GENERALIST_MD, RESEARCH_MD, REVIEWER_MD, WRITER_MD};
+    use super::scoped_tools_for_soul;
+
+    // ---------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------
+
+    fn soul_prose(soul_id: &str) -> &'static str {
+        match soul_id {
+            "CODING" => CODING_MD,
+            "WRITER" => WRITER_MD,
+            "RESEARCH" => RESEARCH_MD,
+            "GENERALIST" => GENERALIST_MD,
+            "REVIEWER" => REVIEWER_MD,
+            _ => "",
+        }
+    }
+
+    // Extract backtick-enclosed identifiers from markdown prose.
+    fn backtick_tools(prose: &str) -> Vec<String> {
+        let mut tools = Vec::new();
+        let mut rest = prose;
+        while let Some(start) = rest.find('`') {
+            rest = &rest[start + 1..];
+            if let Some(end) = rest.find('`') {
+                let candidate = &rest[..end];
+                // Keep only identifiers that look like tool names (snake_case, no spaces).
+                if !candidate.contains(' ') && !candidate.is_empty() {
+                    tools.push(candidate.to_string());
+                }
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        tools
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test A — no soul prose mentions a tool in that soul's forbidden_tools list.
+    // ---------------------------------------------------------------------------
+    #[test]
+    fn test_a_no_forbidden_tool_in_soul_prose() {
+        for cap in SOUL_CAPABILITY_MATRIX {
+            let prose = soul_prose(cap.id);
+            let mentioned = backtick_tools(prose);
+            for tool in &mentioned {
+                assert!(
+                    !cap.forbidden_tools.contains(&tool.as_str()),
+                    "DRIFT TEST A FAILED: soul {} prose mentions forbidden tool `{}`. \
+                     Remove it from the prose or update the matrix.",
+                    cap.id,
+                    tool
+                );
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test B — scoped_tools_for_soul returns only tools in the matrix granted_tools.
+    // ---------------------------------------------------------------------------
+    #[test]
+    fn test_b_runtime_grant_subset_of_matrix_granted_tools() {
+        for cap in SOUL_CAPABILITY_MATRIX {
+            let runtime_tools = scoped_tools_for_soul(cap.id);
+            for tool in &runtime_tools {
+                assert!(
+                    cap.granted_tools.contains(&tool.as_str()),
+                    "DRIFT TEST B FAILED: scoped_tools_for_soul(\"{}\") grants `{}` \
+                     which is not in the matrix granted_tools for that soul.",
+                    cap.id,
+                    tool
+                );
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Focused: RESEARCH has no tavily_search or web search mentions in prose.
+    // ---------------------------------------------------------------------------
+    #[test]
+    fn research_prose_has_no_tavily_search() {
+        assert!(
+            !RESEARCH_MD.contains("tavily_search"),
+            "RESEARCH_MD must not claim tavily_search — no web tool is granted."
+        );
+    }
+
+    #[test]
+    fn research_prose_has_no_web_search_claim() {
+        // "Web search is your primary tool" and similar phrases must be gone.
+        let lower = RESEARCH_MD.to_lowercase();
+        assert!(
+            !lower.contains("web search is your primary"),
+            "RESEARCH_MD must not claim web search as a primary tool."
+        );
+        assert!(
+            !lower.contains("search the web"),
+            "RESEARCH_MD must not contain 'search the web' workflow step."
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Focused: GENERALIST no longer falls to read_file-only default.
+    // ---------------------------------------------------------------------------
+    #[test]
+    fn generalist_has_explicit_scoped_tools_not_default_fallback() {
+        let tools = scoped_tools_for_soul("GENERALIST");
+        assert!(
+            tools.contains(&"search_files".to_string()),
+            "GENERALIST must have an explicit scoped-tools arm with search_files; \
+             got {:?}",
+            tools
+        );
+        // Verify it did NOT fall through to the bare default.
+        assert_ne!(
+            tools,
+            vec!["read_file".to_string()],
+            "GENERALIST must not fall through to the bare default [read_file]."
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Focused: each worker soul runtime grant matches the matrix exactly.
+    // ---------------------------------------------------------------------------
+    fn assert_grant_matches_matrix(soul_id: &str) {
+        let cap = soul_capability(soul_id)
+            .unwrap_or_else(|| panic!("{soul_id} missing from matrix"));
+        let owned = scoped_tools_for_soul(soul_id);
+        let mut runtime: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut expected: Vec<&str> = cap.granted_tools.to_vec();
+        runtime.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            runtime, expected,
+            "{soul_id} runtime grant diverged from matrix granted_tools"
+        );
+    }
+
+    #[test]
+    fn coding_runtime_grant_matches_matrix() {
+        assert_grant_matches_matrix("CODING");
+    }
+
+    #[test]
+    fn writer_runtime_grant_matches_matrix() {
+        assert_grant_matches_matrix("WRITER");
+    }
+
+    #[test]
+    fn research_runtime_grant_matches_matrix() {
+        // write_file_chunked is in artifact_write_tools (WS4 gate), not granted_tools.
+        assert_grant_matches_matrix("RESEARCH");
+    }
+
+    #[test]
+    fn generalist_runtime_grant_matches_matrix() {
+        assert_grant_matches_matrix("GENERALIST");
+    }
+
+    #[test]
+    fn reviewer_runtime_grant_matches_matrix() {
+        assert_grant_matches_matrix("REVIEWER");
+    }
+
+    // Required test 5: the task-scoped grant never exceeds the soul's canonical
+    // permitted set (granted ∪ conditional artifact-write) — both with and without
+    // an artifact-write scope. Mirrors the production debug_assert in
+    // scoped_tools_for_task.
+    #[test]
+    fn scoped_task_tools_are_subset_of_all_permitted() {
+        use crate::soul_capability_matrix::all_permitted_tools;
+        for soul in ["CODING", "WRITER", "RESEARCH", "GENERALIST", "REVIEWER"] {
+            let permitted = all_permitted_tools(soul);
+            for artifact_write in [false, true] {
+                for tool in super::scoped_tools_for_task(soul, artifact_write) {
+                    assert!(
+                        permitted.contains(&tool.as_str()),
+                        "{soul} (artifact_write={artifact_write}) granted `{tool}` outside all_permitted_tools {permitted:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The forbidden-tools production invariant holds for every shipped soul:
+    // granted_tools never intersects forbidden_tools.
+    #[test]
+    fn granted_tools_never_intersect_forbidden() {
+        use crate::soul_capability_matrix::SOUL_CAPABILITY_MATRIX;
+        for cap in SOUL_CAPABILITY_MATRIX {
+            for tool in cap.granted_tools {
+                assert!(
+                    !cap.forbidden_tools.contains(tool),
+                    "{} grants forbidden tool `{}`",
+                    cap.id,
+                    tool
+                );
+            }
+        }
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// WS4 — runtime write-tool gating by derived output scope (WS2↔WS4 invariant).
+//
+// scoped_tools_for_task grants a write tool ONLY when the soul's matrix permits
+// it AND the task's derived output scope authorizes an artifact write. A soul
+// merely declaring artifact-write capability does not receive a write tool.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod ws4_write_scope_tests {
+    use super::{is_write_tool, scoped_tools_for_task};
+
+    fn has(tools: &[String], tool: &str) -> bool {
+        tools.iter().any(|t| t == tool)
+    }
+
+    // Test F — WRITER on the_cave (artifact_write) gets artifact write only.
+    #[test]
+    fn writer_the_cave_gets_artifact_write() {
+        let tools = scoped_tools_for_task("WRITER", true);
+        assert!(has(&tools, "write_file_chunked"));
+        assert!(has(&tools, "write_file"));
+        assert!(has(&tools, "read_file"));
+        // WRITER never has source-edit/command capability regardless of scope.
+        assert!(!has(&tools, "run_command"));
+    }
+
+    // Test E — CODING on source_root_write/the_cave (artifact_write) keeps its
+    // write + command tools.
+    #[test]
+    fn coding_artifact_write_keeps_write_and_command_tools() {
+        let tools = scoped_tools_for_task("CODING", true);
+        assert!(has(&tools, "write_file"));
+        assert!(has(&tools, "write_file_chunked"));
+        assert!(has(&tools, "run_command"));
+        assert!(has(&tools, "read_file"));
+    }
+
+    // Test C (runtime) — output.kind none (artifact_write == false) withholds ALL
+    // write tools, even from a soul whose base grant lists them (CODING).
+    #[test]
+    fn no_artifact_write_strips_write_tools_even_for_coding() {
+        let tools = scoped_tools_for_task("CODING", false);
+        assert!(!tools.iter().any(|t| is_write_tool(t)), "got {tools:?}");
+        assert!(has(&tools, "read_file"));
+        // Non-write capability (run_command) is not governed by artifact_write.
+        assert!(has(&tools, "run_command"));
+    }
+
+    // WS2↔WS4 invariant — RESEARCH/GENERALIST receive write_file_chunked ONLY
+    // when the derived output scope authorizes an artifact write; never in the
+    // base grant.
+    #[test]
+    fn research_conditional_chunked_write_requires_artifact_scope() {
+        let granted = scoped_tools_for_task("RESEARCH", true);
+        assert!(has(&granted, "write_file_chunked"));
+        let withheld = scoped_tools_for_task("RESEARCH", false);
+        assert!(!has(&withheld, "write_file_chunked"));
+        // RESEARCH never gets the broad write_file tool.
+        assert!(!has(&granted, "write_file"));
+    }
+
+    #[test]
+    fn generalist_conditional_chunked_write_requires_artifact_scope() {
+        assert!(has(&scoped_tools_for_task("GENERALIST", true), "write_file_chunked"));
+        assert!(!has(
+            &scoped_tools_for_task("GENERALIST", false),
+            "write_file_chunked"
+        ));
     }
 }
