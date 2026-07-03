@@ -16,8 +16,6 @@ pub struct SlashCompactResult {
     timestamp: String,
 }
 
-
-
 #[tauri::command]
 pub fn slash_compact(
     app: AppHandle,
@@ -43,5 +41,3 @@ pub fn slash_compact(
         timestamp: Local::now().to_rfc3339(),
     })
 }
-
-

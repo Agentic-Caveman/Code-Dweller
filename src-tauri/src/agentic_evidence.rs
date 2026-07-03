@@ -2,7 +2,7 @@ use crate::{
     agentic_types::{ExpectedDeliverableKind, ToolCoverageResult},
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
-    task_board::{read_observations, TaskBoardTask},
+    task_board::{read_observations_raw, TaskBoardTask},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,8 +43,16 @@ pub fn sanitize_content(text: &str) -> String {
         let mut sanitized_line = line.to_string();
 
         let secret_keywords = [
-            "api_key", "api-key", "apikey", "secret", "bearer", "password", "passwd",
-            "auth_key", "auth-key", "connection_string",
+            "api_key",
+            "api-key",
+            "apikey",
+            "secret",
+            "bearer",
+            "password",
+            "passwd",
+            "auth_key",
+            "auth-key",
+            "connection_string",
         ];
 
         let has_keyword = secret_keywords.iter().any(|&kw| line_lower.contains(kw));
@@ -106,8 +114,16 @@ pub fn sanitize_json_value(value: &mut Value) {
             for (key, val) in obj.iter_mut() {
                 let key_lower = key.to_ascii_lowercase();
                 let secret_keywords = [
-                    "api_key", "api-key", "apikey", "secret", "bearer", "password", "passwd",
-                    "auth_key", "auth-key", "connection_string",
+                    "api_key",
+                    "api-key",
+                    "apikey",
+                    "secret",
+                    "bearer",
+                    "password",
+                    "passwd",
+                    "auth_key",
+                    "auth-key",
+                    "connection_string",
                 ];
                 let is_secret_key = secret_keywords.iter().any(|&kw| key_lower.contains(kw));
                 if is_secret_key {
@@ -159,14 +175,14 @@ pub fn derive_evidence(
     paths: &CodeDwellerPaths,
     task: &TaskBoardTask,
 ) -> CommandResult<DerivedEvidence> {
-    let mut deliverables_exist = true;
+    let mut deliverables_exist = false;
     let mut deliverables_readable = true;
     let mut deliverables_parse_json_ok = true;
     let mut source_inputs_read = true;
     let mut command_evidence_exists = true;
     let mut command_exit_codes = Vec::new();
     let mut tool_logs_present = false;
-    let mut claimed_artifacts_real = true;
+    let mut claimed_artifacts_real = false;
     let mut search_coverage_complete = true;
     let mut skipped_large_file_handled = true;
     let mut dependency_evidence_present = true;
@@ -180,7 +196,7 @@ pub fn derive_evidence(
     let mut missing_dependencies = Vec::new();
     let mut equivalent_deliverable_candidates = Vec::new();
 
-    let observations = read_observations(paths, &task.task_id)?;
+    let observations = read_observations_raw(paths, &task.task_id)?;
     if !observations.is_empty() {
         tool_logs_present = true;
     }
@@ -191,6 +207,24 @@ pub fn derive_evidence(
             task.task_id
         ))
     })?;
+
+    // WS1/WS4 coordination-only carve-out: a task whose derived scope forbids
+    // artifact writes (output.kind == none) is authorized to produce nothing on
+    // disk — its truth conditions are completion criteria + evidence checks,
+    // judged by REVIEWER. Demanding a deliverable from it is a dead end: all
+    // write tools are withheld, so no retry could ever satisfy the blocker.
+    // The carve-out requires resolved inputs to be present: a task with no
+    // resolved inputs and no declared deliverables still hard-blocks.
+    let coordination_only = metadata
+        .resolved_inputs
+        .as_ref()
+        .is_some_and(|inputs| !inputs.artifact_write);
+    if !metadata.expected_deliverables.is_empty() || coordination_only {
+        deliverables_exist = true;
+        claimed_artifacts_real = true;
+    } else {
+        missing_deliverables.push("no expected deliverables declared".to_string());
+    }
 
     // 1. Check expected deliverables (artifacts)
     for deliverable in &metadata.expected_deliverables {
@@ -208,7 +242,7 @@ pub fn derive_evidence(
             }
             continue;
         }
-        
+
         match deliverable.kind {
             ExpectedDeliverableKind::File => {
                 if let Err(e) = fs::metadata(&path) {
@@ -258,7 +292,8 @@ pub fn derive_evidence(
                         if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
                             if let Some(arg_path) = args.get("path").and_then(Value::as_str) {
                                 let canon_arg = canonicalize_path(&resolve_path_string(arg_path));
-                                if canon_arg == canon_source || canon_source.starts_with(&canon_arg) {
+                                if canon_arg == canon_source || canon_source.starts_with(&canon_arg)
+                                {
                                     read_observed = true;
                                     break;
                                 }
@@ -293,7 +328,10 @@ pub fn derive_evidence(
                 if !ok || status_code != 0 {
                     command_failed_found = true;
                     if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
-                        let cmd_str = args.get("command").and_then(Value::as_str).unwrap_or("unknown");
+                        let cmd_str = args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
                         failed_commands.push(cmd_str.to_string());
                     }
                 }
@@ -325,8 +363,11 @@ pub fn derive_evidence(
                             search_coverage_complete = false;
                         }
                         for skip in cov.skips {
-                            if skip.reason.contains("large") || skip.size_bytes.unwrap_or(0) > 1_000_000 {
-                                large_skips.push(canonicalize_path(&resolve_path_string(&skip.path)));
+                            if skip.reason.contains("large")
+                                || skip.size_bytes.unwrap_or(0) > 1_000_000
+                            {
+                                large_skips
+                                    .push(canonicalize_path(&resolve_path_string(&skip.path)));
                             }
                         }
                     }
@@ -397,7 +438,10 @@ pub fn derive_evidence(
 
 fn equivalent_deliverable_candidate(expected_path: &Path) -> Option<PathBuf> {
     let dir = expected_path.parent()?;
-    let expected_stem = expected_path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let expected_stem = expected_path
+        .file_stem()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
     let expected_path_string = expected_path.to_string_lossy().to_string();
     let mut candidates = fs::read_dir(dir)
         .ok()?
@@ -562,7 +606,9 @@ fn resolve_path_string(raw: &str) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
     }
 }
 
@@ -578,15 +624,13 @@ fn canonicalize_path(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::agentic_types::{
-        AgenticTaskMetadata, ExpectedDeliverable, ExpectedDeliverableKind, ResolvedInputKind,
-        ResolvedOutputRoot, ResolvedSourceInput, ResolvedTaskInputs, ResolvedDependencyInput,
+        AgenticTaskMetadata, ExpectedDeliverable, ExpectedDeliverableKind, ResolvedDependencyInput,
+        ResolvedInputKind, ResolvedOutputRoot, ResolvedSourceInput, ResolvedTaskInputs,
     };
     use crate::task_board::{TaskBoardTask, TaskStatus};
+    use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
-    use serde_json::json;
-
-
 
     #[test]
     fn test_sanitize_content_secrets() {
@@ -620,7 +664,10 @@ mod tests {
         assert_eq!(val["nested"]["secret"], "[REDACTED_SECRET]");
         assert_eq!(val["nested"]["normal"], "hello world");
         assert_eq!(val["array"][0]["password"], "[REDACTED_SECRET]");
-        assert!(val["array"][1].as_str().unwrap().contains("api_key: [REDACTED_SECRET]"));
+        assert!(val["array"][1]
+            .as_str()
+            .unwrap()
+            .contains("api_key: [REDACTED_SECRET]"));
     }
 
     fn setup_temp_workspace() -> (PathBuf, CodeDwellerPaths) {
@@ -712,7 +759,10 @@ mod tests {
         };
 
         // Write simulated observations
-        let obs_file = paths.tasks.join("observations").join(format!("{}.jsonl", task_id));
+        let obs_file = paths
+            .tasks
+            .join("observations")
+            .join(format!("{}.jsonl", task_id));
         let obs1 = json!({
             "type": "tool_executed",
             "toolName": "read_file",
@@ -743,19 +793,30 @@ mod tests {
         assert!(evidence.dependency_evidence_present);
 
         let report = verify_evidence(&task, &evidence);
-        assert!(report.review_ready, "Hard blockers: {:?}", report.hard_blockers);
+        assert!(
+            report.review_ready,
+            "Hard blockers: {:?}",
+            report.hard_blockers
+        );
         assert!(report.hard_blockers.is_empty());
 
         // 2. Missing deliverable blocks readiness
         let mut task_missing_del = task.clone();
         if let Some(meta) = task_missing_del.agentic.as_mut() {
-            meta.expected_deliverables[0].path = paths.source_root.join("nonexistent.json").to_string_lossy().to_string();
+            meta.expected_deliverables[0].path = paths
+                .source_root
+                .join("nonexistent.json")
+                .to_string_lossy()
+                .to_string();
         }
         let evidence_missing = derive_evidence(&paths, &task_missing_del).unwrap();
         assert!(!evidence_missing.deliverables_exist);
         let report_missing = verify_evidence(&task_missing_del, &evidence_missing);
         assert!(!report_missing.review_ready);
-        assert!(report_missing.hard_blockers.iter().any(|b| b.contains("missing")));
+        assert!(report_missing
+            .hard_blockers
+            .iter()
+            .any(|b| b.contains("missing")));
 
         // 3. Invalid JSON blocks readiness
         fs::write(&artifact_path, "not-valid-json").unwrap();
@@ -763,7 +824,10 @@ mod tests {
         assert!(!evidence_bad_json.deliverables_parse_json_ok);
         let report_bad_json = verify_evidence(&task, &evidence_bad_json);
         assert!(!report_bad_json.review_ready);
-        assert!(report_bad_json.hard_blockers.iter().any(|b| b.contains("JSON")));
+        assert!(report_bad_json
+            .hard_blockers
+            .iter()
+            .any(|b| b.contains("JSON")));
 
         // Restore valid json
         fs::write(&artifact_path, "{}").unwrap();
@@ -774,7 +838,10 @@ mod tests {
         assert!(!evidence_unread.source_inputs_read);
         let report_unread = verify_evidence(&task, &evidence_unread);
         assert!(!report_unread.review_ready);
-        assert!(report_unread.hard_blockers.iter().any(|b| b.contains("Source input not read")));
+        assert!(report_unread
+            .hard_blockers
+            .iter()
+            .any(|b| b.contains("Source input not read")));
 
         // 5. Dependency inline evidence passes but missing dependency path fails if checked
         let mut task_dep = task.clone();
@@ -783,7 +850,13 @@ mod tests {
                 inputs.dependency_inputs = vec![ResolvedDependencyInput {
                     from_phase: "1".to_string(),
                     deliverable: "dep1".to_string(),
-                    path: Some(paths.source_root.join("dep_missing.json").to_string_lossy().to_string()),
+                    path: Some(
+                        paths
+                            .source_root
+                            .join("dep_missing.json")
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
                     inline_evidence: None,
                     available: true,
                 }];
@@ -794,7 +867,10 @@ mod tests {
         assert!(!evidence_dep_missing.dependency_evidence_present);
         let report_dep = verify_evidence(&task_dep, &evidence_dep_missing);
         assert!(!report_dep.review_ready);
-        assert!(report_dep.hard_blockers.iter().any(|b| b.contains("Dependency evidence missing")));
+        assert!(report_dep
+            .hard_blockers
+            .iter()
+            .any(|b| b.contains("Dependency evidence missing")));
 
         // 6. Incomplete tool coverage blocks readiness
         let task_cov = task.clone();
@@ -819,7 +895,10 @@ mod tests {
         assert!(!evidence_cov.search_coverage_complete);
         let report_cov = verify_evidence(&task_cov, &evidence_cov);
         assert!(!report_cov.review_ready);
-        assert!(report_cov.hard_blockers.iter().any(|b| b.contains("coverage was incomplete")));
+        assert!(report_cov
+            .hard_blockers
+            .iter()
+            .any(|b| b.contains("coverage was incomplete")));
     }
 
     #[test]
@@ -867,7 +946,10 @@ mod tests {
             blocker_type: None,
             review_retry: None,
         };
-        let obs_file = paths.tasks.join("observations").join(format!("{}.jsonl", task_id));
+        let obs_file = paths
+            .tasks
+            .join("observations")
+            .join(format!("{}.jsonl", task_id));
         let obs = json!({
             "type": "tool_executed",
             "toolName": "read_file",
@@ -898,6 +980,125 @@ mod tests {
             .iter()
             .any(|finding| finding.contains("candidate equivalent")));
     }
+
+    #[test]
+    fn empty_expected_deliverables_are_not_vacuously_present() {
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-empty-deliverables";
+        let task = TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: "Produce something real".to_string(),
+            status: TaskStatus::PendingAgentReview,
+            created: "2026-06-05T00:00:00Z".to_string(),
+            source: "test".to_string(),
+            host_message_id: None,
+            locked_at: None,
+            assigned_agent: Some("CODING".to_string()),
+            priority: None,
+            error: None,
+            task_type: None,
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: Some(AgenticTaskMetadata::default()),
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        };
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert!(!evidence.deliverables_exist);
+        assert!(!evidence.claimed_artifacts_real);
+        assert_eq!(
+            evidence.missing_deliverables,
+            vec!["no expected deliverables declared".to_string()]
+        );
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(!report.review_ready);
+        assert!(report
+            .hard_blockers
+            .iter()
+            .any(|blocker| blocker.contains("no expected deliverables declared")));
+    }
+
+    // A coordination-only task (output.kind none → artifact_write false) is
+    // authorized to produce nothing on disk: all write tools are withheld, so
+    // hard-blocking it on a missing deliverable would be a dead end no retry
+    // could ever clear. Its truth conditions are criteria + evidence checks.
+    #[test]
+    fn coordination_only_task_is_not_blocked_on_missing_deliverables() {
+        use crate::agentic_types::{ResolvedTaskInputs, WriteScope};
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-coordination-only";
+        let task = TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: "Coordinate phase handoff".to_string(),
+            status: TaskStatus::PendingAgentReview,
+            created: "2026-07-02T00:00:00Z".to_string(),
+            source: "test".to_string(),
+            host_message_id: None,
+            locked_at: None,
+            assigned_agent: Some("RESEARCH".to_string()),
+            priority: None,
+            error: None,
+            task_type: None,
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: Some(AgenticTaskMetadata {
+                resolved_inputs: Some(ResolvedTaskInputs {
+                    write_scope: WriteScope::None,
+                    source_root_write: false,
+                    artifact_write: false,
+                    ..ResolvedTaskInputs::default()
+                }),
+                ..AgenticTaskMetadata::default()
+            }),
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        };
+        let obs_file = paths
+            .tasks
+            .join("observations")
+            .join(format!("{}.jsonl", task_id));
+        let obs = json!({
+            "type": "tool_executed",
+            "toolName": "read_file",
+            "arguments": { "path": "notes.md" },
+            "ok": true
+        });
+        fs::write(&obs_file, format!("{obs}\n")).unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert!(evidence.deliverables_exist);
+        assert!(evidence.claimed_artifacts_real);
+        assert!(evidence.missing_deliverables.is_empty());
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(
+            report.review_ready,
+            "coordination-only task must reach REVIEWER: {:?}",
+            report.hard_blockers
+        );
+    }
 }
-
-

@@ -1,6 +1,11 @@
 use crate::{
     commands::{CommandError, CommandResult},
-    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
+    execution_stream::{
+        emit_execution_event, emit_runtime_event, next_run_seq, ExecutionEvent, ExecutionEventType,
+        ProvenanceDecision, ProvenanceEnvelope, ProvenanceSourceComponent, ProvenanceTrigger,
+        RedactionState, RuntimeEvent, RuntimeEventProvenance, RuntimeEventSource, RuntimeEventType,
+        RuntimeEventVisibility,
+    },
     paths::CodeDwellerPaths,
 };
 use chrono::Local;
@@ -169,7 +174,6 @@ pub struct CompactRunResult {
     memory_candidates_pending_reflection: bool,
     timestamp: String,
 }
-
 
 struct TailBuild {
     tail: CompactTailFile,
@@ -613,6 +617,37 @@ fn run_compact_inner(
             payload: json!({ "trigger": request.trigger, "sessionId": request.session_id }),
         },
     )?;
+    let compact_seq = next_run_seq(&request.session_id);
+    let compact_event = RuntimeEvent::new(
+        format!("event-{}", uuid::Uuid::new_v4()),
+        RuntimeEventType::CompactionNotice,
+        &request.session_id,
+        &request.session_id,
+        compact_seq,
+        RuntimeEventSource::Compactor,
+        RuntimeEventVisibility::Timeline,
+        json!({
+            "trigger": request.trigger,
+            "sessionId": request.session_id,
+            "contextBefore": request.context_before,
+            "contextMax": request.context_max,
+        }),
+        {
+            let mut envelope = ProvenanceEnvelope::app_intervention(
+                &request.session_id,
+                &request.session_id,
+                compact_seq,
+                ProvenanceTrigger::Compaction,
+                ProvenanceDecision::Normalized,
+                ProvenanceSourceComponent::Compactor,
+            );
+            envelope.allowed_reason =
+                Some("compaction triggered to reduce context pressure".to_string());
+            envelope.redaction_state = RedactionState::NotNeeded;
+            RuntimeEventProvenance::Envelope(envelope)
+        },
+    );
+    let _ = emit_runtime_event(app, paths, &compact_event);
 
     let first_content = if forced >= 1 {
         invalid_compact_content()
@@ -822,4 +857,3 @@ pub fn compact_run(
 ) -> CommandResult<CompactRunResult> {
     run_compact_inner(&app, &paths, request)
 }
-

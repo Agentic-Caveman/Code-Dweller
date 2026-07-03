@@ -113,6 +113,7 @@ export function looksLikeTaskStateFollowUp(text: string): boolean {
 export interface AgenticPlanningGateOptions {
   mode: string;
   message: string;
+  tasks?: TaskBoardTask[];
 }
 
 /**
@@ -122,6 +123,7 @@ export interface AgenticPlanningGateOptions {
  */
 export function shouldUseAgenticPlanning(options: AgenticPlanningGateOptions): boolean {
   if (options.mode !== "agentic" && options.mode !== "code") return false;
+  if (options.tasks?.some(isNonTerminalAgenticParentTask)) return false;
   return looksLikeAgenticWorkRequest(options.message);
 }
 
@@ -137,6 +139,25 @@ function taskTimestamp(task: TaskBoardTask): number {
   const last = task.stateHistory[task.stateHistory.length - 1]?.at ?? task.created;
   const parsed = Date.parse(last);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+const NON_TERMINAL_AGENTIC_PARENT_STATUSES = new Set([
+  "queued",
+  "active",
+  "delegated",
+  "needs_planning_review",
+  "pending_agent_review",
+  "failed_pending_review",
+  "pending_user_review",
+  "blocked_pending_external_read_grant",
+]);
+
+function isNonTerminalAgenticParentTask(task: TaskBoardTask): boolean {
+  return (
+    (AGENTIC_TASK_SOURCES.has(task.source) || task.taskType === "agentic_parent") &&
+    task.taskType === "agentic_parent" &&
+    NON_TERMINAL_AGENTIC_PARENT_STATUSES.has(task.status)
+  );
 }
 
 /** Compact, human-readable snapshot of the latest agentic work for the model. */

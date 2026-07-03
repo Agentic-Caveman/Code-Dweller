@@ -6,9 +6,9 @@ use crate::{
     agentic_types::{
         AgentLaneRecord, AgentLaneStatus, AgenticTaskMetadata, AttemptLedgerEntry, BlockerType,
         CorrectionPacket, CorrectionPacketStatus, CorrectionSeverity, DeliverableRecord,
-        EvidenceCheck, EvidenceSeverity, ExpectedDeliverable,
-        ExpectedDeliverableKind, InferenceFailureClass, PrerequisiteTaskRequest, RetryConstraints,
-        RejectionClass, RetryScope, ReviewRetryState, ReviewerDecision, ReviewerVerdict,
+        EvidenceCheck, EvidenceSeverity, ExpectedDeliverable, ExpectedDeliverableKind,
+        InferenceFailureClass, PrerequisiteTaskRequest, RejectionClass, RetryConstraints,
+        RetryScope, ReviewRetryState, ReviewerDecision, ReviewerVerdict,
     },
     commands::{CommandError, CommandResult},
     execution_stream::ExecutionEventType,
@@ -24,6 +24,29 @@ use uuid::Uuid;
 
 pub(crate) const MAX_REVIEW_ATTEMPTS: u32 = 5;
 const MAX_REVIEW_INFERENCE_RETRIES: u32 = 3;
+/// Output-budget exhaustion is deterministic, not transient: one retry, then
+/// the failure lane. Reviewer generation is uncapped (reasoning tokens are
+/// output tokens — a hard cap starves weaker reasoning models of the thinking
+/// a real review needs), so this only fires when generation is truncated at
+/// the context bound itself.
+const MAX_OUTPUT_BUDGET_RETRIES: u32 = 1;
+/// How many automated failure-lane `retry` decisions a single task may receive
+/// before the lane stops deciding and leaves the task in the user's Failure
+/// Review UI. Bounds the fail → CAVEMAN-retry → fail ping-pong; the user
+/// override is always available regardless.
+const MAX_FAILURE_LANE_AUTO_RETRIES: u32 = 2;
+/// Fallback system prompt for the automated CAVEMAN failure lane. Used when no
+/// `CAVEMAN.md` soul file exists on disk. Encodes the E2E-doc decision
+/// semantics (§10.3/§13): backend owns structure, CAVEMAN owns judgment.
+const FAILURE_LANE_FALLBACK_PROMPT: &str = "You are CAVEMAN operating the failure lane for a failed delegated subtask. \
+Decide how the task proceeds. Judge only from the packet; do not invent evidence. \
+Decision semantics: \
+`retry` is allowed only for quality_defect or scope_mismatch blockers — the worker had what it needed and produced insufficient work. \
+`insert_prerequisite` is required for missing_input, tool_limitation, or dependency_missing blockers — retrying as-is is futile; author a prerequisite that acquires the missing evidence or dependency. \
+`accept_partial` when the completed work substantively satisfies the completion criteria despite the rejection. \
+`abandon` only when the task is unrecoverable or its goal is moot. \
+Respect the auto-retry budget in the packet: when it is exhausted, do not choose retry. \
+Return a single JSON object matching the decision contract. No prose, no markdown fences.";
 const REVIEWER_SOUL: &str = "REVIEWER";
 const FAILURE_LANE_ACTOR: &str = "FAILURE_LANE";
 
@@ -280,11 +303,8 @@ pub(crate) fn normalize_reviewer_verdict(
         }
         ReviewerDecision::Reject => {
             if verdict.rejection_class.is_none() {
-                verdict.rejection_class = Some(infer_rejection_class(
-                    &verdict,
-                    readiness_report,
-                    evidence,
-                ));
+                verdict.rejection_class =
+                    Some(infer_rejection_class(&verdict, readiness_report, evidence));
             }
             if verdict.blocker_type.is_none() {
                 verdict.blocker_type =
@@ -581,12 +601,6 @@ pub(crate) fn build_reviewer_messages(
     task: &TaskBoardTask,
     packet: &ReviewerEvidencePacket,
 ) -> CommandResult<Vec<Value>> {
-    if !packet.readiness_report.review_ready {
-        return Err(CommandError::SubAgentFailed(format!(
-            "reviewer cannot run before evidence readiness passes: {}",
-            task.task_id
-        )));
-    }
     let soul_path = paths.cavemen.join("REVIEWER.md");
     let soul_prompt = fs::read_to_string(&soul_path).unwrap_or_else(|_| {
         "You are REVIEWER. Inspect only the task packet and real evidence. Return strict JSON only."
@@ -647,7 +661,7 @@ pub(crate) fn build_reviewer_messages(
         }),
         json!({
             "role": "user",
-            "content": format!("Review this delegated subtask after deterministic evidence readiness passed.\n\n{payload}"),
+            "content": format!("Review this delegated subtask. The deterministic readiness report is included; if it lists hard blockers or missing evidence, judge whether the worker still satisfied the task, needs retry, or should be rejected.\n\n{payload}"),
         }),
     ])
 }
@@ -760,12 +774,6 @@ pub(crate) fn apply_reviewer_verdict_to_tasks(
         .iter()
         .position(|candidate| candidate.task_id == task_id)
         .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    if !readiness_report.review_ready {
-        return Err(CommandError::SubAgentFailed(format!(
-            "reviewer verdict refused because readiness failed: {task_id}"
-        )));
-    }
-
     let verdict = normalize_reviewer_verdict(verdict, readiness_report, evidence)?;
     let previous_rejections = reviewer_rejection_count(&tasks[index]);
     let previous_delta_fingerprint = last_reviewer_delta_fingerprint(&tasks[index]);
@@ -1395,7 +1403,23 @@ fn failure_class_str(class: InferenceFailureClass) -> &'static str {
         InferenceFailureClass::RateLimit => "rate_limit",
         InferenceFailureClass::AuthenticationFailure => "authentication_failure",
         InferenceFailureClass::PermanentConfigurationError => "permanent_configuration_error",
+        InferenceFailureClass::OutputBudgetExhausted => "output_budget_exhausted",
         InferenceFailureClass::Unknown => "unknown",
+    }
+}
+
+/// Classify a reviewer run that returned successfully at the transport level
+/// but whose output did not parse into a verdict. A `length` finish reason
+/// means the model exhausted its output budget before completing the JSON —
+/// deterministic for an identical request, so it must not enter the blind
+/// transient-retry ladder. Anything else stays `Unknown`.
+pub(crate) fn classify_reviewer_parse_failure(
+    finish_reason: Option<&str>,
+) -> InferenceFailureClass {
+    if finish_reason == Some("length") {
+        InferenceFailureClass::OutputBudgetExhausted
+    } else {
+        InferenceFailureClass::Unknown
     }
 }
 
@@ -1438,9 +1462,18 @@ pub(crate) fn apply_reviewer_inference_failure_to_task(
         }
         InferenceFailureClass::ProviderTransportFailure
         | InferenceFailureClass::RateLimit
-        | InferenceFailureClass::Unknown => {
+        | InferenceFailureClass::Unknown
+        | InferenceFailureClass::OutputBudgetExhausted => {
+            // Budget exhaustion is deterministic for an identical request:
+            // exactly one retry (which runs with a raised output budget), then
+            // the failure lane. Transient classes keep the full retry ladder.
+            let class_retry_cap = if class == InferenceFailureClass::OutputBudgetExhausted {
+                MAX_OUTPUT_BUDGET_RETRIES
+            } else {
+                MAX_REVIEW_INFERENCE_RETRIES
+            };
             let next_count = current_count.saturating_add(1);
-            if next_count > MAX_REVIEW_INFERENCE_RETRIES {
+            if next_count > class_retry_cap {
                 task.review_retry = Some(ReviewRetryState {
                     retry_count: current_count,
                     next_retry_ts: None,
@@ -1562,6 +1595,11 @@ pub(crate) fn apply_reviewer_verdict_inner(
         crate::task_executor::QueueWakeTrigger::PhaseComplete,
         "reviewer verdict applied",
     );
+    // §13: a verdict that lands the task in failed_pending_review escalates to
+    // the CAVEMAN failure lane immediately (user override remains available).
+    if failure_lane_eligible(&outcome.task) {
+        start_failure_lane_for_task(app, task_id);
+    }
     Ok(outcome.task)
 }
 
@@ -1623,11 +1661,290 @@ fn command_error_message(error: &CommandError) -> String {
         .unwrap_or_else(|| format!("{error:?}"))
 }
 
-pub(crate) fn pending_review_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
-    Ok(task_board::read_tasks(paths)?
+/// A failed task is eligible for the automated CAVEMAN failure lane unless it
+/// is parked behind a prerequisite (its wake source is the prerequisite
+/// completing, not another lane decision).
+pub(crate) fn failure_lane_eligible(task: &TaskBoardTask) -> bool {
+    task.status == TaskStatus::FailedPendingReview && task.waiting_for_prerequisite.is_none()
+}
+
+/// Count of automated failure-lane `retry` decisions already spent on a task.
+pub(crate) fn failure_lane_auto_retries(task: &TaskBoardTask) -> u32 {
+    task.agentic
+        .as_ref()
+        .map(|metadata| {
+            metadata
+                .attempt_ledger
+                .iter()
+                .filter(|entry| entry.actor == FAILURE_LANE_ACTOR && entry.decision == "retry")
+                .count() as u32
+        })
+        .unwrap_or(0)
+}
+
+/// Deterministic guard over the model's judgment: a `retry` decision past the
+/// auto-retry budget is not applied — the task is left for the user instead.
+pub(crate) fn should_defer_failure_lane_decision(
+    task: &TaskBoardTask,
+    decision: &FailureLaneDecision,
+) -> Option<String> {
+    if decision.decision == FailureLaneDecisionKind::Retry
+        && failure_lane_auto_retries(task) >= MAX_FAILURE_LANE_AUTO_RETRIES
+    {
+        return Some(format!(
+            "failure-lane auto-retry budget exhausted ({MAX_FAILURE_LANE_AUTO_RETRIES}); awaiting user decision"
+        ));
+    }
+    None
+}
+
+pub(crate) fn parse_failure_lane_decision(content: &str) -> CommandResult<FailureLaneDecision> {
+    let trimmed = content.trim();
+    let json_text = if trimmed.starts_with("```") && trimmed.ends_with("```") {
+        trimmed
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim()
+    } else {
+        trimmed
+    };
+    serde_json::from_str::<FailureLaneDecision>(json_text).map_err(|error| {
+        CommandError::SubAgentFailed(format!("parse failure lane decision JSON: {error}"))
+    })
+}
+
+fn build_failure_lane_messages(
+    paths: &CodeDwellerPaths,
+    task: &TaskBoardTask,
+    packet: &ReviewerEvidencePacket,
+    auto_retries_used: u32,
+) -> CommandResult<Vec<Value>> {
+    let soul_path = paths.cavemen.join("CAVEMAN.md");
+    let soul_prompt =
+        fs::read_to_string(&soul_path).unwrap_or_else(|_| FAILURE_LANE_FALLBACK_PROMPT.to_string());
+    let mut payload = json!({
+        "taskId": task.task_id,
+        "parentTaskId": parent_task_id(task),
+        "taskDescription": task.description,
+        "completionCriteria": task.completion_criteria,
+        "blockerType": task.blocker_type.map(blocker_type_str),
+        "error": task.error,
+        "reviewerNotes": task.reviewer_notes,
+        "priorRejectionHistory": task.rejection_history,
+        "attemptLedger": task.agentic.as_ref().map(|m| &m.attempt_ledger),
+        "expectedDeliverables": task.agentic.as_ref().map(|m| &m.expected_deliverables),
+        "readinessReport": packet.readiness_report,
+        "sanitizedEvidenceSummary": packet.readiness_report.evidence_summary,
+        "autoRetryBudget": {
+            "used": auto_retries_used,
+            "max": MAX_FAILURE_LANE_AUTO_RETRIES,
+        },
+        "decisionContract": {
+            "decision": ["retry", "accept_partial", "abandon", "insert_prerequisite"],
+            "reason": "required: one sentence explaining the decision",
+            "blockerType": ["quality_defect", "missing_input", "tool_limitation", "dependency_missing", "scope_mismatch"],
+            "retryAllowedOnlyFor": ["quality_defect", "scope_mismatch"],
+            "prerequisite": {
+                "requiredWhen": "decision is insert_prerequisite",
+                "blockedTaskId": "the failed task id",
+                "reason": "why the task cannot succeed as-is",
+                "requiredEvidence": ["evidence the prerequisite must acquire"],
+                "prerequisiteTitle": "imperative title for the prerequisite task",
+                "successCriteria": ["how the prerequisite is judged complete"]
+            }
+        }
+    });
+    sanitize_json_value(&mut payload);
+    let payload = serde_json::to_string_pretty(&payload).map_err(|error| {
+        CommandError::SerializationFailed(format!("serialize failure lane packet: {error}"))
+    })?;
+    Ok(vec![
+        json!({
+            "role": "system",
+            "content": format!(
+                "{}\n\nReturn a single JSON object matching the decision contract. Do not execute or rewrite worker output.",
+                soul_prompt.trim()
+            ),
+        }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "Decide the failure-lane outcome for this failed delegated subtask.\n\n{payload}"
+            ),
+        }),
+    ])
+}
+
+pub(crate) fn start_failure_lane_for_task(app: &tauri::AppHandle, task_id: &str) {
+    let app = app.clone();
+    let task_id = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let _ = run_failure_lane_for_task_from_app(&app, &task_id).await;
+    });
+}
+
+/// Automated CAVEMAN failure lane (E2E doc §13): a `failed_pending_review`
+/// task gets a model-driven decision through the same guarded apply path as
+/// the user's Failure Review UI. Any inference/parse/validation failure — or a
+/// decision past the auto-retry budget — leaves the task in the UI: the user
+/// override is the fallback and always wins a race (the apply path re-checks
+/// eligibility on fresh state).
+pub(crate) async fn run_failure_lane_for_task_from_app(
+    app: &tauri::AppHandle,
+    task_id: &str,
+) -> CommandResult<TaskBoardTask> {
+    use crate::{
+        autonomous::AutonomousState,
+        browser_controller::BrowserControllerState,
+        inference::{self, GenerateParams, InferenceState, InferenceToolConfig},
+        sidecar::LlamaSidecarState,
+        subscription::SubscriptionState,
+        task_board::TaskBoardState,
+    };
+
+    let paths = app
+        .try_state::<CodeDwellerPaths>()
+        .ok_or_else(|| CommandError::SubAgentFailed("paths state unavailable".to_string()))?;
+    let sidecar = app.try_state::<LlamaSidecarState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("inference sidecar state unavailable".to_string())
+    })?;
+    let inference_state = app
+        .try_state::<InferenceState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("inference state unavailable".to_string()))?;
+    let autonomous_state = app
+        .try_state::<AutonomousState>()
+        .ok_or_else(|| CommandError::SubAgentFailed("autonomous state unavailable".to_string()))?;
+    let subscription_state = app.try_state::<SubscriptionState>().ok_or_else(|| {
+        CommandError::SubAgentFailed("subscription state unavailable".to_string())
+    })?;
+    let board_state = app.try_state::<TaskBoardState>();
+    let browser_state = app.try_state::<BrowserControllerState>();
+
+    let task = task_board::read_tasks(paths.inner())?
         .into_iter()
-        .filter(|task| task.status == TaskStatus::PendingAgentReview)
-        .collect())
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    if !failure_lane_eligible(&task) {
+        return Err(CommandError::SubAgentFailed(format!(
+            "task not eligible for failure lane: {task_id}"
+        )));
+    }
+    let packet = load_reviewer_evidence_packet(paths.inner(), &task)?;
+    let auto_retries_used = failure_lane_auto_retries(&task);
+    let messages = build_failure_lane_messages(paths.inner(), &task, &packet, auto_retries_used)?;
+    let _ = task_board::emit_task_event(
+        app,
+        paths.inner(),
+        ExecutionEventType::FailureLaneStarted,
+        json!({
+            "taskId": task_id,
+            "decidedBy": "CAVEMAN",
+            "blockerType": task.blocker_type.map(blocker_type_str),
+            "autoRetriesUsed": auto_retries_used,
+        }),
+    );
+
+    // Judgment-only call: no tools (the packet carries the evidence), output
+    // uncapped for the same reason the reviewer is uncapped.
+    let tool_config = InferenceToolConfig {
+        enabled: false,
+        model_tool_transport_policy: None,
+        metadata: None,
+        allowed_tools: Vec::new(),
+    };
+    let request_id = format!("failure-lane-{task_id}-{}", Uuid::new_v4());
+    let result = inference::generate_internal(
+        app,
+        paths.inner(),
+        sidecar.inner(),
+        inference_state.inner(),
+        autonomous_state.inner(),
+        subscription_state.inner(),
+        browser_state.as_ref().map(|state| state.inner()),
+        board_state.as_ref().map(|state| state.inner()),
+        tool_config,
+        messages,
+        GenerateParams {
+            max_tokens: None,
+            temperature: Some(0.1),
+            top_p: Some(0.9),
+            ..GenerateParams::default()
+        },
+        request_id,
+    )
+    .await;
+
+    let defer = |reason: String| {
+        let _ = task_board::emit_task_event(
+            app,
+            paths.inner(),
+            ExecutionEventType::FailureLaneDeferredToUser,
+            json!({
+                "taskId": task_id,
+                "reason": crate::agentic_evidence::sanitize_content(&reason),
+            }),
+        );
+    };
+
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            defer(format!(
+                "failure lane inference failed: {}",
+                command_error_message(&error)
+            ));
+            return Err(error);
+        }
+    };
+    let mut decision = match parse_failure_lane_decision(&outcome.generated_content) {
+        Ok(decision) => decision,
+        Err(error) => {
+            defer(format!(
+                "failure lane decision unparseable: {}",
+                command_error_message(&error)
+            ));
+            return Err(error);
+        }
+    };
+    // Integrity: the prerequisite always blocks THIS task, whatever the model wrote.
+    if let Some(prerequisite) = decision.prerequisite.as_mut() {
+        prerequisite.blocked_task_id = task_id.to_string();
+    }
+
+    // Re-read: the user may have decided in the Failure Review UI while the
+    // model was thinking. Their decision wins; ours is dropped silently.
+    let fresh = task_board::read_tasks(paths.inner())?
+        .into_iter()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
+    if !failure_lane_eligible(&fresh) {
+        return Ok(fresh);
+    }
+    if let Some(reason) = should_defer_failure_lane_decision(&fresh, &decision) {
+        defer(reason);
+        return Ok(fresh);
+    }
+    match apply_failure_lane_decision_inner(app, paths.inner(), task_id, decision) {
+        Ok(applied) => {
+            // A retry/prerequisite/partial decision can unblock queued work.
+            crate::task_executor::wake_from_app(
+                app,
+                crate::task_executor::QueueWakeTrigger::TaskStateChanged,
+                "automated failure lane decision",
+            );
+            Ok(applied)
+        }
+        Err(error) => {
+            // The backend guards rejected the model's decision (e.g. retry on a
+            // prerequisite-type blocker). The task stays with the user.
+            defer(format!(
+                "failure lane decision rejected: {}",
+                command_error_message(&error)
+            ));
+            Err(error)
+        }
+    }
 }
 
 fn retry_state_due(task: &TaskBoardTask) -> bool {
@@ -1657,20 +1974,32 @@ pub(crate) fn start_reviewer_recovery_sweep(app: &tauri::AppHandle) {
         let Some(paths) = app.try_state::<CodeDwellerPaths>() else {
             return;
         };
-        let Ok(tasks) = pending_review_tasks(paths.inner()) else {
+        let Ok(tasks) = task_board::read_tasks(paths.inner()) else {
             return;
         };
         for task in tasks {
-            let should_start = task.review_retry.is_none()
-                || retry_state_due(&task)
-                || matches!(
-                    task.review_retry
-                        .as_ref()
-                        .and_then(|retry| retry.failure_class),
-                    Some(InferenceFailureClass::LocalModelUnavailable)
-                );
-            if should_start {
-                start_reviewer_for_task(&app, &task.task_id);
+            match task.status {
+                TaskStatus::PendingAgentReview => {
+                    let should_start = task.review_retry.is_none()
+                        || retry_state_due(&task)
+                        || matches!(
+                            task.review_retry
+                                .as_ref()
+                                .and_then(|retry| retry.failure_class),
+                            Some(InferenceFailureClass::LocalModelUnavailable)
+                        );
+                    if should_start {
+                        start_reviewer_for_task(&app, &task.task_id);
+                    }
+                }
+                // §21.3: failed tasks awaiting a lane decision get the same
+                // wake sources (startup, modelLoaded) as pending reviews.
+                TaskStatus::FailedPendingReview => {
+                    if failure_lane_eligible(&task) {
+                        start_failure_lane_for_task(&app, &task.task_id);
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -1718,19 +2047,8 @@ pub(crate) async fn run_reviewer_for_task_from_app(
         )));
     }
     let packet = load_reviewer_evidence_packet(paths.inner(), &task)?;
-    if !packet.readiness_report.review_ready {
-        mark_pending_review_readiness_failure_inner(
-            app,
-            paths.inner(),
-            task_id,
-            &packet.readiness_report,
-        )?;
-        return Err(CommandError::SubAgentFailed(format!(
-            "reviewer refused readiness failure for task: {task_id}"
-        )));
-    }
     let messages = build_reviewer_messages(paths.inner(), &task, &packet)?;
-    let allowed_tools = vec!["read_file".to_string(), "read_json".to_string()];
+    let allowed_tools = reviewer_allowed_tools()?;
     let tool_config = InferenceToolConfig {
         enabled: true,
         model_tool_transport_policy: None,
@@ -1768,7 +2086,13 @@ pub(crate) async fn run_reviewer_for_task_from_app(
         tool_config,
         messages,
         GenerateParams {
-            max_tokens: Some(1024),
+            // Uncapped output, like the chat lane: reasoning tokens count
+            // against max_tokens, so a hard cap silently caps review depth —
+            // the review of a large artifact needs whatever thinking it needs.
+            // Runaway is bounded by the context window; a `length` finish at
+            // that bound is classified OutputBudgetExhausted (one retry, then
+            // the failure lane), never blind-retried.
+            max_tokens: None,
             temperature: Some(0.1),
             top_p: Some(0.9),
             ..GenerateParams::default()
@@ -1779,6 +2103,7 @@ pub(crate) async fn run_reviewer_for_task_from_app(
 
     match result {
         Ok(outcome) => {
+            let finish_reason = outcome.done.finish_reason.clone();
             let raw = outcome.generated_content;
             let parsed = parse_reviewer_verdict_json(&raw).and_then(|verdict| {
                 normalize_reviewer_verdict(verdict, &packet.readiness_report, &packet.evidence)
@@ -1792,7 +2117,7 @@ pub(crate) async fn run_reviewer_for_task_from_app(
                         app,
                         paths.inner(),
                         task_id,
-                        InferenceFailureClass::Unknown,
+                        classify_reviewer_parse_failure(finish_reason.as_deref()),
                     )?;
                     Err(error)
                 }
@@ -1806,49 +2131,19 @@ pub(crate) async fn run_reviewer_for_task_from_app(
     }
 }
 
-fn mark_pending_review_readiness_failure_inner(
-    app: &tauri::AppHandle,
-    paths: &CodeDwellerPaths,
-    task_id: &str,
-    report: &VerifierReport,
-) -> CommandResult<TaskBoardTask> {
-    let mut tasks = task_board::read_tasks(paths)?;
-    let index = tasks
-        .iter()
-        .position(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    let error = sanitize_content(&format!(
-        "Readiness verification failed before reviewer: {}",
-        report.hard_blockers.join("; ")
-    ));
-    tasks[index].error = Some(error.clone());
-    tasks[index].review_retry = None;
-    let lane = lane_record(&tasks[index], AgentLaneStatus::Blocked, false);
-    if let Some(metadata) = tasks[index].agentic.as_mut() {
-        metadata.blocked_reason = Some("verifier_readiness".to_string());
-        metadata.lane_state = Some(lane);
-    }
-    transition_task_status(
-        &mut tasks[index],
-        TaskStatus::Failed,
-        Some("SYSTEM_VERIFIER".to_string()),
-    );
-    let task = tasks[index].clone();
-    task_board::write_tasks(paths, &tasks)?;
-    crate::task_board::try_recompute_phases(app, paths, &task);
-    task_board::emit_task_event(
-        app,
-        paths,
-        ExecutionEventType::TaskFailed,
-        json!({
-            "taskId": task_id,
-            "error": error,
-            "failureKind": "verifier_readiness",
-            "report": report,
-        }),
-    )?;
-    task_board::emit_board_updated(app, paths)?;
-    Ok(task)
+fn reviewer_allowed_tools() -> CommandResult<Vec<String>> {
+    crate::soul_capability_matrix::soul_capability(REVIEWER_SOUL)
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!(
+                "{REVIEWER_SOUL} missing from soul capability matrix"
+            ))
+        })
+        .map(|cap| {
+            cap.granted_tools
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect()
+        })
 }
 
 pub(crate) fn handle_reviewer_inference_failure_inner(
@@ -1880,6 +2175,11 @@ pub(crate) fn handle_reviewer_inference_failure_inner(
     task_board::emit_board_updated(app, paths)?;
     if let Some(delay_ms) = retry_delay {
         schedule_reviewer_retry_timer(app, task_id, class, retry_count, delay_ms);
+    }
+    // Retry exhaustion / terminal inference failure lands the task in
+    // failed_pending_review — escalate to the CAVEMAN failure lane (§13).
+    if failure_lane_eligible(&task) {
+        start_failure_lane_for_task(app, task_id);
     }
     Ok(task)
 }
@@ -1966,6 +2266,29 @@ mod tests {
             blocker_type: None,
             review_retry: None,
         }
+    }
+
+    #[test]
+    fn reviewer_allowed_tools_comes_from_capability_matrix() {
+        assert_eq!(
+            reviewer_allowed_tools().unwrap(),
+            vec![
+                "read_file",
+                "read_file_range",
+                "read_around_match",
+                "read_json",
+                "search_files",
+                "list_directory",
+                "search_large_file",
+                "read_large_file_range",
+                "git_status",
+                "git_diff",
+                "git_branches",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
     }
 
     fn ready_report() -> VerifierReport {
@@ -2127,7 +2450,10 @@ mod tests {
                 "preserve all evidence paths".to_string()
             ]
         );
-        assert_eq!(retry.forbidden, vec!["do not repeat the source audit".to_string()]);
+        assert_eq!(
+            retry.forbidden,
+            vec!["do not repeat the source audit".to_string()]
+        );
         assert_eq!(
             retry.reason,
             "Use findings.txt as source material and produce findings.md."
@@ -2138,26 +2464,38 @@ mod tests {
     fn repeated_same_rejection_escalates_by_delta_fingerprint_not_evidence_fingerprint() {
         let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
         let first_verdict = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
-            .with_repair(RejectionClass::WrongFormat, &["findings.txt"], "convert_to_markdown");
+            .with_repair(
+                RejectionClass::WrongFormat,
+                &["findings.txt"],
+                "convert_to_markdown",
+            );
         let first_fingerprint = delta_fingerprint(&first_verdict).unwrap();
-        task.agentic.as_mut().unwrap().attempt_ledger.push(AttemptLedgerEntry {
-            at: "2026-06-05T00:00:00Z".to_string(),
-            actor: "REVIEWER".to_string(),
-            decision: "reject".to_string(),
-            summary: "first same reject".to_string(),
-            model_called: true,
-            retry_constraints: None,
-            correction_packet: first_verdict.correction_packet.clone(),
-            rejection_class: Some(RejectionClass::WrongFormat),
-            targeted_files: vec!["findings.txt".to_string()],
-            required_action: Some("convert_to_markdown".to_string()),
-            delta_fingerprint: Some(first_fingerprint),
-        });
+        task.agentic
+            .as_mut()
+            .unwrap()
+            .attempt_ledger
+            .push(AttemptLedgerEntry {
+                at: "2026-06-05T00:00:00Z".to_string(),
+                actor: "REVIEWER".to_string(),
+                decision: "reject".to_string(),
+                summary: "first same reject".to_string(),
+                model_called: true,
+                retry_constraints: None,
+                correction_packet: first_verdict.correction_packet.clone(),
+                rejection_class: Some(RejectionClass::WrongFormat),
+                targeted_files: vec!["findings.txt".to_string()],
+                required_action: Some("convert_to_markdown".to_string()),
+                delta_fingerprint: Some(first_fingerprint),
+            });
         task.last_evidence_fingerprint = Some("old-evidence".to_string());
         let mut tasks = vec![task];
 
         let second_verdict = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
-            .with_repair(RejectionClass::WrongFormat, &["findings.txt"], "convert_to_markdown");
+            .with_repair(
+                RejectionClass::WrongFormat,
+                &["findings.txt"],
+                "convert_to_markdown",
+            );
         let outcome = apply_reviewer_verdict_to_tasks(
             &mut tasks,
             "sub-1",
@@ -2181,25 +2519,36 @@ mod tests {
     fn changed_evidence_does_not_block_focused_retry_when_delta_changes() {
         let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
         let prior = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
-            .with_repair(RejectionClass::WrongFormat, &["findings.txt"], "convert_to_markdown");
-        task.agentic.as_mut().unwrap().attempt_ledger.push(AttemptLedgerEntry {
-            at: "2026-06-05T00:00:00Z".to_string(),
-            actor: "REVIEWER".to_string(),
-            decision: "reject".to_string(),
-            summary: "prior reject".to_string(),
-            model_called: true,
-            retry_constraints: None,
-            correction_packet: prior.correction_packet.clone(),
-            rejection_class: Some(RejectionClass::WrongFormat),
-            targeted_files: vec!["findings.txt".to_string()],
-            required_action: Some("convert_to_markdown".to_string()),
-            delta_fingerprint: delta_fingerprint(&prior),
-        });
+            .with_repair(
+                RejectionClass::WrongFormat,
+                &["findings.txt"],
+                "convert_to_markdown",
+            );
+        task.agentic
+            .as_mut()
+            .unwrap()
+            .attempt_ledger
+            .push(AttemptLedgerEntry {
+                at: "2026-06-05T00:00:00Z".to_string(),
+                actor: "REVIEWER".to_string(),
+                decision: "reject".to_string(),
+                summary: "prior reject".to_string(),
+                model_called: true,
+                retry_constraints: None,
+                correction_packet: prior.correction_packet.clone(),
+                rejection_class: Some(RejectionClass::WrongFormat),
+                targeted_files: vec!["findings.txt".to_string()],
+                required_action: Some("convert_to_markdown".to_string()),
+                delta_fingerprint: delta_fingerprint(&prior),
+            });
         task.last_evidence_fingerprint = Some("same-evidence".to_string());
         let mut tasks = vec![task];
 
-        let next = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect))
-            .with_repair(RejectionClass::SemanticMismatch, &["findings.md"], "add_risk_table");
+        let next = verdict(ReviewerDecision::Reject, Some(BlockerType::QualityDefect)).with_repair(
+            RejectionClass::SemanticMismatch,
+            &["findings.md"],
+            "add_risk_table",
+        );
         let outcome = apply_reviewer_verdict_to_tasks(
             &mut tasks,
             "sub-1",
@@ -2581,8 +2930,137 @@ mod tests {
         }
     }
 
+    // Regression (2026-07-02 incident): a reviewer run that hit its output
+    // token ceiling while reasoning (finishReason "length", zero visible JSON)
+    // was classified as transient `unknown` and blind-retried three times with
+    // the identical request/budget — failing identically each time.
     #[test]
-    fn reviewer_messages_refuse_readiness_failure() {
+    fn parse_failure_classification_keys_on_finish_reason() {
+        assert_eq!(
+            classify_reviewer_parse_failure(Some("length")),
+            InferenceFailureClass::OutputBudgetExhausted
+        );
+        assert_eq!(
+            classify_reviewer_parse_failure(Some("stop")),
+            InferenceFailureClass::Unknown
+        );
+        assert_eq!(
+            classify_reviewer_parse_failure(None),
+            InferenceFailureClass::Unknown
+        );
+    }
+
+    #[test]
+    fn output_budget_exhaustion_gets_one_retry_then_failure_lane() {
+        let mut task = base_task("sub-1", TaskStatus::PendingAgentReview);
+
+        // First exhaustion: one scheduled retry (which runs with a raised budget).
+        apply_reviewer_inference_failure_to_task(
+            &mut task,
+            InferenceFailureClass::OutputBudgetExhausted,
+        )
+        .unwrap();
+        assert_eq!(task.status, TaskStatus::PendingAgentReview);
+        let retry = task.review_retry.as_ref().unwrap();
+        assert_eq!(retry.retry_count, 1);
+        assert!(retry.next_retry_ts.is_some());
+        assert_eq!(
+            retry.failure_class,
+            Some(InferenceFailureClass::OutputBudgetExhausted)
+        );
+
+        // Second exhaustion: deterministic failure — no more blind retries.
+        apply_reviewer_inference_failure_to_task(
+            &mut task,
+            InferenceFailureClass::OutputBudgetExhausted,
+        )
+        .unwrap();
+        assert_eq!(task.status, TaskStatus::FailedPendingReview);
+        assert!(task
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("output_budget_exhausted"));
+    }
+
+    #[test]
+    fn failure_lane_eligibility_excludes_parked_and_non_failed_tasks() {
+        let failed = base_task("failed", TaskStatus::FailedPendingReview);
+        assert!(failure_lane_eligible(&failed));
+
+        let mut parked = base_task("parked", TaskStatus::FailedPendingReview);
+        parked.waiting_for_prerequisite = Some("task-prereq-1".to_string());
+        assert!(!failure_lane_eligible(&parked));
+
+        let pending = base_task("pending", TaskStatus::PendingAgentReview);
+        assert!(!failure_lane_eligible(&pending));
+    }
+
+    #[test]
+    fn failure_lane_retry_defers_to_user_once_auto_budget_is_spent() {
+        let lane_retry_entry = || AttemptLedgerEntry {
+            at: now(),
+            actor: FAILURE_LANE_ACTOR.to_string(),
+            decision: "retry".to_string(),
+            summary: "auto retry".to_string(),
+            model_called: true,
+            retry_constraints: None,
+            correction_packet: None,
+            rejection_class: None,
+            targeted_files: Vec::new(),
+            required_action: None,
+            delta_fingerprint: None,
+        };
+        let retry_decision = FailureLaneDecision {
+            decision: FailureLaneDecisionKind::Retry,
+            reason: "one more pass".to_string(),
+            blocker_type: Some(BlockerType::QualityDefect),
+            prerequisite: None,
+        };
+
+        let mut task = base_task("failed", TaskStatus::FailedPendingReview);
+        ensure_metadata(&mut task).attempt_ledger.push(lane_retry_entry());
+        assert_eq!(failure_lane_auto_retries(&task), 1);
+        // Budget not yet spent: retry may be applied.
+        assert!(should_defer_failure_lane_decision(&task, &retry_decision).is_none());
+
+        ensure_metadata(&mut task).attempt_ledger.push(lane_retry_entry());
+        assert_eq!(failure_lane_auto_retries(&task), 2);
+        // Budget spent: a retry decision is deferred to the user…
+        assert!(should_defer_failure_lane_decision(&task, &retry_decision).is_some());
+        // …but a non-retry decision is still applied.
+        let abandon = FailureLaneDecision {
+            decision: FailureLaneDecisionKind::Abandon,
+            reason: "unrecoverable".to_string(),
+            blocker_type: None,
+            prerequisite: None,
+        };
+        assert!(should_defer_failure_lane_decision(&task, &abandon).is_none());
+    }
+
+    #[test]
+    fn failure_lane_decision_parses_with_and_without_fences() {
+        let plain = parse_failure_lane_decision(
+            r#"{"decision":"accept_partial","reason":"criteria substantively met"}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.decision, FailureLaneDecisionKind::AcceptPartial);
+
+        let fenced = parse_failure_lane_decision(
+            "```json\n{\"decision\":\"insert_prerequisite\",\"reason\":\"missing logs\",\"blockerType\":\"tool_limitation\",\"prerequisite\":{\"blockedTaskId\":\"t1\",\"reason\":\"logs skipped\",\"requiredEvidence\":[\"runtime logs\"],\"prerequisiteTitle\":\"Collect logs\",\"successCriteria\":[\"logs attached\"]}}\n```",
+        )
+        .unwrap();
+        assert_eq!(
+            fenced.decision,
+            FailureLaneDecisionKind::InsertPrerequisite
+        );
+        assert_eq!(fenced.blocker_type, Some(BlockerType::ToolLimitation));
+
+        assert!(parse_failure_lane_decision("no json here").is_err());
+    }
+
+    #[test]
+    fn reviewer_messages_include_readiness_failure_for_judgment() {
         let mut report = ready_report();
         report.review_ready = false;
         report.hard_blockers = vec!["Source input not read".to_string()];
@@ -2598,13 +3076,17 @@ mod tests {
             root.join("src"),
         );
 
-        let result = build_reviewer_messages(
+        let messages = build_reviewer_messages(
             &paths,
             &base_task("sub-1", TaskStatus::PendingAgentReview),
             &packet,
-        );
+        )
+        .unwrap();
+        let serialized = serde_json::to_string(&messages).unwrap();
 
-        assert!(result.is_err());
+        assert!(serialized.contains("deterministic readiness report"));
+        assert!(serialized.contains("Source input not read"));
+        assert!(serialized.contains("needs retry"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2615,7 +3097,8 @@ mod tests {
             readiness_report: ready_report(),
             evidence_fingerprint: "fingerprint".to_string(),
         };
-        let root = std::env::temp_dir().join(format!("cd-reviewer-contract-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("cd-reviewer-contract-{}", std::process::id()));
         let paths = crate::paths::CodeDwellerPaths::from_roots(
             root.clone(),
             "test".to_string(),
@@ -2640,7 +3123,10 @@ mod tests {
             "permission_blocked",
             "dependency_unavailable",
         ] {
-            assert!(serialized.contains(required), "missing reviewer contract term {required}");
+            assert!(
+                serialized.contains(required),
+                "missing reviewer contract term {required}"
+            );
         }
         let _ = std::fs::remove_dir_all(root);
     }

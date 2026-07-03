@@ -204,8 +204,6 @@ pub struct ModelDownloadRequest {
     pub size_bytes: Option<u64>,
 }
 
-
-
 #[derive(Debug, Clone)]
 struct HuggingFaceGgufFile {
     path: String,
@@ -380,8 +378,6 @@ pub fn model_download_cancel(
     Ok(())
 }
 
-
-
 fn model_control_state(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -553,8 +549,6 @@ fn collect_models(
     }
     Ok(())
 }
-
-
 
 fn relative_model_id(paths: &CodeDwellerPaths, path: &Path) -> CommandResult<String> {
     let relative = path.strip_prefix(&paths.models).map_err(|error| {
@@ -1338,7 +1332,8 @@ async fn stream_download(
         if job.cancel.load(Ordering::SeqCst) {
             drop(out);
             let _ = fs::remove_file(&part);
-            let mut progress = download_progress(request, &filename, &quant_fallback, 0, total_bytes);
+            let mut progress =
+                download_progress(request, &filename, &quant_fallback, 0, total_bytes);
             progress.status = "cancelled".to_string();
             progress.percent = 0.0;
             emit_download_progress(app, paths, &progress);
@@ -1386,7 +1381,11 @@ async fn stream_download(
     fs::rename(&part, &target).map_err(|error| {
         CommandError::ModelControlFailed(format!("commit {}: {error}", target.display()))
     })?;
-    let final_total = if total_bytes > 0 { total_bytes } else { downloaded };
+    let final_total = if total_bytes > 0 {
+        total_bytes
+    } else {
+        downloaded
+    };
     let mut progress =
         download_progress(request, &filename, &quant_fallback, downloaded, final_total);
     progress.status = "complete".to_string();
@@ -1446,7 +1445,9 @@ fn provider_logo_url(name: &str) -> Option<&'static str> {
         "google deepmind" | "google" | "gemma" => {
             Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/gemma-color.png")
         }
-        "zhipu ai" => Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/zhipu-color.png"),
+        "zhipu ai" => {
+            Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/zhipu-color.png")
+        }
         "glm" => Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/zai.png"),
         "liquid ai" | "liquidai" => {
             Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/liquid.png")
@@ -1583,7 +1584,9 @@ async fn fetch_provider_logo(
     .map(str::to_string)
     .collect::<Vec<_>>();
 
-    let is_provider_card = family.map(|value| value.eq_ignore_ascii_case("provider")).unwrap_or(false);
+    let is_provider_card = family
+        .map(|value| value.eq_ignore_ascii_case("provider"))
+        .unwrap_or(false);
     let encoded_org = percent_encode_path_segment(org);
     let avatar = format!("https://huggingface.co/{encoded_org}/avatar");
 

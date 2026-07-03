@@ -1,0 +1,218 @@
+import { invoke } from "../diagnostics/transitionInstrumentation";
+
+export const LOGS_COMMANDS = {
+  listFiles: "logs_list_files",
+  rebuildIndex: "logs_rebuild_index",
+  queryEvents: "logs_query_events",
+  listFacets: "logs_list_facets",
+  getEventDetail: "logs_get_event_detail",
+  queryRelated: "logs_query_related",
+  listSessionActivity: "logs_list_session_activity",
+  getActivityDetail: "logs_get_activity_detail",
+} as const;
+
+export interface LogsQuery {
+  sessionId?: string | null;
+  category?: string | null;
+  requestId?: string | null;
+  runId?: string | null;
+  toolCallId?: string | null;
+  candidateId?: string | null;
+  permissionDecisionId?: string | null;
+  provenanceId?: string | null;
+  eventType?: string | null;
+  status?: string | null;
+  cause?: string | null;
+  text?: string | null;
+  date?: string | null;
+  logFile?: string | null;
+  limit?: number | null;
+}
+
+export interface LogsActivityQuery {
+  sessionId?: string | null;
+  category?: string | null;
+  text?: string | null;
+  logFile?: string | null;
+  limit?: number | null;
+}
+
+export interface LogSourceRef {
+  logFileRef: string;
+  lineNumber: number;
+  byteOffset: number;
+}
+
+export interface LogCorrelationIds {
+  requestId?: string | null;
+  runId?: string | null;
+  toolCallId?: string | null;
+  candidateId?: string | null;
+  permissionDecisionId?: string | null;
+  provenanceId?: string | null;
+}
+
+export interface LogIndexWarning {
+  warningId: string;
+  message: string;
+  logFileRef?: string | null;
+  lineNumber?: number | null;
+}
+
+export interface LogEventRecord {
+  eventId: string;
+  eventType: string;
+  timestamp?: string | null;
+  requestId?: string | null;
+  runId?: string | null;
+  sequence?: number | null;
+  source?: string | null;
+  visibility?: string | null;
+  toolCallId?: string | null;
+  candidateId?: string | null;
+  permissionDecisionId?: string | null;
+  provenanceId?: string | null;
+  status?: string | null;
+  cause?: string | null;
+  summary: string;
+  rawPreview: string;
+  logRef: LogSourceRef;
+  hasDetail: boolean;
+  redactionState: string;
+  correlationIds: LogCorrelationIds;
+  warnings: string[];
+}
+
+export interface LogsQueryResult {
+  events: LogEventRecord[];
+  warnings: LogIndexWarning[];
+  stale: boolean;
+  indexPath: string;
+}
+
+export interface LogsFacetResult {
+  categories: string[];
+  eventTypes: string[];
+  statuses: string[];
+  causes: string[];
+  logFiles: string[];
+  warnings: LogIndexWarning[];
+  indexPath: string;
+}
+
+export interface LogsRebuildReport {
+  indexPath: string;
+  indexedRecords: number;
+  sourceFiles: string[];
+  warningCount: number;
+  warnings: LogIndexWarning[];
+}
+
+export interface LogEventDetail {
+  event: LogEventRecord;
+  safeEventFields: unknown;
+  payloadPreview: string;
+  provenance: unknown;
+  correlationIds: LogCorrelationIds;
+  sourceLogRef: LogSourceRef;
+  redactionState: string;
+  warnings: string[];
+}
+
+export interface LogsFileList {
+  days: string[];
+  files: string[];
+  indexPath: string;
+}
+
+export type RuntimeActivityKind =
+  | "toolExecution"
+  | "permissionDecision"
+  | "error"
+  | "modelRun"
+  | "finalAnswer"
+  | "rawEvent";
+
+export interface RuntimeRawEventRef {
+  eventId?: string | null;
+  logFile?: string | null;
+  lineNumber?: number | null;
+  byteOffset?: number | null;
+}
+
+export interface RuntimeActivityItem {
+  id: string;
+  kind: RuntimeActivityKind;
+  category: string;
+  sessionId?: string | null;
+  runId?: string | null;
+  requestId?: string | null;
+  toolCallId?: string | null;
+  title: string;
+  summary: string;
+  status?: string | null;
+  severity?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  durationMs?: number | null;
+  primaryLabel?: string | null;
+  primaryValue?: string | null;
+  rawEventRefs: RuntimeRawEventRef[];
+}
+
+export interface LogsActivityFacets {
+  categories: string[];
+  statuses: string[];
+  kinds: RuntimeActivityKind[];
+}
+
+export interface LogsActivityResponse {
+  items: RuntimeActivityItem[];
+  count: number;
+  limit: number;
+  hasMore: boolean;
+  facets: LogsActivityFacets;
+  warnings: LogIndexWarning[];
+  indexPath: string;
+}
+
+export interface RuntimeActivityDetail {
+  activity: RuntimeActivityItem;
+  whatHappened: string;
+  whereItHappened: string[];
+  timelineSummary: string[];
+  technicalDetails: string[];
+  rawEvents: LogEventDetail[];
+}
+
+export function logsListFiles(): Promise<LogsFileList> {
+  return invoke<LogsFileList>(LOGS_COMMANDS.listFiles);
+}
+
+export function logsRebuildIndex(): Promise<LogsRebuildReport> {
+  return invoke<LogsRebuildReport>(LOGS_COMMANDS.rebuildIndex);
+}
+
+export function logsQueryEvents(query: LogsQuery): Promise<LogsQueryResult> {
+  return invoke<LogsQueryResult>(LOGS_COMMANDS.queryEvents, { query });
+}
+
+export function logsListFacets(query: LogsQuery): Promise<LogsFacetResult> {
+  return invoke<LogsFacetResult>(LOGS_COMMANDS.listFacets, { query });
+}
+
+export function logsGetEventDetail(eventId: string): Promise<LogEventDetail | null> {
+  return invoke<LogEventDetail | null>(LOGS_COMMANDS.getEventDetail, { eventId });
+}
+
+export function logsQueryRelated(eventId: string): Promise<LogsQueryResult> {
+  return invoke<LogsQueryResult>(LOGS_COMMANDS.queryRelated, { query: { eventId } });
+}
+
+export function logsListSessionActivity(query: LogsActivityQuery): Promise<LogsActivityResponse> {
+  return invoke<LogsActivityResponse>(LOGS_COMMANDS.listSessionActivity, { query });
+}
+
+export function logsGetActivityDetail(activityId: string): Promise<RuntimeActivityDetail | null> {
+  return invoke<RuntimeActivityDetail | null>(LOGS_COMMANDS.getActivityDetail, { activityId });
+}

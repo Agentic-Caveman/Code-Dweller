@@ -16,6 +16,8 @@ export type AgenticPlanOutcomeKind =
 export interface AgenticPlanRequest {
   /** The user's original work request (the planner plans for this verbatim). */
   userRequest: string;
+  /** Optional user-facing request to use if planning fails and a review card is created. */
+  displayUserRequest?: string;
   /** Backend-owned chat bubble id so plan/worker events correlate to chat. */
   hostMessageId: string;
   /** Source chat mode so the backend can choose the matching primary soul. */
@@ -34,6 +36,8 @@ export interface AgenticPlanResponse {
   repairSucceeded: boolean;
   originalPlanChecksum: string | null;
   repairedPlanChecksum: string | null;
+  /** The `needs_planning_review` parent task id created/updated for a `parse_failed` outcome. */
+  parentTaskId: string | null;
 }
 
 export function agenticPlanRequest(request: AgenticPlanRequest): Promise<AgenticPlanResponse> {

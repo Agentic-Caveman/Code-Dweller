@@ -36,6 +36,11 @@ export interface GenerateParams {
   presencePenalty?: number;
   stop?: string[];
   suppressThinking?: boolean;
+  enableTools?: boolean;
+  allowedTools?: string[];
+  toolChoice?: unknown;
+  returnOnToolCall?: boolean;
+  grammar?: string;
 }
 
 export type NoThinkMechanism =

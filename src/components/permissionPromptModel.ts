@@ -9,23 +9,23 @@ export type PermissionPromptDetail = {
 
 export type PermissionPromptView = {
   title: string;
-  risk: string;
-  agentIntent: string | null;
+  agentIntentText: string;
+  agentIntentAvailable: boolean;
   assessment: string;
   targetDetails: PermissionPromptDetail[];
-  auditDetails: PermissionPromptDetail[];
-  verifiedFacts: string[];
-  uncertainty: string | null;
   missingFields: string[];
 };
 
 const MISSING_TITLE = "Missing permission title";
-const MISSING_RISK = "Missing permission risk";
-const MISSING_REASON = "Missing permission reason";
+const MISSING_ASSESSMENT = "Review the requested action and target before approving.";
 const MISSING_TARGET = "Missing target details";
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function bool(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
 }
 
 function detail(label: string, value: unknown, pre = false): PermissionPromptDetail | null {
@@ -43,18 +43,22 @@ function targetDetails(targetView: unknown): PermissionPromptDetail[] {
     detail("Command", target.commandPreview, true),
     detail("url", target.url),
     detail("query", target.query),
+    detail("origin", target.origin),
   ].filter((entry): entry is PermissionPromptDetail => entry !== null);
 }
 
-function plainRisk(value: string): { risk: string; uncertainty: string | null } {
+function isDebugClassifierText(value: string | undefined): boolean {
+  if (!value) return false;
+  const lower = value.toLowerCase();
+  return lower.includes("opaque") || lower.includes("encoded") || lower.includes("piped-down");
+}
+
+function plainRisk(value: string): string {
   const lower = value.toLowerCase();
   if (lower.includes("opaque") || lower.includes("encoded") || lower.includes("piped-down")) {
-    return {
-      risk: "Code Dweller cannot clearly classify this command.",
-      uncertainty: "It may use shell features that make its effect harder to verify.",
-    };
+    return "Code Dweller cannot clearly classify this command.";
   }
-  return { risk: value, uncertainty: null };
+  return value;
 }
 
 export function permissionMissingFields(request: PermissionRequestEvent): string[] {
@@ -86,30 +90,23 @@ export function buildPermissionPromptView(
   const missingFields = permissionMissingFields(request);
   if (diagnostic) logPermissionMissingFields(missingFields, diagnostic);
   const targets = targetDetails(request.targetView);
-  const actionClass = str(request.actionClass) ?? request.actionType;
-  const risk = plainRisk(str(request.userFacingRisk) ?? MISSING_RISK);
+  const agentIntentAvailable = bool(request.agentIntentAvailable) ?? Boolean(str(request.agentIntentText) ?? str(request.agentIntent));
+  const agentIntentText = agentIntentAvailable
+    ? str(request.agentIntentText) ?? str(request.agentIntent) ?? "No agent-stated intent available."
+    : str(request.agentIntentText) ?? "No separate agent intent was provided for this request.";
+  const rawRisk = str(request.userFacingRisk);
+  const assessment = plainRisk(
+      str(request.appAssessmentText) ??
+      str(request.reason) ??
+      (rawRisk && !isDebugClassifierText(rawRisk) ? rawRisk : MISSING_ASSESSMENT),
+  );
 
   return {
     title: str(request.userFacingTitle) ?? MISSING_TITLE,
-    risk: risk.risk,
-    agentIntent: str(request.agentIntent) ?? null,
-    assessment: str(request.reason) ?? MISSING_REASON,
+    agentIntentText: agentIntentAvailable ? agentIntentText : "",
+    agentIntentAvailable,
+    assessment,
     targetDetails: targets.length > 0 ? targets : [{ label: "targetView", value: MISSING_TARGET }],
-    verifiedFacts: [
-      actionClass ? `Code Dweller classifies this as ${actionClass.replace(/^action:/, "").replace(/-/g, " ")}.` : null,
-    ].filter((entry): entry is string => entry !== null),
-    uncertainty: risk.uncertainty,
-    auditDetails: [
-      detail("toolName", request.toolName),
-      detail("toolCallId", request.toolCallId),
-      detail("actionClass", actionClass),
-      detail("actionType", request.actionType),
-      // SEC-ORIGIN-001: surface provenance (user gesture vs agent path) so the
-      // person approving can see who requested the protected action.
-      detail("origin", request.origin),
-      detail("requestId", request.requestId),
-      detail("rawRisk", request.userFacingRisk),
-    ].filter((entry): entry is PermissionPromptDetail => entry !== null),
     missingFields,
   };
 }

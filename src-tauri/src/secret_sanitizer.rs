@@ -101,11 +101,32 @@ pub fn detect(text: &str) -> DetectionResult {
     let bytes = text.as_bytes();
     let mut raw: Vec<SecretMatch> = Vec::new();
 
-    scan_prefix_exact(bytes, b"AKIA", |b| b.is_ascii_digit() || b.is_ascii_uppercase(), 16, "aws-access-key", &mut raw);
-    scan_prefix_min(bytes, b"sk_live_", is_base62, 16, "stripe-secret-key", &mut raw);
+    scan_prefix_exact(
+        bytes,
+        b"AKIA",
+        |b| b.is_ascii_digit() || b.is_ascii_uppercase(),
+        16,
+        "aws-access-key",
+        &mut raw,
+    );
+    scan_prefix_min(
+        bytes,
+        b"sk_live_",
+        is_base62,
+        16,
+        "stripe-secret-key",
+        &mut raw,
+    );
     scan_github(bytes, &mut raw);
     scan_slack(bytes, &mut raw);
-    scan_prefix_exact(bytes, b"AIza", is_google_body, 35, "google-api-key", &mut raw);
+    scan_prefix_exact(
+        bytes,
+        b"AIza",
+        is_google_body,
+        35,
+        "google-api-key",
+        &mut raw,
+    );
     scan_jwt(bytes, &mut raw);
     scan_pem(text, &mut raw);
     scan_entropy(bytes, &mut raw);
@@ -128,7 +149,11 @@ fn scan_prefix_exact(
             let bs = i + prefix.len();
             let end = bs + n;
             if bytes[bs..end].iter().all(|&b| body(b)) && boundary_after(bytes, end) {
-                out.push(SecretMatch { start: i, end, kind });
+                out.push(SecretMatch {
+                    start: i,
+                    end,
+                    kind,
+                });
                 i = end;
                 continue;
             }
@@ -156,7 +181,11 @@ fn scan_prefix_min(
                 j += 1;
             }
             if j - bs >= min && boundary_after(bytes, j) {
-                out.push(SecretMatch { start: i, end: j, kind });
+                out.push(SecretMatch {
+                    start: i,
+                    end: j,
+                    kind,
+                });
                 i = j;
                 continue;
             }
@@ -181,7 +210,11 @@ fn scan_github(bytes: &[u8], out: &mut Vec<SecretMatch>) {
                 j += 1;
             }
             if j - bs >= 36 && boundary_after(bytes, j) {
-                out.push(SecretMatch { start: i, end: j, kind: "github-token" });
+                out.push(SecretMatch {
+                    start: i,
+                    end: j,
+                    kind: "github-token",
+                });
                 i = j;
                 continue;
             }
@@ -205,7 +238,11 @@ fn scan_slack(bytes: &[u8], out: &mut Vec<SecretMatch>) {
                 j += 1;
             }
             if j - bs >= 10 {
-                out.push(SecretMatch { start: i, end: j, kind: "slack-token" });
+                out.push(SecretMatch {
+                    start: i,
+                    end: j,
+                    kind: "slack-token",
+                });
                 i = j;
                 continue;
             }
@@ -220,7 +257,11 @@ fn scan_jwt(bytes: &[u8], out: &mut Vec<SecretMatch>) {
     while i + 3 < bytes.len() {
         if &bytes[i..i + 3] == b"eyJ" && boundary_before(bytes, i) {
             if let Some(end) = jwt_from(bytes, i + 3) {
-                out.push(SecretMatch { start: i, end, kind: "jwt" });
+                out.push(SecretMatch {
+                    start: i,
+                    end,
+                    kind: "jwt",
+                });
                 i = end;
                 continue;
             }
@@ -275,7 +316,11 @@ fn scan_pem(text: &str, out: &mut Vec<SecretMatch>) {
         let after_begin = bstart + blen;
         if let Some((estart, elen)) = first_marker(text, after_begin, &ends) {
             let end = estart + elen;
-            out.push(SecretMatch { start: bstart, end, kind: "private-key-block" });
+            out.push(SecretMatch {
+                start: bstart,
+                end,
+                kind: "private-key-block",
+            });
             search_from = end;
         } else {
             break;
@@ -308,8 +353,14 @@ fn scan_entropy(bytes: &[u8], out: &mut Vec<SecretMatch>) {
             while i < bytes.len() && is_entropy_char(bytes[i]) {
                 i += 1;
             }
-            if i - start >= ENTROPY_MIN_LEN && shannon_entropy(&bytes[start..i]) >= ENTROPY_THRESHOLD {
-                out.push(SecretMatch { start, end: i, kind: "high-entropy" });
+            if i - start >= ENTROPY_MIN_LEN
+                && shannon_entropy(&bytes[start..i]) >= ENTROPY_THRESHOLD
+            {
+                out.push(SecretMatch {
+                    start,
+                    end: i,
+                    kind: "high-entropy",
+                });
             }
         } else {
             i += 1;
@@ -338,20 +389,14 @@ fn shannon_entropy(bytes: &[u8]) -> f64 {
 fn dedup_and_filter(text: &str, mut raw: Vec<SecretMatch>) -> DetectionResult {
     raw.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     let handles = find_handles(text);
-    let inside_handle = |start: usize, end: usize| {
-        handles
-            .iter()
-            .any(|(hs, he, _)| start >= *hs && end <= *he)
-    };
+    let inside_handle =
+        |start: usize, end: usize| handles.iter().any(|(hs, he, _)| start >= *hs && end <= *he);
     let mut kept: Vec<SecretMatch> = Vec::new();
     for m in raw {
         if inside_handle(m.start, m.end) {
             continue;
         }
-        if kept
-            .iter()
-            .any(|p| m.start >= p.start && m.end <= p.end)
-        {
+        if kept.iter().any(|p| m.start >= p.start && m.end <= p.end) {
             continue;
         }
         kept.push(m);
@@ -394,7 +439,10 @@ pub fn commit(text: &str, vault: &SecretVault) -> Result<SanitizeOutcome, String
 
 /// Recursively commit-vault every string inside a JSON value (tool output, a
 /// message array, etc). Returns the set of vaulted handles discovered.
-pub fn commit_json_value(value: &mut Value, vault: &SecretVault) -> Result<Vec<VaultedHandle>, String> {
+pub fn commit_json_value(
+    value: &mut Value,
+    vault: &SecretVault,
+) -> Result<Vec<VaultedHandle>, String> {
     let mut vaulted = Vec::new();
     commit_json_inner(value, vault, &mut vaulted)?;
     Ok(vaulted)
@@ -485,83 +533,61 @@ mod tests {
         detect(text).matches.into_iter().map(|m| m.kind).collect()
     }
 
-    // Scanner-flagged secret shapes are assembled at runtime from harmless
-    // fragments so the raw source never contains a full literal that a
-    // secret scanner would flag, while the assembled value still trips its detector.
-    fn aws_key() -> String {
-        format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE")
-    }
-    fn stripe_key() -> String {
-        format!("sk_{}_{}", "live", "abcdef0123456789ABCD")
-    }
-    fn slack_token() -> String {
-        format!("xox{}-{}-{}", "b", "1234567890", "abcdefABCDEF")
-    }
-    fn jwt_token() -> String {
-        format!(
-            "{}.{}.{}",
-            "eyJhbGciOiJIUzI1NiJ9",
-            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
-            "SflKxwRJSMeKKF2QT4fwpMeJf36"
-        )
-    }
-    fn pem_block() -> String {
-        // "PRIVATE KEY" is split so the raw marker never appears verbatim.
-        let key = "KEY";
-        format!(
-            "-----BEGIN RSA PRIVATE {key}-----\nMIIBOwIBAAJBAKj34\nabc\n-----END RSA PRIVATE {key}-----"
-        )
-    }
-    fn entropy_token() -> String {
-        format!(
-            "{}{}",
-            "Zk9pX2hQ3rT8vYbN2cM5dW7e", "K1aL4sJ6gH0fU9iO2pQ"
-        )
-    }
-
     #[test]
     fn detects_known_token_formats() {
-        assert!(kinds(&format!("key {} end", aws_key())).contains(&"aws-access-key"));
-        assert!(kinds(&format!("{} ok", stripe_key())).contains(&"stripe-secret-key"));
+        assert!(kinds("key AKIAIOSFODNN7EXAMPLE end").contains(&"aws-access-key"));
+        assert!(kinds("sk_live_abcdef0123456789ABCD ok").contains(&"stripe-secret-key"));
         assert!(kinds(&format!("t ghp_{} z", "a".repeat(36))).contains(&"github-token"));
         // A Google API key is `AIza` + exactly 35 chars (39 total).
         let google = format!("AIza{} x", "b".repeat(35));
         assert!(kinds(&google).contains(&"google-api-key"));
-        assert!(kinds(&format!("{} ok", slack_token())).contains(&"slack-token"));
-        let jwt = jwt_token();
-        assert!(kinds(&jwt).contains(&"jwt"));
+        assert!(kinds("xoxb-1234567890-abcdefABCDEF ok").contains(&"slack-token"));
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36";
+        assert!(kinds(jwt).contains(&"jwt"));
     }
 
     #[test]
     fn detects_pem_private_key_block() {
-        let pem = pem_block();
-        let result = detect(&pem);
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOwIBAAJBAKj34\nabc\n-----END RSA PRIVATE KEY-----";
+        let result = detect(pem);
         assert!(result.matches.iter().any(|m| m.kind == "private-key-block"));
         // The whole block is one span.
-        let m = result.matches.iter().find(|m| m.kind == "private-key-block").unwrap();
+        let m = result
+            .matches
+            .iter()
+            .find(|m| m.kind == "private-key-block")
+            .unwrap();
         assert_eq!(&pem[m.start..m.end], pem);
     }
 
     #[test]
     fn detects_high_entropy_token() {
         // 43-char random-looking base64 string.
-        let token = entropy_token();
+        let token = "Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ";
         assert!(kinds(&format!("token={token}")).contains(&"high-entropy"));
     }
 
     #[test]
     fn ordinary_prose_has_no_false_positives() {
         let prose = "The quick brown fox jumps over the lazy dog near the riverbank at dawn.";
-        assert!(!detect(prose).has_secret(), "prose flagged: {:?}", detect(prose).matches);
+        assert!(
+            !detect(prose).has_secret(),
+            "prose flagged: {:?}",
+            detect(prose).matches
+        );
         let codey = "let total = items.length + offset; return formatCurrency(total);";
-        assert!(!detect(codey).has_secret(), "code flagged: {:?}", detect(codey).matches);
+        assert!(
+            !detect(codey).has_secret(),
+            "code flagged: {:?}",
+            detect(codey).matches
+        );
     }
 
     #[test]
     fn detect_only_has_no_side_effects() {
         // detect() never touches a vault; an isolated vault stays empty.
         let vault = SecretVault::in_memory_for_test();
-        let _ = detect(&aws_key());
+        let _ = detect("AKIAIOSFODNN7EXAMPLE");
         assert!(vault.list_unresolved().is_empty());
         assert!(!vault.is_known_handle("{{secret:ref-anything}}"));
     }
@@ -569,11 +595,10 @@ mod tests {
     #[test]
     fn commit_creates_handle_and_removes_raw_value() {
         let vault = SecretVault::in_memory_for_test();
-        let aws = aws_key();
-        let outcome = commit(&format!("here is {aws} in text"), &vault).unwrap();
+        let outcome = commit("here is AKIAIOSFODNN7EXAMPLE in text", &vault).unwrap();
         assert!(outcome.had_secrets);
         assert_eq!(outcome.vaulted.len(), 1);
-        assert!(!outcome.text.contains(&aws));
+        assert!(!outcome.text.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(outcome.text.contains("{{secret:ref-"));
         // The vaulted handle resolves back to the raw value (backend-only).
         let handle = &outcome.vaulted[0];
@@ -583,15 +608,14 @@ mod tests {
     #[test]
     fn detection_result_carries_no_raw_value() {
         // SecretMatch has only span + kind; its Debug output cannot leak the value.
-        let aws = aws_key();
-        let dbg = format!("{:?}", detect(&aws).matches);
-        assert!(!dbg.contains(&aws));
+        let dbg = format!("{:?}", detect("AKIAIOSFODNN7EXAMPLE").matches);
+        assert!(!dbg.contains("AKIAIOSFODNN7EXAMPLE"));
     }
 
     #[test]
     fn commit_is_idempotent_over_existing_handles() {
         let vault = SecretVault::in_memory_for_test();
-        let first = commit(&aws_key(), &vault).unwrap();
+        let first = commit("AKIAIOSFODNN7EXAMPLE", &vault).unwrap();
         // Running commit again on already-sanitized text vaults nothing new.
         let second = commit(&first.text, &vault).unwrap();
         assert!(!second.had_secrets);

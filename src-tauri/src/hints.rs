@@ -55,10 +55,6 @@ pub struct HintStateSnapshot {
     updated_at: String,
 }
 
-
-
-
-
 #[tauri::command]
 pub fn hints_get_state(paths: State<'_, CodeDwellerPaths>) -> CommandResult<HintStateSnapshot> {
     read_snapshot(&paths)
@@ -130,11 +126,7 @@ pub fn hints_reset_all(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Hint
 }
 
 #[tauri::command]
-pub 
-
-
-
-fn default_record() -> HintRecord {
+pub fn default_record() -> HintRecord {
     HintRecord {
         enabled: true,
         fired: false,
@@ -168,7 +160,9 @@ fn validate_hint_id(hint_id: &str) -> CommandResult<()> {
     if HINT_IDS.iter().any(|known| known == &hint_id) {
         Ok(())
     } else {
-        Err(CommandError::ToolFailed(format!("unknown hint id: {hint_id}")))
+        Err(CommandError::ToolFailed(format!(
+            "unknown hint id: {hint_id}"
+        )))
     }
 }
 
@@ -339,8 +333,6 @@ fn reset_all_inner(paths: &CodeDwellerPaths) -> CommandResult<HintStateSnapshot>
     let atomic_write = write_hints(paths, &mut file)?;
     Ok(snapshot_from_file(paths, file, atomic_write))
 }
-
-
 
 #[cfg(windows)]
 fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> io::Result<()> {

@@ -116,6 +116,8 @@ pub struct KnowledgeWriteResult {
     pub node_id: String,
     pub created: bool,
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
     pub snapshot_id: Option<String>,
 }
 
@@ -510,7 +512,13 @@ pub(crate) fn seed_initial_user_model_nodes(
         incognito: Some(false),
     };
 
-    let agent = write_inner(app, paths, agent_input, seed_options(), SnapshotMode::Normal)?;
+    let agent = write_inner(
+        app,
+        paths,
+        agent_input,
+        seed_options(),
+        SnapshotMode::Normal,
+    )?;
     if !agent.ok {
         return Err(CommandError::KnowledgeFailed(format!(
             "seed fact-agent-identity rejected: {:?}",
@@ -682,6 +690,7 @@ fn write_inner(
         node_id: node.node_id,
         created,
         reason: None,
+        instruction: None,
         snapshot_id: Some(snapshot_id),
     })
 }
@@ -957,8 +966,6 @@ fn increment_access_count(
     Ok(())
 }
 
-
-
 fn validate_write_input(
     paths: &CodeDwellerPaths,
     input: &KnowledgeWriteInput,
@@ -1063,12 +1070,44 @@ fn merge_edges(existing: Vec<KnowledgeEdge>, incoming: Vec<KnowledgeEdge>) -> Ve
 }
 
 fn write_rejected(node_id: &str, reason: &str) -> KnowledgeWriteResult {
+    let instruction = if reason == "search_before_write_required" {
+        Some(format!(
+            "Run knowledge_search for related memory first, then retry knowledge_write with nodeId '{node_id}' if the write is still appropriate. Do not use write_file for knowledge graph files."
+        ))
+    } else {
+        None
+    };
     KnowledgeWriteResult {
         ok: false,
         node_id: node_id.to_string(),
         created: false,
         reason: Some(reason.to_string()),
+        instruction,
         snapshot_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_before_write_rejection_guides_model_back_to_knowledge_write() {
+        let result = write_rejected(
+            "fact_security-audit-guidance",
+            "search_before_write_required",
+        );
+
+        assert!(!result.ok);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("search_before_write_required")
+        );
+        let instruction = result.instruction.expect("recovery instruction");
+        assert!(instruction.contains("knowledge_search"));
+        assert!(instruction.contains("knowledge_write"));
+        assert!(instruction.contains("fact_security-audit-guidance"));
+        assert!(instruction.contains("Do not use write_file"));
     }
 }
 
@@ -1388,8 +1427,6 @@ fn has_matching_search(session_id: &str, content_tokens: &HashSet<String>) -> bo
     })
 }
 
-
-
 fn score_entry(entry: &KnowledgeIndexEntry, query_tokens: &HashSet<String>) -> f64 {
     if query_tokens.is_empty() {
         return 0.0;
@@ -1511,8 +1548,6 @@ fn append_log_only_event(
     writeln!(file, "{line}")
         .map_err(|error| CommandError::KnowledgeFailed(format!("write execution log: {error}")))
 }
-
-
 
 fn string_arg(args: &BTreeMap<String, Value>, key: &str) -> Result<String, String> {
     args.get(key)

@@ -221,13 +221,7 @@ impl SecretSessionState {
     }
 
     fn sync_egress(&self, session_id: &str) {
-        let is_active = self
-            .inner
-            .lock()
-            .unwrap()
-            .active_session
-            .as_deref()
-            == Some(session_id);
+        let is_active = self.inner.lock().unwrap().active_session.as_deref() == Some(session_id);
         if is_active {
             self.egress.set_tainted(self.is_tainted(session_id));
         }
@@ -330,14 +324,23 @@ struct LoadedTaint {
 fn load_taint_state(path: &PathBuf) -> LoadedTaint {
     match fs::read_to_string(path) {
         Ok(body) => match serde_json::from_str::<HashMap<String, TaintRecord>>(&body) {
-            Ok(taint) => LoadedTaint { taint, untrusted: false },
-            Err(_) => LoadedTaint { taint: HashMap::new(), untrusted: true },
+            Ok(taint) => LoadedTaint {
+                taint,
+                untrusted: false,
+            },
+            Err(_) => LoadedTaint {
+                taint: HashMap::new(),
+                untrusted: true,
+            },
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => LoadedTaint {
             taint: HashMap::new(),
             untrusted: false,
         },
-        Err(_) => LoadedTaint { taint: HashMap::new(), untrusted: true },
+        Err(_) => LoadedTaint {
+            taint: HashMap::new(),
+            untrusted: true,
+        },
     }
 }
 
@@ -525,7 +528,9 @@ pub fn secret_discard_handle(
             "unknown secret handle".into(),
         ));
     }
-    vault.discard(&handle).map_err(CommandError::SecretVaultFailed)
+    vault
+        .discard(&handle)
+        .map_err(CommandError::SecretVaultFailed)
 }
 
 #[cfg(test)]
@@ -557,7 +562,10 @@ mod tests {
         assert!(!requires_second);
         s.mark_tainted("sess-1", "tier3");
         assert!(s.is_tainted("sess-1"));
-        assert!(s.egress.is_tainted(), "active tainted session flips egress to strict");
+        assert!(
+            s.egress.is_tainted(),
+            "active tainted session flips egress to strict"
+        );
         assert!(s.is_plaintext_authorized("sess-1", "req-1", &Destination::Local));
     }
 
@@ -636,7 +644,9 @@ mod tests {
     #[test]
     fn failed_compact_preserves_taint_successful_clears() {
         let vault = SecretVault::in_memory_for_test();
-        let vaulted = vault.vault("super-secret-value-123456", "high-entropy").unwrap();
+        let vaulted = vault
+            .vault("super-secret-value-123456", "high-entropy")
+            .unwrap();
         let s = state();
         s.note_active_session("sess-1");
         s.mark_tainted("sess-1", "tier3");

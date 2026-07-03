@@ -24,39 +24,12 @@ dist-ssr
 *.sln
 *.sw?
 Code Dweller/
+/docs/
 
-# Large sidecar binaries - not tracked in git
-src-tauri/binaries/*.dll
-src-tauri/binaries/llama/
-src-tauri/binaries/chrome-headless-shell-win64/
-
-# Runtime sidecars / third-party binary payloads are not source Git
-src-tauri/binaries/**
-!src-tauri/binaries/
-!src-tauri/binaries/.gitkeep
-!src-tauri/binaries/README.md
-
-# Runtime/build/local payloads - never source Git
+# Runtime sidecars / binary payloads are not stable source
 src-tauri/binaries/**
 !src-tauri/binaries/
 !src-tauri/binaries/.gitkeep
 !src-tauri/binaries/README.md
 src-tauri/target/
 target/
-node_modules/
-dist/
-
-# Local audit/design artifacts - not source Git
-design-qa-artifacts/
-dev_docs/
-docs/
-audit/
-
-# Removed local/root artifacts - not source Git
-/design-qa.md
-/BOOTSTRAP_PARITY_PLAN.md
-/code-dweller-logo.png
-/head_inference.rs
-
-# Local stable/runtime folder
-/Stable/

@@ -20,10 +20,13 @@ import { useTts } from "../hooks/useTts";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 import { buildVramMeterRows, vramPanelCopy, isComponentizedPlacement } from "./modelVramProjection";
 import { MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, SPEC_TYPE_OPTIONS } from "./modelControlSettings";
+import { ParserProfilesPanel } from "./mcc/ParserProfilesPanel";
 import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inferenceClearRoute, inferenceGetStatus } from "../ipc/inference";
 import type { FrontierPrice } from "../ipc/frontier";
+import { connectTavily, disconnectTavily, getTavilyState, type TavilyIntegrationState } from "../ipc/tavily";
+import { connectBrave, disconnectBrave, getBraveState, getDuckDuckGoState, installDuckDuckGo, type WebSearchIntegrationState } from "../ipc/webSearch";
 
-type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations";
+type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations" | "Parser";
 type ModelRole = "caveman" | "subagent" | "both";
 
 interface UnifiedFrontierModel {
@@ -68,6 +71,14 @@ const toneRgb: Record<Tone, string> = {
 
 const toneAlpha = (tone: Tone, alpha: number) => `rgba(${toneRgb[tone]}, ${alpha})`;
 
+const formatErrorMessage = (error: unknown, fallback: string) => {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "object" && error && "message" in error) {
+    return String((error as { message?: unknown }).message);
+  }
+  return typeof error === "string" ? error : fallback;
+};
+
 export function ModelControlCenter() {
   useTransitionLifecycle("ModelControlCenter");
   // Keeps the local sidecar status (library status dots, Loaded badge) live
@@ -84,7 +95,7 @@ export function ModelControlCenter() {
   useEffect(() => {
     const handler = (event: Event) => {
       const tab = (event as CustomEvent).detail;
-      if (tab === "Local" || tab === "Explorer" || tab === "Frontier" || tab === "Integrations") {
+      if (tab === "Local" || tab === "Explorer" || tab === "Frontier" || tab === "Integrations" || tab === "Parser") {
         setActiveTab(tab);
       }
     };
@@ -111,6 +122,7 @@ export function ModelControlCenter() {
         {activeTab === "Explorer" && <ExplorerPanel />}
         {activeTab === "Frontier" && <FrontierPanel />}
         {activeTab === "Integrations" && <IntegrationsPanel />}
+        {activeTab === "Parser" && <ParserProfilesPanel />}
       </div>
     </div>
   );
@@ -166,9 +178,9 @@ function RuntimeLanePill() {
 }
 
 function TabSwitcher({ activeTab, onChange }: { activeTab: ModelControlTab; onChange: (tab: ModelControlTab) => void }) {
-  const tabs: ModelControlTab[] = ["Local", "Explorer", "Frontier", "Integrations"];
+  const tabs: ModelControlTab[] = ["Local", "Explorer", "Frontier", "Integrations", "Parser"];
   return (
-    <div data-model-switcher className="grid h-12 w-[420px] grid-cols-4 rounded-[14px] border border-[var(--border)] bg-[rgba(8,14,24,0.5)] p-1">
+    <div data-model-switcher className="grid h-12 w-[525px] grid-cols-5 rounded-[14px] border border-[var(--border)] bg-[rgba(8,14,24,0.5)] p-1">
       {tabs.map((tab) => (
         <button
           key={tab}
@@ -1439,11 +1451,112 @@ function IntegrationsPanel() {
   const connectMessaging = useMessagingStore((store) => store.connect);
   const disconnectMessaging = useMessagingStore((store) => store.disconnect);
   const messagingStatusMessage = useMessagingStore((store) => store.statusMessage);
+  const [tavilyState, setTavilyState] = useState<TavilyIntegrationState | null>(null);
+  const [tavilyLoading, setTavilyLoading] = useState(false);
+  const [tavilyApiKey, setTavilyApiKey] = useState("");
+  const [tavilyModalOpen, setTavilyModalOpen] = useState(false);
+  const [tavilyBusy, setTavilyBusy] = useState(false);
+  const [tavilyError, setTavilyError] = useState<string | null>(null);
+  const [braveState, setBraveState] = useState<WebSearchIntegrationState | null>(null);
+  const [duckDuckGoState, setDuckDuckGoState] = useState<WebSearchIntegrationState | null>(null);
+  const [braveApiKey, setBraveApiKey] = useState("");
+  const [braveModalOpen, setBraveModalOpen] = useState(false);
+  const [webSearchBusy, setWebSearchBusy] = useState<string | null>(null);
+  const [webSearchError, setWebSearchError] = useState<string | null>(null);
 
   useEffect(() => {
     void refreshTts().catch(() => undefined);
     void refreshMessaging().catch(() => undefined);
+    setTavilyLoading(true);
+    void getTavilyState()
+      .then((state) => {
+        setTavilyState(state);
+        setTavilyError(null);
+      })
+      .catch((error) => {
+        setTavilyError(formatErrorMessage(error, "Failed to load Tavily state."));
+      })
+      .finally(() => setTavilyLoading(false));
+    void Promise.all([getBraveState(), getDuckDuckGoState()])
+      .then(([brave, duckduckgo]) => {
+        setBraveState(brave);
+        setDuckDuckGoState(duckduckgo);
+        setWebSearchError(null);
+      })
+      .catch((error) => {
+        setWebSearchError(formatErrorMessage(error, "Failed to load web search integrations."));
+      });
   }, [refreshMessaging, refreshTts]);
+
+  const handleTavilyConnect = async () => {
+    setTavilyBusy(true);
+    try {
+      const next = await connectTavily({ apiKey: tavilyApiKey });
+      setTavilyState(next);
+      setTavilyApiKey("");
+      setTavilyModalOpen(false);
+      setTavilyError(null);
+    } catch (error) {
+      setTavilyError(formatErrorMessage(error, "Tavily connect failed."));
+    } finally {
+      setTavilyBusy(false);
+    }
+  };
+
+  const handleTavilyDisconnect = async () => {
+    setTavilyBusy(true);
+    try {
+      const next = await disconnectTavily();
+      setTavilyState(next);
+      setTavilyApiKey("");
+      setTavilyError(null);
+    } catch (error) {
+      setTavilyError(formatErrorMessage(error, "Tavily disconnect failed."));
+    } finally {
+      setTavilyBusy(false);
+    }
+  };
+
+  const handleBraveConnect = async () => {
+    setWebSearchBusy("brave");
+    try {
+      const next = await connectBrave(braveApiKey);
+      setBraveState(next);
+      setBraveApiKey("");
+      setBraveModalOpen(false);
+      setWebSearchError(null);
+    } catch (error) {
+      setWebSearchError(formatErrorMessage(error, "Brave connect failed."));
+    } finally {
+      setWebSearchBusy(null);
+    }
+  };
+
+  const handleBraveDisconnect = async () => {
+    setWebSearchBusy("brave");
+    try {
+      const next = await disconnectBrave();
+      setBraveState(next);
+      setWebSearchError(null);
+    } catch (error) {
+      setWebSearchError(formatErrorMessage(error, "Brave disconnect failed."));
+    } finally {
+      setWebSearchBusy(null);
+    }
+  };
+
+  const handleDuckDuckGoInstall = async () => {
+    setWebSearchBusy("duckduckgo");
+    try {
+      const next = await installDuckDuckGo();
+      setDuckDuckGoState(next);
+      setWebSearchError(null);
+    } catch (error) {
+      setWebSearchError(formatErrorMessage(error, "DuckDuckGo dependency install failed."));
+    } finally {
+      setWebSearchBusy(null);
+    }
+  };
 
   return (
     <section
@@ -1473,9 +1586,123 @@ function IntegrationsPanel() {
           ffmpeg {ttsState?.ffmpegAvailable ? "ok" : "missing"} · bridge {messagingState?.sidecar.started ? "online" : "idle"}
         </div>
       </div>
-      {(ttsStatusMessage || messagingStatusMessage) && <div className="mb-3 text-[11.5px] font-semibold text-[var(--status-green)]">{messagingStatusMessage ?? ttsStatusMessage}</div>}
+      {(ttsStatusMessage || messagingStatusMessage || tavilyError || tavilyState?.error || webSearchError || braveState?.error || duckDuckGoState?.error) && (
+        <div className={`mb-3 text-[11.5px] font-semibold ${tavilyError || tavilyState?.error || webSearchError || braveState?.error || duckDuckGoState?.error ? "text-[var(--status-amber)]" : "text-[var(--status-green)]"}`}>
+          {webSearchError ?? braveState?.error ?? duckDuckGoState?.error ?? tavilyError ?? tavilyState?.error ?? messagingStatusMessage ?? ttsStatusMessage}
+        </div>
+      )}
       <div className="grid max-w-[1320px] grid-cols-[minmax(0,1fr)_360px] gap-5">
         <div className="flex min-w-0 flex-col gap-5">
+          <div className="flex min-w-0 flex-col gap-3">
+            <SectionLabel>Web Search</SectionLabel>
+            <article
+              data-tavily-card="true"
+              data-tavily-connected={tavilyState?.connected ?? false}
+              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border"
+                  style={{
+                    borderColor: toneAlpha(tavilyState?.connected ? "green" : "amber", 0.42),
+                    background: toneAlpha(tavilyState?.connected ? "green" : "amber", 0.12),
+                    color: tavilyState?.connected ? toneVar.green : toneVar.amber,
+                  }}
+                >
+                  <Search size={15} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">Tavily API</h3>
+                  <div className="mono mt-1 text-[10px]" style={{ color: tavilyState?.connected ? toneVar.green : toneVar.amber }}>
+                    {tavilyLoading ? "Checking connection" : tavilyState?.connected ? "Connected" : "Not connected"} · live web search
+                  </div>
+                  <p className="m-0 mt-2 text-[12px] leading-5 text-[var(--text-secondary)]">
+                    Connect a Tavily API key for `tavily_search`. The key stays in secure keyring storage and is never returned to the renderer.
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    <span className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
+                      {tavilyState?.account ?? "API key required"}
+                    </span>
+                  </div>
+                </div>
+                <SmallButton tone={tavilyState?.connected ? "red" : "amber"} onClick={tavilyState?.connected ? () => void handleTavilyDisconnect() : () => { setTavilyError(null); setTavilyModalOpen(true); }}>
+                  {tavilyBusy ? "Working..." : tavilyState?.connected ? "Disconnect" : "Connect"}
+                </SmallButton>
+              </div>
+            </article>
+            <article
+              data-brave-card="true"
+              data-brave-connected={braveState?.connected ?? false}
+              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border"
+                  style={{
+                    borderColor: toneAlpha(braveState?.connected ? "green" : "amber", 0.42),
+                    background: toneAlpha(braveState?.connected ? "green" : "amber", 0.12),
+                    color: braveState?.connected ? toneVar.green : toneVar.amber,
+                  }}
+                >
+                  <Search size={15} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">Brave Search API</h3>
+                  <div className="mono mt-1 text-[10px]" style={{ color: braveState?.connected ? toneVar.green : toneVar.amber }}>
+                    {braveState?.connected ? "Connected" : "Not connected"} · independent web search API
+                  </div>
+                  <p className="m-0 mt-2 text-[12px] leading-5 text-[var(--text-secondary)]">
+                    Connect a Brave API key for `brave_search`. The key is validated and stored in the secure keyring.
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    <span className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
+                      {braveState?.account ?? "API key required"}
+                    </span>
+                  </div>
+                </div>
+                <SmallButton tone={braveState?.connected ? "red" : "amber"} onClick={braveState?.connected ? () => void handleBraveDisconnect() : () => { setWebSearchError(null); setBraveModalOpen(true); }}>
+                  {webSearchBusy === "brave" ? "Working..." : braveState?.connected ? "Disconnect" : "Connect"}
+                </SmallButton>
+              </div>
+            </article>
+            <article
+              data-duckduckgo-card="true"
+              data-duckduckgo-connected={duckDuckGoState?.connected ?? false}
+              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border"
+                  style={{
+                    borderColor: toneAlpha(duckDuckGoState?.connected ? "green" : "muted", 0.42),
+                    background: toneAlpha(duckDuckGoState?.connected ? "green" : "muted", 0.12),
+                    color: duckDuckGoState?.connected ? toneVar.green : toneVar.muted,
+                  }}
+                >
+                  <Search size={15} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">DuckDuckGo</h3>
+                  <div className="mono mt-1 text-[10px]" style={{ color: duckDuckGoState?.connected ? toneVar.green : toneVar.muted }}>
+                    {duckDuckGoState?.connected ? "Available" : "Python library missing"} · local Python bridge
+                  </div>
+                  <p className="m-0 mt-2 text-[12px] leading-5 text-[var(--text-secondary)]">
+                    Enables `duckduckgo_search` when Python can import `duckduckgo_search.DDGS`.
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    <span className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
+                      {duckDuckGoState?.account ?? "Managed dependency not installed"}
+                    </span>
+                  </div>
+                </div>
+                {!duckDuckGoState?.connected && (
+                  <SmallButton tone="amber" onClick={() => void handleDuckDuckGoInstall()}>
+                    {webSearchBusy === "duckduckgo" ? "Installing..." : "Install"}
+                  </SmallButton>
+                )}
+              </div>
+            </article>
+          </div>
           <div className="flex min-w-0 flex-col gap-3">
             <SectionLabel>Messaging Bridges</SectionLabel>
             {messagingBridges.length === 0 ? (
@@ -1542,6 +1769,146 @@ function IntegrationsPanel() {
           </div>
         </PanelCard>
       </div>
+      {tavilyModalOpen && (
+        <div
+          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(5,10,18,0.72)] px-4"
+          onClick={() => {
+            if (!tavilyBusy) {
+              setTavilyModalOpen(false);
+              setTavilyError(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(9,16,29,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-[15px] font-semibold text-[var(--text-primary)]">Connect Tavily</div>
+                <div className="mt-1 text-[12px] leading-5 text-[var(--text-secondary)]">
+                  Enter your Tavily API key. We validate it first, then store it in the same secure keyring flow used for API-backed providers.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="rounded-[8px] border border-[var(--border)] p-2 text-[var(--text-muted)]"
+                onClick={() => {
+                  if (!tavilyBusy) {
+                    setTavilyModalOpen(false);
+                    setTavilyError(null);
+                  }
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <label className="mt-4 block">
+              <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--text-muted)]">API Key</div>
+              <input
+                type="password"
+                value={tavilyApiKey}
+                onChange={(event) => {
+                  setTavilyApiKey(event.target.value);
+                  if (tavilyError) setTavilyError(null);
+                }}
+                placeholder="tvly-..."
+                autoFocus
+                className="w-full rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.55)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            {(tavilyError || tavilyState?.error) && (
+              <div className="mt-3 text-[11.5px] font-semibold text-[var(--status-amber)]">
+                {tavilyError || tavilyState?.error}
+              </div>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <SmallButton
+                tone="muted"
+                onClick={() => {
+                  setTavilyModalOpen(false);
+                  setTavilyError(null);
+                }}
+              >
+                Cancel
+              </SmallButton>
+              <SmallButton tone="amber" onClick={() => void handleTavilyConnect()}>
+                {tavilyBusy ? "Connecting..." : "Validate & Save"}
+              </SmallButton>
+            </div>
+          </div>
+        </div>
+      )}
+      {braveModalOpen && (
+        <div
+          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(5,10,18,0.72)] px-4"
+          onClick={() => {
+            if (webSearchBusy !== "brave") {
+              setBraveModalOpen(false);
+              setWebSearchError(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(9,16,29,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-[15px] font-semibold text-[var(--text-primary)]">Connect Brave Search API</div>
+                <div className="mt-1 text-[12px] leading-5 text-[var(--text-secondary)]">
+                  Enter your Brave Search API key. We validate it first, then store it in secure keyring storage.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="rounded-[8px] border border-[var(--border)] p-2 text-[var(--text-muted)]"
+                onClick={() => {
+                  if (webSearchBusy !== "brave") {
+                    setBraveModalOpen(false);
+                    setWebSearchError(null);
+                  }
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <label className="mt-4 block">
+              <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--text-muted)]">API Key</div>
+              <input
+                type="password"
+                value={braveApiKey}
+                onChange={(event) => {
+                  setBraveApiKey(event.target.value);
+                  if (webSearchError) setWebSearchError(null);
+                }}
+                placeholder="BSA..."
+                autoFocus
+                className="w-full rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.55)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            {(webSearchError || braveState?.error) && (
+              <div className="mt-3 text-[11.5px] font-semibold text-[var(--status-amber)]">
+                {webSearchError || braveState?.error}
+              </div>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <SmallButton
+                tone="muted"
+                onClick={() => {
+                  setBraveModalOpen(false);
+                  setWebSearchError(null);
+                }}
+              >
+                Cancel
+              </SmallButton>
+              <SmallButton tone="amber" onClick={() => void handleBraveConnect()}>
+                {webSearchBusy === "brave" ? "Connecting..." : "Validate & Save"}
+              </SmallButton>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

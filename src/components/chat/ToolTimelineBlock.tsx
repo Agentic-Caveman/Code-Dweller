@@ -48,7 +48,7 @@ type StatusMeta = {
   Icon: typeof Clock;
 };
 
-const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
+export const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
   pending: {
     label: "pending",
     className: "border-[rgba(148,176,212,0.28)] bg-[rgba(148,176,212,0.08)] text-[var(--text-secondary)]",
@@ -287,11 +287,6 @@ function ToolRow({ tool }: { tool: ToolCall }) {
           {tool.output.instruction ? <span className="ml-2">{tool.output.instruction}</span> : null}
         </div>
       )}
-      {!open && primary.length > 0 && (
-        <div className="border-t border-[var(--glass-border)] px-3 py-2">
-          <DetailList entries={primary} />
-        </div>
-      )}
       {open && (
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
           <DetailList entries={primary} />
@@ -316,35 +311,48 @@ export function resolveToolGroupOpen({
   override,
   streaming,
   wasStreaming,
-  answering = false,
 }: {
   auto: boolean;
   override: boolean | undefined;
   streaming: boolean;
   wasStreaming: boolean;
-  answering?: boolean;
 }): boolean {
   // Once the model begins emitting its final visible answer, collapse the tool
   // groups even mid-stream — and let that win over a user's manual expand, which
   // otherwise pins a group open through the whole answer (the regression).
-  if (answering) return false;
   return wasStreaming && !streaming ? false : override ?? auto;
+}
+
+export function resolveToolGroupAutoOpen({
+  isLive,
+  streaming,
+  wasLiveDuringStream,
+}: {
+  isLive: boolean;
+  streaming: boolean;
+  wasLiveDuringStream: boolean;
+}): boolean {
+  return isLive || (streaming && wasLiveDuringStream);
 }
 
 function ToolGroup({
   item,
   streaming,
-  answering,
 }: {
   item: { id: string; title: string; tools: ToolCall[] };
   streaming: boolean;
-  answering: boolean;
 }) {
   const tools = uniqueTools(item.tools);
   const isLive = tools.some((t) => LIVE_STATUSES.has(t.status));
-  // Electron parity: only live child work opens automatically. Completed groups
-  // stay collapsed even while the parent Task Work section is open.
-  const auto = isLive;
+  const wasLiveDuringStreamRef = useRef(streaming && isLive);
+  if (streaming && isLive) {
+    wasLiveDuringStreamRef.current = true;
+  }
+  const auto = resolveToolGroupAutoOpen({
+    isLive,
+    streaming,
+    wasLiveDuringStream: wasLiveDuringStreamRef.current,
+  });
   // A user click overrides the auto state; the choice is remembered at module
   // scope so it survives remounts.
   const [override, setOverride] = useState<boolean | undefined>(() =>
@@ -356,13 +364,13 @@ function ToolGroup({
     override,
     streaming,
     wasStreaming: wasStreamingRef.current,
-    answering,
   });
 
   useEffect(() => {
     if (!streaming) {
       groupOpenState.delete(item.id);
       if (wasStreamingRef.current) setOverride(undefined);
+      wasLiveDuringStreamRef.current = false;
     }
     wasStreamingRef.current = streaming;
   }, [item.id, streaming]);
@@ -424,23 +432,52 @@ function CheckpointRow({ checkpoint }: { checkpoint: ToolWorkspaceCheckpoint }) 
   );
 }
 
+export function resolveTaskWorkOpenTransition({
+  currentOpen,
+  streaming,
+  answerStarted,
+  authoritativeCollapseApplied,
+}: {
+  currentOpen: boolean;
+  streaming: boolean;
+  answerStarted: boolean;
+  authoritativeCollapseApplied: boolean;
+}): { taskOpen: boolean; authoritativeCollapseApplied: boolean } {
+  if (answerStarted) {
+    if (!authoritativeCollapseApplied) {
+      return { taskOpen: false, authoritativeCollapseApplied: true };
+    }
+    return { taskOpen: currentOpen, authoritativeCollapseApplied };
+  }
+  return { taskOpen: streaming, authoritativeCollapseApplied: false };
+}
+
 export function ToolTimelineBlock({
   timeline,
   streaming = false,
-  answering = false,
+  answerStarted = false,
 }: {
   timeline?: ToolTimeline;
   streaming?: boolean;
-  answering?: boolean;
+  answerStarted?: boolean;
 }) {
   if (!timeline || timeline.items.length === 0) return null;
 
   const toolCount = timeline.items.reduce((count, item) => count + (item.kind === "toolGroup" ? uniqueTools(item.tools).length : 0), 0);
-  const [taskOpen, setTaskOpen] = useState(streaming);
+  const authoritativeCollapseAppliedRef = useRef(answerStarted);
+  const [taskOpen, setTaskOpen] = useState(streaming && !answerStarted);
   useEffect(() => {
-    if (answering || !streaming) setTaskOpen(false);
-    else setTaskOpen(true);
-  }, [answering, streaming]);
+    setTaskOpen((currentOpen) => {
+      const next = resolveTaskWorkOpenTransition({
+        currentOpen,
+        streaming,
+        answerStarted,
+        authoritativeCollapseApplied: authoritativeCollapseAppliedRef.current,
+      });
+      authoritativeCollapseAppliedRef.current = next.authoritativeCollapseApplied;
+      return next.taskOpen;
+    });
+  }, [answerStarted, streaming]);
   const TaskChevron = taskOpen ? ChevronDown : ChevronRight;
 
   return (
@@ -474,7 +511,7 @@ export function ToolTimelineBlock({
           return <CheckpointRow key={item.id} checkpoint={item.checkpoint} />;
         }
 
-        return <ToolGroup key={item.id} item={item} streaming={streaming} answering={answering} />;
+        return <ToolGroup key={item.id} item={item} streaming={streaming} />;
       })}
         </div>
       )}

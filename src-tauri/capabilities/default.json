@@ -45,6 +45,40 @@
         { "path": "$APPLOCALDATA/**" },
         { "path": "$APPLOG/**" }
       ]
+    },
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "llama-server",
+          "cmd": "binaries/llama-server",
+          "args": true,
+          "sidecar": true
+        },
+        {
+          "name": "chromium-headless-shell",
+          "cmd": "binaries/chrome-headless-shell-win64/chromium-headless-shell",
+          "args": true,
+          "sidecar": true
+        }
+      ]
+    },
+    {
+      "identifier": "shell:allow-kill",
+      "allow": [
+        {
+          "name": "llama-server",
+          "cmd": "binaries/llama-server",
+          "args": true,
+          "sidecar": true
+        },
+        {
+          "name": "chromium-headless-shell",
+          "cmd": "binaries/chrome-headless-shell-win64/chromium-headless-shell",
+          "args": true,
+          "sidecar": true
+        }
+      ]
     }
   ]
 }

@@ -331,6 +331,39 @@ impl fmt::Display for ToolTimelineError {
 
 impl std::error::Error for ToolTimelineError {}
 
+fn normalize_legacy_statuses(value: &mut Value) -> usize {
+    let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut migrated = 0;
+    for item in items {
+        if item.get("kind").and_then(Value::as_str) != Some("toolGroup") {
+            continue;
+        }
+        let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for tool in tools {
+            if tool.get("status").and_then(Value::as_str) == Some("execution_failed") {
+                if let Some(object) = tool.as_object_mut() {
+                    object.insert("status".to_string(), Value::String("failed".to_string()));
+                    migrated += 1;
+                }
+            }
+        }
+    }
+    migrated
+}
+
+fn drop_unparseable_items(value: &mut Value) -> usize {
+    let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let before = items.len();
+    items.retain(|item| serde_json::from_value::<ToolTimelineItem>(item.clone()).is_ok());
+    before.saturating_sub(items.len())
+}
+
 /// Structural + version validation for an already-deserialized timeline.
 pub fn validate_timeline(timeline: &ToolTimeline) -> Result<(), ToolTimelineError> {
     match timeline.schema_version {
@@ -411,8 +444,32 @@ pub fn migrate_to_current(timeline: ToolTimeline) -> Result<ToolTimeline, ToolTi
 /// `ToolTimeline`. There is no `Value` passthrough — the typed value is the
 /// product.
 pub fn timeline_from_json(value: &Value) -> Result<ToolTimeline, ToolTimelineError> {
-    let timeline: ToolTimeline = serde_json::from_value(value.clone())
-        .map_err(|error| ToolTimelineError::Malformed(error.to_string()))?;
+    let mut normalized = value.clone();
+    let migrated = normalize_legacy_statuses(&mut normalized);
+    if migrated > 0 {
+        eprintln!(
+            "[tool_timeline] migrated {migrated} legacy execution_failed status value(s) to failed"
+        );
+    }
+    let timeline: ToolTimeline = match serde_json::from_value(normalized.clone()) {
+        Ok(timeline) => timeline,
+        Err(error) => {
+            let dropped = drop_unparseable_items(&mut normalized);
+            if dropped == 0 {
+                return Err(ToolTimelineError::Malformed(error.to_string()));
+            }
+            if normalized
+                .get("items")
+                .and_then(Value::as_array)
+                .map_or(true, Vec::is_empty)
+            {
+                return Err(ToolTimelineError::Malformed(error.to_string()));
+            }
+            eprintln!("[tool_timeline] dropped {dropped} malformed timeline item(s) on load");
+            serde_json::from_value(normalized)
+                .map_err(|_| ToolTimelineError::Malformed(error.to_string()))?
+        }
+    };
     validate_timeline(&timeline)?;
     Ok(timeline)
 }
@@ -479,8 +536,12 @@ fn filename_of(path: &str) -> &str {
 /// representation; callers must never forward `args` directly.
 pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> ToolTargetView {
     match tool_name {
-        "read_file" | "read_file_range" | "read_around_match" | "read_json"
-        | "search_large_file" | "read_large_file_range" => {
+        "read_file"
+        | "read_file_range"
+        | "read_around_match"
+        | "read_json"
+        | "search_large_file"
+        | "read_large_file_range" => {
             let path = first_str_arg(args, &["path", "file"])
                 .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
             let summary = match &path {
@@ -506,7 +567,49 @@ pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> Too
                 ..Default::default()
             }
         }
-        "write_file" | "write_file_chunked" | "knowledge_write" => {
+        "knowledge_search" => {
+            let query = first_str_arg(args, &["query"])
+                .map(|value| redact_and_cap(&value, MAX_COMMAND_PREVIEW_CHARS, true));
+            let summary = match &query {
+                Some(q) => format!("Search memory for {q}"),
+                None => "Search memory".to_string(),
+            };
+            ToolTargetView {
+                query,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "knowledge_query" => {
+            let query = first_str_arg(args, &["context", "type"])
+                .map(|value| redact_and_cap(&value, MAX_COMMAND_PREVIEW_CHARS, true));
+            let summary = match &query {
+                Some(q) => format!("Query memory for {q}"),
+                None => "Query memory".to_string(),
+            };
+            ToolTargetView {
+                query,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "knowledge_write" => {
+            let node_id = first_str_arg(args, &["nodeId"])
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let title = first_str_arg(args, &["title"])
+                .map(|value| redact_and_cap(&value, MAX_SUMMARY_CHARS, true));
+            let summary = match (&node_id, &title) {
+                (Some(id), Some(title)) => format!("Write memory {id} ({title})"),
+                (Some(id), None) => format!("Write memory {id}"),
+                (None, Some(title)) => format!("Write memory {title}"),
+                (None, None) => "Write memory node".to_string(),
+            };
+            ToolTargetView {
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "write_file" | "write_file_chunked" => {
             let path = first_str_arg(args, &["path", "file"])
                 .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
             let summary = match &path {
@@ -688,10 +791,7 @@ mod tests {
     #[test]
     fn missing_version_is_rejected() {
         let mut as_json = serde_json::to_value(valid_timeline()).unwrap();
-        as_json
-            .as_object_mut()
-            .unwrap()
-            .remove("schemaVersion");
+        as_json.as_object_mut().unwrap().remove("schemaVersion");
         let err = timeline_from_json(&as_json).unwrap_err();
         assert_eq!(err, ToolTimelineError::MissingVersion);
     }
@@ -731,6 +831,66 @@ mod tests {
         });
         let err = timeline_from_json(&bad).unwrap_err();
         assert!(matches!(err, ToolTimelineError::Malformed(_)));
+    }
+
+    #[test]
+    fn legacy_execution_failed_status_migrates_to_failed() {
+        let parsed = timeline_from_json(&timeline_with_status("execution_failed"))
+            .expect("legacy execution_failed must migrate");
+        let status = match &parsed.items[0] {
+            ToolTimelineItem::ToolGroup { tools, .. } => tools[0].status,
+            _ => panic!("expected toolGroup"),
+        };
+        assert_eq!(status, ToolCallStatus::Failed);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["items"][0]["tools"][0]["status"],
+            json!("failed")
+        );
+    }
+
+    #[test]
+    fn malformed_item_is_dropped_without_losing_valid_timeline_items() {
+        let mixed = json!({
+            "schemaVersion": 1,
+            "host": { "messageId": "m1", "source": "chat" },
+            "items": [
+                { "kind": "progress", "id": "p1", "content": "Started." },
+                {
+                    "kind": "toolGroup",
+                    "id": "bad",
+                    "title": "bad",
+                    "tools": [{
+                        "toolCallId": "bad-call",
+                        "toolName": "read_file",
+                        "status": "not_a_real_status",
+                        "target": { "summary": "Read file" },
+                        "correlation": { "toolCallId": "bad-call" }
+                    }]
+                },
+                {
+                    "kind": "toolGroup",
+                    "id": "good",
+                    "title": "good",
+                    "tools": [{
+                        "toolCallId": "good-call",
+                        "toolName": "read_file",
+                        "status": "success",
+                        "target": { "summary": "Read file" },
+                        "correlation": { "toolCallId": "good-call" }
+                    }]
+                }
+            ]
+        });
+        let parsed = timeline_from_json(&mixed).expect("valid items should be preserved");
+        assert_eq!(parsed.items.len(), 2);
+        assert!(matches!(parsed.items[0], ToolTimelineItem::Progress { .. }));
+        match &parsed.items[1] {
+            ToolTimelineItem::ToolGroup { id, tools, .. } => {
+                assert_eq!(id, "good");
+                assert_eq!(tools[0].status, ToolCallStatus::Success);
+            }
+            other => panic!("expected preserved toolGroup, got {other:?}"),
+        }
     }
 
     #[test]
@@ -813,7 +973,10 @@ mod tests {
                 assert_eq!(id, "checkpoint-1");
                 assert_eq!(checkpoint.collapsed_pairs, 2);
                 assert_eq!(checkpoint.retained_pairs, 1);
-                assert_eq!(checkpoint.serialization_channel.as_deref(), Some("user-envelope"));
+                assert_eq!(
+                    checkpoint.serialization_channel.as_deref(),
+                    Some("user-envelope")
+                );
                 assert_eq!(checkpoint.compacted_prompt_footprint, Some(1842));
                 assert_eq!(checkpoint.internal, Some(true));
             }
@@ -887,8 +1050,8 @@ mod tests {
 
     #[test]
     fn review_status_deserializes_and_is_terminal() {
-        let parsed = timeline_from_json(&timeline_with_status("review"))
-            .expect("review status must parse");
+        let parsed =
+            timeline_from_json(&timeline_with_status("review")).expect("review status must parse");
         let status = match &parsed.items[0] {
             ToolTimelineItem::ToolGroup { tools, .. } => tools[0].status,
             _ => panic!("expected toolGroup"),
@@ -1007,6 +1170,31 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_write_target_view_uses_node_identity_not_file_fallback() {
+        let view = build_target_view(
+            "knowledge_write",
+            &args(&[
+                ("nodeId", json!("fact_security-audit-guidance")),
+                ("title", json!("Security audit guidance")),
+            ]),
+        );
+        assert!(view.path.is_none());
+        assert!(view.summary.contains("fact_security-audit-guidance"));
+        assert!(view.summary.contains("Security audit guidance"));
+        assert!(!view.summary.contains("Write file"));
+    }
+
+    #[test]
+    fn knowledge_search_target_view_uses_memory_search_language() {
+        let view = build_target_view(
+            "knowledge_search",
+            &args(&[("query", json!("security audit guidance"))]),
+        );
+        assert_eq!(view.query.as_deref(), Some("security audit guidance"));
+        assert_eq!(view.summary, "Search memory for security audit guidance");
+    }
+
+    #[test]
     fn unknown_tool_target_view() {
         let view = build_target_view(
             "tavily_search",
@@ -1050,7 +1238,11 @@ mod tests {
         let long = format!("E:\\{}", "a".repeat(500));
         let view = build_target_view("read_file", &args(&[("path", json!(long))]));
         let path = view.path.unwrap();
-        assert!(path.chars().count() <= MAX_PATH_CHARS + 1, "len {}", path.chars().count());
+        assert!(
+            path.chars().count() <= MAX_PATH_CHARS + 1,
+            "len {}",
+            path.chars().count()
+        );
         assert!(path.ends_with('…'));
     }
 

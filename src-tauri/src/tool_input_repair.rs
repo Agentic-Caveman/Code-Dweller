@@ -300,30 +300,63 @@ fn command_primary_purpose_is_file_inspection(command_lower: &str) -> bool {
             "rg",
             "cat",
             "type",
+            "get-content",
+            "gc",
             "get-childitem",
+            "gci",
             "select-string",
+            "sls",
         ],
-    )
+    ) || git_command_is_read_only_inspection(command_lower)
 }
 
 fn native_alternatives_for_command(command_lower: &str) -> Vec<String> {
     let mut tools = Vec::new();
-    if starts_with_any_command(command_lower, &["ls", "dir", "tree", "get-childitem"])
-        || command_lower.contains("find . -maxdepth")
+    if starts_with_any_command(
+        command_lower,
+        &["ls", "dir", "tree", "get-childitem", "gci"],
+    ) || command_lower.contains("find . -maxdepth")
     {
         tools.push("list_directory".to_string());
     }
-    if starts_with_any_command(command_lower, &["grep", "rg", "select-string"])
+    if starts_with_any_command(command_lower, &["grep", "rg", "select-string", "sls"])
         || command_lower.contains(" -name ")
     {
         tools.push("search_files".to_string());
     }
-    if starts_with_any_command(command_lower, &["cat", "type"]) {
+    if starts_with_any_command(command_lower, &["cat", "type", "get-content", "gc"]) {
         tools.push("read_file".to_string());
+    }
+    if git_command_subcommand_is(command_lower, &["status"]) {
+        tools.push("git_status".to_string());
+    }
+    if git_command_subcommand_is(command_lower, &["diff"]) {
+        tools.push("git_diff".to_string());
+    }
+    if git_command_subcommand_is(command_lower, &["branch"]) {
+        tools.push("git_branches".to_string());
     }
     tools.sort();
     tools.dedup();
     tools
+}
+
+fn git_command_is_read_only_inspection(command_lower: &str) -> bool {
+    git_command_subcommand_is(command_lower, &["status", "diff", "branch"])
+}
+
+fn git_command_subcommand_is(command_lower: &str, subcommands: &[&str]) -> bool {
+    let mut parts = command_lower.split_whitespace();
+    let Some(executable) = parts.next() else {
+        return false;
+    };
+    if !matches!(executable, "git" | "git.exe") {
+        return false;
+    }
+    let Some(subcommand) = parts.next() else {
+        return false;
+    };
+    subcommands.iter().any(|candidate| subcommand == *candidate)
 }
 
 fn starts_with_any_command(command_lower: &str, commands: &[&str]) -> bool {
@@ -1239,6 +1272,32 @@ mod tests {
         assert!(rejection
             .native_tool_alternatives
             .contains(&"list_directory".to_string()));
+    }
+
+    #[test]
+    fn powershell_recommends_native_git_tools_for_read_only_git_inspection() {
+        for (command, expected) in [
+            ("git status", "git_status"),
+            ("git diff", "git_diff"),
+            ("git branch", "git_branches"),
+        ] {
+            let rejection = validate_run_command_semantics(command, "powershell").expect("reject");
+
+            assert!(rejection.reason.contains("native tools"));
+            assert_eq!(rejection.original_command, command);
+            assert!(rejection
+                .native_tool_alternatives
+                .contains(&expected.to_string()));
+            assert!(rejection.message().contains("not executed"));
+        }
+    }
+
+    #[test]
+    fn powershell_aliases_require_exact_command_prefixes() {
+        assert!(validate_run_command_semantics("gc src/main.rs", "powershell").is_some());
+        assert!(validate_run_command_semantics("gc.exe src/main.rs", "powershell").is_some());
+        assert!(validate_run_command_semantics("gcov src/main.rs", "powershell").is_none());
+        assert!(validate_run_command_semantics("gcloud config list", "powershell").is_none());
     }
 
     #[test]

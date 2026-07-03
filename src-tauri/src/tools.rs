@@ -6,7 +6,13 @@ use crate::{
     },
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
-    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
+    execution_stream::{
+        emit_execution_event, emit_runtime_event, next_run_seq, ExecutionEvent, ExecutionEventType,
+        NotAppInterventionReason, PermissionAttributionPayload, ProvenanceDecision,
+        ProvenanceEnvelope, ProvenanceSourceComponent, ProvenanceTrigger, RedactionState,
+        RuntimeCorrelation, RuntimeEvent, RuntimeEventProvenance, RuntimeEventSource,
+        RuntimeEventType, RuntimeEventVisibility,
+    },
     host_persistence::{self, BrokerDisposition, HostPersistenceState, RawPersistenceOutcome},
     paths::CodeDwellerPaths,
     permissions::PermissionBrokerState,
@@ -36,11 +42,28 @@ const OPEN_PREFIX: &str = "<<<CODE_DWELLER_TOOL_CALLS:";
 const CLOSE_PREFIX: &str = "<<<END_CODE_DWELLER_TOOL_CALLS:";
 
 const MAX_READ_BYTES: u64 = 1_000_000;
+const MAX_SEARCH_FILES_SCANNED: u32 = 20_000;
+const MAX_SEARCH_BYTES_WALKED: u64 = 64 * 1024 * 1024;
 const MAX_RANGE_LINES: usize = 250;
 const RAW_ARGUMENT_KEY: &str = concat!("_", "raw");
 const MAX_TOOL_STRING_CHARS: usize = 8_000;
+const IGNORED_DIRECTORY_NAMES: &[&str] = &[
+    "node_modules",
+    ".git",
+    "dist",
+    "target",
+    ".next",
+    "build",
+    "binaries",
+    ".venv",
+    "vendor",
+    "__pycache__",
+    ".turbo",
+    "coverage",
+];
 const MAX_REDIRECT_CANDIDATE_EVENTS_PER_TASK: usize = 32;
 const MAX_REDIRECT_CANDIDATE_SCOPES: usize = 128;
+const PERMISSION_RISK_SCOPE_TARGET_CHARS: usize = 160;
 
 #[derive(Debug, Clone)]
 struct PendingToolRepair {
@@ -64,6 +87,10 @@ fn pending_tool_repairs() -> &'static Mutex<HashMap<String, PendingToolRepair>> 
 }
 
 const TOOL_NAMES: &[&str] = &[
+    "cave_tools_search",
+    "git_status",
+    "git_diff",
+    "git_branches",
     "read_file",
     "read_file_range",
     "read_around_match",
@@ -77,8 +104,11 @@ const TOOL_NAMES: &[&str] = &[
     "watch_directory",
     "run_process_check",
     "http_request",
+    "brave_search",
+    "duckduckgo_search",
     "tavily_search",
     "read_json",
+    "task_board_status",
     "knowledge_search",
     "knowledge_query",
     "knowledge_write",
@@ -106,6 +136,72 @@ const TOOL_NAMES: &[&str] = &[
     "search_large_file",
     "read_large_file_range",
 ];
+
+const DEFAULT_CHAT_TOOL_NAMES: &[&str] = &[
+    "cave_tools_search",
+    "git_status",
+    "git_diff",
+    "git_branches",
+    "read_file",
+    "read_file_range",
+    "read_around_match",
+    "read_json",
+    "write_file",
+    "write_file_chunked",
+    "edit_file",
+    "list_directory",
+    "search_files",
+    "search_large_file",
+    "read_large_file_range",
+    "run_command",
+    "knowledge_search",
+    "knowledge_query",
+    "knowledge_write",
+    "knowledge_get_registry",
+];
+
+const BROWSER_TOOL_NAMES: &[&str] = &[
+    "browser_navigate",
+    "browser_scrape",
+    "browser_search",
+    "browser_screenshot",
+    "browser_snapshot",
+    "browser_click",
+    "browser_fill",
+    "browser_select",
+    "browser_scroll",
+    "browser_press_key",
+    "browser_wait_for",
+];
+
+const DEBUG_TOOL_NAMES: &[&str] = &[
+    "debug_attach",
+    "debug_dom",
+    "debug_console",
+    "debug_network",
+    "debug_screenshot",
+    "debug_eval",
+    "debug_drive",
+    "debug_detach",
+];
+
+const WEB_SEARCH_TOOL_NAMES: &[&str] = &["brave_search", "duckduckgo_search", "tavily_search"];
+
+pub(crate) fn default_chat_tool_names() -> Vec<String> {
+    DEFAULT_CHAT_TOOL_NAMES
+        .iter()
+        .map(|name| name.to_string())
+        .collect()
+}
+
+pub(crate) fn cave_tool_family_names(family: &str) -> Option<&'static [&'static str]> {
+    match family.trim() {
+        "browser" => Some(BROWSER_TOOL_NAMES),
+        "debug" => Some(DEBUG_TOOL_NAMES),
+        "web_search" => Some(WEB_SEARCH_TOOL_NAMES),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -373,7 +469,21 @@ pub struct ToolExecutionResult {
     pub stderr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recoverable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_failure: Option<StructuredFailurePayload>,
     pub timestamp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolResultPayload {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub ok: bool,
+    pub permission: String,
+    pub output_preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_failure: Option<StructuredFailurePayload>,
 }
 
 #[derive(Debug, Clone)]
@@ -396,6 +506,63 @@ struct CommandFailureClassification {
     exit_code: Option<i32>,
     stderr: Option<String>,
     recoverable: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FailureCorrelation {
+    request_id: Option<String>,
+    run_id: Option<String>,
+    candidate_id: Option<String>,
+    permission_decision_id: Option<String>,
+}
+
+impl FailureCorrelation {
+    #[cfg(test)]
+    fn new(
+        request_id: Option<&str>,
+        run_id: Option<&str>,
+        candidate_id: Option<&str>,
+        permission_decision_id: Option<&str>,
+    ) -> Self {
+        Self {
+            request_id: request_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
+            candidate_id: candidate_id.map(str::to_string),
+            permission_decision_id: permission_decision_id.map(str::to_string),
+        }
+    }
+
+    fn from_metadata(metadata: &ToolExecutionMetadata) -> Self {
+        Self {
+            request_id: metadata.request_id.clone(),
+            run_id: metadata.request_id.clone(),
+            candidate_id: None,
+            permission_decision_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredFailurePayload {
+    pub status: String,
+    pub tool: String,
+    pub cause: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_error: Option<String>,
+    pub app_interpretation: String,
+    pub safe_suggested_next_step: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_decision_id: Option<String>,
+    pub correlation_ids: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -655,13 +822,13 @@ pub(crate) async fn execute_call(
             {
                 run_command_repair_required_tool_result_parts(&rejection)
             } else if let Some(rejection) =
-                native_tool_semantic_rejection(&tool_name, &call.arguments)
+                native_tool_semantic_rejection(&tool_name, &call.arguments, paths)
             {
                 native_repair_required_tool_result_parts(&rejection)
             } else {
                 // SEC-CLASSIFY-001A: classify the precise protected-boundary
                 // meaning of this call before consulting the autonomous gate.
-                let classified = classify_action(&tool_name, &call.arguments, paths);
+                let classified = classify_action_for_tool(&tool_name, &call.arguments, paths);
                 let action_type = classified.action_class.clone();
                 if classified.hard_deny {
                     // One true hard deny: agent-originated mutation of the
@@ -763,6 +930,7 @@ pub(crate) async fn execute_call(
                     let grant_key =
                         permission_grant_key(&tool_name, &call.arguments, &action_type, paths);
                     let session_id = metadata.session_id.as_deref();
+                    let agent_intent = agent_intent_from_tool_arguments(&call.arguments);
                     match routing.policy_decision {
                         PolicyDecision::Allow => {
                             // SEC-BROKER-INTEGRITY-001: auto-allows — whether from the
@@ -781,6 +949,7 @@ pub(crate) async fn execute_call(
                                     metadata.request_id.as_deref(),
                                     metadata.task_id.as_deref(),
                                     metadata.host_message_id.as_deref(),
+                                    agent_intent.as_deref(),
                                     &target_view,
                                     &routing,
                                     &grant_key,
@@ -877,6 +1046,7 @@ pub(crate) async fn execute_call(
                                 metadata.request_id.as_deref(),
                                 metadata.task_id.as_deref(),
                                 metadata.host_message_id.as_deref(),
+                                agent_intent.as_deref(),
                                 &target_view,
                                 &routing,
                                 &grant_key,
@@ -974,7 +1144,8 @@ pub(crate) async fn execute_call(
     let mut repairs_tool_call_id = None;
     let mut repaired_by_tool_call_id = None;
     let repair_resolution = if parts.permission == "repair-required" {
-        repair_group_id = record_pending_tool_repair(paths, &metadata, &tool_call_id, &tool_name, &parts);
+        repair_group_id =
+            record_pending_tool_repair(paths, &metadata, &tool_call_id, &tool_name, &parts);
         None
     } else {
         let resolution =
@@ -986,6 +1157,13 @@ pub(crate) async fn execute_call(
         repairs_tool_call_id = Some(resolution.original_tool_call_id.clone());
         repaired_by_tool_call_id = Some(resolution.repaired_by_tool_call_id.clone());
     }
+    let structured_failure = structured_failure_payload(
+        &parts,
+        &tool_name,
+        &tool_call_id,
+        FailureCorrelation::from_metadata(&metadata),
+    );
+    let terminal_status = terminal_tool_status(&parts);
 
     emit_execution_event(
         app,
@@ -1002,7 +1180,7 @@ pub(crate) async fn execute_call(
                 // Authoritative terminal lifecycle status for the keyed row. A
                 // denial/timeout is surfaced as denied/cancelled even though
                 // `ok` is false, so the frontend never has to derive precedence.
-                "status": terminal_tool_status(&parts),
+                "status": terminal_status,
                 "timestamp": timestamp,
                 "contentRole": "tool",
                 // Correlation: row key + chat/task/host indexes.
@@ -1024,6 +1202,7 @@ pub(crate) async fn execute_call(
                 "exitCode": parts.exit_code,
                 "stderr": parts.stderr,
                 "recoverable": parts.recoverable,
+                "structuredFailure": structured_failure.clone(),
                 "repairGroupId": repair_group_id,
                 "repairsToolCallId": repairs_tool_call_id,
                 "repairedByToolCallId": repaired_by_tool_call_id,
@@ -1055,6 +1234,30 @@ pub(crate) async fn execute_call(
         )?;
     }
 
+    if !parts.ok && matches!(terminal_status, "denied" | "blocked" | "failed") {
+        emit_tool_run_status(
+            app,
+            paths,
+            metadata.request_id.as_deref(),
+            terminal_status,
+            parts.error_kind.as_deref().or(parts.error.as_deref()),
+            Some(&tool_call_id),
+        );
+    }
+    emit_tool_result_runtime_event(
+        app,
+        paths,
+        metadata.request_id.as_deref(),
+        &ToolResultPayload {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            ok: parts.ok,
+            permission: parts.permission.clone(),
+            output_preview: output_preview_text(parts.output.as_ref(), parts.error.as_deref()),
+            structured_failure: structured_failure.clone(),
+        },
+    );
+
     if tool_name == "run_command" && parts.permission != "repair-required" {
         if let Some(command_payload) =
             build_command_observation(&call.arguments, parts.output.as_ref(), parts.ok, &timestamp)
@@ -1085,6 +1288,7 @@ pub(crate) async fn execute_call(
         exit_code: parts.exit_code,
         stderr: parts.stderr,
         recoverable: parts.recoverable,
+        structured_failure,
         timestamp,
     })
 }
@@ -1094,6 +1298,26 @@ pub(crate) async fn execute_call(
 /// leaking anything unsanitized.
 fn target_view_json(target_view: &ToolTargetView) -> Value {
     serde_json::to_value(target_view).unwrap_or(Value::Null)
+}
+
+fn classify_action_for_tool(
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+    paths: &CodeDwellerPaths,
+) -> ClassifiedAction {
+    if matches!(tool_name, "git_status" | "git_diff" | "git_branches") {
+        return ClassifiedAction {
+            action_class: "action:read-file".to_string(),
+            protected_boundary: false,
+            hard_deny: false,
+            is_read: true,
+            user_facing_title: "Git inspect".to_string(),
+            user_facing_risk: "Normal read-only access.".to_string(),
+            matched_boundary: None,
+            reason: "read-only git workspace inspection tool".to_string(),
+        };
+    }
+    classify_action(tool_name, args, paths)
 }
 
 /// Emit a `ToolCallStarted` lifecycle event that creates/upserts the single row
@@ -1150,6 +1374,290 @@ fn tool_call_started_payload(
     })
 }
 
+fn emit_tool_run_status(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: Option<&str>,
+    status: &str,
+    reason: Option<&str>,
+    tool_call_id: Option<&str>,
+) {
+    let Some(request_id) = request_id else {
+        return;
+    };
+    let payload = json!({
+        "status": status,
+        "reason": reason,
+        "toolCallId": tool_call_id,
+    });
+    let event = RuntimeEvent::new(
+        format!("event-{}", Uuid::new_v4()),
+        RuntimeEventType::RunStatusChanged,
+        request_id,
+        request_id,
+        next_run_seq(request_id),
+        RuntimeEventSource::Runtime,
+        RuntimeEventVisibility::Timeline,
+        payload,
+        RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::RuntimeStatus),
+    );
+    let _ = emit_runtime_event(app, paths, &event);
+}
+
+fn permission_risk_scope(
+    tool_name: &str,
+    action_class: &str,
+    target_view: &ToolTargetView,
+    is_read: bool,
+) -> String {
+    let access = if is_read {
+        "read-only"
+    } else {
+        "mutation-or-execution"
+    };
+    let target = target_view
+        .path
+        .as_deref()
+        .or(target_view.url.as_deref())
+        .or(target_view.query.as_deref())
+        .or(target_view.cwd.as_deref())
+        .unwrap_or(target_view.summary.as_str());
+    format!(
+        "tool={tool_name}; actionClass={action_class}; access={access}; target={}",
+        cap_permission_scope_target(target)
+    )
+}
+
+fn cap_permission_scope_target(target: &str) -> String {
+    let mut capped = String::new();
+    for ch in target.chars().take(PERMISSION_RISK_SCOPE_TARGET_CHARS) {
+        capped.push(ch);
+    }
+    if target.chars().count() > PERMISSION_RISK_SCOPE_TARGET_CHARS {
+        capped.push_str("...[truncated]");
+    }
+    capped
+}
+
+fn agent_intent_from_tool_arguments(arguments: &BTreeMap<String, Value>) -> Option<String> {
+    for key in [
+        "agentIntent",
+        "agent_intent",
+        "intent",
+        "purpose",
+        "rationale",
+        "reason",
+    ] {
+        let Some(value) = arguments.get(key).and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        return Some(value.chars().take(500).collect());
+    }
+    None
+}
+
+fn policy_decision_label(decision: PolicyDecision) -> &'static str {
+    match decision {
+        PolicyDecision::Prompt => "prompt",
+        PolicyDecision::Allow => "allow",
+        PolicyDecision::Deny => "deny",
+    }
+}
+
+fn provenance_envelope(
+    request_id: &str,
+    run_id: &str,
+    sequence: u64,
+    trigger: ProvenanceTrigger,
+    decision: ProvenanceDecision,
+    component: ProvenanceSourceComponent,
+    reason: &str,
+) -> RuntimeEventProvenance {
+    let mut envelope = ProvenanceEnvelope::app_intervention(
+        request_id, run_id, sequence, trigger, decision, component,
+    );
+    envelope.allowed_reason = Some(reason.to_string());
+    envelope.redaction_state = RedactionState::Redacted;
+    RuntimeEventProvenance::Envelope(envelope)
+}
+
+fn emit_permission_attribution_runtime_event(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: Option<&str>,
+    permission_id: &str,
+    tool_name: &str,
+    tool_call_id: &str,
+    classified: &ClassifiedAction,
+    routing: &PolicyRouting,
+    target_view: &ToolTargetView,
+    requested_grant_scope: &str,
+) {
+    let Some(request_id) = request_id else {
+        return;
+    };
+    let sequence = next_run_seq(request_id);
+    let payload = PermissionAttributionPayload::new(
+        request_id,
+        request_id,
+        tool_call_id,
+        None,
+        None,
+        if classified.reason.is_empty() {
+            "Code Dweller attached classifier and policy assessment."
+        } else {
+            classified.reason.as_str()
+        },
+        policy_decision_label(routing.policy_decision),
+        routing.protected_boundary,
+        classified.action_class.as_str(),
+        permission_risk_scope(
+            tool_name,
+            classified.action_class.as_str(),
+            target_view,
+            classified.is_read,
+        ),
+        requested_grant_scope,
+        RuntimeCorrelation {
+            request_id: request_id.to_string(),
+            run_id: request_id.to_string(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            permission_id: Some(permission_id.to_string()),
+            finalization_id: None,
+        },
+    );
+    let event = RuntimeEvent::new(
+        format!("event-{}", Uuid::new_v4()),
+        RuntimeEventType::PermissionRequired,
+        request_id,
+        request_id,
+        sequence,
+        RuntimeEventSource::PermissionBroker,
+        RuntimeEventVisibility::Timeline,
+        serde_json::to_value(payload).unwrap_or_else(|_| json!({ "toolCallId": tool_call_id })),
+        provenance_envelope(
+            request_id,
+            request_id,
+            sequence,
+            ProvenanceTrigger::PermissionPrompt,
+            ProvenanceDecision::Escalated,
+            ProvenanceSourceComponent::PermissionBroker,
+            "permission prompt attribution built; missing agent intent fallback used when no model-stated intent was available",
+        ),
+    );
+    let _ = emit_runtime_event(app, paths, &event);
+}
+
+fn output_preview_text(output: Option<&Value>, error: Option<&str>) -> String {
+    let preview_source = output
+        .map(|value| value.to_string())
+        .or_else(|| error.map(str::to_string))
+        .unwrap_or_default();
+    ProvenanceEnvelope::capped_preview("output", &preview_source)
+}
+
+fn emit_tool_result_runtime_event(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: Option<&str>,
+    payload: &ToolResultPayload,
+) {
+    let Some(request_id) = request_id else {
+        return;
+    };
+    let sequence = next_run_seq(request_id);
+    let event = RuntimeEvent::new(
+        format!("event-{}", Uuid::new_v4()),
+        RuntimeEventType::ToolResult,
+        request_id,
+        request_id,
+        sequence,
+        RuntimeEventSource::Tool,
+        RuntimeEventVisibility::Timeline,
+        serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+        RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+    );
+    let _ = emit_runtime_event(app, paths, &event);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_permission_resolved_runtime_event(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: Option<&str>,
+    permission_id: &str,
+    tool_name: &str,
+    tool_call_id: &str,
+    classified: &ClassifiedAction,
+    routing: &PolicyRouting,
+    target_view: &ToolTargetView,
+    requested_grant_scope: &str,
+    decision: &ToolPermissionDecision,
+) {
+    let Some(request_id) = request_id else {
+        return;
+    };
+    let mut payload = PermissionAttributionPayload::new(
+        request_id,
+        request_id,
+        tool_call_id,
+        None,
+        None,
+        if classified.reason.is_empty() {
+            "Code Dweller attached classifier and policy assessment."
+        } else {
+            classified.reason.as_str()
+        },
+        policy_decision_label(routing.policy_decision),
+        routing.protected_boundary,
+        classified.action_class.as_str(),
+        permission_risk_scope(
+            tool_name,
+            classified.action_class.as_str(),
+            target_view,
+            classified.is_read,
+        ),
+        requested_grant_scope,
+        RuntimeCorrelation {
+            request_id: request_id.to_string(),
+            run_id: request_id.to_string(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            permission_id: Some(permission_id.to_string()),
+            finalization_id: None,
+        },
+    );
+    payload.decision = Some(decision.as_str().to_string());
+    let sequence = next_run_seq(request_id);
+    let provenance_decision = if decision.is_allow() {
+        ProvenanceDecision::PassedThrough
+    } else {
+        ProvenanceDecision::Suppressed
+    };
+    let event = RuntimeEvent::new(
+        format!("event-{}", Uuid::new_v4()),
+        RuntimeEventType::PermissionResolved,
+        request_id,
+        request_id,
+        sequence,
+        RuntimeEventSource::PermissionBroker,
+        RuntimeEventVisibility::Timeline,
+        serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+        provenance_envelope(
+            request_id,
+            request_id,
+            sequence,
+            ProvenanceTrigger::PermissionPrompt,
+            provenance_decision,
+            ProvenanceSourceComponent::PermissionBroker,
+            "permission decision recorded for the existing tool permission path",
+        ),
+    );
+    let _ = emit_runtime_event(app, paths, &event);
+}
+
 /// SEC-ORIGIN-001: resolve the provenance of a call from its metadata alone. This
 /// is the single derivation used by both the lifecycle payload and `execute_call`
 /// (which passes the resolved gate mode); there is no second origin system.
@@ -1202,6 +1710,122 @@ fn terminal_tool_status(parts: &ToolResultParts) -> &'static str {
                 "failed"
             }
         }
+    }
+}
+
+fn structured_failure_payload(
+    parts: &ToolResultParts,
+    tool_name: &str,
+    tool_call_id: &str,
+    correlation: FailureCorrelation,
+) -> Option<StructuredFailurePayload> {
+    if parts.ok {
+        return None;
+    }
+    let status = terminal_tool_status(parts);
+    let mut correlation_ids = BTreeMap::new();
+    if let Some(value) = correlation.request_id.as_ref() {
+        correlation_ids.insert("requestId".to_string(), value.clone());
+    }
+    if let Some(value) = correlation.run_id.as_ref() {
+        correlation_ids.insert("runId".to_string(), value.clone());
+    }
+    correlation_ids.insert("toolCallId".to_string(), tool_call_id.to_string());
+    if let Some(value) = correlation.candidate_id.as_ref() {
+        correlation_ids.insert("candidateId".to_string(), value.clone());
+    }
+    if let Some(value) = correlation.permission_decision_id.as_ref() {
+        correlation_ids.insert("permissionDecisionId".to_string(), value.clone());
+    }
+
+    Some(StructuredFailurePayload {
+        status: status.to_string(),
+        tool: tool_name.to_string(),
+        cause: structured_failure_cause(parts, status),
+        raw_error: structured_failure_raw_error(parts, status),
+        app_interpretation: structured_failure_interpretation(parts, status),
+        safe_suggested_next_step: structured_failure_next_step(parts, status),
+        request_id: correlation.request_id,
+        run_id: correlation.run_id,
+        tool_call_id: Some(tool_call_id.to_string()),
+        candidate_id: correlation.candidate_id,
+        permission_decision_id: correlation.permission_decision_id,
+        correlation_ids,
+    })
+}
+
+fn structured_failure_cause(parts: &ToolResultParts, status: &str) -> String {
+    match parts.permission.as_str() {
+        "denied" => "user_denied".to_string(),
+        "policy-denied" | "persistence-denied" => "policy_denied".to_string(),
+        "hard-denied" => "hard_denied".to_string(),
+        "persistence-blocked" | "containment-denied" => "blocked".to_string(),
+        "permission_timeout" => "permission_timeout".to_string(),
+        "permission_cancelled" => "permission_cancelled".to_string(),
+        _ => {
+            if is_program_not_found(parts) {
+                "program_not_found".to_string()
+            } else if status == "failed" {
+                "execution_failed".to_string()
+            } else {
+                parts
+                    .error_kind
+                    .clone()
+                    .unwrap_or_else(|| status.to_string())
+            }
+        }
+    }
+}
+
+fn is_program_not_found(parts: &ToolResultParts) -> bool {
+    matches!(
+        parts.error_kind.as_deref(),
+        Some("program_not_found" | "command_not_found")
+    ) || parts
+        .error
+        .as_deref()
+        .map(|error| {
+            error.contains("ERROR_FILE_NOT_FOUND")
+                || error.contains("program not found")
+                || error.contains("file not found")
+        })
+        .unwrap_or(false)
+}
+
+fn structured_failure_raw_error(parts: &ToolResultParts, status: &str) -> Option<String> {
+    if status == "denied" || status == "blocked" {
+        return None;
+    }
+    parts
+        .stderr
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| parts.error.clone())
+}
+
+fn structured_failure_interpretation(parts: &ToolResultParts, status: &str) -> String {
+    if is_program_not_found(parts) {
+        return "The command was treated as a direct executable and was not found.".to_string();
+    }
+    match status {
+        "denied" => "The tool call was denied before execution.".to_string(),
+        "blocked" => "The tool call was blocked by a hard boundary or non-promptable policy before execution.".to_string(),
+        "failed" => {
+            "The tool call passed permission checks but failed after permission checks during execution.".to_string()
+        }
+        _ => "The tool call did not complete successfully.".to_string(),
+    }
+}
+
+fn structured_failure_next_step(parts: &ToolResultParts, status: &str) -> String {
+    if is_program_not_found(parts) {
+        return "Use a supported shell form or an explicit executable path.".to_string();
+    }
+    match status {
+        "denied" => "Do not retry the same tool call unless the user explicitly grants permission.".to_string(),
+        "blocked" => "Choose a different action that does not cross the blocked boundary.".to_string(),
+        "failed" => "Inspect the structured failure cause and retry with corrected executable, arguments, or environment.".to_string(),
+        _ => "Review the structured failure cause before retrying.".to_string(),
     }
 }
 
@@ -1336,6 +1960,7 @@ struct NativeSemanticRejection {
     path: String,
     reason: String,
     expected_correction: String,
+    native_tool_alternatives: Vec<String>,
 }
 
 impl NativeSemanticRejection {
@@ -1358,29 +1983,59 @@ fn path_arg(args: &BTreeMap<String, Value>) -> Option<String> {
 fn native_tool_semantic_rejection(
     tool_name: &str,
     args: &BTreeMap<String, Value>,
+    paths: &CodeDwellerPaths,
 ) -> Option<NativeSemanticRejection> {
     let path_text = path_arg(args)?;
     let path = resolve_path(&path_text).ok()?;
-    let metadata = fs::metadata(&path).ok()?;
     let path_display = path.to_string_lossy().to_string();
+    if matches!(tool_name, "write_file" | "write_file_chunked" | "edit_file")
+        && is_knowledge_node_path(&path, paths)
+    {
+        let suggested_node_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.trim().is_empty())
+            .map(str::to_string);
+        let mut expected_correction =
+            "Use knowledge_write for knowledge memory changes; do not write files directly under the knowledge nodes directory.".to_string();
+        if let Some(node_id) = suggested_node_id {
+            expected_correction
+                .push_str(&format!(" Suggested nodeId from this filename: {node_id}."));
+        }
+        expected_correction.push_str(
+            " If knowledge_write reports search_before_write_required, run knowledge_search first, then retry knowledge_write.",
+        );
+        return Some(NativeSemanticRejection {
+            tool_name: tool_name.to_string(),
+            path: path_display,
+            reason: "raw file writes to knowledge graph node files bypass the knowledge memory tool contract."
+                .to_string(),
+            expected_correction,
+            native_tool_alternatives: vec!["knowledge_search".to_string(), "knowledge_write".to_string()],
+        });
+    }
+    let metadata = fs::metadata(&path).ok()?;
     match tool_name {
         "read_file" if metadata.is_dir() => Some(NativeSemanticRejection {
             tool_name: tool_name.to_string(),
             path: path_display,
             reason: "read_file was given an existing directory path.".to_string(),
             expected_correction: "Use list_directory for directory listing.".to_string(),
+            native_tool_alternatives: vec!["list_directory".to_string()],
         }),
         "search_large_file" if metadata.is_dir() => Some(NativeSemanticRejection {
             tool_name: tool_name.to_string(),
             path: path_display,
             reason: "search_large_file was given an existing directory path.".to_string(),
             expected_correction: "Use search_files for directory-wide text search.".to_string(),
+            native_tool_alternatives: vec!["search_files".to_string()],
         }),
         "list_directory" if metadata.is_file() => Some(NativeSemanticRejection {
             tool_name: tool_name.to_string(),
             path: path_display,
             reason: "list_directory was given an existing file path.".to_string(),
             expected_correction: "Use read_file for file contents.".to_string(),
+            native_tool_alternatives: vec!["read_file".to_string()],
         }),
         "read_json" if metadata.is_file() => {
             let is_json = path
@@ -1397,11 +2052,32 @@ fn native_tool_semantic_rejection(
                         .to_string(),
                     expected_correction:
                         "Use read_file, or a format-aware reader for this file type.".to_string(),
+                    native_tool_alternatives: vec!["read_file".to_string()],
                 })
             }
         }
         _ => None,
     }
+}
+
+fn normalized_path_text(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn is_path_within_path(child: &Path, parent: &Path) -> bool {
+    let child = normalized_path_text(child);
+    let parent = normalized_path_text(parent);
+    child == parent
+        || child
+            .strip_prefix(&parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_knowledge_node_path(path: &Path, paths: &CodeDwellerPaths) -> bool {
+    is_path_within_path(path, &paths.knowledge.join("nodes"))
 }
 
 fn native_repair_required_tool_result_parts(
@@ -1417,6 +2093,7 @@ fn native_repair_required_tool_result_parts(
             "path": rejection.path,
             "reason": rejection.reason,
             "expectedCorrection": rejection.expected_correction,
+            "nativeToolAlternatives": rejection.native_tool_alternatives,
             "instruction": rejection.message(),
         })),
         error: Some(rejection.message()),
@@ -1591,6 +2268,7 @@ async fn await_tool_permission_decision(
     request_id: Option<&str>,
     task_id: Option<&str>,
     host_message_id: Option<&str>,
+    agent_intent: Option<&str>,
     target_view: &ToolTargetView,
     routing: &PolicyRouting,
     // SEC: the key a session/standing grant is stored and matched under (command-
@@ -1665,6 +2343,15 @@ async fn await_tool_permission_decision(
     let registry = state.inner();
 
     let permission_id = format!("toolperm-{}", Uuid::new_v4());
+    let agent_intent_available = agent_intent.is_some_and(|value| !value.trim().is_empty());
+    let agent_intent_text = agent_intent
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("No agent-stated intent available.");
+    let agent_intent_source = if agent_intent_available {
+        "tool_call_argument"
+    } else {
+        "missing"
+    };
     permission_broker.inner().register_pending(
         permission_id.clone(),
         action_class.to_string(),
@@ -1705,6 +2392,22 @@ async fn await_tool_permission_decision(
                 "toolCallId": tool_call_id,
                 "source": "tool",
                 "reason": reason,
+                "agentIntentSource": agent_intent_source,
+                "agentIntentText": agent_intent_text,
+                "agentIntentAvailable": agent_intent_available,
+                "appAssessmentText": reason,
+                "policyDecision": routing.policy_decision,
+                "riskScope": permission_risk_scope(tool_name, action_class, target_view, classified.is_read),
+                "requestedGrantScope": "once",
+                "fallbackUsed": !agent_intent_available,
+                "fallbackReason": if agent_intent_available { Value::Null } else { json!("missing_agent_stated_intent") },
+                "correlationIds": {
+                    "requestId": request_id,
+                    "toolCallId": tool_call_id,
+                    "permissionId": permission_id,
+                    "taskId": task_id,
+                    "hostMessageId": host_message_id,
+                },
                 // SEC-CLASSIFY-001A: plain-language metadata for a future
                 // permission UI; canonical class stays above for audit.
                 "userFacingTitle": classified.user_facing_title,
@@ -1734,6 +2437,26 @@ async fn await_tool_permission_decision(
                 "timestamp": Local::now().to_rfc3339(),
             }),
         },
+    );
+    emit_permission_attribution_runtime_event(
+        app,
+        paths,
+        request_id,
+        &permission_id,
+        tool_name,
+        tool_call_id,
+        classified,
+        routing,
+        target_view,
+        "once",
+    );
+    emit_tool_run_status(
+        app,
+        paths,
+        request_id,
+        "awaiting_permission",
+        Some("permission_required"),
+        Some(tool_call_id),
     );
 
     let outcome = await_decision(
@@ -1774,6 +2497,19 @@ async fn await_tool_permission_decision(
                 "hostMessageId": host_message_id,
             }),
         },
+    );
+    emit_permission_resolved_runtime_event(
+        app,
+        paths,
+        request_id,
+        &permission_id,
+        tool_name,
+        tool_call_id,
+        classified,
+        routing,
+        target_view,
+        "once",
+        &decision,
     );
 
     if decision == ToolPermissionDecision::Timeout {
@@ -1824,6 +2560,14 @@ async fn await_tool_permission_decision(
     if decision.is_allow() {
         ToolPermissionGate::Allowed
     } else {
+        emit_tool_run_status(
+            app,
+            paths,
+            request_id,
+            "denied",
+            Some(decision.as_str()),
+            Some(tool_call_id),
+        );
         ToolPermissionGate::Denied(denied_tool_result_parts(
             decision,
             action_class,
@@ -2596,6 +3340,10 @@ async fn run_tool(
         args
     };
     match tool_name {
+        "cave_tools_search" => cave_tools_search(args),
+        "git_status" => git_status(app, paths),
+        "git_diff" => git_diff(app, paths, args),
+        "git_branches" => git_branches(app, paths),
         "read_file" => read_file(app, paths, args, metadata),
         "read_file_range" => read_file_range(app, paths, args, metadata),
         "read_around_match" => read_around_match(app, paths, args, metadata),
@@ -2607,6 +3355,7 @@ async fn run_tool(
         "search_large_file" => search_large_file_inner(app, paths, args, metadata).await,
         "read_large_file_range" => read_large_file_range_inner(app, paths, args, metadata).await,
         "read_json" => read_json(args),
+        "task_board_status" => task_board_status(paths, args),
         "knowledge_search" => {
             crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
         }
@@ -2639,12 +3388,187 @@ async fn run_tool(
             .await
         }
         "echo_test" => Ok(json!({ "echo": args })),
-        "watch_file" | "watch_directory" | "run_process_check" | "http_request"
-        | "tavily_search" => Ok(
+        "watch_file" | "watch_directory" | "run_process_check" | "http_request" => Ok(
             json!({ "registered": true, "tool": tool_name, "available": "deferred-to-later-chunk" }),
         ),
+        "brave_search" => crate::brave_search::execute_brave_search(args).await,
+        "duckduckgo_search" => crate::duckduckgo_search::execute_duckduckgo_search(args),
+        "tavily_search" => crate::tavily::execute_tavily_search(args).await,
         _ => Err(format!("No executor implemented for {tool_name}")),
     }
+}
+
+fn code_mode_root(app: &AppHandle, paths: &CodeDwellerPaths) -> Result<PathBuf, String> {
+    let state = app.state::<crate::code_mode::CodeModeState>();
+    crate::code_mode::current_root(paths, &state)
+        .map_err(|error| {
+            format!(
+                "resolve code mode workspace root: {}",
+                command_error_message(error)
+            )
+        })?
+        .ok_or_else(|| "workspace root not selected".to_string())
+}
+
+fn command_error_message(error: CommandError) -> String {
+    match error {
+        CommandError::VerificationWriteFailed(message)
+        | CommandError::EventEmitFailed(message)
+        | CommandError::ExecutionLogWriteFailed(message)
+        | CommandError::SerializationFailed(message)
+        | CommandError::SnapshotFailed(message)
+        | CommandError::ModelLoadFailed(message)
+        | CommandError::ModelControlFailed(message)
+        | CommandError::FrontierProviderFailed(message)
+        | CommandError::SubscriptionFailed(message)
+        | CommandError::PermissionFailed(message)
+        | CommandError::AutonomousFailed(message)
+        | CommandError::ToolFailed(message)
+        | CommandError::GitFailed(message)
+        | CommandError::InferenceFailed(message)
+        | CommandError::ModelProfileFailed(message)
+        | CommandError::EmbeddingFailed(message)
+        | CommandError::ChatFailed(message)
+        | CommandError::TaskBoardFailed(message)
+        | CommandError::CompactFailed(message)
+        | CommandError::SessionFailed(message)
+        | CommandError::SlashCommandFailed(message)
+        | CommandError::BootFailed(message)
+        | CommandError::BootstrapFailed(message)
+        | CommandError::PreferencesFailed(message)
+        | CommandError::KnowledgeFailed(message)
+        | CommandError::PulseFailed(message)
+        | CommandError::SubAgentFailed(message)
+        | CommandError::BrowserFailed(message)
+        | CommandError::ConsoleFailed(message)
+        | CommandError::MessagingFailed(message)
+        | CommandError::DataPortabilityFailed(message)
+        | CommandError::SecretVaultFailed(message)
+        | CommandError::SecretSessionFailed(message)
+        | CommandError::LogsFailed(message)
+        | CommandError::ParserProfileFailed(message) => message,
+    }
+}
+
+fn git_status(app: &AppHandle, paths: &CodeDwellerPaths) -> Result<Value, String> {
+    let root = code_mode_root(app, paths)?;
+    let status = crate::code_mode::git_status_for_root(&root).map_err(command_error_message)?;
+    crate::code_mode::emit_code_mode_event(
+        app,
+        paths,
+        "codeModeGitStatus",
+        json!({ "gitStatus": status }),
+    )
+    .map_err(|error| {
+        format!(
+            "emit code mode git status event: {}",
+            command_error_message(error)
+        )
+    })?;
+    Ok(json!(status))
+}
+
+fn git_diff_scope_from_args(
+    args: &BTreeMap<String, Value>,
+) -> Result<crate::code_mode::GitDiffScope, String> {
+    let scope_object = args.get("scope").and_then(Value::as_object);
+    let scope_kind = scope_object
+        .and_then(|object| object.get("kind").or_else(|| object.get("scopeKind")))
+        .or_else(|| args.get("kind"))
+        .or_else(|| args.get("scopeKind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("all");
+    let path = scope_object
+        .and_then(|object| object.get("path"))
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+
+    match scope_kind {
+        "all" => Ok(crate::code_mode::GitDiffScope::All),
+        "file" => Ok(crate::code_mode::GitDiffScope::File {
+            path: path
+                .ok_or_else(|| "git_diff path is required when scopeKind is file".to_string())?,
+        }),
+        "folder" => Ok(crate::code_mode::GitDiffScope::Folder {
+            path: path
+                .ok_or_else(|| "git_diff path is required when scopeKind is folder".to_string())?,
+        }),
+        other => Err(format!(
+            "git_diff scopeKind must be one of all, file, or folder; got '{other}'"
+        )),
+    }
+}
+
+fn git_diff(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    let root = code_mode_root(app, paths)?;
+    let scope = git_diff_scope_from_args(args)?;
+    let diff =
+        crate::code_mode::git_diff_for_scope(&root, &scope).map_err(command_error_message)?;
+    crate::code_mode::emit_code_mode_event(
+        app,
+        paths,
+        "codeModeGitDiff",
+        json!({ "gitDiff": diff }),
+    )
+    .map_err(|error| {
+        format!(
+            "emit code mode git diff event: {}",
+            command_error_message(error)
+        )
+    })?;
+    Ok(json!(diff))
+}
+
+fn git_branches(app: &AppHandle, paths: &CodeDwellerPaths) -> Result<Value, String> {
+    let root = code_mode_root(app, paths)?;
+    let branches = crate::code_mode::git_branches_for_root(&root).map_err(command_error_message)?;
+    crate::code_mode::emit_code_mode_event(
+        app,
+        paths,
+        "codeModeGitBranches",
+        json!({ "gitBranches": branches }),
+    )
+    .map_err(|error| {
+        format!(
+            "emit code mode git branches event: {}",
+            command_error_message(error)
+        )
+    })?;
+    Ok(json!(branches))
+}
+
+fn cave_tools_search(args: &BTreeMap<String, Value>) -> Result<Value, String> {
+    let family = args
+        .get("family")
+        .or_else(|| args.get("familyName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "family is required and must be one of: browser, debug, web_search".to_string()
+        })?;
+    let names = cave_tool_family_names(family).ok_or_else(|| {
+        format!("unknown tool family '{family}'; expected browser, debug, or web_search")
+    })?;
+    let tools = names
+        .iter()
+        .map(|name| tool_definition(name))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "family": family,
+        "toolNames": names,
+        "tools": tools,
+        "scope": "cave_tools_search exposes schemas only for the current inference run by mutating the in-memory allowed_tools list. It must never write config/*.json and must never touch permissions.rs, autonomous.rs, tool_permission_gate.rs, protected_boundary.rs, or protected_policy.rs.",
+    }))
 }
 
 fn ensure_scoped_tool_allowed(
@@ -2824,6 +3748,94 @@ pub(crate) fn collect_tool_calls(
             }
             Err(_) => {}
         }
+    }
+    // Transport repair (CommandCode-style "repair and proceed"): the model emitted
+    // a tool call as a tag-wrapped JSON object in its visible content instead of a
+    // native tool_calls entry. Lift it into the native path so it is normalized,
+    // input-repaired, and EXECUTED rather than rejected — open models tend to
+    // repeat a rejected malformed call rather than correct it. A valid native call
+    // or envelope already returned above, so this only runs as a fallback.
+    if native_allowed && input.native_tool_calls.is_empty() {
+        if let Some(repaired) = detect_tag_wrapped_native_call(&input.assistant_content_this_turn) {
+            match normalize_native(vec![repaired]) {
+                Ok(normalized) => {
+                    diagnostics.normalized_tool_names =
+                        normalized.iter().map(|call| call.name.clone()).collect();
+                    diagnostics.arbitration_result = "native-repaired".to_string();
+                    diagnostics.warnings.push(
+                        "Lifted a tag-wrapped tool call (e.g. <tool_code>) from visible content \
+                         into the native transport and executed it; the model should emit native \
+                         tool_calls."
+                            .to_string(),
+                    );
+                    return Ok(CollectToolCallsResult {
+                        tool_calls: normalized,
+                        source: "native".to_string(),
+                        diagnostics,
+                        format_error: None,
+                        corrective_feedback: None,
+                    });
+                }
+                Err(error) => {
+                    // Tag-wrapped call found but its arguments could not be
+                    // normalized/repaired against the schema: fall into the same
+                    // corrective-rejection path as a malformed native call.
+                    diagnostics.envelope_parse_failure_reason = Some(error.reason.clone());
+                    let feedback = build_tool_format_correction(&error);
+                    return Ok(CollectToolCallsResult {
+                        tool_calls: Vec::new(),
+                        source: "none".to_string(),
+                        diagnostics,
+                        format_error: Some(error),
+                        corrective_feedback: Some(feedback),
+                    });
+                }
+            }
+        }
+    }
+    match crate::tool_call_pipeline::evaluate_inline_tool_call(
+        "tool-collection",
+        "tool-collection",
+        &input.assistant_content_this_turn,
+    ) {
+        crate::tool_call_pipeline::CandidatePipelineOutcome::Final(_, mut call) => {
+            if let Err(error) = validate_or_repair_call(&mut call) {
+                diagnostics.envelope_parse_failure_reason = Some(error.reason.clone());
+                return Ok(CollectToolCallsResult {
+                    tool_calls: Vec::new(),
+                    source: "none".to_string(),
+                    diagnostics,
+                    format_error: Some(error.clone()),
+                    corrective_feedback: Some(build_tool_format_correction(&error)),
+                });
+            }
+            diagnostics.normalized_tool_names = vec![call.name.clone()];
+            diagnostics.arbitration_result = "inline-canonical".to_string();
+            diagnostics.envelope_suppressed_from_display = true;
+            return Ok(CollectToolCallsResult {
+                tool_calls: vec![call],
+                source: "text-envelope".to_string(),
+                diagnostics,
+                format_error: None,
+                corrective_feedback: None,
+            });
+        }
+        crate::tool_call_pipeline::CandidatePipelineOutcome::Malformed(malformed, correction) => {
+            let error = format_error(&malformed.reason_code, &malformed.message, None);
+            diagnostics.envelope_parse_failure_reason = Some(malformed.reason_code);
+            diagnostics.warnings.push(format!(
+                "StructuredCorrection requested for malformed tool-call candidate(s): {}.",
+                correction.candidate_ids.join(", ")
+            ));
+            return Ok(CollectToolCallsResult {
+                tool_calls: Vec::new(),
+                source: "none".to_string(),
+                diagnostics,
+                format_error: Some(error.clone()),
+                corrective_feedback: Some(build_tool_format_correction(&error)),
+            });
+        }
+        crate::tool_call_pipeline::CandidatePipelineOutcome::None => {}
     }
     if let Some((expression, tool_name)) = failed_tool_intent {
         let schema = registry()
@@ -3529,6 +4541,25 @@ fn command_output_has_exit_field(output: &Value) -> bool {
 }
 
 fn classify_command_failure(output: &Value) -> Option<CommandFailureClassification> {
+    if output
+        .get("errorKind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "program_not_found")
+    {
+        return Some(CommandFailureClassification {
+            error_kind: "program_not_found".to_string(),
+            failed_executable: output
+                .get("failedExecutable")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            exit_code: command_exit_code(output),
+            stderr: output
+                .get("rawError")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            recoverable: true,
+        });
+    }
     if !command_output_has_exit_field(output) || command_exit_code(output) == Some(0) {
         return None;
     }
@@ -3653,14 +4684,23 @@ fn build_tool_observation(
     error: Option<String>,
     timestamp: &str,
 ) -> Value {
+    let (output_summary, output_size_chars, output_truncated) = output
+        .as_ref()
+        .map(compact_observation_output)
+        .unwrap_or_default();
     json!({
         "type": "tool_executed",
         "toolName": tool_name,
         "toolCallId": tool_call_id,
         "arguments": sanitized_tool_arguments(arguments),
         "ok": ok,
-        "output": output,
-        "error": error,
+        "outputSummary": output_summary,
+        "errorSummary": error.map(|value| cap_observation_text(&value).0),
+        "size": {
+            "outputChars": output_size_chars,
+            "outputTruncated": output_truncated,
+        },
+        "rawDetailRef": Value::Null,
         "timestamp": timestamp,
     })
 }
@@ -3678,6 +4718,16 @@ fn build_command_observation(
     let output = output.unwrap_or(&Value::Null);
     let exit_code = command_exit_code(output);
     let failed = !ok || exit_code.is_some_and(|code| code != 0);
+    let stdout = output
+        .get("stdout")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let stderr = output
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (stdout_summary, stdout_chars, stdout_truncated) = cap_observation_text(stdout);
+    let (stderr_summary, stderr_chars, stderr_truncated) = cap_observation_text(stderr);
     Some(json!({
         "type": "commandRan",
         "origin": "agent",
@@ -3686,10 +4736,53 @@ fn build_command_observation(
         "runtime": output.get("runtime").and_then(Value::as_str).unwrap_or_default(),
         "status": if failed { "failed" } else { "succeeded" },
         "exitCode": exit_code,
-        "stdout": output.get("stdout").and_then(Value::as_str).unwrap_or_default(),
-        "stderr": output.get("stderr").and_then(Value::as_str).unwrap_or_default(),
+        "stdoutSummary": stdout_summary,
+        "stderrSummary": stderr_summary,
+        "size": {
+            "stdoutChars": stdout_chars,
+            "stderrChars": stderr_chars,
+            "stdoutTruncated": stdout_truncated,
+            "stderrTruncated": stderr_truncated,
+        },
+        "rawDetailRef": Value::Null,
         "timestamp": timestamp,
     }))
+}
+
+fn compact_observation_output(output: &Value) -> (String, usize, bool) {
+    let raw = match output {
+        Value::String(value) => value.clone(),
+        Value::Object(map) => {
+            for key in [
+                "summary",
+                "instruction",
+                "useTool",
+                "content",
+                "stdout",
+                "stderr",
+            ] {
+                if let Some(value) = map.get(key).and_then(Value::as_str) {
+                    return cap_observation_text(value);
+                }
+            }
+            output.to_string()
+        }
+        _ => output.to_string(),
+    };
+    cap_observation_text(&raw)
+}
+
+fn cap_observation_text(value: &str) -> (String, usize, bool) {
+    const MAX_OBSERVATION_TEXT_CHARS: usize = 1200;
+    let char_count = value.chars().count();
+    if char_count <= MAX_OBSERVATION_TEXT_CHARS {
+        return (value.to_string(), char_count, false);
+    }
+    let head = value
+        .chars()
+        .take(MAX_OBSERVATION_TEXT_CHARS)
+        .collect::<String>();
+    (format!("{head}...[truncated]"), char_count, true)
 }
 
 fn observation_event_payload(mut observation: Value) -> Value {
@@ -3991,10 +5084,18 @@ fn list_directory(args: &BTreeMap<String, Value>) -> Result<Value, String> {
     let entries = fs::read_dir(&path)
         .map_err(|error| format!("read dir: {error}"))?
         .filter_map(Result::ok)
+        .filter(|entry| {
+            !entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                || !ignored_directory_name(&entry.file_name().to_string_lossy())
+        })
         .take(200)
         .map(|entry| json!({ "name": entry.file_name().to_string_lossy(), "isDirectory": entry.file_type().map(|t| t.is_dir()).unwrap_or(false) }))
         .collect::<Vec<_>>();
     Ok(json!({ "path": path, "entries": entries }))
+}
+
+fn ignored_directory_name(name: &str) -> bool {
+    IGNORED_DIRECTORY_NAMES.contains(&name)
 }
 
 fn search_files_result(
@@ -4010,6 +5111,7 @@ fn search_files_result(
     let mut skipped_large_files = 0;
     let mut skipped_binary_files = 0;
     let mut skipped_unreadable_files = 0;
+    let mut walked_bytes = 0u64;
     let mut skips = Vec::new();
     let mut limit_hit = false;
 
@@ -4022,6 +5124,7 @@ fn search_files_result(
         &mut skipped_large_files,
         &mut skipped_binary_files,
         &mut skipped_unreadable_files,
+        &mut walked_bytes,
         &mut skips,
         &mut limit_hit,
     )?;
@@ -4036,6 +5139,9 @@ fn search_files_result(
             "skippedLargeFiles": skipped_large_files,
             "skippedBinaryFiles": skipped_binary_files,
             "skippedUnreadableFiles": skipped_unreadable_files,
+            "walkedBytes": walked_bytes,
+            "maxScannedFiles": MAX_SEARCH_FILES_SCANNED,
+            "maxWalkedBytes": MAX_SEARCH_BYTES_WALKED,
             "truncatedResult": limit_hit,
         })),
         skips,
@@ -4071,6 +5177,12 @@ fn is_binary_file(path: &Path) -> Result<bool, std::io::Error> {
     Ok(buffer[..n].contains(&0))
 }
 
+fn search_files_hard_limit_hit(scanned_files: u32, walked_bytes: u64, matches: usize) -> bool {
+    matches >= 100
+        || scanned_files >= MAX_SEARCH_FILES_SCANNED
+        || walked_bytes >= MAX_SEARCH_BYTES_WALKED
+}
+
 fn search_dir_coverage(
     root: &Path,
     keyword: &str,
@@ -4080,10 +5192,11 @@ fn search_dir_coverage(
     skipped_large_files: &mut u32,
     skipped_binary_files: &mut u32,
     skipped_unreadable_files: &mut u32,
+    walked_bytes: &mut u64,
     skips: &mut Vec<ToolSkip>,
     limit_hit: &mut bool,
 ) -> Result<(), String> {
-    if matches.len() >= 100 {
+    if search_files_hard_limit_hit(*scanned_files, *walked_bytes, matches.len()) {
         *limit_hit = true;
         return Ok(());
     }
@@ -4104,7 +5217,7 @@ fn search_dir_coverage(
         }
     };
     for entry in entries.filter_map(Result::ok) {
-        if matches.len() >= 100 {
+        if search_files_hard_limit_hit(*scanned_files, *walked_bytes, matches.len()) {
             *limit_hit = true;
             return Ok(());
         }
@@ -4127,7 +5240,7 @@ fn search_dir_coverage(
         };
         if file_type.is_dir() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !["node_modules", ".git", "dist", "target"].contains(&name.as_str()) {
+            if !ignored_directory_name(&name) {
                 let _ = search_dir_coverage(
                     &path,
                     keyword,
@@ -4137,9 +5250,13 @@ fn search_dir_coverage(
                     skipped_large_files,
                     skipped_binary_files,
                     skipped_unreadable_files,
+                    walked_bytes,
                     skips,
                     limit_hit,
                 );
+                if *limit_hit {
+                    return Ok(());
+                }
             }
             continue;
         }
@@ -4162,6 +5279,7 @@ fn search_dir_coverage(
         };
 
         let size = metadata.len();
+        *walked_bytes = walked_bytes.saturating_add(size);
         if size > MAX_READ_BYTES {
             *skipped_files += 1;
             *skipped_large_files += 1;
@@ -4177,6 +5295,10 @@ fn search_dir_coverage(
                 })),
             });
             continue;
+        }
+        if search_files_hard_limit_hit(*scanned_files, *walked_bytes, matches.len()) {
+            *limit_hit = true;
+            return Ok(());
         }
 
         match is_binary_file(&path) {
@@ -4590,7 +5712,77 @@ fn read_json(args: &BTreeMap<String, Value>) -> Result<Value, String> {
             .map_err(|error| format!("read json: {error}"))?,
     )
     .map_err(|error| format!("parse json: {error}"))?;
-    Ok(json!({ "value": value }))
+    let query = args
+        .get("path_query")
+        .or_else(|| args.get("query"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|query| !query.is_empty());
+    let Some(query) = query else {
+        return Ok(json!({ "value": value }));
+    };
+    match json_dot_query(&value, query) {
+        Some(target) => Ok(json!({ "value": target })),
+        None => Ok(json!({
+            "found": false,
+            "error": {
+                "code": "json_path_not_found",
+                "message": format!("JSON path '{query}' was not found"),
+                "query": query,
+            }
+        })),
+    }
+}
+
+fn json_dot_query<'a>(value: &'a Value, query: &str) -> Option<&'a Value> {
+    query.split('.').try_fold(value, |current, segment| {
+        if segment.is_empty() {
+            return None;
+        }
+        match current {
+            Value::Object(map) => map.get(segment),
+            Value::Array(items) => segment
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get(index)),
+            _ => None,
+        }
+    })
+}
+
+fn task_board_status(
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    let tasks = crate::task_board::read_tasks(paths).map_err(|error| format!("{error:?}"))?;
+    let task_id = args
+        .get("task_id")
+        .or_else(|| args.get("taskId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(task_id) = task_id {
+        let task = tasks
+            .iter()
+            .find(|task| task.task_id == task_id || task.id == task_id)
+            .ok_or_else(|| format!("task not found: {task_id}"))?;
+        let observations = crate::task_board::read_observations(paths, &task.task_id)
+            .map_err(|error| format!("{error:?}"))?;
+        return Ok(json!({
+            "task": task,
+            "observations": observations,
+        }));
+    }
+    Ok(json!({
+        "tasks": tasks
+            .into_iter()
+            .map(|task| json!({
+                "id": task.task_id,
+                "description": task.description,
+                "status": task.status,
+            }))
+            .collect::<Vec<_>>()
+    }))
 }
 
 pub(crate) fn registry() -> Vec<ToolDefinition> {
@@ -4602,15 +5794,69 @@ pub(crate) fn registry() -> Vec<ToolDefinition> {
 
 fn tool_definition(name: &str) -> ToolDefinition {
     let (required, properties, level, network) = match name {
-        "read_file" | "list_directory" | "watch_file" | "watch_directory" | "read_json" => {
-            (vec!["path"], vec![("path", "string")], "low", false)
+        "cave_tools_search" => (
+            vec!["family"],
+            vec![(
+                "family",
+                "string",
+                r#"Tool family to expose for this run. Must be exactly one of: "browser", "debug", or "web_search"."#,
+            )],
+            "low",
+            false,
+        ),
+        "git_status" | "git_branches" => (Vec::new(), Vec::new(), "low", false),
+        "git_diff" => (
+            Vec::new(),
+            vec![
+                (
+                    "scopeKind",
+                    "string",
+                    r#"Optional diff scope: "all", "file", or "folder". Omit for the full working-tree diff."#,
+                ),
+                (
+                    "path",
+                    "string",
+                    "Workspace-relative file or folder path. Required when scopeKind is file or folder.",
+                ),
+                (
+                    "scope",
+                    "object",
+                    r#"Optional object form: { "kind": "all" | "file" | "folder", "path": "src/file.ts" }."#,
+                ),
+            ],
+            "low",
+            false,
+        ),
+        "read_file" | "list_directory" | "watch_file" | "watch_directory" => {
+            (
+                vec!["path"],
+                vec![(
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to the file or directory.",
+                )],
+                "low",
+                false,
+            )
         }
         "read_file_range" => (
             vec!["path", "startLine", "endLine"],
             vec![
-                ("path", "string"),
-                ("startLine", "number"),
-                ("endLine", "number"),
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to the file.",
+                ),
+                (
+                    "startLine",
+                    "number",
+                    "Line number to begin reading from (1-indexed, inclusive).",
+                ),
+                (
+                    "endLine",
+                    "number",
+                    "Line number to stop reading at (1-indexed, inclusive).",
+                ),
             ],
             "low",
             false,
@@ -4618,26 +5864,65 @@ fn tool_definition(name: &str) -> ToolDefinition {
         "read_around_match" => (
             vec!["path", "line"],
             vec![
-                ("path", "string"),
-                ("line", "number"),
-                ("before", "number"),
-                ("after", "number"),
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to the file.",
+                ),
+                (
+                    "line",
+                    "number",
+                    "The line number to center the context window on (1-indexed). Typically a line number returned by search_files.",
+                ),
+                (
+                    "before",
+                    "number",
+                    "Number of lines to include above the target line. Omit or set to 0 for none.",
+                ),
+                (
+                    "after",
+                    "number",
+                    "Number of lines to include below the target line. Omit or set to 0 for none.",
+                ),
             ],
             "low",
             false,
         ),
         "write_file" => (
             vec!["path", "content"],
-            vec![("path", "string"), ("content", "string")],
+            vec![
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to write. Parent directories are created automatically.",
+                ),
+                (
+                    "content",
+                    "string",
+                    "Full UTF-8 text content to write. Overwrites the file if it exists. Use write_file_chunked for content too large to send in one call.",
+                ),
+            ],
             "medium",
             false,
         ),
         "write_file_chunked" => (
             vec!["path", "content", "mode"],
             vec![
-                ("path", "string"),
-                ("content", "string"),
-                ("mode", "string"),
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to write. Use the same path across all chunks of the same file.",
+                ),
+                (
+                    "content",
+                    "string",
+                    "The chunk of UTF-8 text to write in this call.",
+                ),
+                (
+                    "mode",
+                    "string",
+                    r#""start" writes the first chunk, overwriting any existing file. "append" appends this chunk to the file started with "start". "finish" appends the final chunk. Always call "start" first, "append" for middle chunks, "finish" for the last chunk. Do not use "append" without a prior "start" on the same path."#,
+                ),
             ],
             "medium",
             false,
@@ -4645,32 +5930,99 @@ fn tool_definition(name: &str) -> ToolDefinition {
         "edit_file" => (
             vec!["path", "old_string", "new_string"],
             vec![
-                ("path", "string"),
-                ("old_string", "string"),
-                ("new_string", "string"),
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to the file to edit.",
+                ),
+                (
+                    "old_string",
+                    "string",
+                    "The exact string to find and replace. Must match exactly once in the file - if it appears zero or more than once the edit fails. Include enough surrounding context to make it unique.",
+                ),
+                (
+                    "new_string",
+                    "string",
+                    "The replacement string. Use an empty string to delete old_string.",
+                ),
             ],
             "medium",
             false,
         ),
         "run_command" => (
             vec!["command"],
-            vec![("command", "string"), ("cwd", "string")],
+            vec![
+                (
+                    "command",
+                    "string",
+                    r#"Shell command to execute in a Windows PowerShell session.
+
+This environment is Windows - do NOT use bash syntax.
+
+PowerShell differences from bash you must follow:
+
+* Chain commands with `;` or a newline, not `&&`
+* List files with `Get-ChildItem` or `dir`, not `ls`
+* Read files with `Get-Content`, not `cat`
+* Copy files with `Copy-Item`, not `cp`
+* Remove files with `Remove-Item`, not `rm`
+* Environment variables: `$env:VAR_NAME`, not `$VAR_NAME`
+* String escape character is backtick (`) inside double-quoted strings, not backslash
+* To check if the last command succeeded: `$LASTEXITCODE -eq 0`
+
+Write PowerShell cmdlets or CMD commands only.
+Do not use bash builtins, bash flags, POSIX-style paths, or Unix shell operators.
+Use Windows path separators unless the tool being invoked specifically expects forward slashes."#,
+                ),
+                (
+                    "cwd",
+                    "string",
+                    "Absolute Windows path for the working directory.\nUse the current workspace root or one of its existing subdirectories.\nOmit only when the tool should use its default working directory.\nThe directory must already exist - this tool does not create it.",
+                ),
+            ],
             "high",
             true,
         ),
         "search_files" => (
             vec!["path", "keyword"],
-            vec![("path", "string"), ("keyword", "string")],
+            vec![
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to the directory to search recursively.",
+                ),
+                (
+                    "keyword",
+                    "string",
+                    "Literal string or regex pattern to search for across all files under path. Returns matching file paths and line numbers.",
+                ),
+            ],
             "low",
             false,
         ),
         "search_large_file" => (
             vec!["path", "keyword"],
             vec![
-                ("path", "string"),
-                ("keyword", "string"),
-                ("contextLines", "number"),
-                ("maxMatches", "number"),
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to a single file reported as file_too_large by search_files. Do not use for normal-sized files.",
+                ),
+                (
+                    "keyword",
+                    "string",
+                    "Literal string or regex pattern to search for within this file.",
+                ),
+                (
+                    "contextLines",
+                    "number",
+                    "Number of lines to include above and below each match. Defaults to 2 if omitted.",
+                ),
+                (
+                    "maxMatches",
+                    "number",
+                    "Maximum number of matches to return. Use to cap results on high-frequency patterns.",
+                ),
             ],
             "low",
             false,
@@ -4678,43 +6030,161 @@ fn tool_definition(name: &str) -> ToolDefinition {
         "read_large_file_range" => (
             vec!["path"],
             vec![
-                ("path", "string"),
-                ("startLine", "number"),
-                ("endLine", "number"),
-                ("startByte", "number"),
-                ("endByte", "number"),
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to a file reported as file_too_large.",
+                ),
+                (
+                    "startLine",
+                    "number",
+                    "Line number to begin reading from (1-indexed, inclusive). Use when you know the line range.",
+                ),
+                (
+                    "endLine",
+                    "number",
+                    "Line number to stop reading at (1-indexed, inclusive).",
+                ),
+                (
+                    "startByte",
+                    "number",
+                    "Byte offset to begin reading from. Use only when the file has no line structure. Prefer startLine/endLine for text files.",
+                ),
+                (
+                    "endByte",
+                    "number",
+                    "Byte offset to stop reading at. Pair with startByte only.",
+                ),
             ],
             "low",
             false,
         ),
-        "run_process_check" => (vec!["name"], vec![("name", "string")], "low", false),
+        "run_process_check" => (
+            vec!["name"],
+            vec![(
+                "name",
+                "string",
+                "Executable filename exactly as it appears in the Windows process list.\nAlways include the file extension: llama-server.exe not llama-server, node.exe not node.\nReturns the PID and status if running, or a not-found result if it is not.\nFor richer process inspection, use run_command with Get-Process.",
+            )],
+            "low",
+            false,
+        ),
         "http_request" => (
             vec!["url", "method"],
             vec![
-                ("url", "string"),
-                ("method", "string"),
-                ("body", "string"),
-                ("headers", "object"),
+                (
+                    "url",
+                    "string",
+                    "The request URL. Must be a localhost or loopback endpoint (e.g. http://127.0.0.1:8080/path). External URLs are not permitted.",
+                ),
+                (
+                    "method",
+                    "string",
+                    r#"HTTP method string. Use "GET" for read-only retrieval and "POST" for sending a body. Must be uppercase."#,
+                ),
+                (
+                    "body",
+                    "string",
+                    r#"Request body serialized to a plain string. Do not pass a JavaScript object - serialize it first. For JSON APIs: convert your payload to a JSON string before putting it here, then set Content-Type to application/json in headers. Example body value: "{\"prompt\": \"hello\", \"max_tokens\": 100}". Omit entirely for GET requests."#,
+                ),
+                (
+                    "headers",
+                    "object",
+                    r#"HTTP headers as a flat object of string keys to string values. Example: {"Content-Type": "application/json"}. Values must be strings - do not nest objects or arrays inside header values. Omit if no custom headers are needed."#,
+                ),
             ],
             "medium",
             true,
         ),
+        "brave_search" => (
+            vec!["query"],
+            vec![
+                ("query", "string", "Natural language search query for the live web through Brave Search API."),
+                (
+                    "count",
+                    "number",
+                    "Maximum number of search results to return. Defaults to 10 if omitted.",
+                ),
+            ],
+            "medium",
+            false,
+        ),
+        "duckduckgo_search" => (
+            vec!["query"],
+            vec![
+                ("query", "string", "Natural language search query for the live web through the local duckduckgo-search Python library."),
+                (
+                    "max_results",
+                    "number",
+                    "Maximum number of search results to return. Defaults to 10 if omitted.",
+                ),
+            ],
+            "medium",
+            false,
+        ),
         "tavily_search" => (
             vec!["query"],
             vec![
-                ("query", "string"),
-                ("max_results", "number"),
-                ("search_depth", "string"),
+                ("query", "string", "Natural language search query for the live web."),
+                (
+                    "max_results",
+                    "number",
+                    "Maximum number of search results to return. Defaults to 5 if omitted.",
+                ),
+                (
+                    "search_depth",
+                    "string",
+                    r#""basic" for fast surface-level results. "advanced" for deeper, slower retrieval with more content per result. Omit for basic."#,
+                ),
             ],
             "medium",
+            false,
+        ),
+        "read_json" => (
+            vec!["path"],
+            vec![
+                (
+                    "path",
+                    "string",
+                    "Absolute or workspace-relative path to a .json file. The file is parsed and its value returned. Use dot-notation path queries for manifests, config, and structured artifacts.",
+                ),
+                (
+                    "path_query",
+                    "string",
+                    "Optional dot-notation query for a subtree within the parsed JSON value, such as scripts.build or dependencies.react. Omit to return the full value.",
+                ),
+            ],
+            "low",
+            false,
+        ),
+        "task_board_status" => (
+            Vec::new(),
+            vec![(
+                "task_id",
+                "string",
+                "Optional task id. Omit to list every task's id, description, and status; provide a task id for full task detail plus observations.",
+            )],
+            "low",
             false,
         ),
         "knowledge_search" => (
             vec!["query"],
             vec![
-                ("query", "string"),
-                ("limit", "number"),
-                ("sessionId", "string"),
+                (
+                    "query",
+                    "string",
+                    "Natural language description of what you are looking for in memory. Used for semantic matching against node titles and summaries. Run this before knowledge_write; if the intended memory is still needed afterward, retry knowledge_write rather than write_file.",
+                ),
+                (
+                    "limit",
+                    "number",
+                    "Maximum number of matching nodes to return. Defaults to 10 if omitted.",
+                ),
+                (
+                    "sessionId",
+                    "string",
+                    r#"The current session identifier. Pass the session ID from your context, or "default" if none is available."#,
+                ),
             ],
             "low",
             false,
@@ -4722,10 +6192,26 @@ fn tool_definition(name: &str) -> ToolDefinition {
         "knowledge_query" => (
             Vec::new(),
             vec![
-                ("context", "string"),
-                ("type", "string"),
-                ("limit", "number"),
-                ("sessionId", "string"),
+                (
+                    "context",
+                    "string",
+                    "Free-text description of what you are trying to recall or look up. Used to rank nodes by relevance. Omit to retrieve by type only.",
+                ),
+                (
+                    "type",
+                    "string",
+                    "Node type filter. Valid values: fact, decision, pattern, skill, playbook, contact, project, hypothesis, source, question. Omit to search across all types.",
+                ),
+                (
+                    "limit",
+                    "number",
+                    "Maximum number of ranked results to return. Defaults to 10 if omitted.",
+                ),
+                (
+                    "sessionId",
+                    "string",
+                    r#"The current session identifier. Pass the session ID from your context, or "default" if none is available."#,
+                ),
             ],
             "low",
             false,
@@ -4733,74 +6219,260 @@ fn tool_definition(name: &str) -> ToolDefinition {
         "knowledge_write" => (
             vec!["nodeId", "type", "title", "summary", "content"],
             vec![
-                ("nodeId", "string"),
-                ("type", "string"),
-                ("title", "string"),
-                ("summary", "string"),
-                ("content", "string"),
-                ("edges", "array"),
-                ("confidence", "number"),
-                ("bookmarked", "boolean"),
-                ("sessionId", "string"),
-                ("incognito", "boolean"),
+                (
+                    "nodeId",
+                    "string",
+                    "Unique identifier for this memory node. Format: type-short-description using snake_case, e.g. fact-user-prefers-dark-mode. Must be unique across all nodes. Never use write_file for memory nodes; if this write is rejected for search_before_write_required, run knowledge_search and then retry knowledge_write with this same nodeId.",
+                ),
+                (
+                    "type",
+                    "string",
+                    "Node type from the registry. Valid values: fact, decision, pattern, skill, playbook, contact, project, hypothesis, source, question. Read the registry via knowledge_get_registry before using an unfamiliar type.",
+                ),
+                (
+                    "title",
+                    "string",
+                    "Short human-readable title for this node, 5-10 words.",
+                ),
+                (
+                    "summary",
+                    "string",
+                    "1-2 sentence summary of what this node contains. Used in index lookups - make it specific enough to retrieve this node by relevance.",
+                ),
+                (
+                    "content",
+                    "string",
+                    "Full content of the node. 50 to 300 lines maximum. If content exceeds this, split into sequential nodes using nodeId-part1, nodeId-part2.",
+                ),
+                (
+                    "edges",
+                    "array",
+                    r#"Array of edge objects linking this node to related nodes. Each edge: {"type": "edge_type", "targetNodeId": "existing-node-id"}. Valid edge types: supports, contradicts, depends_on, derived_from, related_to, part_of, preceded_by, followed_by, authored, tagged. Omit if none."#,
+                ),
+                (
+                    "confidence",
+                    "number",
+                    "How confident you are in this memory, from 0.0 to 1.0. Use 0.9-1.0 for confirmed facts, 0.5-0.7 for inferences, 0.1-0.4 for hypotheses.",
+                ),
+                (
+                    "bookmarked",
+                    "boolean",
+                    "Set to true to pin this node for priority recall. Use sparingly. Defaults to false.",
+                ),
+                (
+                    "sessionId",
+                    "string",
+                    r#"The current session identifier. Pass the session ID from your context, or "default" if none is available."#,
+                ),
+                (
+                    "incognito",
+                    "boolean",
+                    "Set to true to write this node for the current session only, without persisting to long-term memory. Defaults to false.",
+                ),
             ],
             "medium",
             false,
         ),
         "knowledge_get_registry" => (Vec::new(), Vec::new(), "low", false),
-        "browser_navigate" => (vec!["url"], vec![("url", "string")], "low", true),
-        "browser_scrape" => (vec!["selector"], vec![("selector", "string")], "low", false),
-        "browser_search" => (vec!["query"], vec![("query", "string")], "low", true),
+        "browser_navigate" => (
+            vec!["url"],
+            vec![(
+                "url",
+                "string",
+                "Full URL to navigate to, including protocol: https:// or http://.\nThe browser waits for the initial page load before returning.\nAfter navigation the DOM is new - all previous refs are invalid.\nAlways call browser_snapshot after navigating to get fresh refs before using any other browser tools.",
+            )],
+            "low",
+            true,
+        ),
+        "browser_scrape" => (
+            vec!["selector"],
+            vec![(
+                "selector",
+                "string",
+                "CSS selector identifying elements to extract text from.\nReturns the innerText of all matching elements - visible text only, no HTML markup.\nPrefer specific selectors (IDs, data attributes) over generic tag names to avoid pulling unrelated content.\nExamples: '#results-container', '[data-testid=\"item\"]', '.post-body'.\nIf the selector matches nothing, an empty result is returned.",
+            )],
+            "low",
+            false,
+        ),
+        "browser_search" => (
+            vec!["query"],
+            vec![(
+                "query",
+                "string",
+                r#"Search query to submit via the browser address bar or default search engine.
+Equivalent to the user typing the query and pressing Enter.
+This does not interact with in-page search (Ctrl+F).
+To interact with a search input field already on a page, use browser_fill followed by browser_press_key with key "Enter"."#,
+            )],
+            "low",
+            true,
+        ),
         "browser_screenshot" | "browser_snapshot" => (Vec::new(), Vec::new(), "low", false),
         "browser_click" => (
             vec!["ref"],
-            vec![("ref", "string"), ("intent", "string")],
+            vec![
+                (
+                    "ref",
+                    "string",
+                    "CDP node reference ID of the element to click.\nYou MUST obtain this from a browser_snapshot or browser_screenshot call made immediately before this action in the same sequence.\nDo NOT reuse a ref from a previous step - if the page changed at all (navigation, DOM update, modal open/close), the ref is stale and the click will target the wrong node or fail.\nIf in doubt, call browser_snapshot again for fresh refs.",
+                ),
+                (
+                    "intent",
+                    "string",
+                    "One sentence describing what this click is intended to accomplish in the context of the current task. Be specific - not 'click button' but 'submit the login form to authenticate as the test user'. Used for action logging and narration.",
+                ),
+            ],
             "high",
             false,
         ),
         "browser_fill" => (
             vec!["ref", "text"],
-            vec![("ref", "string"), ("text", "string")],
+            vec![
+                (
+                    "ref",
+                    "string",
+                    "CDP node reference ID of the input, textarea, or contenteditable element to fill.\nObtain from a browser_snapshot or browser_screenshot call immediately before this action.\nDo not reuse stale refs.\nThe target must be an editable field - filling a non-editable element will fail silently.",
+                ),
+                (
+                    "text",
+                    "string",
+                    "Exact text to type into the field.\nReplaces any existing value.\nFor multi-line fields, use \\n for line breaks.\nDo not include surrounding quotes in the value - pass the raw string.",
+                ),
+            ],
             "high",
             false,
         ),
         "browser_select" => (
             vec!["ref", "value"],
-            vec![("ref", "string"), ("value", "string")],
+            vec![
+                (
+                    "ref",
+                    "string",
+                    "CDP node reference ID of the <select> element.\nObtain from a browser_snapshot or browser_screenshot call made before this action.\nStale refs will target the wrong element.",
+                ),
+                (
+                    "value",
+                    "string",
+                    r#"The value attribute of the <option> to select - NOT the visible display text.
+For example, if the DOM contains <option value="us">United States</option>, pass "us" here, not "United States".
+Check the snapshot output to find the correct value attribute.
+Passing the display label will fail."#,
+                ),
+            ],
             "high",
             false,
         ),
         "browser_scroll" => (
             Vec::new(),
-            vec![("ref", "string"), ("delta", "number")],
+            vec![
+                (
+                    "ref",
+                    "string",
+                    "CDP node reference ID of the element to scroll.\nTo scroll the main page, use the document root ref from browser_snapshot.\nTo scroll an inner panel, modal, or overflow container, use that element's specific ref.\nObtain from a browser_snapshot call.",
+                ),
+                (
+                    "delta",
+                    "number",
+                    "Scroll distance in pixels as a signed integer.\nPositive scrolls DOWN; negative scrolls UP.\nUse 300-500 for standard page scrolling, 800-1500 to jump to the bottom of longer pages.",
+                ),
+            ],
             "medium",
             false,
         ),
-        "browser_press_key" => (vec!["key"], vec![("key", "string")], "high", false),
+        "browser_press_key" => (
+            vec!["key"],
+            vec![(
+                "key",
+                "string",
+                r#"CDP key identifier string - case-sensitive and must match exactly.
+Common values: "Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "F5".
+Do NOT use lowercase ("enter" will fail).
+Do NOT use aliases like "Return" - the correct value is "Enter".
+Do NOT use display names like "Ctrl" - key modifiers are not supported here."#,
+            )],
+            "high",
+            false,
+        ),
         "browser_wait_for" => (
             vec!["condition"],
-            vec![("condition", "string")],
+            vec![(
+                "condition",
+                "string",
+                "A CSS selector or URL substring to wait for before returning.\nFor element-based waits: pass a CSS selector that appears in the DOM when the page is ready, e.g. '#results-loaded' or '.content-visible'.\nFor navigation waits: pass a URL substring that appears in the address bar once the target page loads, e.g. '/dashboard' or '?step=2'.\nThe tool polls until the condition is satisfied or a timeout elapses.\nOn timeout it returns a failure result - always check before proceeding.",
+            )],
             "medium",
             false,
         ),
-        "debug_attach" => (vec!["endpoint"], vec![("endpoint", "string")], "high", true),
-        "debug_dom" => (Vec::new(), vec![("selector", "string")], "medium", false),
+        "debug_attach" => (
+            vec!["endpoint"],
+            vec![(
+                "endpoint",
+                "string",
+                "Local CDP HTTP or WebSocket endpoint to attach the debugger to.\nFormat: http://127.0.0.1:PORT or ws://127.0.0.1/devtools/page/UUID.\nOnly localhost/loopback endpoints are permitted - external hosts are blocked.\nThe target process must have been started with --remote-debugging-port=PORT to expose this endpoint.\nExample: 'http://127.0.0.1:9222'.\nCall this tool first before any other debug_ tool in a session.\nYou cannot debug_dom, debug_eval, or debug_drive without attaching first.",
+            )],
+            "high",
+            true,
+        ),
+        "debug_dom" => (
+            Vec::new(),
+            vec![(
+                "selector",
+                "string",
+                "CSS selector to query in the attached page's live DOM.\nReturns all matching elements with their attributes, properties, and CDP node reference IDs.\nUse the returned ref IDs in subsequent debug_drive calls.\nRun debug_attach before using this tool.\nIf the DOM has changed since your last query, run debug_dom again to get current refs - stale refs will target wrong nodes.",
+            )],
+            "medium",
+            false,
+        ),
         "debug_console" | "debug_network" | "debug_screenshot" | "debug_detach" => {
             (Vec::new(), Vec::new(), "medium", false)
         }
         "debug_eval" => (
             vec!["expression"],
-            vec![("expression", "string")],
+            vec![(
+                "expression",
+                "string",
+                "JavaScript expression to evaluate in the context of the attached page.\nThe return value must be JSON-serializable.\nUse for reading runtime state only: inspecting variables, checking localStorage or sessionStorage, reading React/Zustand store state, counting DOM nodes.\nDo NOT use this to mutate state or trigger side effects - use debug_drive for interactions.\nIf the expression throws, the error is returned as the result.\nExamples: 'document.title', 'window.**zustand_store**.getState().messages.length', 'JSON.stringify(localStorage)'.",
+            )],
             "high",
             false,
         ),
         "debug_drive" => (
             vec!["action", "ref"],
             vec![
-                ("action", "string"),
-                ("ref", "string"),
-                ("text", "string"),
-                ("key", "string"),
+                (
+                    "action",
+                    "string",
+                    r#"The interaction type to perform.
+Exactly one of:
+"click" - click the target element;
+"fill" - type text into an input or editable field;
+"select" - choose an option by value attribute;
+"scroll" - scroll the element by a signed pixel delta;
+"hover" - move the pointer over the element without clicking.
+Must be one of these exact lowercase strings.
+No other values are accepted."#,
+                ),
+                (
+                    "ref",
+                    "string",
+                    "CDP node reference ID of the target element.\nObtain from a prior debug_dom call or a debug snapshot.\nRefs are tied to the live DOM at the moment they were queried.\nIf the page or component has re-rendered since then, call debug_dom again to get fresh refs before driving.",
+                ),
+                (
+                    "text",
+                    "string",
+                    r#"Text to type into the target element.
+Required when action is "fill".
+Omit for all other action types.
+Replaces the existing field value."#,
+                ),
+                (
+                    "key",
+                    "string",
+                    r#"CDP key identifier for keyboard input.
+Required when driving keyboard events.
+Use exact CDP key names: "Enter", "Tab", "Escape", "ArrowDown", etc.
+Omit for non-keyboard actions (click, fill, select, scroll, hover)."#,
+                ),
             ],
             "high",
             false,
@@ -4808,6 +6480,23 @@ fn tool_definition(name: &str) -> ToolDefinition {
         "echo_test" => (Vec::new(), Vec::new(), "low", false),
         _ => (Vec::new(), Vec::new(), "low", false),
     };
+    let requires_permission = !matches!(
+        name,
+        "knowledge_search"
+            | "knowledge_query"
+            | "knowledge_get_registry"
+            | "task_board_status"
+            | "cave_tools_search"
+            | "echo_test"
+    );
+    let mut properties = properties;
+    if requires_permission {
+        properties.push((
+            "agentIntent",
+            "string",
+            "One sentence stating why you are calling this tool right now. Place this value inside your tool call arguments - do not write it as visible text in your response.",
+        ));
+    }
     ToolDefinition {
         name: name.to_string(),
         description: format!("Code Dweller tool: {name}"),
@@ -4815,12 +6504,12 @@ fn tool_definition(name: &str) -> ToolDefinition {
             schema_type: "object".to_string(),
             properties: properties
                 .into_iter()
-                .map(|(key, property_type)| {
+                .map(|(key, property_type, description)| {
                     (
                         key.to_string(),
                         ToolProperty {
                             property_type: property_type.to_string(),
-                            description: key.to_string(),
+                            description: description.to_string(),
                         },
                     )
                 })
@@ -4828,10 +6517,7 @@ fn tool_definition(name: &str) -> ToolDefinition {
             required: required.into_iter().map(ToString::to_string).collect(),
         },
         permission_level: level.to_string(),
-        requires_permission: !matches!(
-            name,
-            "knowledge_search" | "knowledge_query" | "knowledge_get_registry" | "echo_test"
-        ),
+        requires_permission,
         requires_network_check: network,
     }
 }
@@ -5099,7 +6785,13 @@ pub(crate) fn emit_tool_transport_diagnostic(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     result: &CollectToolCallsResult,
+    finish_reason: Option<&str>,
+    reasoning_content: Option<&str>,
 ) -> CommandResult<bool> {
+    // Cap the reasoning dump so a long chain-of-thought cannot bloat a log line,
+    // while still capturing enough to see whether a tool call was emitted into the
+    // reasoning channel (the cause of a `source: none` finalize).
+    const REASONING_PREVIEW_LIMIT: usize = 8000;
     let mut payload = serde_json::to_value(&result.diagnostics)
         .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
     if let Value::Object(object) = &mut payload {
@@ -5115,6 +6807,16 @@ pub(crate) fn emit_tool_transport_diagnostic(
                 .as_ref()
                 .map(|error| error.reason.clone())),
         );
+        object.insert("finishReason".to_string(), json!(finish_reason));
+        if let Some(reasoning) = reasoning_content {
+            object.insert("reasoningLength".to_string(), json!(reasoning.len()));
+            let (preview, truncated) = match reasoning.char_indices().nth(REASONING_PREVIEW_LIMIT) {
+                Some((byte_idx, _)) => (&reasoning[..byte_idx], true),
+                None => (reasoning, false),
+            };
+            object.insert("reasoningContent".to_string(), json!(preview));
+            object.insert("reasoningTruncated".to_string(), json!(truncated));
+        }
         object.insert("timestamp".to_string(), json!(Local::now().to_rfc3339()));
     }
     emit_execution_event(
@@ -5179,6 +6881,63 @@ mod tests {
         task_board::{reserve_binding, TaskBoardState},
     };
     use uuid::Uuid;
+
+    #[test]
+    fn no_property_description_equals_key() {
+        for tool_name in TOOL_NAMES {
+            let definition = tool_definition(tool_name);
+            for (key, property) in definition.input_schema.properties {
+                assert!(
+                    !property.description.trim().is_empty(),
+                    "{tool_name}.{key} has an empty description"
+                );
+                assert_ne!(
+                    property.description, key,
+                    "{tool_name}.{key} description must not echo the key"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn git_tools_are_registered_for_default_chat() {
+        for tool_name in ["git_status", "git_diff", "git_branches"] {
+            assert!(TOOL_NAMES.contains(&tool_name));
+            assert!(DEFAULT_CHAT_TOOL_NAMES.contains(&tool_name));
+        }
+    }
+
+    #[test]
+    fn high_risk_field_descriptions_meaningful() {
+        let run_command = tool_definition("run_command");
+        let agent_intent = &run_command.input_schema.properties["agentIntent"].description;
+        assert!(agent_intent.contains("inside your tool call arguments"));
+        assert!(agent_intent.contains("do not write it as visible text"));
+
+        let write_file_chunked = tool_definition("write_file_chunked");
+        let mode = &write_file_chunked.input_schema.properties["mode"].description;
+        assert!(mode.contains("\"start\""));
+        assert!(mode.contains("\"append\""));
+        assert!(mode.contains("\"finish\""));
+
+        let knowledge_query = tool_definition("knowledge_query");
+        let query_type = &knowledge_query.input_schema.properties["type"].description;
+        assert!(query_type.contains("Node type filter"));
+        assert!(query_type.contains("fact"));
+        assert!(query_type.contains("question"));
+
+        let browser_click = tool_definition("browser_click");
+        let click_ref = &browser_click.input_schema.properties["ref"].description;
+        assert!(click_ref.contains("browser_snapshot"));
+        assert!(click_ref.contains("stale"));
+        assert!(click_ref.contains("fresh refs"));
+
+        let knowledge_write = tool_definition("knowledge_write");
+        let node_id = &knowledge_write.input_schema.properties["nodeId"].description;
+        assert!(node_id.contains("Unique identifier"));
+        assert!(node_id.contains("snake_case"));
+        assert!(node_id.contains("Must be unique"));
+    }
 
     #[test]
     fn run_command_stdout_secret_is_vaulted_before_sinks() {
@@ -5308,6 +7067,24 @@ mod tests {
             Some("json_not_array")
         );
         assert!(result.corrective_feedback.is_some());
+    }
+
+    #[test]
+    fn inline_canonical_json_collects_as_final_tool_call() {
+        let result = collect_tool_calls(collect_input(
+            r#"{"name":"read_file","arguments":{"path":"Cargo.toml"}}"#.to_string(),
+            ToolTransportPolicy::NativeOrEnvelope,
+        ))
+        .unwrap();
+
+        assert_eq!(result.source, "text-envelope");
+        assert_eq!(result.diagnostics.arbitration_result, "inline-canonical");
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "read_file");
+        assert_eq!(
+            result.tool_calls[0].source,
+            ToolTransportSource::TextEnvelope
+        );
     }
 
     #[test]
@@ -6019,6 +7796,133 @@ mod tests {
     }
 
     #[test]
+    fn denied_tool_returns_structured_denial_payload() {
+        let parts = denied_tool_result_parts(
+            ToolPermissionDecision::Deny,
+            "action:run-command",
+            "The user denied permission to run tool 'run_command'.",
+            Some("not now"),
+        );
+        let failure = structured_failure_payload(
+            &parts,
+            "run_command",
+            "tool-call-ws4",
+            FailureCorrelation::new(
+                Some("request-ws4"),
+                Some("run-ws4"),
+                Some("candidate-ws4"),
+                Some("permission-ws4"),
+            ),
+        )
+        .expect("denied tool result should expose structured failure");
+
+        assert_eq!(failure.status, "denied");
+        assert_eq!(failure.tool, "run_command");
+        assert_eq!(failure.cause, "user_denied");
+        assert!(failure.raw_error.is_none());
+        assert_eq!(failure.tool_call_id.as_deref(), Some("tool-call-ws4"));
+        assert_eq!(
+            failure.permission_decision_id.as_deref(),
+            Some("permission-ws4")
+        );
+    }
+
+    #[test]
+    fn hard_block_returns_structured_blocked_payload() {
+        let classified = ClassifiedAction {
+            action_class: "action:permission-control-mutation".to_string(),
+            protected_boundary: true,
+            hard_deny: true,
+            is_read: false,
+            user_facing_title: "Blocked: change to permission controls".to_string(),
+            user_facing_risk:
+                "Recommended: deny - this touches sensitive app/security information.".to_string(),
+            matched_boundary: Some("permission-control".to_string()),
+            reason: "Permission-control mutations are hard-denied.".to_string(),
+        };
+        let parts = hard_denied_tool_result_parts(&classified);
+        let failure = structured_failure_payload(
+            &parts,
+            "edit_file",
+            "tool-call-ws4",
+            FailureCorrelation::new(Some("request-ws4"), Some("run-ws4"), None, None),
+        )
+        .expect("hard deny should expose structured failure");
+
+        assert_eq!(failure.status, "blocked");
+        assert_eq!(failure.cause, "hard_denied");
+        assert!(failure
+            .safe_suggested_next_step
+            .contains("Choose a different action"));
+    }
+
+    #[test]
+    fn execution_failure_returns_structured_execution_failed_payload() {
+        let mut parts = parts_with("allowed", false);
+        parts.error = Some("process launch failed".to_string());
+        parts.error_kind = Some("os-spawn-failure".to_string());
+        let failure = structured_failure_payload(
+            &parts,
+            "run_command",
+            "tool-call-ws4",
+            FailureCorrelation::default(),
+        )
+        .expect("runtime failure should expose structured failure");
+
+        assert_eq!(failure.status, "failed");
+        assert_eq!(failure.cause, "execution_failed");
+        assert_eq!(failure.raw_error.as_deref(), Some("process launch failed"));
+        assert!(failure
+            .app_interpretation
+            .contains("failed after permission checks"));
+    }
+
+    #[test]
+    fn program_not_found_maps_to_program_not_found_cause() {
+        let output = json!({
+            "status": "error",
+            "errorKind": "program_not_found",
+            "rawError": "ERROR_FILE_NOT_FOUND",
+            "failedExecutable": "definitely_missing.exe"
+        });
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let parts = tool_result_parts_from_run_tool_result("run_command", Ok(output), &vault);
+        let failure = structured_failure_payload(
+            &parts,
+            "run_command",
+            "tool-call-ws4",
+            FailureCorrelation::default(),
+        )
+        .expect("program-not-found failure should be structured");
+
+        assert_eq!(failure.status, "failed");
+        assert_eq!(failure.cause, "program_not_found");
+        assert_eq!(failure.raw_error.as_deref(), Some("ERROR_FILE_NOT_FOUND"));
+        assert!(failure
+            .safe_suggested_next_step
+            .contains("supported shell form"));
+    }
+
+    #[test]
+    fn structured_failure_not_plain_stderr_only() {
+        let mut parts = parts_with("allowed", false);
+        parts.stderr = Some("ERROR_FILE_NOT_FOUND".to_string());
+        parts.error = Some("ERROR_FILE_NOT_FOUND".to_string());
+        let failure = structured_failure_payload(
+            &parts,
+            "run_command",
+            "tool-call-ws4",
+            FailureCorrelation::default(),
+        )
+        .expect("failure should be structured");
+        let serialized = serde_json::to_value(failure).unwrap();
+
+        assert!(serialized.get("appInterpretation").is_some());
+        assert!(serialized.get("safeSuggestedNextStep").is_some());
+        assert_ne!(serialized, json!("ERROR_FILE_NOT_FOUND"));
+    }
+
+    #[test]
     fn semantic_repair_state_resolves_original_row_from_later_native_success() {
         if let Ok(mut pending) = pending_tool_repairs().lock() {
             pending.clear();
@@ -6035,9 +7939,14 @@ mod tests {
         }));
 
         let paths = grant_key_paths();
-        let repair_group_id =
-            record_pending_tool_repair(&paths, &metadata, "rejected-call-1", "run_command", &repair_required)
-                .expect("repair should be recorded");
+        let repair_group_id = record_pending_tool_repair(
+            &paths,
+            &metadata,
+            "rejected-call-1",
+            "run_command",
+            &repair_required,
+        )
+        .expect("repair should be recorded");
         assert_eq!(repair_group_id, "repair:rejected-call-1");
         assert!(resolve_pending_tool_repair(
             &paths,
@@ -6283,6 +8192,7 @@ mod tests {
             exit_code: parts.exit_code,
             stderr: parts.stderr.clone(),
             recoverable: parts.recoverable,
+            structured_failure: None,
             timestamp: "2026-06-22T00:00:00Z".to_string(),
         })
         .unwrap();
@@ -6838,6 +8748,88 @@ mod tests {
     }
 
     #[test]
+    fn list_directory_filters_ignored_directories_before_limit() {
+        let root = std::env::temp_dir().join(format!("cd-list-dir-filter-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        for ignored in IGNORED_DIRECTORY_NAMES {
+            fs::create_dir_all(root.join(ignored)).unwrap();
+        }
+        for index in 0..200 {
+            fs::write(root.join(format!("relevant-{index:03}.txt")), "ok").unwrap();
+        }
+
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!(root.to_string_lossy()));
+
+        let result = list_directory(&args).unwrap();
+        let entries = result["entries"].as_array().unwrap();
+        let names = entries
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(entries.len(), 200);
+        assert!(IGNORED_DIRECTORY_NAMES
+            .iter()
+            .all(|ignored| !names.contains(ignored)));
+        assert!(names.iter().any(|name| name.starts_with("relevant-")));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_files_has_match_independent_hard_limits_and_ignores_binaries_dir() {
+        assert!(IGNORED_DIRECTORY_NAMES.contains(&"binaries"));
+        assert!(IGNORED_DIRECTORY_NAMES.contains(&"vendor"));
+        assert!(search_files_hard_limit_hit(MAX_SEARCH_FILES_SCANNED, 0, 0));
+        assert!(search_files_hard_limit_hit(0, MAX_SEARCH_BYTES_WALKED, 0));
+        assert!(!search_files_hard_limit_hit(
+            MAX_SEARCH_FILES_SCANNED - 1,
+            MAX_SEARCH_BYTES_WALKED - 1,
+            0
+        ));
+    }
+
+    #[test]
+    fn read_json_supports_optional_dot_query_without_changing_full_read() {
+        let root = std::env::temp_dir().join(format!("cd-read-json-query-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let manifest = root.join("manifest.json");
+        let source = json!({
+            "scripts": {
+                "build": "bun run tauri build",
+                "test": "bun test"
+            },
+            "dependencies": {
+                "alpha": "1.0.0",
+                "beta": "2.0.0",
+                "nested": { "keep": true }
+            }
+        });
+        fs::write(&manifest, serde_json::to_string(&source).unwrap()).unwrap();
+
+        let mut full_args = BTreeMap::new();
+        full_args.insert("path".to_string(), json!(manifest.to_string_lossy()));
+        let full = read_json(&full_args).unwrap();
+        assert_eq!(full, json!({ "value": source }));
+
+        let mut query_args = full_args.clone();
+        query_args.insert("path_query".to_string(), json!("scripts.build"));
+        let queried = read_json(&query_args).unwrap();
+        assert_eq!(queried, json!({ "value": "bun run tauri build" }));
+        assert!(queried.to_string().len() < full.to_string().len());
+
+        query_args.insert("path_query".to_string(), json!("scripts.missing"));
+        let missing = read_json(&query_args).unwrap();
+        assert_eq!(missing["found"], false);
+        assert_eq!(missing["error"]["code"], "json_path_not_found");
+        assert!(missing.get("value").is_none());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn test_read_file_coverage() {
         let root = std::env::temp_dir().join(format!("cd-read-cov-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
@@ -6939,6 +8931,50 @@ mod tests {
         assert!(obj_str.ends_with("...[truncated 500 chars]"));
     }
 
+    #[test]
+    fn task_observation_summary_does_not_embed_full_raw_tool_output() {
+        let args = BTreeMap::from([("path".to_string(), json!("src/App.tsx"))]);
+        let huge = "raw evidence ".repeat(2_000);
+        let obs = build_tool_observation(
+            "read_file",
+            "call-1",
+            &args,
+            true,
+            Some(json!({ "content": huge.clone() })),
+            None,
+            "2026-06-27T00:00:00Z",
+        );
+
+        assert!(obs.get("output").is_none());
+        assert!(obs["outputSummary"].as_str().unwrap().len() < huge.len());
+        assert_eq!(obs["size"]["outputTruncated"], true);
+        assert_eq!(obs["rawDetailRef"], Value::Null);
+    }
+
+    #[test]
+    fn command_observation_caps_stdout_and_stderr_for_renderer_payloads() {
+        let args = run_command_args("bun test");
+        let stdout = "test output ".repeat(2_000);
+        let stderr = "warning ".repeat(2_000);
+        let output = json!({
+            "command": "bun test",
+            "cwd": "E:\\code_dweller_tauri_dev",
+            "runtime": "powershell",
+            "exitCode": 1,
+            "stdout": stdout.clone(),
+            "stderr": stderr.clone(),
+        });
+
+        let obs = build_command_observation(&args, Some(&output), false, "2026-06-27T00:00:00Z")
+            .expect("command observation");
+
+        assert!(obs.get("stdout").is_none());
+        assert!(obs.get("stderr").is_none());
+        assert!(obs["stdoutSummary"].as_str().unwrap().len() < stdout.len());
+        assert_eq!(obs["size"]["stdoutTruncated"], true);
+        assert_eq!(obs["size"]["stderrTruncated"], true);
+    }
+
     fn grant_key_paths() -> CodeDwellerPaths {
         let root = std::env::temp_dir().join(format!("cd-grantkey-{}", Uuid::new_v4()));
         CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"))
@@ -6995,6 +9031,96 @@ mod tests {
             permission_grant_key("read_file", &BTreeMap::new(), "action:read-file", &paths),
             "action:read-file"
         );
+    }
+
+    #[test]
+    fn knowledge_query_permission_prompt_metadata_is_specific_and_capped() {
+        let paths = grant_key_paths();
+        let long_query = "search project context ".repeat(40);
+        let classified = classify_action("knowledge_query", &BTreeMap::new(), &paths);
+        let target_view = ToolTargetView {
+            summary: "Knowledge lookup".to_string(),
+            path: None,
+            cwd: None,
+            command_preview: None,
+            url: None,
+            query: Some(long_query),
+        };
+        let risk_scope = permission_risk_scope(
+            "knowledge_query",
+            classified.action_class.as_str(),
+            &target_view,
+            classified.is_read,
+        );
+
+        assert_eq!(classified.user_facing_title, "Knowledge query");
+        assert_eq!(classified.action_class, "action:knowledge-query");
+        assert!(risk_scope.contains("access=read-only"));
+        assert!(risk_scope.contains("...[truncated]"));
+        assert!(risk_scope.len() < 260);
+    }
+
+    #[test]
+    fn classifier_assessment_not_shown_as_agent_stated_intent_for_permission_payload() {
+        let payload = PermissionAttributionPayload::new(
+            "request-knowledge",
+            "request-knowledge",
+            "tool-knowledge",
+            None,
+            None,
+            "read-only project/context knowledge lookup",
+            "prompt",
+            false,
+            "action:knowledge-query",
+            "tool=knowledge_query; actionClass=action:knowledge-query; access=read-only; target=Knowledge lookup",
+            "once",
+            RuntimeCorrelation {
+                request_id: "request-knowledge".to_string(),
+                run_id: "request-knowledge".to_string(),
+                tool_call_id: Some("tool-knowledge".to_string()),
+                permission_id: Some("permission-knowledge".to_string()),
+                finalization_id: None,
+            },
+        );
+
+        assert!(!payload.agent_intent_available);
+        assert_eq!(
+            payload.agent_intent_text,
+            "No agent-stated intent available."
+        );
+        assert_ne!(payload.agent_intent_text, payload.app_assessment_text);
+    }
+
+    #[test]
+    fn knowledge_query_permission_decision_logic_unchanged() {
+        let paths = grant_key_paths();
+        let classified = classify_action("knowledge_query", &BTreeMap::new(), &paths);
+
+        assert_eq!(
+            permission_grant_key(
+                "knowledge_query",
+                &BTreeMap::new(),
+                classified.action_class.as_str(),
+                &paths,
+            ),
+            "action:knowledge-query"
+        );
+    }
+
+    #[test]
+    fn git_tools_are_read_file_tier_low_risk_tools() {
+        let paths = grant_key_paths();
+        for tool_name in ["git_status", "git_diff", "git_branches"] {
+            let definition = tool_definition(tool_name);
+            assert_eq!(definition.permission_level, "low");
+            assert!(!definition.requires_network_check);
+
+            let classified = classify_action_for_tool(tool_name, &BTreeMap::new(), &paths);
+            assert_eq!(classified.action_class, "action:read-file");
+            assert!(classified.is_read);
+            assert!(!classified.protected_boundary);
+            assert!(!classified.hard_deny);
+        }
     }
 
     #[test]
@@ -7072,25 +9198,40 @@ mod tests {
 
     #[test]
     fn run_command_semantic_rejection_is_not_executed_or_rewritten() {
-        let command = r#"pwd && find . -maxdepth 2 -type f \( -name 'package.json' \)"#;
-        let mut args = run_command_args(command);
-        args.insert("runtime".to_string(), json!("powershell"));
-        let rejection = run_command_semantic_rejection("run_command", &args).expect("rejection");
-        let parts = run_command_repair_required_tool_result_parts(&rejection);
+        for command in [
+            r#"pwd && find . -maxdepth 2 -type f \( -name 'package.json' \)"#,
+            r#"Get-Content path\to\file.txt"#,
+            r#"gc path\to\file.txt"#,
+            r#"sls needle path\to\file.txt"#,
+            r#"gci path\to"#,
+            r#"git status"#,
+        ] {
+            let mut args = run_command_args(command);
+            args.insert("runtime".to_string(), json!("powershell"));
+            let rejection =
+                run_command_semantic_rejection("run_command", &args).expect("rejection");
+            let parts = run_command_repair_required_tool_result_parts(&rejection);
 
-        assert!(!parts.ok);
-        assert_eq!(parts.permission, "repair-required");
-        assert_eq!(terminal_tool_status(&parts), "repairing");
-        assert_eq!(parts.failed_executable, None);
-        assert_eq!(parts.exit_code, None);
-        assert_eq!(parts.stderr, None);
-        let output = parts.output.expect("repair output");
-        assert_eq!(output["status"], "not_executed");
-        assert_eq!(output["originalCommand"], command);
-        assert!(output["instruction"]
-            .as_str()
-            .unwrap()
-            .contains("Emit corrected tool calls"));
+            assert!(!parts.ok);
+            assert_eq!(parts.permission, "repair-required");
+            assert_eq!(terminal_tool_status(&parts), "repairing");
+            assert_eq!(parts.failed_executable, None);
+            assert_eq!(parts.exit_code, None);
+            assert_eq!(parts.stderr, None);
+            let output = parts.output.expect("repair output");
+            assert_eq!(output["status"], "not_executed");
+            assert_eq!(output["originalCommand"], command);
+            if command == "git status" {
+                assert!(output["nativeToolAlternatives"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("git_status")));
+            }
+            assert!(output["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("Emit corrected tool calls"));
+        }
     }
 
     #[test]
@@ -7104,23 +9245,58 @@ mod tests {
         let dir_args = BTreeMap::from([("path".to_string(), json!(root.to_string_lossy()))]);
         let file_args = BTreeMap::from([("path".to_string(), json!(file.to_string_lossy()))]);
         let missing_args = BTreeMap::from([("path".to_string(), json!(missing.to_string_lossy()))]);
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
 
-        let read_dir = native_tool_semantic_rejection("read_file", &dir_args).unwrap();
+        let read_dir = native_tool_semantic_rejection("read_file", &dir_args, &paths).unwrap();
         assert!(read_dir.expected_correction.contains("list_directory"));
 
-        let search_dir = native_tool_semantic_rejection("search_large_file", &dir_args).unwrap();
+        let search_dir =
+            native_tool_semantic_rejection("search_large_file", &dir_args, &paths).unwrap();
         assert!(search_dir.expected_correction.contains("search_files"));
 
-        let list_file = native_tool_semantic_rejection("list_directory", &file_args).unwrap();
+        let list_file =
+            native_tool_semantic_rejection("list_directory", &file_args, &paths).unwrap();
         assert!(list_file.expected_correction.contains("read_file"));
 
-        let read_non_json = native_tool_semantic_rejection("read_json", &file_args).unwrap();
+        let read_non_json =
+            native_tool_semantic_rejection("read_json", &file_args, &paths).unwrap();
         assert!(read_non_json
             .reason
             .contains("does not have a .json extension"));
 
-        assert!(native_tool_semantic_rejection("read_file", &missing_args).is_none());
-        assert!(native_tool_semantic_rejection("list_directory", &missing_args).is_none());
+        assert!(native_tool_semantic_rejection("read_file", &missing_args, &paths).is_none());
+        assert!(native_tool_semantic_rejection("list_directory", &missing_args, &paths).is_none());
+    }
+
+    #[test]
+    fn raw_knowledge_node_write_requests_semantic_repair() {
+        let root = std::env::temp_dir().join(format!("cd-knowledge-repair-{}", Uuid::new_v4()));
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), root.join("src"));
+        let node_path = paths
+            .knowledge
+            .join("nodes")
+            .join("fact_security-audit-guidance.json");
+        let args = BTreeMap::from([
+            ("path".to_string(), json!(node_path.to_string_lossy())),
+            ("content".to_string(), json!("{}")),
+        ]);
+
+        let rejection =
+            native_tool_semantic_rejection("write_file", &args, &paths).expect("repair rejection");
+        let parts = native_repair_required_tool_result_parts(&rejection);
+
+        assert!(!parts.ok);
+        assert_eq!(parts.permission, "repair-required");
+        let output = parts.output.expect("repair output");
+        assert_eq!(output["status"], "not_executed");
+        assert_eq!(output["nativeToolAlternatives"][0], "knowledge_search");
+        assert_eq!(output["nativeToolAlternatives"][1], "knowledge_write");
+        let instruction = output["instruction"].as_str().unwrap();
+        assert!(instruction.contains("knowledge_search"));
+        assert!(instruction.contains("knowledge_write"));
+        assert!(instruction.contains("fact_security-audit-guidance"));
     }
 
     fn redirect_paths() -> CodeDwellerPaths {
@@ -7233,5 +9409,20 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("cwd".to_string(), json!("  "));
         assert_eq!(effective_run_command_cwd(&args, &paths), paths.source_root);
+    }
+
+    #[test]
+    fn tool_result_payload_output_preview_is_capped() {
+        let payload = ToolResultPayload {
+            tool_call_id: "tool-1".to_string(),
+            tool_name: "read_file".to_string(),
+            ok: true,
+            permission: "granted".to_string(),
+            output_preview: ProvenanceEnvelope::capped_preview("output", &"x".repeat(2_000)),
+            structured_failure: None,
+        };
+
+        assert!(payload.output_preview.len() <= 512);
+        assert!(payload.output_preview.starts_with("output: "));
     }
 }

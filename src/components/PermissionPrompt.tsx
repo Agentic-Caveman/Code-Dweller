@@ -7,44 +7,7 @@ import {
   logPermissionMissingFields,
   permissionAllowDecision,
   permissionDenyContext,
-  type PermissionPromptDetail,
 } from "./permissionPromptModel";
-
-function PermissionDetailList({
-  title,
-  entries,
-}: {
-  title: string;
-  entries: PermissionPromptDetail[];
-}) {
-  return (
-    <section className="mb-4" data-permission-detail-section={title}>
-      <div className="mono mb-2 text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
-        {title}
-      </div>
-      <dl className="grid gap-1.5">
-        {entries.map((entry) => (
-          <div
-            key={`${title}-${entry.label}`}
-            data-permission-detail={entry.label}
-            className="grid min-w-0 grid-cols-[112px_minmax(0,1fr)] gap-2 text-[11px] leading-[1.45]"
-          >
-            <dt className="mono truncate text-[var(--text-muted)]">{entry.label}</dt>
-            <dd className="m-0 min-w-0">
-              {entry.pre ? (
-                <pre className="mono m-0 max-h-[96px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)] px-2 py-1.5 text-[10.5px] leading-[1.5] text-[var(--text-secondary)]">
-                  {entry.value}
-                </pre>
-              ) : (
-                <span className="break-words text-[var(--text-secondary)]">{entry.value}</span>
-              )}
-            </dd>
-          </div>
-        ))}
-      </dl>
-    </section>
-  );
-}
 
 export function PermissionPrompt() {
   const requests = usePermissionStore((state) => state.requests);
@@ -152,53 +115,39 @@ export function PermissionPromptCard({
         </div>
 
         <div className="mb-4 grid gap-2 text-[12.5px] leading-[1.55]">
-          <p data-permission-risk="true" className="m-0 whitespace-pre-wrap text-[var(--accent-gold)]">{view.risk}</p>
-          {view.agentIntent ? (
-            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-              The agent says this is trying to: {view.agentIntent}
-            </p>
-          ) : (
-            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-              No agent intent was provided.
-            </p>
-          )}
           <p data-permission-assessment="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-            Code Dweller assessment: {view.assessment}
+            {view.assessment}
           </p>
-          {view.verifiedFacts.map((fact) => (
-            <p key={fact} data-permission-verified-fact="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-              {fact}
-            </p>
-          ))}
-          {view.uncertainty && (
-            <p data-permission-uncertainty="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
-              {view.uncertainty}
-            </p>
-          )}
-          {view.missingFields.length > 0 && (
-            <p data-permission-missing-fields="true" className="m-0 text-[11px] font-semibold text-[var(--status-amber)]">
-              Missing backend fields: {view.missingFields.join(", ")}
-            </p>
-          )}
-          {activeRequest.resolveError && (
-            <p
-              data-permission-resolve-error="true"
-              className="m-0 whitespace-pre-wrap rounded-[6px] border border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[11px] font-semibold text-[var(--status-red)]"
-            >
-              {activeRequest.resolveError} You can retry the approval.
+          {view.agentIntentAvailable && (
+            <p data-permission-agent-intent="true" className="m-0 whitespace-pre-wrap text-[var(--text-secondary)]">
+              <span className="font-semibold text-[var(--text-primary)]">Agent&apos;s reason: </span>
+              {view.agentIntentText}
             </p>
           )}
         </div>
 
-        <PermissionDetailList title="target" entries={view.targetDetails} />
-        <details className="mb-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-3 py-2">
-          <summary className="mono cursor-pointer text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
-            Raw
-          </summary>
-          <div className="mt-3">
-            <PermissionDetailList title="audit" entries={view.auditDetails} />
+        <section className="mb-4" data-permission-detail-section="target">
+          <div className="mono mb-2 text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+            Target
           </div>
-        </details>
+          <div className="grid gap-1.5 text-[11px] leading-[1.45] text-[var(--text-secondary)]">
+            {view.targetDetails.map((entry, index) =>
+              entry.pre ? (
+                <pre
+                  key={`${entry.label}-${index}`}
+                  data-permission-detail={entry.label}
+                  className="mono m-0 max-h-[96px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)] px-2 py-1.5 text-[10.5px] leading-[1.5] text-[var(--text-secondary)]"
+                >
+                  {entry.value}
+                </pre>
+              ) : (
+                <p key={`${entry.label}-${index}`} data-permission-detail={entry.label} className="m-0 break-words">
+                  {entry.value}
+                </p>
+              ),
+            )}
+          </div>
+        </section>
 
         {!activeRequest.persistenceReview && (
           <label
@@ -241,7 +190,7 @@ export function PermissionPromptCard({
             onClick={() => void approve()}
             className="rounded-[8px] border border-[rgba(201,168,76,0.45)] bg-[var(--accent-gold)] px-4 py-2 text-[12px] font-semibold text-[var(--bg-base)]"
           >
-            {activeRequest.resolveError ? "Retry" : "Allow"}
+            Allow
           </button>
           <button
             type="button"

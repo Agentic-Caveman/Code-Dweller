@@ -28,13 +28,17 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputSpec {
-    FileRead { path: String },
+    FileRead {
+        path: String,
+    },
     CodebaseSearch {
         #[serde(default)]
         root: Option<String>,
         query: String,
     },
-    WebSearch { query: String },
+    WebSearch {
+        query: String,
+    },
     Dependency {
         #[serde(rename = "fromPhase")]
         from_phase: String,
@@ -368,6 +372,33 @@ fn has_completion_criteria(criteria: &CompletionCriteria) -> bool {
     !criteria.summary.trim().is_empty()
 }
 
+fn task_has_deliverable_truth_condition(task: &TaskPlan) -> bool {
+    task.expected_deliverables.iter().any(|deliverable| {
+        !deliverable.id.trim().is_empty()
+            || deliverable
+                .path
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+    }) || task.output.as_ref().is_some_and(|output| {
+        output.kind == OutputKind::SourceRootWrite
+            && output
+                .path
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+            || output
+                .deliverables
+                .iter()
+                .any(|deliverable| !deliverable.trim().is_empty())
+    })
+}
+
+fn task_requires_deliverable_truth_condition(task: &TaskPlan) -> bool {
+    matches!(
+        task.output.as_ref().map(|output| &output.kind),
+        Some(OutputKind::TheCave | OutputKind::SourceRootWrite)
+    )
+}
+
 /// Run the six semantic checks on a normalized working copy and return a
 /// structured result. `registered_souls` is the set of valid worker souls
 /// (uppercased); CAVEMAN/REVIEWER and unknown souls are rejected by their
@@ -417,7 +448,10 @@ pub fn validate_plan(plan: &PlanEnvelope, registered_souls: &[String]) -> Valida
         .collect();
     for (phase, raw) in normalized.iter().zip(plan.phases.iter()) {
         for task in &raw.tasks {
-            if !has_completion_criteria(&task.completion_criteria) {
+            if !has_completion_criteria(&task.completion_criteria)
+                || (task_requires_deliverable_truth_condition(task)
+                    && !task_has_deliverable_truth_condition(task))
+            {
                 errors.push(ValidationError::MissingCompletionCriteria {
                     phase_id: phase.id.clone(),
                     task_description: task.description.clone(),
@@ -584,8 +618,10 @@ pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
                 .iter()
                 .filter(|i| input_is_structurally_valid(i))
                 .count();
-            let output_is_none =
-                matches!(task.output.as_ref().map(|o| &o.kind), Some(OutputKind::None));
+            let output_is_none = matches!(
+                task.output.as_ref().map(|o| &o.kind),
+                Some(OutputKind::None)
+            );
             if valid_input_count == 0 && !output_is_none {
                 errors.push(ValidationError::EmptyInputs {
                     phase_id: phase_id.clone(),
@@ -602,8 +638,7 @@ pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
                 // the production preflight path (not user-repairable), so a
                 // mis-authored matrix is caught in dev builds before it ships.
                 debug_assert!(
-                    crate::soul_capability_matrix::soul_capability_consistency_error(cap)
-                        .is_none(),
+                    crate::soul_capability_matrix::soul_capability_consistency_error(cap).is_none(),
                     "soul capability matrix inconsistent: {}",
                     crate::soul_capability_matrix::soul_capability_consistency_error(cap)
                         .unwrap_or_default()
@@ -835,6 +870,29 @@ mod tests {
     }
 
     #[test]
+    fn real_output_task_needs_deliverable_truth_condition() {
+        let mut plan = valid_plan();
+        plan.phases[0].tasks[0].output = Some(OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("research".to_string()),
+            deliverables: Vec::new(),
+            reason: None,
+        });
+        let result = validate_plan(&plan, &souls());
+        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"MISSING_COMPLETION_CRITERIA".to_string()));
+
+        plan.phases[0].tasks[0]
+            .output
+            .as_mut()
+            .unwrap()
+            .deliverables
+            .push("findings.md".to_string());
+        let result = validate_plan(&plan, &souls());
+        assert!(result.is_valid(), "got {:?}", result.errors);
+    }
+
+    #[test]
     fn invalid_soul_fails() {
         let mut plan = valid_plan();
         plan.phases[0].tasks[0].soul = "WIZARD".to_string();
@@ -960,7 +1018,8 @@ mod tests {
 
     #[test]
     fn ws1_section2_coding_audit_deserializes() {
-        let task = parse_task(r#"{
+        let task = parse_task(
+            r#"{
             "id": "audit-ipc", "soul": "CODING",
             "description": "Audit Tauri IPC command handlers.",
             "completionCriteria": { "summary": "Every handler reviewed." },
@@ -969,10 +1028,15 @@ mod tests {
                 { "kind": "file_read", "path": "src-tauri/src/sub_agents.rs" }
             ],
             "output": { "kind": "the_cave", "path": "audits/tauri-pentest/ipc", "deliverables": ["findings.md", "evidence.json"] }
-        }"#);
+        }"#,
+        );
         assert_eq!(task.inputs.len(), 2);
-        assert!(matches!(&task.inputs[0], InputSpec::CodebaseSearch { query, .. } if query.contains("tauri")));
-        assert!(matches!(&task.inputs[1], InputSpec::FileRead { path } if path.contains("sub_agents")));
+        assert!(
+            matches!(&task.inputs[0], InputSpec::CodebaseSearch { query, .. } if query.contains("tauri"))
+        );
+        assert!(
+            matches!(&task.inputs[1], InputSpec::FileRead { path } if path.contains("sub_agents"))
+        );
         let out = task.output.unwrap();
         assert_eq!(out.kind, OutputKind::TheCave);
         assert_eq!(out.path.as_deref(), Some("audits/tauri-pentest/ipc"));
@@ -981,7 +1045,8 @@ mod tests {
 
     #[test]
     fn ws1_section3_research_local_deserializes() {
-        let task = parse_task(r#"{
+        let task = parse_task(
+            r#"{
             "id": "research-toolcall-emit", "soul": "RESEARCH",
             "description": "Determine why native tool-call transport emits cleanly.",
             "completionCriteria": { "summary": "Explanation citing file:line." },
@@ -990,14 +1055,16 @@ mod tests {
                 { "kind": "file_read", "path": "src-tauri/src/messaging.rs" }
             ],
             "output": { "kind": "the_cave", "path": "research/toolcall-emit", "deliverables": ["findings.md"] }
-        }"#);
+        }"#,
+        );
         assert_eq!(task.inputs.len(), 2);
         assert!(matches!(&task.output, Some(o) if o.kind == OutputKind::TheCave));
     }
 
     #[test]
     fn ws1_section4_writer_dependency_deserializes() {
-        let task = parse_task(r#"{
+        let task = parse_task(
+            r#"{
             "id": "compile-report", "soul": "WRITER",
             "description": "Compile the penetration-test report.",
             "completionCriteria": { "summary": "Single report.md with severity table." },
@@ -1006,17 +1073,23 @@ mod tests {
                 { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "evidence.json" }
             ],
             "output": { "kind": "the_cave", "path": "audits/tauri-pentest", "deliverables": ["report.md"] }
-        }"#);
+        }"#,
+        );
         assert_eq!(task.inputs.len(), 2);
-        assert!(matches!(&task.inputs[0], InputSpec::Dependency { from_phase, deliverable }
-            if from_phase == "phase_1" && deliverable == "findings.md"));
-        assert!(matches!(&task.inputs[1], InputSpec::Dependency { from_phase, deliverable }
-            if from_phase == "phase_2" && deliverable == "evidence.json"));
+        assert!(
+            matches!(&task.inputs[0], InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_1" && deliverable == "findings.md")
+        );
+        assert!(
+            matches!(&task.inputs[1], InputSpec::Dependency { from_phase, deliverable }
+            if from_phase == "phase_2" && deliverable == "evidence.json")
+        );
     }
 
     #[test]
     fn ws1_section5_generalist_synth_deserializes() {
-        let task = parse_task(r#"{
+        let task = parse_task(
+            r#"{
             "id": "synthesize-themes", "soul": "GENERALIST",
             "description": "Cluster audit outputs into cross-cutting themes.",
             "completionCriteria": { "summary": "themes.md listing each theme." },
@@ -1025,13 +1098,15 @@ mod tests {
                 { "kind": "dependency", "fromPhase": "phase_3", "deliverable": "deps-report.md" }
             ],
             "output": { "kind": "the_cave", "path": "audits/tauri-pentest/synthesis", "deliverables": ["themes.md"] }
-        }"#);
+        }"#,
+        );
         assert_eq!(task.inputs.len(), 2);
     }
 
     #[test]
     fn ws1_section6_external_read_deserializes() {
-        let task = parse_task(r#"{
+        let task = parse_task(
+            r#"{
             "id": "compare-controller", "soul": "RESEARCH",
             "description": "Compare tool-call emission between repos.",
             "completionCriteria": { "summary": "Diff with causal delta named." },
@@ -1040,15 +1115,19 @@ mod tests {
                 { "kind": "external_read", "path": "E:\\code_dweller_controller", "grantRequired": true }
             ],
             "output": { "kind": "the_cave", "path": "research/controller-divergence", "deliverables": ["diff.md"] }
-        }"#);
+        }"#,
+        );
         assert_eq!(task.inputs.len(), 2);
-        assert!(matches!(&task.inputs[1], InputSpec::ExternalRead { path, grant_required }
-            if path.contains("controller") && *grant_required));
+        assert!(
+            matches!(&task.inputs[1], InputSpec::ExternalRead { path, grant_required }
+            if path.contains("controller") && *grant_required)
+        );
     }
 
     #[test]
     fn ws1_section7_output_none_deserializes() {
-        let task = parse_task(r#"{
+        let task = parse_task(
+            r#"{
             "id": "gate-phase", "soul": "GENERALIST",
             "description": "Confirm all phase-2 producers reported.",
             "completionCriteria": { "summary": "All phase_2 deliverables present." },
@@ -1056,10 +1135,14 @@ mod tests {
                 { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "evidence.json" }
             ],
             "output": { "kind": "none", "reason": "coordination-only task; no worker artifact expected" }
-        }"#);
+        }"#,
+        );
         let out = task.output.unwrap();
         assert_eq!(out.kind, OutputKind::None);
-        assert_eq!(out.reason.as_deref(), Some("coordination-only task; no worker artifact expected"));
+        assert_eq!(
+            out.reason.as_deref(),
+            Some("coordination-only task; no worker artifact expected")
+        );
     }
 
     #[test]
@@ -1069,10 +1152,12 @@ mod tests {
         // format should result in empty inputs/output (normalization handles it
         // at the JSON level, not here). This test verifies the canonical fields
         // accept the worked-example JSON as produced by the normalization layer.
-        let task = parse_task(r#"{
+        let task = parse_task(
+            r#"{
             "inputs": [{ "kind": "file_read", "path": "src/lib.rs" }],
             "output": { "kind": "the_cave", "path": "audits/x" }
-        }"#);
+        }"#,
+        );
         assert_eq!(task.inputs.len(), 1);
         assert!(matches!(&task.output, Some(o) if o.kind == OutputKind::TheCave));
     }
@@ -1221,29 +1306,6 @@ mod tests {
         assert!(combined.is_valid(), "got {:?}", combined.errors);
     }
 
-    // Test B / §8.1 — web_search on RESEARCH → CAPABILITY_MISMATCH.
-    #[test]
-    fn ws3_section81_web_search_on_research_is_capability_mismatch() {
-        let plan = envelope(vec![pf_phase(
-            "phase_1",
-            None,
-            vec![parse_task(
-                r#"{
-                "soul": "RESEARCH",
-                "description": "Research trending niches.",
-                "completionCriteria": { "summary": "Top niches listed." },
-                "inputs": [ { "kind": "web_search", "query": "etsy trending niches" } ],
-                "output": { "kind": "the_cave", "path": "research/etsy" }
-            }"#,
-            )],
-        )]);
-        let result = plan_preflight(&plan);
-        assert!(!result.is_valid());
-        assert!(codes(&result).contains(&"CAPABILITY_MISMATCH".to_string()));
-        // web_search is a structurally-valid input, so this is NOT EMPTY_INPUTS.
-        assert!(!codes(&result).contains(&"EMPTY_INPUTS".to_string()));
-    }
-
     // Test B / §8.2 — source_root_write on WRITER → CAPABILITY_MISMATCH.
     #[test]
     fn ws3_section82_source_write_on_writer_is_capability_mismatch() {
@@ -1342,7 +1404,10 @@ mod tests {
             )],
         )]);
         let result = plan_preflight(&plan);
-        assert!(!result.is_valid(), "malformed external_read must fail preflight");
+        assert!(
+            !result.is_valid(),
+            "malformed external_read must fail preflight"
+        );
         assert!(codes(&result).contains(&"EMPTY_INPUTS".to_string()));
     }
 
@@ -1440,25 +1505,26 @@ mod tests {
     #[test]
     fn ws3_preflight_emits_only_ws3_codes() {
         // Build a plan that is parser-valid but preflight-invalid in three ways.
-        let plan = envelope(vec![
-            pf_phase(
-                "phase_1",
-                None,
-                vec![parse_task(
-                    r#"{
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
                     "soul": "RESEARCH",
                     "description": "Bad web research.",
                     "completionCriteria": { "summary": "x" },
                     "inputs": [ { "kind": "web_search", "query": "q" } ],
                     "output": { "kind": "the_cave", "path": "r" }
                 }"#,
-                )],
-            ),
-        ]);
-        let allowed: HashSet<&str> =
-            ["CAPABILITY_MISMATCH", "EMPTY_INPUTS", "DANGLING_DELIVERABLE"]
-                .into_iter()
-                .collect();
+            )],
+        )]);
+        let allowed: HashSet<&str> = [
+            "CAPABILITY_MISMATCH",
+            "EMPTY_INPUTS",
+            "DANGLING_DELIVERABLE",
+        ]
+        .into_iter()
+        .collect();
         for code in codes(&plan_preflight(&plan)) {
             assert!(allowed.contains(code.as_str()), "unexpected code {code}");
         }

@@ -134,8 +134,6 @@ pub struct ConsoleStateSnapshot {
     pub commands: Vec<ConsoleCommandRecord>,
 }
 
-
-
 pub struct ConsoleState {
     inner: Mutex<ConsoleInner>,
     output: Arc<Mutex<Vec<ConsoleOutputChunk>>>,
@@ -289,10 +287,6 @@ pub fn console_stop(
 ) -> CommandResult<ConsoleStateSnapshot> {
     console_stop_inner(&app, paths.inner(), state.inner())
 }
-
-
-
-
 
 impl ConsoleState {
     fn snapshot(&self, paths: &CodeDwellerPaths) -> CommandResult<ConsoleStateSnapshot> {
@@ -740,8 +734,6 @@ fn write_preferences(
     )
     .map_err(|error| CommandError::ConsoleFailed(format!("write console preferences: {error}")))
 }
-
-
 
 fn trim_vec<T>(entries: &mut Vec<T>, max_len: usize) {
     if entries.len() > max_len {

@@ -419,6 +419,44 @@ describe("tool workspace checkpoints", () => {
   });
 });
 
+describe("answer_started run status", () => {
+  test("marks the active assistant message without creating timeline rows", () => {
+    resetToolTimelineAssemblerState();
+    useChatHistoryStore.setState({
+      activeRequestId: "answer-req-1",
+      activeAssistantMessageId: "assistant-answer-1",
+      messages: [
+        {
+          id: "assistant-answer-1",
+          role: "assistant",
+          content: "",
+          status: "streaming",
+          answerStarted: false,
+          createdAt: 1,
+        },
+      ],
+      interactionMode: "caveman",
+    });
+
+    ingestExecutionEvent({
+      eventType: "runStatusChanged",
+      requestId: "answer-req-1",
+      payload: { status: "streaming_model" },
+    });
+    expect(useChatHistoryStore.getState().messages[0].answerStarted).toBe(false);
+
+    ingestExecutionEvent({
+      eventType: "runStatusChanged",
+      requestId: "answer-req-1",
+      payload: { status: "answer_started" },
+    });
+
+    const message = useChatHistoryStore.getState().messages[0];
+    expect(message.answerStarted).toBe(true);
+    expect(message.toolTimeline).toBeUndefined();
+  });
+});
+
 // --- 3. session reload / re-save survival ----------------------------------
 
 describe("session persistence round-trip", () => {

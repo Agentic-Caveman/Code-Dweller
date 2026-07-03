@@ -6,9 +6,7 @@ pub(crate) struct ReasoningTemplateCapabilities {
     pub prefills_reasoning: bool,
 }
 
-pub(crate) fn analyze_reasoning_template(
-    template: Option<&str>,
-) -> ReasoningTemplateCapabilities {
+pub(crate) fn analyze_reasoning_template(template: Option<&str>) -> ReasoningTemplateCapabilities {
     let Some(template) = template.filter(|template| !template.trim().is_empty()) else {
         return ReasoningTemplateCapabilities::default();
     };
@@ -18,15 +16,14 @@ pub(crate) fn analyze_reasoning_template(
     let Some(reasoning_marker) = reasoning_marker else {
         return ReasoningTemplateCapabilities::default();
     };
-    let Some((_, open_delimiter, close_delimiter)) =
-        extract_tag_pairs(template, reasoning_marker).into_iter().next()
+    let Some((_, open_delimiter, close_delimiter)) = extract_tag_pairs(template, reasoning_marker)
+        .into_iter()
+        .next()
     else {
         return ReasoningTemplateCapabilities::default();
     };
-    let suppression_kwarg =
-        extract_false_guard_kwarg(template, &open_delimiter, &close_delimiter);
-    let prefills_reasoning =
-        prefills_open_reasoning(template, &open_delimiter, &close_delimiter);
+    let suppression_kwarg = extract_false_guard_kwarg(template, &open_delimiter, &close_delimiter);
+    let prefills_reasoning = prefills_open_reasoning(template, &open_delimiter, &close_delimiter);
 
     ReasoningTemplateCapabilities {
         suppression_kwarg,
@@ -36,10 +33,7 @@ pub(crate) fn analyze_reasoning_template(
     }
 }
 
-fn extract_tag_pairs(
-    template: &str,
-    reasoning_marker: usize,
-) -> Vec<(usize, String, String)> {
+fn extract_tag_pairs(template: &str, reasoning_marker: usize) -> Vec<(usize, String, String)> {
     let mut pairs = Vec::new();
     let mut search_from = 0;
     while let Some(relative_start) = template[search_from..].find('<') {
@@ -122,7 +116,9 @@ fn prefills_open_reasoning(template: &str, open: &str, close: &str) -> bool {
     let Some(marker) = template.rfind("add_generation_prompt") else {
         return false;
     };
-    let block_start = template[..marker].rfind("{% ").or_else(|| template[..marker].rfind("{%-"));
+    let block_start = template[..marker]
+        .rfind("{% ")
+        .or_else(|| template[..marker].rfind("{%-"));
     let Some(block_start) = block_start else {
         return false;
     };
@@ -143,9 +139,8 @@ fn matching_if_block(input: &str) -> Option<&str> {
         let start = cursor + relative_start;
         let relative_end = input[start..].find("%}")?;
         let end = start + relative_end + 2;
-        let directive = input[start + 2..end - 2].trim_matches(|ch: char| {
-            ch == '-' || ch.is_whitespace()
-        });
+        let directive =
+            input[start + 2..end - 2].trim_matches(|ch: char| ch == '-' || ch.is_whitespace());
         if directive.starts_with("if ") {
             depth += 1;
         } else if directive.starts_with("endif") {

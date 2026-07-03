@@ -271,10 +271,16 @@ mod tests {
         assert_eq!(granted.root, "E:\\granted_repo");
         assert_eq!(granted.decision, "granted");
         assert!(!granted.at.is_empty(), "decision timestamp is recorded");
-        assert!(granted.approved_this_session, "a granted root is approved this session");
+        assert!(
+            granted.approved_this_session,
+            "a granted root is approved this session"
+        );
 
         let denied = history.iter().find(|r| r.task_id == "task_b").unwrap();
         assert_eq!(denied.decision, "denied");
-        assert!(!denied.approved_this_session, "a denied root is not approved");
+        assert!(
+            !denied.approved_this_session,
+            "a denied root is not approved"
+        );
     }
 }

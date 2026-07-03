@@ -1,11 +1,12 @@
 use crate::{
-    autonomous::{AutonomousMode, AutonomousState},
+    autonomous::AutonomousState,
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     inference::{self, GenerateParams, InferenceState, InferenceToolConfig},
     paths::CodeDwellerPaths,
     permissions::PermissionBrokerState,
+    protected_policy::ActionOrigin,
     sidecar::LlamaSidecarState,
     sub_agents::{
         build_context_package, fail_subagent_for_review_inner, submit_subagent_for_review_inner,
@@ -217,26 +218,15 @@ pub(crate) async fn run_caveman_task_from_app(
     let tool_config = InferenceToolConfig {
         enabled: true,
         model_tool_transport_policy: None,
-        metadata: Some(ToolExecutionMetadata {
-            task_id: Some(task_id.to_string()),
-            request_id: None,
-            tool_call_id: None,
-            // Carried from the task record (assigned at chat launch) so
-            // task-bound tool/permission events attach to the chat bubble.
-            host_message_id: task.host_message_id.clone(),
-            // Agent worker path: no chat session — session-scoped grants never apply.
-            session_id: None,
-            autonomous_mode: Some(AutonomousMode::Autonomous),
-            explicit_permission_granted: None,
-            // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
-            origin: None,
-            user_explicit_verbatim_shell: None,
-            agent_id: Some("CAVEMAN".to_string()),
-            binding_id: Some(worker_binding_id("CAVEMAN", task_id)),
-            allowed_tools: None,
-            require_active_binding: true,
-        }),
-        allowed_tools: Vec::new(),
+        metadata: Some(worker_tool_metadata(
+            &task,
+            task_id,
+            "CAVEMAN",
+            Some(worker_binding_id("CAVEMAN", task_id)),
+            None,
+            true,
+        )),
+        allowed_tools: crate::tools::default_chat_tool_names(),
     };
     let request_id = format!("caveman-task-{task_id}-{}", Uuid::new_v4());
     let result = inference::generate_internal(
@@ -330,26 +320,14 @@ pub(crate) async fn run_delegated_worker_from_app(
     let tool_config = InferenceToolConfig {
         enabled: true,
         model_tool_transport_policy: None,
-        metadata: Some(ToolExecutionMetadata {
-            task_id: Some(task_id.to_string()),
-            request_id: None,
-            tool_call_id: None,
-            // Task-bound host correlation: carried from the task record assigned
-            // at chat launch, so worker tool/permission events attach to the
-            // originating chat bubble.
-            host_message_id: task.host_message_id.clone(),
-            // Agent worker path: no chat session — session-scoped grants never apply.
-            session_id: None,
-            autonomous_mode: Some(AutonomousMode::Autonomous),
-            explicit_permission_granted: None,
-            // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
-            origin: None,
-            user_explicit_verbatim_shell: None,
-            agent_id: Some(agent_id.clone()),
-            binding_id: Some(binding_id),
-            allowed_tools: Some(context.scoped_tools.clone()),
-            require_active_binding: true,
-        }),
+        metadata: Some(worker_tool_metadata(
+            &task,
+            task_id,
+            &agent_id,
+            Some(binding_id),
+            Some(context.scoped_tools.clone()),
+            true,
+        )),
         allowed_tools: context.scoped_tools.clone(),
     };
     let request_id = format!("worker-{task_id}-{}", Uuid::new_v4());
@@ -427,6 +405,7 @@ pub(crate) async fn run_auxiliary_inference(
     max_tokens: u32,
     temperature: f32,
     request_prefix: &str,
+    grammar: Option<String>,
 ) -> CommandResult<String> {
     let paths = app
         .try_state::<CodeDwellerPaths>()
@@ -457,6 +436,7 @@ pub(crate) async fn run_auxiliary_inference(
         max_tokens: Some(max_tokens),
         temperature: Some(temperature),
         is_subagent: true,
+        grammar,
         ..GenerateParams::default()
     };
     let request_id = format!("{request_prefix}-{}", Uuid::new_v4());
@@ -691,7 +671,8 @@ async fn run_phase_population_from_app(
         &outputs,
         &waiting_phase,
     )?;
-    let raw = match run_auxiliary_inference(app, messages, 2048, 0.3, "phase-populate").await {
+    let raw = match run_auxiliary_inference(app, messages, 2048, 0.3, "phase-populate", None).await
+    {
         Ok(raw) => raw,
         Err(error) => {
             return crate::task_board::mark_phase_population_failed(
@@ -853,25 +834,14 @@ pub(crate) async fn run_final_synthesis_from_app(
     let tool_config = InferenceToolConfig {
         enabled: false,
         model_tool_transport_policy: None,
-        metadata: Some(ToolExecutionMetadata {
-            task_id: Some(parent_task_id.to_string()),
-            request_id: None,
-            tool_call_id: None,
-            // Host correlation carried from the parent task record (assigned at
-            // chat launch).
-            host_message_id: parent.host_message_id.clone(),
-            // Agent worker path: no chat session — session-scoped grants never apply.
-            session_id: None,
-            autonomous_mode: Some(AutonomousMode::Autonomous),
-            explicit_permission_granted: None,
-            // SEC-ORIGIN-001: agent worker path; origin is derived (autonomous).
-            origin: None,
-            user_explicit_verbatim_shell: None,
-            agent_id: Some("CAVEMAN".to_string()),
-            binding_id: None,
-            allowed_tools: Some(Vec::new()),
-            require_active_binding: false,
-        }),
+        metadata: Some(worker_tool_metadata(
+            &parent,
+            parent_task_id,
+            "CAVEMAN",
+            None,
+            Some(Vec::new()),
+            false,
+        )),
         allowed_tools: Vec::new(),
     };
 
@@ -986,6 +956,14 @@ pub(crate) fn build_worker_messages(
     let payload = serde_json::to_string_pretty(&payload).map_err(|error| {
         CommandError::SubAgentFailed(format!("serialize worker context: {error}"))
     })?;
+    // A retry attempt leads with the reviewer's correction as the headline
+    // instruction — the review must dominate the retry, not ride along as a
+    // buried JSON field a small model can skim past.
+    let directive = context
+        .retry_constraints
+        .as_ref()
+        .map(retry_directive)
+        .unwrap_or_default();
     Ok(vec![
         json!({
             "role": "system",
@@ -1007,10 +985,39 @@ pub(crate) fn build_worker_messages(
         json!({
             "role": "user",
             "content": format!(
-                "Execute this delegated worker task. Use only the listed tools and produce a concise completion summary when done.\n\n{payload}"
+                "{directive}Execute this delegated worker task. Use only the listed tools and produce a concise completion summary when done.\n\n{payload}"
             ),
         }),
     ])
+}
+
+/// Render reviewer retry constraints as the headline block of the worker's
+/// user message. Empty constraint lists are omitted; the reviewer's reason /
+/// next-worker-instruction always leads.
+fn retry_directive(retry: &crate::agentic_types::RetryConstraints) -> String {
+    fn join_line(label: &str, items: &[String]) -> String {
+        let cleaned: Vec<&str> = items
+            .iter()
+            .map(|item| item.trim())
+            .filter(|item| !item.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            String::new()
+        } else {
+            format!("{label}: {}\n", cleaned.join("; "))
+        }
+    }
+    let mut directive = format!(
+        "RETRY DIRECTIVE (attempt {}) — a previous submission of this task was rejected by review. Follow this correction before anything else.\nRequired action: {}\n",
+        retry.attempt,
+        retry.reason.trim(),
+    );
+    directive.push_str(&join_line("Preserve (do not discard)", &retry.preserve));
+    directive.push_str(&join_line("Change only", &retry.change_only));
+    directive.push_str(&join_line("Do not redo", &retry.forbidden));
+    directive.push_str(&join_line("Required tools", &retry.required_tools));
+    directive.push('\n');
+    directive
 }
 
 fn delegated_task_snapshot(
@@ -1060,9 +1067,39 @@ fn worker_binding_id(agent_id: &str, task_id: &str) -> String {
     format!("{}:{task_id}", normalize_agent(agent_id))
 }
 
+fn worker_tool_metadata(
+    task: &TaskBoardTask,
+    task_id: &str,
+    agent_id: &str,
+    binding_id: Option<String>,
+    allowed_tools: Option<Vec<String>>,
+    require_active_binding: bool,
+) -> ToolExecutionMetadata {
+    ToolExecutionMetadata {
+        task_id: Some(task_id.to_string()),
+        request_id: None,
+        tool_call_id: None,
+        host_message_id: task.host_message_id.clone(),
+        session_id: None,
+        autonomous_mode: None,
+        explicit_permission_granted: None,
+        origin: Some(ActionOrigin::AgentSubprocess),
+        user_explicit_verbatim_shell: None,
+        agent_id: Some(agent_id.to_string()),
+        binding_id,
+        allowed_tools,
+        require_active_binding,
+    }
+}
+
 fn worker_generate_params() -> GenerateParams {
     GenerateParams {
-        max_tokens: Some(2048),
+        // Per-pass output cap. Output includes reasoning AND tool-call
+        // arguments — a single-call file write must fit here, which is why
+        // large writes go through write_file_chunked. Unused headroom costs
+        // nothing (generation stops at EOS), so this is sized for a full
+        // reasoning + final-answer turn, not the typical short tool turn.
+        max_tokens: Some(4096),
         temperature: Some(0.4),
         top_p: Some(0.95),
         is_subagent: true,
@@ -1073,7 +1110,10 @@ fn worker_generate_params() -> GenerateParams {
 fn worker_outcome_failed(finish_reason: Option<&str>) -> bool {
     matches!(
         finish_reason,
-        Some("abort") | Some("live_context_overflow") | Some("tool_loop_no_progress")
+        Some("abort")
+            | Some("live_context_overflow")
+            | Some("tool_loop_no_progress")
+            | Some("context_preflight_failed")
     ) || finish_reason.is_some_and(|reason| reason.starts_with("tool_format_error"))
 }
 
@@ -1230,15 +1270,84 @@ mod tests {
         assert!(!serialized.contains("priorRejectionHistory"));
     }
 
+    // The reviewer's correction must dominate the retry: it leads the user
+    // message as a headline directive, not only as a buried JSON field.
+    #[test]
+    fn worker_retry_directive_is_the_headline_of_the_user_message() {
+        let mut context = sample_context();
+        context.retry_constraints = Some(crate::agentic_types::RetryConstraints {
+            attempt: 2,
+            scope: Some(crate::agentic_types::RetryScope::LogicOnly),
+            preserve: vec!["keep accepted section".to_string()],
+            change_only: vec!["add the risk table".to_string()],
+            forbidden: vec!["do not rerun the audit".to_string()],
+            required_tools: vec!["write_file_chunked".to_string()],
+            reason: "Write findings.md with the missing risk table".to_string(),
+        });
+        let messages = build_worker_messages(&sample_task(), &context).unwrap();
+        let user_content = messages[1]
+            .get("content")
+            .and_then(Value::as_str)
+            .expect("user message content");
+        assert!(
+            user_content.starts_with("RETRY DIRECTIVE (attempt 2)"),
+            "retry directive must lead the user message, got: {}",
+            &user_content[..user_content.len().min(120)]
+        );
+        let directive_pos = user_content
+            .find("Write findings.md with the missing risk table")
+            .expect("reason present");
+        let task_pos = user_content
+            .find("Execute this delegated worker task")
+            .expect("task instruction present");
+        assert!(
+            directive_pos < task_pos,
+            "reviewer correction must precede the task instruction"
+        );
+        assert!(user_content.contains("Preserve (do not discard): keep accepted section"));
+        assert!(user_content.contains("Change only: add the risk table"));
+        assert!(user_content.contains("Do not redo: do not rerun the audit"));
+        assert!(user_content.contains("Required tools: write_file_chunked"));
+
+        // A first attempt carries no directive block at all.
+        let clean = build_worker_messages(&sample_task(), &sample_context()).unwrap();
+        let clean_content = clean[1]
+            .get("content")
+            .and_then(Value::as_str)
+            .expect("user message content");
+        assert!(clean_content.starts_with("Execute this delegated worker task"));
+        assert!(!clean_content.contains("RETRY DIRECTIVE"));
+    }
+
     #[test]
     fn worker_failure_finish_reasons_are_terminal_failures() {
         assert!(worker_outcome_failed(Some("abort")));
         assert!(worker_outcome_failed(Some("live_context_overflow")));
         assert!(worker_outcome_failed(Some("tool_loop_no_progress")));
+        assert!(worker_outcome_failed(Some("context_preflight_failed")));
         assert!(worker_outcome_failed(Some(
             "tool_format_error:nonce_mismatch"
         )));
         assert!(!worker_outcome_failed(Some("stop")));
         assert!(!worker_outcome_failed(None));
+    }
+
+    #[test]
+    fn worker_tool_metadata_does_not_hard_code_autonomous_authority() {
+        let task = sample_task();
+        let metadata = worker_tool_metadata(
+            &task,
+            "task-1",
+            "CODING",
+            Some(worker_binding_id("CODING", "task-1")),
+            Some(vec!["read_file".to_string()]),
+            true,
+        );
+
+        assert_eq!(metadata.autonomous_mode, None);
+        assert_eq!(metadata.origin, Some(ActionOrigin::AgentSubprocess));
+        assert_eq!(metadata.session_id, None);
+        assert_eq!(metadata.allowed_tools, Some(vec!["read_file".to_string()]));
+        assert!(metadata.require_active_binding);
     }
 }

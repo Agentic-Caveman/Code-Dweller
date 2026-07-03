@@ -117,6 +117,19 @@ describe("shouldUseAgenticPlanning", () => {
     expect(shouldUseAgenticPlanning({ mode: "code", message: "hello" })).toBe(false);
     expect(shouldUseAgenticPlanning({ mode: "code", message: "build a benchmark html report from these json files" })).toBe(true);
   });
+
+  test("suppresses while a non-terminal agentic parent already exists", () => {
+    expect(shouldUseAgenticPlanning({
+      mode: "agentic",
+      message: "build a benchmark html report from these json files",
+      tasks: [task({ taskType: "agentic_parent", status: "delegated" })],
+    })).toBe(false);
+    expect(shouldUseAgenticPlanning({
+      mode: "agentic",
+      message: "build a benchmark html report from these json files",
+      tasks: [task({ taskType: "agentic_parent", status: "completed" })],
+    })).toBe(true);
+  });
 });
 
 function task(partial: Partial<TaskBoardTask>): TaskBoardTask {

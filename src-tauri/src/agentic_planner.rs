@@ -45,11 +45,23 @@ use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 const PLANNER_MAX_TOKENS: u32 = 4096;
+pub(crate) const AGENTIC_PLAN_JSON_GRAMMAR: &str = r#"root ::= object
+object ::= "{" ws (member (ws "," ws member)*)? ws "}"
+member ::= string ws ":" ws value
+array ::= "[" ws (value (ws "," ws value)*)? ws "]"
+value ::= object | array | string | number | "true" | "false" | "null"
+string ::= "\"" chars "\""
+chars ::= ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))*
+number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
+hex ::= [0-9a-fA-F]
+ws ::= [ \t\n\r]*"#;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgenticPlanRequest {
     pub user_request: String,
+    #[serde(default)]
+    pub display_user_request: Option<String>,
     #[serde(default)]
     pub host_message_id: Option<String>,
     #[serde(default)]
@@ -94,6 +106,10 @@ pub struct AgenticPlanResponse {
     pub repair_succeeded: bool,
     pub original_plan_checksum: Option<String>,
     pub repaired_plan_checksum: Option<String>,
+    /// The `needs_planning_review` parent task id created/updated for a
+    /// `ParseFailed` outcome, so callers can identify it by id rather than
+    /// matching on description text.
+    pub parent_task_id: Option<String>,
 }
 
 impl AgenticPlanResponse {
@@ -109,6 +125,7 @@ impl AgenticPlanResponse {
             repair_succeeded: false,
             original_plan_checksum: None,
             repaired_plan_checksum: None,
+            parent_task_id: None,
         }
     }
 }
@@ -284,6 +301,29 @@ fn depends_on_to_single(value: Value) -> Value {
     }
 }
 
+fn is_blank_placeholder(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(entries) => entries.iter().all(is_blank_placeholder),
+        Value::Object(object) => object.values().all(is_blank_placeholder),
+        _ => false,
+    }
+}
+
+fn scrub_optional_array_entries(object: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::Array(entries)) = object.get_mut(key) {
+        entries.retain(|entry| !is_blank_placeholder(entry));
+    }
+}
+
+fn planner_finish_reason_is_truncated(finish_reason: Option<&str>) -> bool {
+    finish_reason
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|reason| matches!(reason.as_str(), "length" | "max_tokens"))
+}
+
 /// Fill the strict `id`/`description` phase fields from the lightweight
 /// promotion skeleton's `phase` number and `label` when they are absent. A
 /// phase that already names `id`/`description` is left untouched.
@@ -316,6 +356,14 @@ fn synthesize_phase_identity(phase: &mut Map<String, Value>, index: usize) {
 }
 
 fn normalize_task(task: &mut Map<String, Value>) {
+    scrub_optional_array_entries(task, "expectedDeliverables");
+    scrub_optional_array_entries(task, "deliverables");
+    scrub_optional_array_entries(task, "evidenceRequirements");
+    scrub_optional_array_entries(task, "sourceInputs");
+    scrub_optional_array_entries(task, "source_inputs");
+    scrub_optional_array_entries(task, "dependencyInputs");
+    scrub_optional_array_entries(task, "dependency_inputs");
+
     if let Some(criteria) = task.remove("completionCriteria") {
         task.insert(
             "completionCriteria".to_string(),
@@ -468,12 +516,16 @@ pub(crate) fn normalize_plan_value(
             criteria_to_object(parent_criteria),
         );
     }
+    scrub_optional_array_entries(object, "expectedDeliverables");
+    scrub_optional_array_entries(object, "phases");
     if let Some(Value::Array(phases)) = object.get_mut("phases").map(Value::take) {
         let normalized: Vec<Value> = phases
             .into_iter()
+            .filter(|phase| !is_blank_placeholder(phase))
             .enumerate()
             .map(|(index, mut phase)| {
                 if let Some(phase_object) = phase.as_object_mut() {
+                    scrub_optional_array_entries(phase_object, "tasks");
                     // The promotion skeleton identifies phases by a numeric
                     // `phase` + human `label` rather than the envelope's
                     // `id`/`description`. Synthesize the strict fields when the
@@ -494,6 +546,7 @@ pub(crate) fn normalize_plan_value(
                     {
                         let tasks: Vec<Value> = tasks
                             .into_iter()
+                            .filter(|task| !is_blank_placeholder(task))
                             .map(|mut task| {
                                 if let Some(task_object) = task.as_object_mut() {
                                     normalize_task(task_object);
@@ -733,10 +786,13 @@ fn surface_parse_failure(
     );
     let mut response =
         AgenticPlanResponse::failure(AgenticPlanOutcomeKind::ParseFailed, reason.to_string());
-    if parent.is_err() {
-        response.reason = Some(format!(
-            "{reason} (planning review item could not be written)"
-        ));
+    match &parent {
+        Ok(parent_id) => response.parent_task_id = Some(parent_id.clone()),
+        Err(_) => {
+            response.reason = Some(format!(
+                "{reason} (planning review item could not be written)"
+            ));
+        }
     }
     response
 }
@@ -806,6 +862,13 @@ pub async fn agentic_plan_request(
             "empty planning request".to_string(),
         ));
     }
+    let display_user_request = request
+        .display_user_request
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(user_request.as_str())
+        .to_string();
 
     // 1. Planning inference — tools off, output captured transactionally,
     // never streamed to chat as assistant prose.
@@ -822,6 +885,7 @@ pub async fn agentic_plan_request(
         max_tokens: Some(PLANNER_MAX_TOKENS),
         temperature: Some(0.2),
         is_subagent: true,
+        grammar: Some(AGENTIC_PLAN_JSON_GRAMMAR.to_string()),
         ..GenerateParams::default()
     };
     let outcome = inference::generate_internal(
@@ -841,6 +905,12 @@ pub async fn agentic_plan_request(
     .await;
 
     let raw = match outcome {
+        Ok(result) if planner_finish_reason_is_truncated(result.done.finish_reason.as_deref()) => {
+            return Ok(AgenticPlanResponse::failure(
+                AgenticPlanOutcomeKind::ParseFailed,
+                "the planning inference was truncated before it completed".to_string(),
+            ));
+        }
         Ok(result) => result.generated_content,
         Err(error) => {
             return Ok(AgenticPlanResponse::failure(
@@ -858,7 +928,7 @@ pub async fn agentic_plan_request(
         &app,
         &paths,
         &raw,
-        &user_request,
+        &display_user_request,
         request.host_message_id.as_deref(),
         request.mode.as_deref(),
     )
@@ -968,6 +1038,7 @@ async fn process_planner_output(
                     PLANNER_MAX_TOKENS,
                     0.2,
                     "plan-repair",
+                    Some(AGENTIC_PLAN_JSON_GRAMMAR.to_string()),
                 )
                 .await
             }
@@ -1045,10 +1116,12 @@ async fn process_planner_output(
                 repair_succeeded: repair.repair_succeeded,
                 original_plan_checksum: Some(original_plan_checksum.clone()),
                 repaired_plan_checksum: repaired_plan_checksum.clone(),
+                parent_task_id: None,
             }
         }
         IntakeOutcome::NeedsPlanningReview {
-            validation_codes, ..
+            parent_task_id,
+            validation_codes,
         } => AgenticPlanResponse {
             outcome: AgenticPlanOutcomeKind::NeedsPlanningReview,
             task_count: 0,
@@ -1065,6 +1138,7 @@ async fn process_planner_output(
             repair_succeeded: repair.repair_succeeded,
             original_plan_checksum: Some(original_plan_checksum.clone()),
             repaired_plan_checksum: repaired_plan_checksum.clone(),
+            parent_task_id: Some(parent_task_id.clone()),
         },
         IntakeOutcome::Blocked { code, reason } => AgenticPlanResponse {
             outcome: AgenticPlanOutcomeKind::Blocked,
@@ -1077,6 +1151,7 @@ async fn process_planner_output(
             repair_succeeded: repair.repair_succeeded,
             original_plan_checksum: Some(original_plan_checksum.clone()),
             repaired_plan_checksum: repaired_plan_checksum.clone(),
+            parent_task_id: None,
         },
     };
     Ok(response)
@@ -1276,6 +1351,72 @@ mod tests {
         let criteria = &envelope.phases[0].tasks[0].completion_criteria;
         assert_eq!(criteria.summary, "Report exists");
         assert_eq!(criteria.must_have, vec!["Renders cleanly".to_string()]);
+    }
+
+    #[test]
+    fn normalization_preserves_malformed_canonical_inputs_as_parse_failures() {
+        let plan = serde_json::json!({
+            "goal": "audit the repository",
+            "phases": [
+                {
+                    "phase": 1,
+                    "label": "Scope and evidence collection",
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "description": "Read manifests",
+                            "soul": "RESEARCH",
+                            "completionCriteria": "Manifest files inspected",
+                            "inputs": [
+                                { "kind": "file_read", "path": "package.json" },
+                                null,
+                                {},
+                                { "kind": "" },
+                                { "kind": "kind" },
+                                { "kind": "file_read", "path": "bun.lock" }
+                            ],
+                            "output": { "kind": "the_cave", "path": "scope.md" }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let error = normalize_plan_value(plan, "audit repo")
+            .expect_err("malformed canonical inputs must be surfaced for repair");
+        let text = command_error_text(&error);
+        assert!(
+            text.contains("invalid type") || text.contains("unknown variant"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn planner_length_finish_reason_is_truncation_failure() {
+        assert!(planner_finish_reason_is_truncated(Some("length")));
+        assert!(planner_finish_reason_is_truncated(Some("MAX_TOKENS")));
+        assert!(!planner_finish_reason_is_truncated(Some("stop")));
+        assert!(!planner_finish_reason_is_truncated(None));
+    }
+
+    #[test]
+    fn normalization_keeps_real_unknown_input_kind_as_parse_failure() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "tasks": [{
+                    "description": "Search repo",
+                    "soul": "RESEARCH",
+                    "completionCriteria": "Search is done",
+                    "inputs": [{ "kind": "repo_search", "query": "auth" }]
+                }]
+            }]
+        });
+
+        let error = normalize_plan_value(plan, "audit repo")
+            .expect_err("real unknown input kinds should remain parse failures");
+        let text = command_error_text(&error);
+        assert!(text.contains("unknown variant `repo_search`"), "{text}");
     }
 
     #[test]

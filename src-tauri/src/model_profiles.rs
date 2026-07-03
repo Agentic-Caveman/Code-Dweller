@@ -194,7 +194,8 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         last_tool_probe_model_id: non_empty(profile.last_tool_probe_model_id),
         last_tool_probe_runtime_build: non_empty(profile.last_tool_probe_runtime_build),
         last_tool_probe_contract_version: profile.last_tool_probe_contract_version,
-        role: non_empty(profile.role).filter(|r| matches!(r.as_str(), "caveman" | "subagent" | "both")),
+        role: non_empty(profile.role)
+            .filter(|r| matches!(r.as_str(), "caveman" | "subagent" | "both")),
     }
 }
 
@@ -327,11 +328,20 @@ fn read_migrations(paths: &CodeDwellerPaths) -> Map<String, Value> {
     fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| if let Value::Object(m) = v { Some(m) } else { None })
+        .and_then(|v| {
+            if let Value::Object(m) = v {
+                Some(m)
+            } else {
+                None
+            }
+        })
         .unwrap_or_default()
 }
 
-fn write_migrations(paths: &CodeDwellerPaths, migrations: &Map<String, Value>) -> CommandResult<()> {
+fn write_migrations(
+    paths: &CodeDwellerPaths,
+    migrations: &Map<String, Value>,
+) -> CommandResult<()> {
     fs::create_dir_all(&paths.config)
         .map_err(|e| CommandError::ModelProfileFailed(format!("create config dir: {e}")))?;
     let body = serde_json::to_vec_pretty(migrations)
@@ -358,8 +368,15 @@ pub async fn migrate_profile_defaults_v1(
     let paths = paths.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let migrations = read_migrations(&paths);
-        if migrations.get("profileDefaultsV1").and_then(Value::as_bool).unwrap_or(false) {
-            return Ok(MigrationV1Result { already_run: true, profiles_updated: 0 });
+        if migrations
+            .get("profileDefaultsV1")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(MigrationV1Result {
+                already_run: true,
+                profiles_updated: 0,
+            });
         }
 
         let mut profiles = read_profiles(&paths)?;
@@ -370,11 +387,13 @@ pub async fn migrate_profile_defaults_v1(
                 None => continue,
             };
             // Only migrate the exact old defaults — don't clobber user-edited values.
-            let ctx_is_old_default = obj.get("ctxSize")
+            let ctx_is_old_default = obj
+                .get("ctxSize")
                 .and_then(Value::as_u64)
                 .map(|v| v == 4096)
                 .unwrap_or(true); // absent → was never set → also needs migration
-            let parallel_is_old_default = obj.get("parallel")
+            let parallel_is_old_default = obj
+                .get("parallel")
                 .and_then(Value::as_u64)
                 .map(|v| v == 2)
                 .unwrap_or(true);
@@ -399,7 +418,10 @@ pub async fn migrate_profile_defaults_v1(
         migrations.insert("profileDefaultsV1".to_string(), Value::from(true));
         write_migrations(&paths, &migrations)?;
 
-        Ok(MigrationV1Result { already_run: false, profiles_updated: updated })
+        Ok(MigrationV1Result {
+            already_run: false,
+            profiles_updated: updated,
+        })
     })
     .await
     .map_err(|e| CommandError::ModelProfileFailed(format!("migration task failed: {e}")))?
@@ -415,8 +437,15 @@ pub async fn migrate_profile_defaults_v2(
     let paths = paths.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut migrations = read_migrations(&paths);
-        if migrations.get("profileDefaultsV2").and_then(Value::as_bool).unwrap_or(false) {
-            return Ok(MigrationV1Result { already_run: true, profiles_updated: 0 });
+        if migrations
+            .get("profileDefaultsV2")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(MigrationV1Result {
+                already_run: true,
+                profiles_updated: 0,
+            });
         }
 
         // --- model profiles ---
@@ -427,7 +456,8 @@ pub async fn migrate_profile_defaults_v2(
                 Some(o) => o,
                 None => continue,
             };
-            let ctx_is_v1_default = obj.get("ctxSize")
+            let ctx_is_v1_default = obj
+                .get("ctxSize")
                 .and_then(Value::as_u64)
                 .map(|v| v == 262144)
                 .unwrap_or(false);
@@ -445,7 +475,8 @@ pub async fn migrate_profile_defaults_v2(
         if gen_path.exists() {
             if let Ok(raw) = fs::read_to_string(&gen_path) {
                 if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
-                    let temp_is_v1_default = obj.get("temperature")
+                    let temp_is_v1_default = obj
+                        .get("temperature")
                         .and_then(Value::as_f64)
                         .map(|v| (v - 1.0_f64).abs() < 1e-9)
                         .unwrap_or(false);
@@ -462,7 +493,10 @@ pub async fn migrate_profile_defaults_v2(
         migrations.insert("profileDefaultsV2".to_string(), Value::from(true));
         write_migrations(&paths, &migrations)?;
 
-        Ok(MigrationV1Result { already_run: false, profiles_updated: updated })
+        Ok(MigrationV1Result {
+            already_run: false,
+            profiles_updated: updated,
+        })
     })
     .await
     .map_err(|e| CommandError::ModelProfileFailed(format!("migration v2 task failed: {e}")))?

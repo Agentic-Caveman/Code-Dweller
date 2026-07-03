@@ -295,11 +295,13 @@ pub async fn load_model(
         } else {
             Some(status.runtime_binary.clone())
         };
+        let chat_template_caps = status.chat_template_caps.clone();
         tauri::async_runtime::spawn(async move {
             crate::inference::run_tool_transport_probe_if_needed(
                 app_for_probe,
                 probe_model_id,
                 runtime_build,
+                chat_template_caps,
             )
             .await;
         });
@@ -1007,7 +1009,11 @@ fn resolve_launch(
         ]);
     }
     if spec_type == "draft-mtp" || spec_type == "draft-simple" {
-        if let Some(draft_model) = profile.spec_draft_model.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(draft_model) = profile
+            .spec_draft_model
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             let draft_path = resolve_model_file(paths, draft_model)?;
             args.extend([
                 "--spec-draft-model".to_string(),
@@ -2238,7 +2244,9 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::DataPortabilityFailed(message)
         | CommandError::PreferencesFailed(message)
         | CommandError::SecretVaultFailed(message)
-        | CommandError::SecretSessionFailed(message) => message.clone(),
+        | CommandError::SecretSessionFailed(message)
+        | CommandError::LogsFailed(message)
+        | CommandError::ParserProfileFailed(message) => message.clone(),
     }
 }
 
@@ -2270,7 +2278,8 @@ mod tests {
         std::fs::create_dir_all(data_root.join("models")).unwrap();
         let source_root = data_root.join("project");
         std::fs::create_dir_all(&source_root).unwrap();
-        let paths = CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
+        let paths =
+            CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
         (data_root, paths)
     }
 
@@ -2279,7 +2288,8 @@ mod tests {
         let (data_root, paths) = temp_paths_with_models("ok");
         std::fs::create_dir_all(paths.models.join("sub")).unwrap();
         std::fs::write(paths.models.join("sub/model.gguf"), b"x").unwrap();
-        let resolved = resolve_model_file(&paths, "sub/model.gguf").expect("resolves under models/");
+        let resolved =
+            resolve_model_file(&paths, "sub/model.gguf").expect("resolves under models/");
         assert!(resolved.is_file());
         let _ = std::fs::remove_dir_all(&data_root);
     }
@@ -2303,8 +2313,7 @@ mod tests {
     fn resolve_model_file_accepts_case_mismatch() {
         let (data_root, paths) = temp_paths_with_models("case");
         std::fs::write(paths.models.join("model.gguf"), b"x").unwrap();
-        let resolved =
-            resolve_model_file(&paths, "MODEL.GGUF").expect("case-insensitive resolve");
+        let resolved = resolve_model_file(&paths, "MODEL.GGUF").expect("case-insensitive resolve");
         assert!(resolved.is_file());
         let _ = std::fs::remove_dir_all(&data_root);
     }

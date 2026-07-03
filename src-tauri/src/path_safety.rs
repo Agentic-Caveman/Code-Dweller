@@ -139,19 +139,17 @@ pub(crate) fn resolve_for_containment(path: &Path) -> String {
                 Ok(canon) => {
                     resolved = canon;
                 }
-                Err(_) => {
-                    match component {
-                        std::path::Component::Normal(name) => {
-                            resolved.pop();
-                            nonexistent_stack.push(name.to_string_lossy().into_owned());
-                        }
-                        std::path::Component::ParentDir => {
-                            resolved.pop();
-                            nonexistent_stack.push("..".to_string());
-                        }
-                        _ => {}
+                Err(_) => match component {
+                    std::path::Component::Normal(name) => {
+                        resolved.pop();
+                        nonexistent_stack.push(name.to_string_lossy().into_owned());
                     }
-                }
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                        nonexistent_stack.push("..".to_string());
+                    }
+                    _ => {}
+                },
             }
         } else {
             match component {
@@ -282,129 +280,135 @@ mod tests {
     mod windows_norm {
         use super::super::*;
 
-    #[test]
-    fn unifies_slashes_and_case() {
-        assert_eq!(normalize("C:/Users/X/File.TXT"), "c:\\users\\x\\file.txt");
-    }
+        #[test]
+        fn unifies_slashes_and_case() {
+            assert_eq!(normalize("C:/Users/X/File.TXT"), "c:\\users\\x\\file.txt");
+        }
 
-    #[test]
-    fn strips_trailing_separator() {
-        assert_eq!(normalize("C:\\Users\\X\\"), "c:\\users\\x");
-    }
+        #[test]
+        fn strips_trailing_separator() {
+            assert_eq!(normalize("C:\\Users\\X\\"), "c:\\users\\x");
+        }
 
-    #[test]
-    fn strips_verbatim_prefix() {
-        assert_eq!(normalize("\\\\?\\C:\\Users\\X"), "c:\\users\\x");
-    }
+        #[test]
+        fn strips_verbatim_prefix() {
+            assert_eq!(normalize("\\\\?\\C:\\Users\\X"), "c:\\users\\x");
+        }
 
-    #[test]
-    fn strips_verbatim_unc_prefix() {
-        assert_eq!(
-            normalize("\\\\?\\UNC\\server\\share\\dir"),
-            "\\\\server\\share\\dir"
-        );
-    }
+        #[test]
+        fn strips_verbatim_unc_prefix() {
+            assert_eq!(
+                normalize("\\\\?\\UNC\\server\\share\\dir"),
+                "\\\\server\\share\\dir"
+            );
+        }
 
-    // --- normalize: the `..` collapse that closes the escape -----------------
+        // --- normalize: the `..` collapse that closes the escape -----------------
 
-    #[test]
-    fn collapses_parent_traversal() {
-        assert_eq!(
-            normalize("C:\\Users\\x\\.codedweller\\the_cave\\..\\boot\\CAVEMAN.md"),
-            "c:\\users\\x\\.codedweller\\boot\\caveman.md"
-        );
-    }
+        #[test]
+        fn collapses_parent_traversal() {
+            assert_eq!(
+                normalize("C:\\Users\\x\\.codedweller\\the_cave\\..\\boot\\CAVEMAN.md"),
+                "c:\\users\\x\\.codedweller\\boot\\caveman.md"
+            );
+        }
 
-    #[test]
-    fn collapses_mixed_slash_traversal() {
-        assert_eq!(
-            normalize("C:/Users/x/.codedweller/knowledge/../cavemen/research.md"),
-            "c:\\users\\x\\.codedweller\\cavemen\\research.md"
-        );
-    }
+        #[test]
+        fn collapses_mixed_slash_traversal() {
+            assert_eq!(
+                normalize("C:/Users/x/.codedweller/knowledge/../cavemen/research.md"),
+                "c:\\users\\x\\.codedweller\\cavemen\\research.md"
+            );
+        }
 
-    #[test]
-    fn collapses_current_dir_segments() {
-        assert_eq!(normalize("C:\\a\\.\\b\\.\\c"), "c:\\a\\b\\c");
-    }
+        #[test]
+        fn collapses_current_dir_segments() {
+            assert_eq!(normalize("C:\\a\\.\\b\\.\\c"), "c:\\a\\b\\c");
+        }
 
-    #[test]
-    fn collapses_trailing_parent_segment() {
-        assert_eq!(normalize("C:\\a\\b\\.."), "c:\\a");
-    }
+        #[test]
+        fn collapses_trailing_parent_segment() {
+            assert_eq!(normalize("C:\\a\\b\\.."), "c:\\a");
+        }
 
-    #[test]
-    fn parent_cannot_escape_drive_root() {
-        // Stacked `..` must never climb above the drive.
-        assert_eq!(normalize("C:\\..\\..\\..\\Windows"), "c:\\windows");
-        assert_eq!(normalize("C:\\a\\..\\..\\..\\b"), "c:\\b");
-    }
+        #[test]
+        fn parent_cannot_escape_drive_root() {
+            // Stacked `..` must never climb above the drive.
+            assert_eq!(normalize("C:\\..\\..\\..\\Windows"), "c:\\windows");
+            assert_eq!(normalize("C:\\a\\..\\..\\..\\b"), "c:\\b");
+        }
 
-    #[test]
-    fn collapses_with_trailing_separator_and_verbatim_together() {
-        // Verbatim prefix + two `..` hops + trailing separator all in one path.
-        assert_eq!(normalize("\\\\?\\C:\\app\\sub\\..\\..\\boot\\"), "c:\\boot");
-    }
+        #[test]
+        fn collapses_with_trailing_separator_and_verbatim_together() {
+            // Verbatim prefix + two `..` hops + trailing separator all in one path.
+            assert_eq!(normalize("\\\\?\\C:\\app\\sub\\..\\..\\boot\\"), "c:\\boot");
+        }
 
-    // --- is_within: separator-anchored containment ---------------------------
+        // --- is_within: separator-anchored containment ---------------------------
 
-    #[test]
-    fn within_self_and_nested() {
-        let root = normalize("C:\\Users\\x\\.codedweller\\boot");
-        assert!(is_within(&normalize("C:\\Users\\x\\.codedweller\\boot"), &root));
-        assert!(is_within(
-            &normalize("C:\\Users\\x\\.codedweller\\boot\\CAVEMAN.md"),
-            &root
-        ));
-    }
+        #[test]
+        fn within_self_and_nested() {
+            let root = normalize("C:\\Users\\x\\.codedweller\\boot");
+            assert!(is_within(
+                &normalize("C:\\Users\\x\\.codedweller\\boot"),
+                &root
+            ));
+            assert!(is_within(
+                &normalize("C:\\Users\\x\\.codedweller\\boot\\CAVEMAN.md"),
+                &root
+            ));
+        }
 
-    #[test]
-    fn sibling_prefix_is_not_within() {
-        let root = normalize("C:\\Users\\x\\.codedweller\\boot");
-        // `boot-notes` starts with `boot` as a string but is a different dir.
-        assert!(!is_within(
-            &normalize("C:\\Users\\x\\.codedweller\\boot-notes\\f.md"),
-            &root
-        ));
-    }
+        #[test]
+        fn sibling_prefix_is_not_within() {
+            let root = normalize("C:\\Users\\x\\.codedweller\\boot");
+            // `boot-notes` starts with `boot` as a string but is a different dir.
+            assert!(!is_within(
+                &normalize("C:\\Users\\x\\.codedweller\\boot-notes\\f.md"),
+                &root
+            ));
+        }
 
-    #[test]
-    fn traversal_target_is_caught_after_collapse() {
-        // The exact escape: an ordinary-looking the_cave path that `..`-hops into
-        // boot/. After collapse it is correctly within boot/.
-        let boot = normalize("C:\\Users\\x\\.codedweller\\boot");
-        let escape = normalize("C:\\Users\\x\\.codedweller\\the_cave\\..\\boot\\CAVEMAN.md");
-        assert!(
-            is_within(&escape, &boot),
-            "collapsed traversal must be recognized as under boot/"
-        );
-    }
+        #[test]
+        fn traversal_target_is_caught_after_collapse() {
+            // The exact escape: an ordinary-looking the_cave path that `..`-hops into
+            // boot/. After collapse it is correctly within boot/.
+            let boot = normalize("C:\\Users\\x\\.codedweller\\boot");
+            let escape = normalize("C:\\Users\\x\\.codedweller\\the_cave\\..\\boot\\CAVEMAN.md");
+            assert!(
+                is_within(&escape, &boot),
+                "collapsed traversal must be recognized as under boot/"
+            );
+        }
 
-    #[test]
-    fn case_mismatch_is_contained() {
-        let root = normalize("c:\\users\\x\\.codedweller\\config");
-        let target = normalize("C:\\Users\\X\\.CodeDweller\\Config\\permissions.json");
-        assert!(is_within(&target, &root));
-    }
+        #[test]
+        fn case_mismatch_is_contained() {
+            let root = normalize("c:\\users\\x\\.codedweller\\config");
+            let target = normalize("C:\\Users\\X\\.CodeDweller\\Config\\permissions.json");
+            assert!(is_within(&target, &root));
+        }
 
-    #[test]
-    fn verbatim_vs_plain_are_contained() {
-        let root = normalize("C:\\Users\\X\\.codedweller\\config");
-        let target = normalize("\\\\?\\C:\\Users\\X\\.codedweller\\config\\permissions.json");
-        assert!(is_within(&target, &root));
-    }
+        #[test]
+        fn verbatim_vs_plain_are_contained() {
+            let root = normalize("C:\\Users\\X\\.codedweller\\config");
+            let target = normalize("\\\\?\\C:\\Users\\X\\.codedweller\\config\\permissions.json");
+            assert!(is_within(&target, &root));
+        }
 
-    #[test]
-    fn empty_root_never_contains() {
-        assert!(!is_within("c:\\anything", ""));
-    }
+        #[test]
+        fn empty_root_never_contains() {
+            assert!(!is_within("c:\\anything", ""));
+        }
 
-    #[test]
-    fn unc_paths_normalize_and_contain() {
-        let root = normalize("\\\\server\\share\\app");
-        assert!(is_within(&normalize("\\\\server\\share\\app\\sub\\f"), &root));
-        assert!(!is_within(&normalize("\\\\server\\share\\other"), &root));
-    }
+        #[test]
+        fn unc_paths_normalize_and_contain() {
+            let root = normalize("\\\\server\\share\\app");
+            assert!(is_within(
+                &normalize("\\\\server\\share\\app\\sub\\f"),
+                &root
+            ));
+            assert!(!is_within(&normalize("\\\\server\\share\\other"), &root));
+        }
     } // mod windows_norm
 
     // --- Unix normalization: case-SENSITIVE, `/`-separated (SEC-PATHSAFE-002) --
@@ -417,8 +421,14 @@ mod tests {
             // `/tmp/App` and `/tmp/app` are distinct on a case-sensitive FS and must
             // not be treated as the same path (Codex P1 finding 1).
             assert_ne!(normalize("/tmp/App"), normalize("/tmp/app"));
-            assert!(!is_within(&normalize("/tmp/App/file"), &normalize("/tmp/app")));
-            assert!(is_within(&normalize("/tmp/app/file"), &normalize("/tmp/app")));
+            assert!(!is_within(
+                &normalize("/tmp/App/file"),
+                &normalize("/tmp/app")
+            ));
+            assert!(is_within(
+                &normalize("/tmp/app/file"),
+                &normalize("/tmp/app")
+            ));
         }
 
         #[test]
@@ -545,7 +555,11 @@ mod tests {
         fs::write(outside.join("secret.txt"), b"x").unwrap();
         symlink(&outside, root.join("link")).unwrap();
         // root/link/../outside/secret.txt resolves to outside/secret.txt which is outside root.
-        let escape = root.join("link").join("..").join("outside").join("secret.txt");
+        let escape = root
+            .join("link")
+            .join("..")
+            .join("outside")
+            .join("secret.txt");
         assert!(
             !contains(&root, &escape),
             "a symlink escape via parent traversal must be rejected"
@@ -578,7 +592,11 @@ mod tests {
             Ok(stat) if stat.success() => {
                 println!("Windows junction test executed: yes");
                 println!("Junction creation succeeded: yes");
-                let escape = root.join("link").join("..").join("outside").join("secret.txt");
+                let escape = root
+                    .join("link")
+                    .join("..")
+                    .join("outside")
+                    .join("secret.txt");
                 let is_under = contains(&root, &escape);
                 let _ = fs::remove_dir_all(&tmp);
                 assert!(

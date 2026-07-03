@@ -35,7 +35,11 @@ import {
 
 import { agenticPlanIntake, describePlanResponse } from "../ipc/agenticPlanner";
 import { buildTaskStateContext, looksLikeTaskStateFollowUp, shouldUseAgenticPlanning } from "../lib/agenticTrigger";
-import { buildPromotionAttachment, routePlannerResponseWithReasoningRecovery, stripPlanDelimitedRegion } from "../lib/agenticPlanParser";
+import {
+  AGENTIC_PLAN_JSON_GRAMMAR,
+  buildPlanOnlyInstruction,
+  routePlannerResponseWithReasoningRecovery,
+} from "../lib/agenticPlanParser";
 import { isModeNoticeText, modeNoticeText } from "../lib/modeTheme";
 
 import {
@@ -49,7 +53,7 @@ import { ttsSpeak } from "../ipc/tts";
 import { useStreamingMessageStore, finalAssistantContent, notifyStreamingMessage } from "./streamingMessageStore";
 import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
 import { createGenerationMetricsTracker } from "../lib/chatGenerationMetrics";
-import type { ToolTimeline } from "../lib/toolTimeline";
+import { normalizeToolTimeline, type ToolTimeline } from "../lib/toolTimeline";
 import { flushTimelineRun, submitOrdered } from "../lib/timelineSequencer";
 
 export type ChatRole = "user" | "assistant";
@@ -219,6 +223,7 @@ export interface ChatTimelineMessage {
   // Typed, versioned tool-call timeline assembled from backend execution events
   // (display/session artifact only — never enters model-facing history).
   toolTimeline?: ToolTimeline;
+  answerStarted?: boolean;
   generationElapsedMs?: number;
   outputTokens?: number;
   tokensPerSecond?: number;
@@ -364,6 +369,34 @@ const DEFAULT_CHAT_PARAMS: GenerateParams = {
 
 
 const NO_MODEL_MESSAGE = "No model is loaded. Load a model in the Model Control Center, then send again.";
+
+const AGENTIC_MODE_CLASSIFIER_SYSTEM = [
+  "This request was flagged for possibly needing a plan.",
+  "",
+  "You are classifying that single user request.",
+  "",
+  'Choose "plan" if the task requires multiple steps, phases, or worker execution - building something, generating a complex artifact, running a multi-stage process.',
+  "",
+  'Choose "direct" if the task can be completed in a single response - reading a file, writing a quick artifact, answering a question, running a one-shot command. Not everything is a multi-step agentic task. Routing simple work through the planner adds unnecessary overhead.',
+].join("\n");
+
+const AGENTIC_MODE_CLASSIFIER_TOOL_SYSTEM = [
+  AGENTIC_MODE_CLASSIFIER_SYSTEM,
+  "",
+  'Respond only by calling select_mode(mode: "plan") or select_mode(mode: "direct").',
+  "",
+  "Do not write prose. Do not attempt the request.",
+].join("\n");
+
+const AGENTIC_MODE_CLASSIFIER_GRAMMAR = String.raw`root ::= [^\x00]* "FINAL: " ("plan" | "direct")`;
+
+const AGENTIC_MODE_CLASSIFIER_GBNF_SYSTEM = [
+  AGENTIC_MODE_CLASSIFIER_SYSTEM,
+  "",
+  "Reason briefly about whether this needs a multi-step plan. Do not attempt the request.",
+  "",
+  'End your response with exactly "FINAL: plan" or "FINAL: direct" on the last line.',
+].join("\n");
 
 export const INCOGNITO_SYSTEM_MESSAGE =
   "You are currently in a private session. Do not read from or write to memory, the knowledge graph, or the task archive. Do not reference anything from past sessions. When this session ends all context will be cleared. If asked about memory or past sessions, indicate you don't have access to that in this session.";
@@ -527,6 +560,88 @@ function updateAssistantMessage(
   return messages.map((message) => (message.id === assistantMessageId ? updater(message) : message));
 }
 
+function extractSelectedPlanningMode(raw: string): "plan" | "direct" {
+  const candidates = [raw.trim()];
+  const objectMatches = raw.match(/\{[^{}]*"mode"[^{}]*\}/g) ?? [];
+  candidates.push(...objectMatches);
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const mode = item?.arguments?.mode ?? item?.mode;
+          if (mode === "plan" || mode === "direct") return mode;
+        }
+      }
+      const mode = parsed?.arguments?.mode ?? parsed?.mode;
+      if (mode === "plan" || mode === "direct") return mode;
+    } catch {
+      // Try the next bounded JSON candidate.
+    }
+  }
+  return raw.toLowerCase().includes('"mode":"plan"') || raw.toLowerCase().includes('"mode": "plan"')
+    ? "plan"
+    : "direct";
+}
+
+export function extractAnchoredPlanningMode(run: Pick<InferenceStreamRun, "content" | "reasoningContent">): "plan" | "direct" | null {
+  const anchor = /FINAL:\s*(plan|direct)\s*$/i;
+  for (const bucket of [run.content, run.reasoningContent]) {
+    const match = bucket.match(anchor);
+    const mode = match?.[1]?.toLowerCase();
+    if (mode === "plan" || mode === "direct") return mode;
+  }
+  return null;
+}
+
+async function classifyAgenticPlanningMode(userContent: string): Promise<"plan" | "direct"> {
+  const requestId = createInferenceRequestId("agentic-mode");
+  const status = await inferenceGetStatus();
+  if (status.route === "local") {
+    const run = await useInferenceStreamStore.getState().startStream(
+      [
+        { role: "system", content: AGENTIC_MODE_CLASSIFIER_GBNF_SYSTEM },
+        { role: "user", content: userContent },
+      ],
+      {
+        temperature: 0,
+        maxTokens: 2048,
+        enableTools: false,
+        grammar: AGENTIC_MODE_CLASSIFIER_GRAMMAR,
+      },
+      requestId,
+    );
+    const mode = extractAnchoredPlanningMode(run);
+    if (mode) return mode;
+    console.warn("[chatHistory] agentic mode classifier exhausted without FINAL anchor", {
+      finishReason: run.done?.finishReason ?? null,
+      contentLength: run.content.length,
+      reasoningLength: run.reasoningContent.length,
+    });
+    return "direct";
+  }
+  const run = await useInferenceStreamStore.getState().startStream(
+    [
+      { role: "system", content: AGENTIC_MODE_CLASSIFIER_TOOL_SYSTEM },
+      { role: "user", content: userContent },
+    ],
+    {
+      temperature: 0,
+      maxTokens: 2048,
+      suppressThinking: true,
+      enableTools: true,
+      allowedTools: ["select_mode"],
+      toolChoice: {
+        type: "function",
+        function: { name: "select_mode" },
+      },
+      returnOnToolCall: true,
+    },
+    requestId,
+  );
+  return extractSelectedPlanningMode(run.content || run.toolCallContent);
+}
+
 async function maybeRunAutoCompactAt75(runAutoCompact: () => Promise<CompactRunResult>, fallbackContextSize: number) {
   const autoCompactAt75 = usePreferencesStore.getState().preferences?.autoCompactAt75 ?? false;
   if (!autoCompactAt75) return;
@@ -552,6 +667,7 @@ export function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatT
       attachments: message.attachments,
       // Persisted so the tool timeline survives reload (Step 3 typed schema).
       toolTimeline: message.toolTimeline,
+      answerStarted: message.status === "streaming" ? false : message.answerStarted,
       generationElapsedMs: message.generationElapsedMs,
       outputTokens: message.outputTokens,
       tokensPerSecond: message.tokensPerSecond,
@@ -593,8 +709,10 @@ export function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelin
     status: message.status === "streaming" ? "ready" : message.status || "ready",
     error: message.error,
     attachments: Array.isArray(message.attachments) ? message.attachments : undefined,
-    // Restored as-is; the typed shape is validated on the Rust load boundary.
-    toolTimeline: message.toolTimeline,
+    // Rust validates on load; the frontend also normalizes legacy in-memory
+    // status strings so old sessions never crash renderer maps.
+    toolTimeline: normalizeToolTimeline(message.toolTimeline),
+    answerStarted: message.answerStarted === true,
     generationElapsedMs: message.generationElapsedMs,
     outputTokens: message.outputTokens,
     tokensPerSecond: message.tokensPerSecond,
@@ -1020,16 +1138,17 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       status: "ready",
       createdAt: Date.now() };
     const mode = get().interactionMode;
-    // Promote-on-signal: when the recall-biased net fires in a planning mode we
-    // do NOT branch to a separate hidden planning transaction. Instead we attach
-    // a one-directional promotion to this normal streamed turn (below) and let
-    // the model decide — a delimited plan routes to backend intake; clean prose
-    // is just a chat reply. The decision is read off the artifact, not a class
-    // claim, so a false fire only costs a lightweight attachment.
+    if (mode === "agentic" || mode === "code") {
+      await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+    }
+    // Forced-choice promotion: the deterministic gate only decides whether to
+    // run a hidden classifier. The classifier then chooses plan vs direct with a
+    // single forced function call, so the real chat turn never carries both the
+    // plan format and the full live tool registry at once.
     const promotePlanning =
       (mode === "agentic" || mode === "code") &&
       status.loaded &&
-      shouldUseAgenticPlanning({ mode, message: userContent });
+      shouldUseAgenticPlanning({ mode, message: userContent, tasks: useTaskBoardStore.getState().tasks });
 
     if (!status.loaded) {
       const assistantMessage: ChatTimelineMessage = {
@@ -1075,6 +1194,14 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       requestId,
       status,
     });
+    let planningMode: "plan" | "direct" = "direct";
+    if (promotePlanning) {
+      try {
+        planningMode = await classifyAgenticPlanningMode(userContent);
+      } catch (error) {
+        set({ lastError: formatError(error) });
+      }
+    }
     const assistantMessage: ChatTimelineMessage = {
       id: createChatMessageId("assistant"),
       role: "assistant",
@@ -1083,13 +1210,10 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       previousResponse: options.assistantPreviousResponse,
       status: "streaming",
       requestId,
+      answerStarted: false,
       createdAt: Date.now() };
     const nextMessages = [...baseMessages, userMessage, assistantMessage];
     let payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
-    // Tracks whether the planning promotion actually rode this turn, so finalize
-    // only routes on the artifact when the press was applied (a task-state
-    // follow-up can satisfy the net yet take the task-context branch instead).
-    let promotionAttached = false;
     if ((mode === "agentic" || mode === "code") && looksLikeTaskStateFollowUp(userContent)) {
       // Status/follow-up questions get current Task Board context appended to
       // the model payload only (never the visible bubble), so CAVEMAN can
@@ -1099,13 +1223,6 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       if (taskStateContext) {
         payloadMessages = appendToLastUserPayloadMessage(payloadMessages, taskStateContext);
       }
-    } else if (promotePlanning) {
-      // The net fired: press this turn toward planning by appending the
-      // one-directional promotion to the model payload only (never the visible
-      // bubble). The model emits a delimited plan or converses; routePlanner
-      // Response (after the stream) decides which on the artifact.
-      payloadMessages = appendToLastUserPayloadMessage(payloadMessages, buildPromotionAttachment());
-      promotionAttached = true;
     }
 
     const generationMetricsTracker = createGenerationMetricsTracker(Date.now());
@@ -1158,6 +1275,113 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           ? (status.contextMax > 0 ? status.contextMax : undefined)
           : rawParams.maxTokens,
       };
+      if (planningMode === "plan") {
+        const plannerRequestId = createInferenceRequestId("agentic-plan-stage");
+        const planRun = await useInferenceStreamStore.getState().startStream(
+          [
+            { role: "system", content: buildPlanOnlyInstruction(cavemanPrompt.userName || "you") },
+            { role: "user", content: userContent },
+          ],
+          {
+            ...resolvedParams,
+            temperature: 0.2,
+            enableTools: false,
+            grammar: AGENTIC_PLAN_JSON_GRAMMAR,
+            maxTokens: resolvedParams.maxTokens,
+          },
+          plannerRequestId,
+          { onToken: appendToken },
+        );
+        const generationMetrics = generationMetricsTracker.complete(Date.now());
+        const planFinishReason = planRun.done?.finishReason?.toLowerCase() ?? null;
+        const stopped = planFinishReason === "abort";
+        const truncated = planFinishReason === "length" || planFinishReason === "max_tokens";
+        const interim = stopped
+          ? "Planning was stopped."
+          : truncated
+            ? "Planning failed: the planning inference was truncated before it completed."
+            : "Building a plan...";
+        set((state) => ({
+          messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
+            ...message,
+            status: stopped ? "stopped" : "ready",
+            content: interim,
+            reasoningContent: planRun.reasoningContent,
+            ...generationMetrics })),
+          activeRequestId: null,
+          activeAssistantMessageId: null,
+          isStreaming: false }));
+        useStreamingMessageStore.getState().clearStream();
+        if (stopped) {
+          return {
+            kind: "streamed",
+            requestId,
+            assistantMessageId: assistantMessage.id,
+            payloadMessages,
+            cavemanPrompt,
+            run: planRun,
+            stopped,
+            contentLength: interim.length,
+            reasoningLength: planRun.reasoningContent.length };
+        }
+        if (truncated) {
+          set({ lastError: "the planning inference was truncated before it completed" });
+          return {
+            kind: "streamed",
+            requestId,
+            assistantMessageId: assistantMessage.id,
+            payloadMessages,
+            cavemanPrompt,
+            run: planRun,
+            stopped: false,
+            contentLength: interim.length,
+            reasoningLength: planRun.reasoningContent.length };
+        }
+        let summary: string;
+        try {
+          const plannerRoute = routePlannerResponseWithReasoningRecovery(
+            planRun.content,
+            planRun.reasoningContent,
+          );
+          if (plannerRoute.kind === "plan" && plannerRoute.source === "reasoning_recovery") {
+            console.info("[chatHistory] plan recovered from reasoning bucket", {
+              visibleLength: planRun.content.length,
+              reasoningLength: planRun.reasoningContent.length });
+          }
+          const planResponse = await agenticPlanIntake({
+            rawResponse: plannerRoute.kind === "plan" ? plannerRoute.planText : planRun.content,
+            userRequest: userContent,
+            hostMessageId: assistantMessage.id,
+            mode: mode === "code" ? "code" : "agentic" });
+          summary = describePlanResponse(planResponse);
+          await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
+        } catch (error) {
+          const message = formatError(error);
+          summary = `Planning failed: ${message}`;
+          set({ lastError: message });
+        }
+        set((state) => ({
+          messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
+            ...message,
+            content: summary })) }));
+        if (options.persist !== false) {
+          await get().saveCurrentSession().catch((error) => {
+            console.error("[chatHistory] session save failed:", error);
+            return undefined;
+          });
+          await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
+        }
+        return {
+          kind: "streamed",
+          requestId,
+          assistantMessageId: assistantMessage.id,
+          payloadMessages,
+          cavemanPrompt,
+          run: planRun,
+          stopped: false,
+          contentLength: summary.length,
+          reasoningLength: planRun.reasoningContent.length };
+      }
       const run = await useInferenceStreamStore
         .getState()
         .startStream(payloadMessages, resolvedParams, requestId, {
@@ -1184,74 +1408,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       const finalStreamReasoning = streaming.reasoningContent || run.reasoningContent;
       useStreamingMessageStore.getState().stopStream();
 
-      // Promote-on-signal routing: a completed promoted turn either carries a
-      // delimited plan (→ backend intake) or is clean prose (→ ordinary chat).
-      // Visible content wins. If visible content has no plan, recover only a
-      // closed planner protocol block from reasoningContent.
-      const planRoute = promotionAttached && !stopped
-        ? routePlannerResponseWithReasoningRecovery(run.content, finalStreamReasoning)
-        : null;
-      if (planRoute?.kind === "plan") {
-        // Strip the plan JSON from the bubble. Show any prose the model wrote
-        // outside the delimiters immediately, then intake the plan and append a
-        // clean, id-free summary. Repair/needs-review stay on the backend.
-        const interim = planRoute.chat || "Building a plan…";
-        set((state) => ({
-          messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
-            ...message,
-            status: "ready",
-            content: interim,
-            reasoningContent: finalStreamReasoning,
-            ...generationMetrics })),
-          activeRequestId: null,
-          activeAssistantMessageId: null,
-          isStreaming: false }));
-        useStreamingMessageStore.getState().clearStream();
-        let summary: string;
-        try {
-          const planResponse = await agenticPlanIntake({
-            rawResponse: planRoute.planText,
-            userRequest: userContent,
-            hostMessageId: assistantMessage.id,
-            mode: mode === "code" ? "code" : "agentic" });
-          summary = describePlanResponse(planResponse);
-          await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
-        } catch (error) {
-          const message = formatError(error);
-          summary = `Planning failed: ${message}`;
-          set({ lastError: message });
-        }
-        const merged = planRoute.chat ? `${planRoute.chat}\n\n${summary}` : summary;
-        set((state) => ({
-          messages: updateAssistantMessage(state.messages, assistantMessage.id, (message) => ({
-            ...message,
-            content: merged })) }));
-        if (options.persist !== false) {
-          await get().saveCurrentSession().catch((error) => {
-        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
-        console.error("[chatHistory] session save failed:", error);
-        return undefined;
-      });
-          await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
-        }
-        return {
-          kind: "streamed",
-          requestId,
-          assistantMessageId: assistantMessage.id,
-          payloadMessages,
-          cavemanPrompt,
-          run,
-          stopped,
-          contentLength: merged.length,
-          reasoningLength: run.reasoningContent.length };
-      }
-
-      // Converse (or a non-promoted turn): render normally. When promotion was
-      // attached, strip any stray/partial delimiters so an aborted plan never
-      // leaves raw markers in the bubble.
+      // Direct mode and ordinary non-promoted turns render normally. Planning
+      // mode returned above after hidden plan generation and backend intake.
       const finalToolTimelineItems =
         get().messages.find((message) => message.id === assistantMessage.id)?.toolTimeline?.items.length ?? 0;
-      const strippedContent = promotionAttached ? stripPlanDelimitedRegion(finalStreamContent) : finalStreamContent;
+      const strippedContent = finalStreamContent;
       const finalizedContent = finalizeVisibleAssistantContent({
         visibleContent: strippedContent,
         reasoningContent: finalStreamReasoning,

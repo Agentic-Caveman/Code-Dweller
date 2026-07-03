@@ -4,6 +4,8 @@ export const EXECUTION_EVENT_NAME = "execution-event";
 
 export type ExecutionEvent = {
   type: string;
+  seq?: number;
+  sequence?: number;
   [key: string]: unknown;
 };
 

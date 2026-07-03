@@ -12,6 +12,7 @@ import {
   appendToLastUserPayloadMessage,
   buildPayloadMessages,
   finalizeVisibleAssistantContent,
+  extractAnchoredPlanningMode,
   isReasoningOnlyEmptyStop,
   serializeSessionMessages,
   toModelHistory,
@@ -31,14 +32,22 @@ describe("agentic send routing source contracts", () => {
   });
 
   test("promotion is gated on the planning trigger, not the mode alone", () => {
-    expect(storeSource).toContain("shouldUseAgenticPlanning({ mode, message: userContent })");
+    expect(storeSource).toContain("shouldUseAgenticPlanning({ mode, message: userContent, tasks: useTaskBoardStore.getState().tasks })");
   });
 
-  test("a fired net attaches the one-directional promotion to the payload only", () => {
-    expect(storeSource).toContain("buildPromotionAttachment()");
-    expect(storeSource).toContain("appendToLastUserPayloadMessage(payloadMessages, buildPromotionAttachment())");
-    // No separate hidden planning transaction — the promotion rides the normal
-    // streamed turn and routing happens on the artifact afterwards.
+  test("a fired net runs a hidden route-aware classifier", () => {
+    expect(storeSource).toContain("classifyAgenticPlanningMode(userContent)");
+    expect(storeSource).toContain('if (status.route === "local")');
+    expect(storeSource).toContain("AGENTIC_MODE_CLASSIFIER_GRAMMAR");
+    expect(storeSource).toContain("grammar: AGENTIC_MODE_CLASSIFIER_GRAMMAR");
+    expect(storeSource).toContain("enableTools: false");
+    expect(storeSource).toContain("extractAnchoredPlanningMode(run)");
+    expect(storeSource).toContain("agentic mode classifier exhausted without FINAL anchor");
+    expect(storeSource).toContain('allowedTools: ["select_mode"]');
+    expect(storeSource).toContain("maxTokens: 2048");
+    expect(storeSource).toContain("returnOnToolCall: true");
+    expect(storeSource).toContain("AGENTIC_MODE_CLASSIFIER_TOOL_SYSTEM");
+    expect(storeSource).not.toContain("buildPromotionAttachment()");
     expect(storeSource).not.toContain("agenticPlanRequest({");
   });
 
@@ -52,10 +61,18 @@ describe("agentic send routing source contracts", () => {
     expect(storeSource).not.toContain("Return exactly one JSON object and nothing else");
   });
 
-  test("the streamed reply is routed, with the plan going to intake-only", () => {
-    expect(storeSource).toContain("routePlannerResponseWithReasoningRecovery(run.content, finalStreamReasoning)");
+  test("stage-2 plan output always goes to backend intake", () => {
+    expect(storeSource).toContain("buildPlanOnlyInstruction");
+    expect(storeSource).toContain("enableTools: false");
+    expect(storeSource).toContain("grammar: AGENTIC_PLAN_JSON_GRAMMAR");
+    expect(storeSource).toContain("rawResponse: plannerRoute.kind === \"plan\" ? plannerRoute.planText : planRun.content");
     expect(storeSource).toContain("agenticPlanIntake({");
     expect(storeSource).toContain("describePlanResponse(planResponse)");
+  });
+
+  test("stage-2 length finish is treated as truncation, not plan intake", () => {
+    expect(storeSource).toContain("planFinishReason === \"length\" || planFinishReason === \"max_tokens\"");
+    expect(storeSource).toContain("the planning inference was truncated before it completed");
   });
 
   test("status follow-ups append task-board context to the payload only", () => {
@@ -67,6 +84,36 @@ describe("agentic send routing source contracts", () => {
     const plannerIpc = readFileSync("src/ipc/agenticPlanner.ts", "utf-8");
     expect(plannerIpc).not.toContain("CAVEMAN.md");
     expect(plannerIpc).not.toContain("task.taskId");
+  });
+});
+
+describe("stage-1 planning classifier extraction", () => {
+  test("extracts an anchored verdict from visible content", () => {
+    expect(extractAnchoredPlanningMode({
+      content: "This needs orchestration.\nFINAL: plan",
+      reasoningContent: "",
+    })).toBe("plan");
+  });
+
+  test("extracts an anchored verdict from reasoning content", () => {
+    expect(extractAnchoredPlanningMode({
+      content: "",
+      reasoningContent: "<think>single response</think>\nFINAL: direct",
+    })).toBe("direct");
+  });
+
+  test("requires the final anchored verdict", () => {
+    expect(extractAnchoredPlanningMode({
+      content: "FINAL: plan\nBut then more text",
+      reasoningContent: "",
+    })).toBeNull();
+  });
+
+  test("tolerates case and trailing whitespace", () => {
+    expect(extractAnchoredPlanningMode({
+      content: "short answer\nfinal: DIRECT \n\t",
+      reasoningContent: "",
+    })).toBe("direct");
   });
 });
 

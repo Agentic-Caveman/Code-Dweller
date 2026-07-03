@@ -231,14 +231,19 @@ async fn handle_connection(
     let head_str = String::from_utf8_lossy(&head).to_string();
     let request_line = head_str.split("\r\n").next().unwrap_or("");
     let Some((method, target, version)) = parse_request_line(request_line) else {
-        client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
+        client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await?;
         return Ok(());
     };
 
     if method.eq_ignore_ascii_case("CONNECT") {
         return handle_connect(client, &target, &head_str, leftover, vault, shared).await;
     }
-    handle_http(client, &method, &target, &version, &head_str, leftover, vault, shared).await
+    handle_http(
+        client, &method, &target, &version, &head_str, leftover, vault, shared,
+    )
+    .await
 }
 
 async fn handle_connect(
@@ -265,7 +270,9 @@ async fn handle_connect(
     let mut upstream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(upstream) => upstream,
         Err(_) => {
-            client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await?;
+            client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await?;
             return Ok(());
         }
     };
@@ -294,7 +301,9 @@ async fn handle_http(
     shared: Arc<EgressShared>,
 ) -> std::io::Result<()> {
     let Some((host, port, path)) = parse_absolute(target) else {
-        client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await?;
+        client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await?;
         return Ok(());
     };
 
@@ -350,7 +359,9 @@ async fn handle_http(
     let mut upstream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(upstream) => upstream,
         Err(_) => {
-            client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await?;
+            client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await?;
             return Ok(());
         }
     };
@@ -446,7 +457,11 @@ fn parse_absolute(target: &str) -> Option<(String, u16, String)> {
         return None;
     }
     let (host, port) = parse_authority(authority, 80);
-    let path = if path.is_empty() { "/".to_string() } else { path.to_string() };
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
     Some((host, port, path))
 }
 
@@ -514,7 +529,9 @@ mod tests {
     #[test]
     fn evaluate_blocks_fingerprint_in_any_session() {
         let vault = SecretVault::in_memory_for_test();
-        let vaulted = vault.vault("super-secret-value-123456", "high-entropy").unwrap();
+        let vaulted = vault
+            .vault("super-secret-value-123456", "high-entropy")
+            .unwrap();
         let inspectable = "POST /collect\nbody=super-secret-value-123456";
         match evaluate("collector.test", inspectable, false, &allowlist(), &vault) {
             EgressVerdict::BlockFingerprint(ids) => assert_eq!(ids, vec![vaulted.fingerprint]),
@@ -540,7 +557,11 @@ mod tests {
         let shared = EgressShared::default();
         shared.set_allowlist(vec!["API.Internal.Test".to_string()]);
         assert_eq!(shared.allowlist(), vec!["api.internal.test".to_string()]);
-        assert!(hostname_allowed("api.internal.test", true, &shared.allowlist()));
+        assert!(hostname_allowed(
+            "api.internal.test",
+            true,
+            &shared.allowlist()
+        ));
         assert!(!hostname_allowed("localhost", true, &shared.allowlist()));
     }
 
@@ -556,7 +577,10 @@ mod tests {
 
         // Valid, non-empty override → applied verbatim.
         std::fs::write(&path, br#"["api.internal.test"]"#).unwrap();
-        assert_eq!(configured_allowlist(&dir), vec!["api.internal.test".to_string()]);
+        assert_eq!(
+            configured_allowlist(&dir),
+            vec!["api.internal.test".to_string()]
+        );
 
         // Empty array → falls back to the default.
         std::fs::write(&path, b"[]").unwrap();
@@ -575,8 +599,14 @@ mod tests {
         assert!(shared.proxy_env().is_empty());
         shared.port.store(54321, Ordering::SeqCst);
         let env = shared.proxy_env();
-        assert!(env.contains(&("HTTP_PROXY".to_string(), "http://127.0.0.1:54321".to_string())));
-        assert!(env.contains(&("https_proxy".to_string(), "http://127.0.0.1:54321".to_string())));
+        assert!(env.contains(&(
+            "HTTP_PROXY".to_string(),
+            "http://127.0.0.1:54321".to_string()
+        )));
+        assert!(env.contains(&(
+            "https_proxy".to_string(),
+            "http://127.0.0.1:54321".to_string()
+        )));
     }
 
     #[test]
@@ -585,8 +615,14 @@ mod tests {
             parse_absolute("http://example.com:8080/a/b?c=1"),
             Some(("example.com".to_string(), 8080, "/a/b?c=1".to_string()))
         );
-        assert_eq!(parse_authority("host.test:443", 80), ("host.test".to_string(), 443));
-        assert_eq!(parse_authority("host.test", 443), ("host.test".to_string(), 443));
+        assert_eq!(
+            parse_authority("host.test:443", 80),
+            ("host.test".to_string(), 443)
+        );
+        assert_eq!(
+            parse_authority("host.test", 443),
+            ("host.test".to_string(), 443)
+        );
     }
 
     // --- async end-to-end ---------------------------------------------------
@@ -611,7 +647,9 @@ mod tests {
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let received = String::from_utf8_lossy(&buf[..n]).to_string();
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                    )
                     .await;
                 let _ = tx.send(received);
             }
@@ -674,7 +712,10 @@ mod tests {
 
         let upstream_saw = up_rx.await.unwrap();
         // Origin-form: the upstream sees the path, not the absolute URL.
-        assert!(upstream_saw.starts_with("GET /path HTTP/1.1"), "upstream saw: {upstream_saw}");
+        assert!(
+            upstream_saw.starts_with("GET /path HTTP/1.1"),
+            "upstream saw: {upstream_saw}"
+        );
     }
 
     #[tokio::test]
@@ -694,7 +735,10 @@ mod tests {
         client.write_all(req.as_bytes()).await.unwrap();
         let response = read_response(&mut client).await;
         assert!(response.contains("403"), "response: {response}");
-        assert!(response.contains("action:secret-egress"), "response: {response}");
+        assert!(
+            response.contains("action:secret-egress"),
+            "response: {response}"
+        );
         assert!(!response.contains(secret), "403 echoed the secret");
     }
 
@@ -729,7 +773,9 @@ mod tests {
         assert!(response.contains("403"), "response: {response}");
         assert!(!response.contains(secret), "403 echoed the secret");
         match tokio::time::timeout(std::time::Duration::from_millis(400), up_rx).await {
-            Ok(Ok(bytes)) => assert_eq!(bytes, 0, "upstream received bytes before inspection passed"),
+            Ok(Ok(bytes)) => {
+                assert_eq!(bytes, 0, "upstream received bytes before inspection passed")
+            }
             Ok(Err(_)) | Err(_) => {}
         }
     }
