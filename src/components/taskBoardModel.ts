@@ -125,6 +125,46 @@ export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+/** The subset of an `AgenticPlanResponse` a repair needs to decide card removal. */
+export interface PlanningRepairOutcome {
+  outcome: "created" | "needs_planning_review" | "blocked" | "parse_failed" | "inference_failed";
+  parentTaskId: string | null;
+}
+
+/**
+ * True if a fresh non-executable planning-review parent (id `parentTaskId`)
+ * exists on the board and is distinct from the stale card being repaired. Match
+ * is by id, never by description — two independent review cards with identical
+ * request text must not cross-match.
+ */
+export function planningReviewReplacementExists(
+  tasks: TaskBoardTask[],
+  staleTaskId: string,
+  parentTaskId: string | null,
+): boolean {
+  if (!parentTaskId || parentTaskId === staleTaskId) return false;
+  return tasks.some(
+    (candidate) => candidate.taskId === parentTaskId && candidate.status === "needs_planning_review",
+  );
+}
+
+/**
+ * A repair replaced the stale card if it either created a runnable plan, or
+ * wrote a fresh planning-review parent (parse failure or validation failure)
+ * whose id differs from the card we're repairing.
+ */
+export function repairReplacedStaleCard(
+  tasks: TaskBoardTask[],
+  staleTaskId: string,
+  response: PlanningRepairOutcome,
+): boolean {
+  if (response.outcome === "created") return true;
+  if (response.outcome === "parse_failed" || response.outcome === "needs_planning_review") {
+    return planningReviewReplacementExists(tasks, staleTaskId, response.parentTaskId);
+  }
+  return false;
+}
+
 export function taskStatusOrder(status: TaskStatus): number {
   return [
     "active",
@@ -159,7 +199,7 @@ export interface TaskCardControls {
   insertPrerequisite: boolean;
   /** agenticPlanIntake — planning-review repair context only. */
   repairPlan: boolean;
-  /** taskBoardRemoveTask — safe archive for terminal/planning-review states. */
+  /** taskBoardRemoveTask — safe archive for terminal/stalled review states. */
   archive: boolean;
   /** taskBoardGrantExternalRead — held external_read grant only (WS5). */
   grantExternalRead: boolean;
@@ -182,7 +222,10 @@ export function taskCardControls(
     abandonFailure: status === "failed_pending_review",
     insertPrerequisite: status === "failed_pending_review",
     repairPlan: status === "needs_planning_review" && Boolean(task.agentic?.planningRepairContext),
-    archive: isTerminalTaskStatus(status) || status === "needs_planning_review",
+    archive:
+      isTerminalTaskStatus(status) ||
+      status === "needs_planning_review" ||
+      status === "pending_agent_review",
     grantExternalRead: status === "blocked_pending_external_read_grant",
     denyExternalRead: status === "blocked_pending_external_read_grant",
     details: true,

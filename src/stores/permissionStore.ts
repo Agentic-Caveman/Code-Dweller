@@ -26,6 +26,18 @@ export interface PermissionRequestEvent extends ExecutionEvent, PermissionReques
   userFacingTitle?: string;
   userFacingRisk?: string;
   agentIntent?: string;
+  agentIntentSource?: string;
+  agentIntentText?: string;
+  agentIntentAvailable?: boolean;
+  appAssessmentText?: string;
+  policyDecision?: string;
+  protectedBoundary?: boolean;
+  riskScope?: string;
+  requestedGrantScope?: string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
+  classifierTraceRef?: string;
+  correlationIds?: Record<string, unknown>;
   reason?: string;
   targetView?: ToolTargetView;
   hostRequestId?: string;
@@ -162,16 +174,17 @@ export function toPersistenceReviewRequest(event: ExecutionEvent): PermissionReq
   const command = text(event.target);
   const trigger = text(event.trigger);
   const location = text(event.location);
+  const origin = text(event.origin);
   const summaryParts = [kindLabel];
   if (name) summaryParts.push(name);
   if (trigger) summaryParts.push(`trigger: ${trigger}`);
+  if (origin) summaryParts.push(`origin: ${origin}`);
   return {
     type: "permissionRequested",
     requestId: event.requestId as string,
     actionType: "action:host-persistence",
     actionClass: "action:host-persistence",
     description: `Host persistence: ${kindLabel}`,
-    origin: text(event.origin),
     userFacingTitle: `Host persistence — ${kindLabel}`,
     userFacingRisk:
       "Recommended: review — this changes how the machine starts or runs programs automatically.",

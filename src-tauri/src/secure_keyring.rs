@@ -58,7 +58,6 @@ pub(crate) fn delete(target: &str) -> Result<(), String> {
     })
 }
 
-
 #[cfg(windows)]
 fn explicit_entry(target: &str) -> Result<Entry, String> {
     install_windows_store_once()?;

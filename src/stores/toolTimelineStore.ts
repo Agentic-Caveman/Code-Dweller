@@ -23,6 +23,7 @@ import {
   ensureTimeline,
   findToolCall,
   flushProgress,
+  eventSequence,
   normalizeExecutionEvent,
   type NormalizedToolEvent,
   type ToolTimelineHost,
@@ -37,6 +38,40 @@ let unlistenReasoningProgress: (() => void) | null = null;
 // hostMessageId (started/permissionRequested/executed) so later resolution
 // events that carry only the toolCallId can recover their host.
 const hostByToolCall = new Map<string, string>();
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function runStatusFrom(event: ExecutionEvent): { requestId?: string; status?: string } | null {
+  const eventType = str(event.eventType) ?? str(event.event_type) ?? str(event.type);
+  if (eventType !== "runStatusChanged") return null;
+  const payload = event.payload && typeof event.payload === "object" ? event.payload as Record<string, unknown> : event;
+  return {
+    requestId: str(event.requestId) ?? str(event.hostRequestId) ?? str(payload.requestId) ?? str(payload.hostRequestId),
+    status: str(payload.status),
+  };
+}
+
+function markAnswerStarted(event: ExecutionEvent): boolean {
+  const status = runStatusFrom(event);
+  if (status?.status !== "answer_started") return false;
+  const state = useChatHistoryStore.getState();
+  const hostMessageId =
+    str(event.hostMessageId) ??
+    (status.requestId && status.requestId === state.activeRequestId ? state.activeAssistantMessageId : null);
+  if (!hostMessageId) return true;
+  useChatHistoryStore.setState((state) => {
+    const index = state.messages.findIndex((message) => message.id === hostMessageId);
+    if (index < 0) return {};
+    const message = state.messages[index];
+    if (message.answerStarted === true) return {};
+    const messages = state.messages.slice();
+    messages[index] = { ...message, answerStarted: true };
+    return { messages };
+  });
+  return true;
+}
 
 function resolveHostMessageId(event: NormalizedToolEvent): string | null {
   const fromEvent = event.correlation.hostMessageId;
@@ -128,6 +163,7 @@ function ensureReasoningProgressSubscription(): void {
  *  the live subscription and exercised directly by tests. */
 export function ingestExecutionEvent(event: ExecutionEvent): void {
   useCodeModeStore.getState().recordObservedRead(event);
+  if (markAnswerStarted(event)) return;
   const normalized = normalizeExecutionEvent(event);
   if (normalized) applyEvent(normalized);
 }
@@ -146,7 +182,7 @@ export async function ensureToolTimelineSubscription(): Promise<void> {
       (typeof event.hostRequestId === "string" && event.hostRequestId) ||
       (typeof event.requestId === "string" && event.requestId) ||
       undefined;
-    const seq = typeof event.seq === "number" ? event.seq : undefined;
+    const seq = eventSequence(event);
     const activeChatRequest = useChatHistoryStore.getState().activeRequestId;
     if (!runId || seq === undefined || runId !== activeChatRequest) {
       ingestExecutionEvent(event);

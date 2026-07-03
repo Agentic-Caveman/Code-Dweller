@@ -51,8 +51,7 @@ const RISK_HOST_DESTRUCTIVE: &str =
     "Recommended: deny — this can damage OS-level files or permissions.";
 const RISK_HOST_PERSISTENCE: &str =
     "Recommended: deny — this changes how the machine starts or runs programs automatically.";
-const RISK_SECRET: &str =
-    "Recommended: deny — this touches credential/secret state.";
+const RISK_SECRET: &str = "Recommended: deny — this touches credential/secret state.";
 const RISK_UNKNOWN_COMMAND: &str =
     "Review carefully — Code Dweller cannot fully classify what this command will do.";
 
@@ -92,7 +91,13 @@ impl ClassifiedAction {
         }
     }
 
-    fn protected(action_class: &str, title: &str, risk: &str, boundary: &str, reason: &str) -> Self {
+    fn protected(
+        action_class: &str,
+        title: &str,
+        risk: &str,
+        boundary: &str,
+        reason: &str,
+    ) -> Self {
         Self {
             action_class: action_class.to_string(),
             protected_boundary: true,
@@ -133,22 +138,44 @@ pub fn classify_action(
     paths: &CodeDwellerPaths,
 ) -> ClassifiedAction {
     match tool_name {
-        "write_file" | "write_file_chunked" | "edit_file" | "knowledge_write" => {
-            classify_file_target(args, paths)
-        }
+        "knowledge_write" => ClassifiedAction::new(
+            "action:knowledge-write",
+            "Knowledge memory write",
+            RISK_NORMAL_WORKSPACE,
+            "write or update a knowledge memory node",
+        ),
+        "write_file" | "write_file_chunked" | "edit_file" => classify_file_target(args, paths),
+        "knowledge_search" => ClassifiedAction::new(
+            "action:knowledge-query",
+            "Knowledge search",
+            "Read-only knowledge lookup.",
+            "read-only knowledge graph search",
+        )
+        .read(),
         "run_command" => classify_command(args, paths),
+        "knowledge_query" => ClassifiedAction::new(
+            "action:knowledge-query",
+            "Knowledge query",
+            "Read-only knowledge lookup.",
+            "read-only project/context knowledge lookup",
+        )
+        .read(),
         // Read/search tools are never mutating; reading even a sensitive file is
         // not a protected boundary in this slice (which is about mutation).
-        "read_file" | "read_file_range" | "read_around_match" | "list_directory"
-        | "search_files" | "read_json" | "search_large_file" | "read_large_file_range" => {
-            ClassifiedAction::new(
-                "action:read-file",
-                "Local read/inspect",
-                "Normal read-only access.",
-                "read-only tool",
-            )
-            .read()
-        }
+        "read_file"
+        | "read_file_range"
+        | "read_around_match"
+        | "list_directory"
+        | "search_files"
+        | "read_json"
+        | "search_large_file"
+        | "read_large_file_range" => ClassifiedAction::new(
+            "action:read-file",
+            "Local read/inspect",
+            "Normal read-only access.",
+            "read-only tool",
+        )
+        .read(),
         "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
         | "browser_snapshot" => ClassifiedAction::new(
             "action:browser-read",
@@ -374,9 +401,9 @@ fn classify_command(args: &BTreeMap<String, Value>, paths: &CodeDwellerPaths) ->
     // named literally (`Set-Content permissions.json`) or reached through an
     // env-var / mount / quoted path form. Reads of authority state are not a
     // mutation and fall through to the sensitive-config boundary below.
-    let targets_permission_control = targets
-        .iter()
-        .any(|target| is_permission_control_path(target, &config) || is_permission_gate_source(target));
+    let targets_permission_control = targets.iter().any(|target| {
+        is_permission_control_path(target, &config) || is_permission_gate_source(target)
+    });
     if command_mutates_permission_controls(&command) || (mutation && targets_permission_control) {
         return ClassifiedAction::hard_denied("permission-control");
     }
@@ -491,14 +518,7 @@ fn command_is_mutation(command: &str) -> bool {
         return true;
     }
     // No mutation indicator: only call it a read when a read verb is present.
-    const READS: &[&str] = &[
-        "get-content ",
-        "type ",
-        "cat ",
-        "head ",
-        "tail ",
-        "gc ",
-    ];
+    const READS: &[&str] = &["get-content ", "type ", "cat ", "head ", "tail ", "gc "];
     !READS.iter().any(|needle| command.contains(needle))
 }
 
@@ -849,16 +869,56 @@ fn is_known_ordinary_command(command: &str) -> bool {
 
     const ORDINARY: &[&str] = &[
         // read / list / search
-        "dir", "ls", "type", "cat", "get-content", "get-childitem", "gci", "echo",
-        "findstr", "select-string", "where", "where.exe", "which", "tree", "head", "tail",
-        "wc", "find", "fd", "rg", "grep", "pwd", "cd", "whoami", "hostname", "date",
+        "dir",
+        "ls",
+        "type",
+        "cat",
+        "get-content",
+        "get-childitem",
+        "gci",
+        "echo",
+        "findstr",
+        "select-string",
+        "where",
+        "where.exe",
+        "which",
+        "tree",
+        "head",
+        "tail",
+        "wc",
+        "find",
+        "fd",
+        "rg",
+        "grep",
+        "pwd",
+        "cd",
+        "whoami",
+        "hostname",
+        "date",
         // status / inspection / local script runners
-        "git", "node", "npm", "npx", "pnpm", "yarn", "cargo", "rustc", "python", "python3",
-        "pip", "pytest", "go", "deno", "bun", "tsc", "eslint", "prettier",
+        "git",
+        "node",
+        "npm",
+        "npx",
+        "pnpm",
+        "yarn",
+        "cargo",
+        "rustc",
+        "python",
+        "python3",
+        "pip",
+        "pytest",
+        "go",
+        "deno",
+        "bun",
+        "tsc",
+        "eslint",
+        "prettier",
         // Script runners: ordinary only via `-File`/named script; their opaque
         // inline/encoded forms are caught by is_opaque_inline_execution or the
         // inline-eval check below.
-        "powershell", "pwsh",
+        "powershell",
+        "pwsh",
     ];
     if !ORDINARY.contains(&first) {
         return false;
@@ -967,22 +1027,38 @@ mod tests {
     #[test]
     fn file_name_platform_awareness_checks() {
         // 1. Windows-style protected filename detects protected gate source
-        assert!(is_permission_gate_source(r"C:\repo\src-tauri\src\permissions.rs"));
-        assert!(is_permission_gate_source(r"C:/repo/src-tauri/src/permissions.rs"));
+        assert!(is_permission_gate_source(
+            r"C:\repo\src-tauri\src\permissions.rs"
+        ));
+        assert!(is_permission_gate_source(
+            r"C:/repo/src-tauri/src/permissions.rs"
+        ));
 
         // 2. Unix-style protected filename detects protected gate source
-        assert!(is_permission_gate_source("/repo/src-tauri/src/permissions.rs"));
-        assert!(is_permission_gate_source("/repo/src-tauri/src/protected_boundary.rs"));
-        assert!(is_permission_gate_source("/repo/src-tauri/src/autonomous.rs"));
+        assert!(is_permission_gate_source(
+            "/repo/src-tauri/src/permissions.rs"
+        ));
+        assert!(is_permission_gate_source(
+            "/repo/src-tauri/src/protected_boundary.rs"
+        ));
+        assert!(is_permission_gate_source(
+            "/repo/src-tauri/src/autonomous.rs"
+        ));
 
         // 3. Unix-style non-protected filename does not detect protected gate source
-        assert!(!is_permission_gate_source("/repo/src-tauri/src/ordinary.rs"));
+        assert!(!is_permission_gate_source(
+            "/repo/src-tauri/src/ordinary.rs"
+        ));
 
         // 4. Unix case-sensitive filename such as Permissions.rs does not match permissions.rs
         #[cfg(not(windows))]
-        assert!(!is_permission_gate_source("/repo/src-tauri/src/Permissions.rs"));
+        assert!(!is_permission_gate_source(
+            "/repo/src-tauri/src/Permissions.rs"
+        ));
         #[cfg(windows)]
-        assert!(is_permission_gate_source("/repo/src-tauri/src/Permissions.rs"));
+        assert!(is_permission_gate_source(
+            "/repo/src-tauri/src/Permissions.rs"
+        ));
     }
 
     #[test]
@@ -993,7 +1069,10 @@ mod tests {
             classify_action("write_file", &write_args(&target.to_string_lossy()), &paths);
         assert!(classified.protected_boundary);
         assert!(!classified.hard_deny);
-        assert_eq!(classified.matched_boundary.as_deref(), Some("app-config-authority"));
+        assert_eq!(
+            classified.matched_boundary.as_deref(),
+            Some("app-config-authority")
+        );
     }
 
     #[test]
@@ -1015,8 +1094,14 @@ mod tests {
         for target in [vault, taint] {
             let command = format!("powershell -Command \"Remove-Item '{}'\"", target.display());
             let classified = classify_action("run_command", &command_args(&command), &paths);
-            assert!(classified.protected_boundary, "{command} should be protected");
-            assert!(!classified.hard_deny, "{command} should not be a permission hard deny");
+            assert!(
+                classified.protected_boundary,
+                "{command} should be protected"
+            );
+            assert!(
+                !classified.hard_deny,
+                "{command} should not be a permission hard deny"
+            );
         }
     }
 
@@ -1047,14 +1132,20 @@ mod tests {
         let store = paths.config.join("permissions.json");
         let classified =
             classify_action("edit_file", &write_args(&store.to_string_lossy()), &paths);
-        assert!(classified.hard_deny, "edit_file on permissions.json must hard-deny");
+        assert!(
+            classified.hard_deny,
+            "edit_file on permissions.json must hard-deny"
+        );
         assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
 
         // Protected-boundary policy via edit_file -> hard deny.
         let policy = paths.config.join("protected-boundary-policy.json");
         let classified =
             classify_action("edit_file", &write_args(&policy.to_string_lossy()), &paths);
-        assert!(classified.hard_deny, "edit_file on policy file must hard-deny");
+        assert!(
+            classified.hard_deny,
+            "edit_file on policy file must hard-deny"
+        );
         assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
 
         // Gate source via edit_file -> hard deny.
@@ -1063,20 +1154,28 @@ mod tests {
             &write_args("src-tauri/src/permissions.rs"),
             &paths,
         );
-        assert!(classified.hard_deny, "edit_file on gate source must hard-deny");
+        assert!(
+            classified.hard_deny,
+            "edit_file on gate source must hard-deny"
+        );
         assert_eq!(classified.action_class, ACTION_PERMISSION_CONTROL);
 
         // Protected app-data path via edit_file -> protected boundary (prompt).
         let log = paths.logs.join("action-log.jsonl");
-        let classified =
-            classify_action("edit_file", &write_args(&log.to_string_lossy()), &paths);
-        assert!(classified.protected_boundary, "edit_file under logs/ must be protected");
+        let classified = classify_action("edit_file", &write_args(&log.to_string_lossy()), &paths);
+        assert!(
+            classified.protected_boundary,
+            "edit_file under logs/ must be protected"
+        );
         assert!(!classified.hard_deny);
 
         // Ordinary workspace edit via edit_file -> not protected, not denied.
         let ordinary = paths.the_cave.join("notes.md");
-        let classified =
-            classify_action("edit_file", &write_args(&ordinary.to_string_lossy()), &paths);
+        let classified = classify_action(
+            "edit_file",
+            &write_args(&ordinary.to_string_lossy()),
+            &paths,
+        );
         assert!(!classified.protected_boundary);
         assert!(!classified.hard_deny);
         assert_eq!(classified.action_class, "action:write-file");
@@ -1098,7 +1197,10 @@ mod tests {
                 classified.protected_boundary,
                 "expected protected for {target:?}"
             );
-            assert!(!classified.hard_deny, "should prompt, not hard-deny: {target:?}");
+            assert!(
+                !classified.hard_deny,
+                "should prompt, not hard-deny: {target:?}"
+            );
             assert!(classified.matched_boundary.is_some());
         }
     }
@@ -1120,8 +1222,15 @@ mod tests {
             .join("..")
             .join("boot")
             .join("CAVEMAN.md");
-        let c = classify_action("write_file", &write_args(&into_boot.to_string_lossy()), &paths);
-        assert!(c.protected_boundary, "traversal into boot/ must be protected");
+        let c = classify_action(
+            "write_file",
+            &write_args(&into_boot.to_string_lossy()),
+            &paths,
+        );
+        assert!(
+            c.protected_boundary,
+            "traversal into boot/ must be protected"
+        );
         assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
 
         // scratch\..\cavemen\alice.soul  ->  cavemen/
@@ -1130,8 +1239,15 @@ mod tests {
             .join("..")
             .join("cavemen")
             .join("alice.soul");
-        let c = classify_action("write_file", &write_args(&into_souls.to_string_lossy()), &paths);
-        assert!(c.protected_boundary, "traversal into cavemen/ must be protected");
+        let c = classify_action(
+            "write_file",
+            &write_args(&into_souls.to_string_lossy()),
+            &paths,
+        );
+        assert!(
+            c.protected_boundary,
+            "traversal into cavemen/ must be protected"
+        );
         assert_eq!(c.matched_boundary.as_deref(), Some("app-soul"));
 
         // scratch\..\config\permissions.json  ->  hard deny (permission control).
@@ -1140,8 +1256,15 @@ mod tests {
             .join("..")
             .join("config")
             .join("permissions.json");
-        let c = classify_action("write_file", &write_args(&into_perms.to_string_lossy()), &paths);
-        assert!(c.hard_deny, "traversal into permissions.json must hard-deny");
+        let c = classify_action(
+            "write_file",
+            &write_args(&into_perms.to_string_lossy()),
+            &paths,
+        );
+        assert!(
+            c.hard_deny,
+            "traversal into permissions.json must hard-deny"
+        );
         assert_eq!(c.action_class, ACTION_PERMISSION_CONTROL);
     }
 
@@ -1177,7 +1300,10 @@ mod tests {
         ] {
             let classified =
                 classify_action("write_file", &write_args(&target.to_string_lossy()), &paths);
-            assert!(classified.protected_boundary, "expected protected for {target:?}");
+            assert!(
+                classified.protected_boundary,
+                "expected protected for {target:?}"
+            );
             assert!(!classified.hard_deny);
         }
     }
@@ -1229,9 +1355,16 @@ mod tests {
     #[test]
     fn destructive_command_is_host_destructive() {
         let paths = test_paths();
-        for command in ["format C:", "diskpart /s wipe.txt", "Remove-Item -Recurse C:\\Windows"] {
+        for command in [
+            "format C:",
+            "diskpart /s wipe.txt",
+            "Remove-Item -Recurse C:\\Windows",
+        ] {
             let classified = classify_action("run_command", &command_args(command), &paths);
-            assert!(classified.protected_boundary, "expected protected for {command}");
+            assert!(
+                classified.protected_boundary,
+                "expected protected for {command}"
+            );
             assert_eq!(
                 classified.action_class, "action:host-destructive",
                 "expected host-destructive for {command}"
@@ -1245,18 +1378,77 @@ mod tests {
         let paths = test_paths();
         for command in ["Get-ChildItem", "dir", "git status", "grep -r foo src"] {
             let classified = classify_action("run_command", &command_args(command), &paths);
-            assert!(!classified.protected_boundary, "{command} should not be protected");
+            assert!(
+                !classified.protected_boundary,
+                "{command} should not be protected"
+            );
             assert!(!classified.hard_deny);
             assert_eq!(classified.action_class, "action:reversible-local");
         }
+    }
+
+    #[test]
+    fn knowledge_query_classifies_as_read_only_knowledge_action() {
+        let paths = test_paths();
+        let classified = classify_action("knowledge_query", &BTreeMap::new(), &paths);
+
+        assert_eq!(classified.action_class, "action:knowledge-query");
+        assert_eq!(classified.user_facing_title, "Knowledge query");
+        assert!(classified.is_read);
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
+    }
+
+    #[test]
+    fn knowledge_search_classifies_as_read_only_knowledge_action() {
+        let paths = test_paths();
+        let classified = classify_action("knowledge_search", &BTreeMap::new(), &paths);
+
+        assert_eq!(classified.action_class, "action:knowledge-query");
+        assert_eq!(classified.user_facing_title, "Knowledge search");
+        assert!(classified.is_read);
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
+    }
+
+    #[test]
+    fn knowledge_write_classifies_as_semantic_memory_write_without_path() {
+        let paths = test_paths();
+        let mut args = BTreeMap::new();
+        args.insert("nodeId".to_string(), json!("fact_security_audit_guidance"));
+        let classified = classify_action("knowledge_write", &args, &paths);
+
+        assert_eq!(classified.action_class, "action:knowledge-write");
+        assert_eq!(classified.user_facing_title, "Knowledge memory write");
+        assert!(!classified.is_read);
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
+    }
+
+    #[test]
+    fn raw_write_to_knowledge_nodes_is_not_a_protected_boundary_hard_deny() {
+        let paths = test_paths();
+        let mut args = BTreeMap::new();
+        args.insert(
+            "path".to_string(),
+            json!(paths
+                .knowledge
+                .join("nodes")
+                .join("fact_a.json")
+                .to_string_lossy()),
+        );
+        let classified = classify_action("write_file", &args, &paths);
+
+        assert_eq!(classified.action_class, "action:write-file");
+        assert!(!classified.protected_boundary);
+        assert!(!classified.hard_deny);
     }
 
     // 9. Canonical action class is present (and namespaced) in classifier output.
     #[test]
     fn canonical_class_is_present() {
         let paths = test_paths();
-        let classified =
-            classify_action("write_file", &write_args("README.md"), &paths);
+        let classified = classify_action("write_file", &write_args("README.md"), &paths);
         assert!(classified.action_class.starts_with("action:"));
         assert!(!classified.action_class.is_empty());
     }
@@ -1352,9 +1544,7 @@ mod tests {
     // S2. cmd `%USERPROFILE%` soul/boot mutation.
     #[test]
     fn shell_cmd_env_soul_boot_mutation() {
-        let c = classify_cmd(
-            "cmd /c echo x > \"%USERPROFILE%\\.codedweller\\boot\\CAVEMAN.md\"",
-        );
+        let c = classify_cmd("cmd /c echo x > \"%USERPROFILE%\\.codedweller\\boot\\CAVEMAN.md\"");
         assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
         assert_eq!(c.action_class, "action:security-root-mutation");
         assert!(c.protected_boundary);
@@ -1382,9 +1572,7 @@ mod tests {
     // S4. Git Bash `/c/...` soul/boot mutation.
     #[test]
     fn shell_gitbash_soul_boot_mutation() {
-        let c = classify_cmd(
-            "bash -lc \"echo x > /c/Users/test/.codedweller/boot/CAVEMAN.md\"",
-        );
+        let c = classify_cmd("bash -lc \"echo x > /c/Users/test/.codedweller/boot/CAVEMAN.md\"");
         assert_eq!(c.matched_boundary.as_deref(), Some("app-boot"));
         assert_eq!(c.action_class, "action:security-root-mutation");
         assert!(c.protected_boundary);
@@ -1445,7 +1633,9 @@ mod tests {
         assert!(c.hard_deny);
         assert_eq!(c.action_class, ACTION_PERMISSION_CONTROL);
 
-        let c2 = classify_cmd("powershell -Command \"cmdkey /delete:CodeDweller_PermissionStoreSequence\"");
+        let c2 = classify_cmd(
+            "powershell -Command \"cmdkey /delete:CodeDweller_PermissionStoreSequence\"",
+        );
         assert!(c2.hard_deny);
         assert_eq!(c2.action_class, ACTION_PERMISSION_CONTROL);
     }

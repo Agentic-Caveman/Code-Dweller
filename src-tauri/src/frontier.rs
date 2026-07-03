@@ -7,12 +7,7 @@ use chrono::Local;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 use tauri::State;
 
 const FRONTIER_CONFIG_FILE: &str = "frontier-providers.json";
@@ -26,7 +21,6 @@ const CARD_ORDER: [FrontierProviderId; 5] = [
     FrontierProviderId::Google,
     FrontierProviderId::Openrouter,
 ];
-
 
 #[derive(Debug, Clone, Copy, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,7 +77,6 @@ impl FrontierProviderId {
             None
         }
     }
-
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
@@ -196,8 +189,6 @@ struct OAuthConfigLoad {
     source: String,
 }
 
-
-
 // Async so the per-provider keyring + OAuth-config reads run on a worker thread
 // instead of freezing the UI thread every time the Frontier tab is opened.
 #[tauri::command]
@@ -207,7 +198,9 @@ pub async fn frontier_list_providers(
     let paths = paths.inner().clone();
     tauri::async_runtime::spawn_blocking(move || build_provider_list(&paths))
         .await
-        .map_err(|error| CommandError::FrontierProviderFailed(format!("list providers task: {error}")))?
+        .map_err(|error| {
+            CommandError::FrontierProviderFailed(format!("list providers task: {error}"))
+        })?
 }
 
 #[tauri::command]
@@ -640,8 +633,6 @@ fn normalize_google_model(raw: &Value) -> Option<FrontierModel> {
         pricing: None,
     })
 }
-
-
 
 fn format_model_name(model_id: &str) -> String {
     model_id

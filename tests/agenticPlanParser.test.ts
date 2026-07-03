@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   PLAN_END,
   PLAN_START,
+  AGENTIC_PLAN_JSON_GRAMMAR,
+  buildPlanOnlyInstruction,
   buildPromotionAttachment,
   routePlannerResponse,
   routePlannerResponseWithReasoningRecovery,
@@ -108,6 +110,24 @@ describe("buildPromotionAttachment", () => {
   });
 });
 
+describe("buildPlanOnlyInstruction", () => {
+  test("JSON grammar ends at the final object instead of allowing infinite trailing whitespace", () => {
+    expect(AGENTIC_PLAN_JSON_GRAMMAR).toContain("root ::= object");
+    expect(AGENTIC_PLAN_JSON_GRAMMAR).not.toContain("root ::= ws object ws");
+  });
+
+  test("standalone planner prompt emits JSON only and leaves the queued message to the app", () => {
+    const instruction = buildPlanOnlyInstruction("Ghost");
+
+    expect(instruction).toContain("one JSON object");
+    expect(instruction).toContain("Do not write prose, delimiters, markdown, or a closing sentence");
+    expect(instruction).toContain("The application will tell Ghost when the plan has been queued");
+    expect(instruction).not.toContain(PLAN_START);
+    expect(instruction).not.toContain(PLAN_END);
+    expect(instruction).not.toContain("After the closing");
+  });
+});
+
 describe("routePlannerResponse", () => {
   test("clean prose with no delimiters is a converse outcome", () => {
     const route = routePlannerResponse("Sure — a recursive function calls itself until a base case.");
@@ -121,6 +141,15 @@ describe("routePlannerResponse", () => {
     // Routing keys on the delimiter artifact, never on JSON-looking content.
     const route = routePlannerResponse('I could return { "phases": [] } but let me clarify first.');
     expect(route.kind).toBe("converse");
+  });
+
+  test("bare JSON object from grammar-constrained planner routes to intake", () => {
+    const route = routePlannerResponse('{ "goal": "ship it", "phases": null }');
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") {
+      expect(route.planText).toBe('{ "goal": "ship it", "phases": null }');
+      expect(route.chat).toBe("");
+    }
   });
 
   test("malformed JSON only routes to plan intake when delimiters are present", () => {
@@ -184,6 +213,7 @@ describe("routePlannerResponseWithReasoningRecovery", () => {
     if (route.kind === "plan") {
       expect(route.planText).toContain('"goal"');
       expect(route.chat).toBe("");
+      expect(route.source).toBe("reasoning_recovery");
     }
   });
 
@@ -193,9 +223,63 @@ describe("routePlannerResponseWithReasoningRecovery", () => {
     if (route.kind === "converse") expect(route.chat).toBe("");
   });
 
+  test("bare JSON object in reasoningContent recovers grammar-constrained planner output", () => {
+    const route = routePlannerResponseWithReasoningRecovery(
+      "",
+      '{ "goal": "ship it", "phases": [{ "phase": 1, "tasks": [] }] }',
+    );
+
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") {
+      expect(route.source).toBe("reasoning_recovery");
+      expect(route.planText).toContain('"phases"');
+      expect(route.reasoningRecovery?.accepted).toBe(true);
+    }
+  });
+
   test("partial reasoningContent plan marker does not route", () => {
     const route = routePlannerResponseWithReasoningRecovery("", `${PLAN_START}\n{ "phases": [] }`);
     expect(route.kind).toBe("converse");
+  });
+
+  test("reasoning prose that mentions plan markers does not recover as a plan", () => {
+    const reasoning = [
+      `Need include ${PLAN_START} JSON object exactly and text outside normal conversation.`,
+      "I can do this directly with tools, then write the report.",
+      `The instruction also mentions ${PLAN_END} later, but this is still prose.`,
+    ].join("\n");
+
+    const route = routePlannerResponseWithReasoningRecovery("Security audit completed.", reasoning);
+
+    expect(route.kind).toBe("converse");
+    expect(route.chat).toBe("Security audit completed.");
+    expect(route.reasoningRecovery?.accepted).toBe(false);
+    expect(route.reasoningRecovery?.rejectionReason).toBe("reasoning_plan_markers_not_delimiter_lines");
+  });
+
+  test("reasoning delimiter block with non-json does not recover as a plan", () => {
+    const route = routePlannerResponseWithReasoningRecovery(
+      "Visible direct answer.",
+      `thinking\n${PLAN_START}\nnot json\n${PLAN_END}\nmore thinking`,
+    );
+
+    expect(route.kind).toBe("converse");
+    expect(route.chat).toBe("Visible direct answer.");
+    expect(route.reasoningRecovery?.accepted).toBe(false);
+    expect(route.reasoningRecovery?.rejectionReason).toBe("reasoning_plan_not_json");
+  });
+
+  test("reasoning delimiter block with valid JSON but no phases still recovers for backend validation", () => {
+    const route = routePlannerResponseWithReasoningRecovery(
+      "Visible direct answer.",
+      `${PLAN_START}\n{ "goal": "ship it" }\n${PLAN_END}`,
+    );
+
+    expect(route.kind).toBe("plan");
+    if (route.kind === "plan") {
+      expect(route.planText).toBe('{ "goal": "ship it" }');
+      expect(route.reasoningRecovery?.accepted).toBe(true);
+    }
   });
 });
 

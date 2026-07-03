@@ -40,7 +40,9 @@ pub(crate) async fn spawn_agent_shell(
     {
         tokio::task::spawn_blocking(move || windows::spawn_restricted(command, cwd, envs))
             .await
-            .map_err(|error| AgentSubprocessError::Runtime(format!("agent subprocess worker failed: {error}")))?
+            .map_err(|error| {
+                AgentSubprocessError::Runtime(format!("agent subprocess worker failed: {error}"))
+            })?
     }
     #[cfg(not(windows))]
     {
@@ -295,23 +297,23 @@ mod windows {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-            ERROR_SUCCESS, HLOCAL, LocalFree,
+            CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_SUCCESS, HANDLE,
+            HANDLE_FLAG_INHERIT, HLOCAL,
         },
         Security::{
+            AllocateAndInitializeSid,
             Authorization::{
                 ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW,
                 SetNamedSecurityInfoW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
                 TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
             },
-            CreateWellKnownSid, WinBuiltinAdministratorsSid, WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid,
-            LookupPrivilegeValueW, GetTokenInformation, TokenUser, TokenGroups, TokenDefaultDacl, TokenIntegrityLevel,
-            CreateRestrictedToken, SetTokenInformation,
-            SID_AND_ATTRIBUTES, TOKEN_MANDATORY_LABEL, LUID_AND_ATTRIBUTES,
-            ACL, DACL_SECURITY_INFORMATION,
-            AllocateAndInitializeSid, FreeSid, GetLengthSid,
-            PSID, SECURITY_ATTRIBUTES, SECURITY_MANDATORY_LABEL_AUTHORITY, SID_IDENTIFIER_AUTHORITY,
-            TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER,
+            CreateRestrictedToken, CreateWellKnownSid, FreeSid, GetLengthSid, GetTokenInformation,
+            LookupPrivilegeValueW, SetTokenInformation, TokenDefaultDacl, TokenGroups,
+            TokenIntegrityLevel, TokenUser, WinAuthenticatedUserSid, WinBuiltinAdministratorsSid,
+            WinBuiltinUsersSid, WinWorldSid, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+            PSID, SECURITY_ATTRIBUTES, SECURITY_MANDATORY_LABEL_AUTHORITY, SID_AND_ATTRIBUTES,
+            SID_IDENTIFIER_AUTHORITY, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
         },
         Storage::FileSystem::{
             ReadFile, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_WRITE,
@@ -319,14 +321,16 @@ mod windows {
         },
         System::{
             Pipes::CreatePipe,
+            Registry::{
+                RegCloseKey, RegCreateKeyExW, HKEY_CURRENT_USER, KEY_READ, REG_OPTION_NON_VOLATILE,
+            },
+            SystemInformation::GetSystemDirectoryW,
             SystemServices::{SECURITY_MANDATORY_MEDIUM_RID, SE_GROUP_INTEGRITY},
             Threading::{
                 CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-                WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
-                STARTF_USESTDHANDLES, STARTUPINFOW, CREATE_NO_WINDOW,
+                WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, INFINITE,
+                PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
             },
-            Registry::{RegCloseKey, RegCreateKeyExW, HKEY_CURRENT_USER, REG_OPTION_NON_VOLATILE, KEY_READ},
-            SystemInformation::GetSystemDirectoryW,
         },
     };
 
@@ -399,20 +403,23 @@ mod windows {
         unsafe {
             // No fallback to unrestricted execution
             let token = restricted_token()?;
-            
+
             // Build the runner SID and apply ACLs
             let app_data_root = std::env::var("CODE_DWELLER_APP_DATA_ROOT").ok();
             let runner_sid_string = load_or_create_runner_sid(app_data_root.as_deref())?;
-            
+
             // Collect the paths for file deny ACEs
             // We use standard startup paths. The user request states we should deny ACEs for:
             // "user Startup-folder paths supplied/derived for agent containment"
             // and registry keys for run/runonce.
             let mut deny_ace_paths = Vec::new();
             if let Ok(appdata) = std::env::var("APPDATA") {
-                deny_ace_paths.push(format!("{}\\Microsoft\\Windows\\Start Menu\\Programs\\Startup", appdata));
+                deny_ace_paths.push(format!(
+                    "{}\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+                    appdata
+                ));
             }
-            
+
             apply_deny_aces(&runner_sid_string, &deny_ace_paths);
 
             let (stdout_read, stdout_write) = pipe_pair()?;
@@ -504,7 +511,10 @@ mod windows {
             let mut luid = zeroed();
             let wname = wide_null_str(name);
             if LookupPrivilegeValueW(null(), wname.as_ptr(), &mut luid) != 0 {
-                priv_luids.push(LUID_AND_ATTRIBUTES { Luid: luid, Attributes: 0 });
+                priv_luids.push(LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: 0,
+                });
             }
         }
 
@@ -515,8 +525,12 @@ mod windows {
             null_mut(),
             admin_sid_buf.as_mut_ptr() as *mut _,
             &mut admin_sid_len,
-        ) == 0 {
-            return Err(format!("CreateWellKnownSid(Administrators) failed: {}", last_error()));
+        ) == 0
+        {
+            return Err(format!(
+                "CreateWellKnownSid(Administrators) failed: {}",
+                last_error()
+            ));
         }
 
         let sids_to_disable = [SID_AND_ATTRIBUTES {
@@ -528,7 +542,10 @@ mod windows {
         let runner_sid_w = wide_null_str(&runner_sid_string);
         let mut runner_sid = null_mut();
         if ConvertStringSidToSidW(runner_sid_w.as_ptr(), &mut runner_sid) == 0 {
-            return Err(format!("ConvertStringSidToSidW(runner SID) failed: {}", last_error()));
+            return Err(format!(
+                "ConvertStringSidToSidW(runner SID) failed: {}",
+                last_error()
+            ));
         }
         // Will free runner_sid later
 
@@ -544,8 +561,12 @@ mod windows {
             null_mut(),
             world_sid_buf.as_mut_ptr() as *mut _,
             &mut world_sid_len,
-        ) == 0 {
-            return Err(format!("CreateWellKnownSid(Everyone) failed: {}", last_error()));
+        ) == 0
+        {
+            return Err(format!(
+                "CreateWellKnownSid(Everyone) failed: {}",
+                last_error()
+            ));
         }
 
         let mut users_sid_buf = vec![0u8; 64];
@@ -555,8 +576,12 @@ mod windows {
             null_mut(),
             users_sid_buf.as_mut_ptr() as *mut _,
             &mut users_sid_len,
-        ) == 0 {
-            return Err(format!("CreateWellKnownSid(Users) failed: {}", last_error()));
+        ) == 0
+        {
+            return Err(format!(
+                "CreateWellKnownSid(Users) failed: {}",
+                last_error()
+            ));
         }
 
         let mut auth_sid_buf = vec![0u8; 64];
@@ -566,17 +591,39 @@ mod windows {
             null_mut(),
             auth_sid_buf.as_mut_ptr() as *mut _,
             &mut auth_sid_len,
-        ) == 0 {
-            return Err(format!("CreateWellKnownSid(Authenticated Users) failed: {}", last_error()));
+        ) == 0
+        {
+            return Err(format!(
+                "CreateWellKnownSid(Authenticated Users) failed: {}",
+                last_error()
+            ));
         }
 
         let sids_to_restrict = [
-            SID_AND_ATTRIBUTES { Sid: runner_sid, Attributes: 0 },
-            SID_AND_ATTRIBUTES { Sid: logon_sid, Attributes: 0 },
-            SID_AND_ATTRIBUTES { Sid: user_sid, Attributes: 0 },
-            SID_AND_ATTRIBUTES { Sid: world_sid_buf.as_mut_ptr() as *mut _, Attributes: 0 },
-            SID_AND_ATTRIBUTES { Sid: users_sid_buf.as_mut_ptr() as *mut _, Attributes: 0 },
-            SID_AND_ATTRIBUTES { Sid: auth_sid_buf.as_mut_ptr() as *mut _, Attributes: 0 },
+            SID_AND_ATTRIBUTES {
+                Sid: runner_sid,
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: logon_sid,
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: user_sid,
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: world_sid_buf.as_mut_ptr() as *mut _,
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: users_sid_buf.as_mut_ptr() as *mut _,
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: auth_sid_buf.as_mut_ptr() as *mut _,
+                Attributes: 0,
+            },
         ];
 
         let mut restricted = null_mut();
@@ -586,7 +633,11 @@ mod windows {
             sids_to_disable.len() as u32,
             sids_to_disable.as_ptr(),
             priv_luids.len() as u32,
-            if priv_luids.is_empty() { null() } else { priv_luids.as_ptr() },
+            if priv_luids.is_empty() {
+                null()
+            } else {
+                priv_luids.as_ptr()
+            },
             sids_to_restrict.len() as u32,
             sids_to_restrict.as_ptr(),
             &mut restricted,
@@ -607,7 +658,7 @@ mod windows {
             users_sid_buf.as_mut_ptr() as *mut c_void,
             auth_sid_buf.as_mut_ptr() as *mut c_void,
         ];
-        
+
         let res = set_default_dacl(restricted.raw(), &dacl_sids);
         LocalFree(runner_sid as HLOCAL);
         res?;
@@ -624,8 +675,18 @@ mod windows {
             return Err("GetTokenInformation(TokenUser) size query failed".into());
         }
         let mut buf = vec![0u8; needed as usize];
-        if GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, needed, &mut needed) == 0 {
-            return Err(format!("GetTokenInformation(TokenUser) failed: {}", last_error()));
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return Err(format!(
+                "GetTokenInformation(TokenUser) failed: {}",
+                last_error()
+            ));
         }
         let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
         let sid_len = GetLengthSid(token_user.User.Sid);
@@ -634,7 +695,11 @@ mod windows {
         }
         // Instead of CopySid, we can just copy the bytes
         let mut out = vec![0u8; sid_len as usize];
-        std::ptr::copy_nonoverlapping(token_user.User.Sid as *const u8, out.as_mut_ptr(), sid_len as usize);
+        std::ptr::copy_nonoverlapping(
+            token_user.User.Sid as *const u8,
+            out.as_mut_ptr(),
+            sid_len as usize,
+        );
         Ok(out)
     }
 
@@ -645,8 +710,18 @@ mod windows {
             return Err("GetTokenInformation(TokenGroups) size query failed".into());
         }
         let mut buf = vec![0u8; needed as usize];
-        if GetTokenInformation(token, TokenGroups, buf.as_mut_ptr() as *mut _, needed, &mut needed) == 0 {
-            return Err(format!("GetTokenInformation(TokenGroups) failed: {}", last_error()));
+        if GetTokenInformation(
+            token,
+            TokenGroups,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return Err(format!(
+                "GetTokenInformation(TokenGroups) failed: {}",
+                last_error()
+            ));
         }
         let group_count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
         let after_count = buf.as_ptr().add(size_of::<u32>()) as usize;
@@ -661,7 +736,11 @@ mod windows {
                     return Err("GetLengthSid(Logon SID) failed".into());
                 }
                 let mut out = vec![0u8; sid_len as usize];
-                std::ptr::copy_nonoverlapping(entry.Sid as *const u8, out.as_mut_ptr(), sid_len as usize);
+                std::ptr::copy_nonoverlapping(
+                    entry.Sid as *const u8,
+                    out.as_mut_ptr(),
+                    sid_len as usize,
+                );
                 return Ok(out);
             }
         }
@@ -669,11 +748,28 @@ mod windows {
     }
 
     fn load_or_create_runner_sid(app_data_root: Option<&str>) -> Result<String, String> {
-        let root = app_data_root
-            .map(PathBuf::from)
-            .or_else(|| std::env::var("CODE_DWELLER_APP_DATA_ROOT").ok().map(PathBuf::from))
-            .or_else(|| std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("CodeDweller")))
-            .unwrap_or_else(|| PathBuf::from(r"E:\.codedweller"));
+        let root = if let Some(root) = app_data_root
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            PathBuf::from(root)
+        } else if let Ok(root) = std::env::var("CODE_DWELLER_APP_DATA_ROOT") {
+            let trimmed = root.trim();
+            if trimmed.is_empty() {
+                return Err("CODE_DWELLER_APP_DATA_ROOT was empty".to_string());
+            }
+            PathBuf::from(trimmed)
+        } else if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if trimmed.is_empty() {
+                return Err("LOCALAPPDATA was empty".to_string());
+            }
+            PathBuf::from(trimmed).join("CodeDweller")
+        } else {
+            return Err(
+                "cannot resolve Code Dweller app-data root for restricted runner SID".to_string(),
+            );
+        };
         let path = root.join("security").join("restricted-runner-sid.txt");
         if let Ok(existing) = std::fs::read_to_string(&path) {
             let sid = existing.trim();
@@ -730,7 +826,9 @@ mod windows {
         if res != ERROR_SUCCESS {
             return Err(format!("SetEntriesInAclW(TokenDefaultDacl) failed: {res}"));
         }
-        let mut info = TokenDefaultDaclInfo { default_dacl: p_new_dacl };
+        let mut info = TokenDefaultDaclInfo {
+            default_dacl: p_new_dacl,
+        };
         let ok = SetTokenInformation(
             token,
             TokenDefaultDacl,
@@ -742,7 +840,10 @@ mod windows {
             LocalFree(p_new_dacl as HLOCAL);
         }
         if ok == 0 {
-            return Err(format!("SetTokenInformation(TokenDefaultDacl) failed: {}", last_err));
+            return Err(format!(
+                "SetTokenInformation(TokenDefaultDacl) failed: {}",
+                last_err
+            ));
         }
         Ok(())
     }
@@ -913,14 +1014,24 @@ mod windows {
             return;
         }
         unsafe {
-            let _ = add_registry_deny_ace(r"Software\Microsoft\Windows\CurrentVersion\Run", psid as *mut c_void);
-            let _ = add_registry_deny_ace(r"Software\Microsoft\Windows\CurrentVersion\RunOnce", psid as *mut c_void);
+            let _ = add_registry_deny_ace(
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                psid as *mut c_void,
+            );
+            let _ = add_registry_deny_ace(
+                r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+                psid as *mut c_void,
+            );
         }
         for p in paths {
-            if p.trim().is_empty() { continue; }
+            if p.trim().is_empty() {
+                continue;
+            }
             apply_file_deny(psid as *mut c_void, p);
         }
-        unsafe { LocalFree(psid as HLOCAL); }
+        unsafe {
+            LocalFree(psid as HLOCAL);
+        }
     }
 
     fn apply_file_deny(psid: *mut c_void, file_path: &str) {
@@ -1123,9 +1234,12 @@ mod windows {
     fn wide_null(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain(iter::once(0)).collect()
     }
-    
+
     fn wide_null_str(value: &str) -> Vec<u16> {
-        OsStr::new(value).encode_wide().chain(iter::once(0)).collect()
+        OsStr::new(value)
+            .encode_wide()
+            .chain(iter::once(0))
+            .collect()
     }
 
     fn wide_mut(value: &str) -> Vec<u16> {
@@ -1195,9 +1309,8 @@ mod windows {
 
         #[test]
         fn windows_shell_command_line_round_trips_command_as_one_argument() {
-            let powershell = Path::new(
-                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-            );
+            let powershell =
+                Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
             for command in [
                 r#"Write-Output 'hello world'"#,
                 r#"Write-Output \"quoted value\""#,
@@ -1208,8 +1321,8 @@ mod windows {
             ] {
                 let encoded = restricted_shell_command_line_with_path(powershell, command)
                     .expect("command line");
-                let encoded = String::from_utf16(&encoded[..encoded.len() - 1])
-                    .expect("UTF-16 command line");
+                let encoded =
+                    String::from_utf16(&encoded[..encoded.len() - 1]).expect("UTF-16 command line");
                 assert_eq!(
                     decode_windows_command_line(&encoded),
                     vec![
@@ -1442,7 +1555,10 @@ mod tests {
         for (command, expected) in [
             ("Get-ChildItem src", Expected::Redirect("list_directory")),
             // Pipe commands fall through (shell metacharacter, no redirect).
-            ("Get-ChildItem . | ForEach-Object { $_.Name }", Expected::AllowContained),
+            (
+                "Get-ChildItem . | ForEach-Object { $_.Name }",
+                Expected::AllowContained,
+            ),
             ("ls src", Expected::Redirect("list_directory")),
             ("ls -la", Expected::AllowContained),
             ("Get-Content small.txt", Expected::Redirect("read_file")),

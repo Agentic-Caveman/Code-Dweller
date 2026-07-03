@@ -88,17 +88,44 @@ pub fn resolve_source_input(
 ) -> Result<ResolvedSourceInput, PathResolutionError> {
     match input {
         SourceInputName::Path { named } => {
-            let path = PathBuf::from(named.trim());
+            let authored_path = PathBuf::from(named.trim());
+            let path = if authored_path.is_absolute() {
+                authored_path
+            } else if authored_path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                let candidate = approved_roots
+                    .iter()
+                    .rev()
+                    .next()
+                    .map(|root| root.join(&authored_path))
+                    .unwrap_or(authored_path);
+                if !inside_approved_root(&candidate, approved_roots) {
+                    return Err(PathResolutionError::SourceOutsideApprovedRoot {
+                        named: named.clone(),
+                    });
+                }
+                candidate
+            } else {
+                approved_roots
+                    .iter()
+                    .rev()
+                    .map(|root| root.join(&authored_path))
+                    .find(|candidate| {
+                        candidate.exists() && inside_approved_root(candidate, approved_roots)
+                    })
+                    .unwrap_or(authored_path)
+            };
             if !path.exists() {
                 return Err(PathResolutionError::SourceMissing {
                     named: named.clone(),
                 });
             }
-            let metadata = std::fs::metadata(&path).map_err(|_| {
-                PathResolutionError::SourceUnreadable {
+            let metadata =
+                std::fs::metadata(&path).map_err(|_| PathResolutionError::SourceUnreadable {
                     named: named.clone(),
-                }
-            })?;
+                })?;
             let kind = if metadata.is_dir() {
                 ResolvedInputKind::Directory
             } else {
@@ -203,10 +230,7 @@ pub fn resolve_authored_output(
             write_scope: WriteScope::None,
         }),
         OutputKind::TheCave => Ok(DerivedOutput {
-            root: resolve_output_target(
-                &authored_target(the_cave, authored_path),
-                approved_roots,
-            )?,
+            root: resolve_output_target(&authored_target(the_cave, authored_path), approved_roots)?,
             source_root_write: false,
             artifact_write: true,
             write_scope: WriteScope::DeclaredOutputRootOnly,
@@ -256,7 +280,9 @@ fn resolve_output_target(
     }
     // Canonicalize the existing portion; an unresolved nested remainder is left
     // as authored (it is created on first write).
-    let resolved = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+    let resolved = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
     Ok(ResolvedOutputRoot {
         path: resolved.to_string_lossy().to_string(),
         parent_exists: true,
@@ -322,6 +348,79 @@ mod tests {
     }
 
     #[test]
+    fn relative_source_input_resolves_against_source_root() {
+        let cave = temp_dir();
+        let source_root = temp_dir();
+        let file = source_root.join("package.json");
+        std::fs::write(&file, "{}").unwrap();
+        let input = SourceInputName::Path {
+            named: "package.json".to_string(),
+        };
+
+        let resolved =
+            resolve_source_input(&input, &[cave.clone(), source_root.clone()]).expect("resolves");
+
+        assert!(resolved.exists);
+        assert!(resolved.approved_root);
+        assert_eq!(
+            Path::new(&resolved.path),
+            file.canonicalize().unwrap().as_path()
+        );
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn relative_source_input_outside_approved_root_is_rejected() {
+        let root = temp_dir();
+        let other = temp_dir();
+        let file = other.join("package.json");
+        std::fs::write(&file, "{}").unwrap();
+        let input = SourceInputName::Path {
+            named: format!(
+                "../{}/package.json",
+                other.file_name().unwrap().to_string_lossy()
+            ),
+        };
+
+        let err = resolve_source_input(&input, &[root.clone()]).unwrap_err();
+
+        assert_eq!(err.code(), "source_outside_approved_root");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(other);
+    }
+
+    #[test]
+    fn missing_relative_source_input_still_reports_source_input_missing() {
+        let root = temp_dir();
+        let input = SourceInputName::Path {
+            named: "missing-package.json".to_string(),
+        };
+
+        let err = resolve_source_input(&input, &[root.clone()]).unwrap_err();
+
+        assert_eq!(err.code(), "source_input_missing");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn absolute_source_input_policy_unchanged() {
+        let root = temp_dir();
+        let other = temp_dir();
+        let file = other.join("package.json");
+        std::fs::write(&file, "{}").unwrap();
+        let input = SourceInputName::Path {
+            named: file.to_string_lossy().to_string(),
+        };
+
+        let err = resolve_source_input(&input, &[root.clone()]).unwrap_err();
+
+        assert_eq!(err.code(), "source_outside_approved_root");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(other);
+    }
+
+    #[test]
     fn source_outside_approved_root_fails() {
         let root = temp_dir();
         let other = temp_dir();
@@ -364,7 +463,10 @@ mod tests {
         assert!(!derived.source_root_write);
         assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
         assert!(derived.root.path.contains("audits"));
-        assert!(!Path::new(&derived.root.path).exists(), "not created at resolution");
+        assert!(
+            !Path::new(&derived.root.path).exists(),
+            "not created at resolution"
+        );
         let _ = std::fs::remove_dir_all(cave);
         let _ = std::fs::remove_dir_all(src);
     }
@@ -376,9 +478,8 @@ mod tests {
         let src = temp_dir();
         let other = temp_dir();
         let output = the_cave_output(Some(&other.join("x").to_string_lossy()));
-        let err =
-            resolve_authored_output(Some(&output), &cave, &src, &[cave.clone(), src.clone()])
-                .unwrap_err();
+        let err = resolve_authored_output(Some(&output), &cave, &src, &[cave.clone(), src.clone()])
+            .unwrap_err();
         assert_eq!(err.code(), "output_outside_approved_root");
         let _ = std::fs::remove_dir_all(cave);
         let _ = std::fs::remove_dir_all(src);
@@ -393,8 +494,8 @@ mod tests {
     fn omitted_output_low_level_fallback_is_creatable_cave_record() {
         let cave = temp_dir();
         let src = temp_dir();
-        let derived =
-            resolve_authored_output(None, &cave, &src, &[cave.clone(), src.clone()]).expect("resolves");
+        let derived = resolve_authored_output(None, &cave, &src, &[cave.clone(), src.clone()])
+            .expect("resolves");
         assert!(derived.root.creatable);
         assert!(derived.root.parent_exists);
         assert!(derived.artifact_write);
@@ -402,7 +503,10 @@ mod tests {
         assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
         // Destination is the_cave, never empty/placeholder.
         assert!(!derived.root.path.is_empty());
-        assert!(crate::path_safety::contains(&cave, Path::new(&derived.root.path)));
+        assert!(crate::path_safety::contains(
+            &cave,
+            Path::new(&derived.root.path)
+        ));
         let _ = std::fs::remove_dir_all(cave);
         let _ = std::fs::remove_dir_all(src);
     }
@@ -453,7 +557,10 @@ mod tests {
         assert!(derived.source_root_write);
         assert!(derived.artifact_write);
         assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
-        assert!(crate::path_safety::contains(&src, Path::new(&derived.root.path)));
+        assert!(crate::path_safety::contains(
+            &src,
+            Path::new(&derived.root.path)
+        ));
         let _ = std::fs::remove_dir_all(cave);
         let _ = std::fs::remove_dir_all(src);
     }
@@ -466,8 +573,7 @@ mod tests {
         let root = temp_dir();
         let file = root.join("input.json");
         std::fs::write(&file, "{}").unwrap();
-        let weird_root =
-            PathBuf::from(format!("\\\\?\\{}", root.to_string_lossy().to_uppercase()));
+        let weird_root = PathBuf::from(format!("\\\\?\\{}", root.to_string_lossy().to_uppercase()));
         let input = SourceInputName::Path {
             named: file.to_string_lossy().to_string(),
         };
@@ -584,7 +690,10 @@ mod tests {
         assert!(derived_s5.artifact_write);
         assert!(!derived_s5.source_root_write);
         assert_eq!(derived_s5.write_scope, WriteScope::DeclaredOutputRootOnly);
-        assert!(derived_s5.root.path.contains("audits/tauri-pentest/synthesis"));
+        assert!(derived_s5
+            .root
+            .path
+            .contains("audits/tauri-pentest/synthesis"));
 
         // §6 external_read: Output{kind: the_cave, path: research/controller-divergence}
         let spec_s6 = OutputSpec {
@@ -597,7 +706,10 @@ mod tests {
         assert!(derived_s6.artifact_write);
         assert!(!derived_s6.source_root_write);
         assert_eq!(derived_s6.write_scope, WriteScope::DeclaredOutputRootOnly);
-        assert!(derived_s6.root.path.contains("research/controller-divergence"));
+        assert!(derived_s6
+            .root
+            .path
+            .contains("research/controller-divergence"));
 
         // §7 output:none: Output{kind: none}
         let spec_s7 = OutputSpec {

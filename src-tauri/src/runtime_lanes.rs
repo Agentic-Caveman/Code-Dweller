@@ -119,8 +119,6 @@ pub struct RuntimeLaneResolution {
     pub migration_notice_required: bool,
 }
 
-
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeLaneState {
@@ -152,8 +150,6 @@ pub struct RuntimeLaunchResolution {
     pub detected_gpu_count: usize,
 }
 
-
-
 #[tauri::command]
 pub fn runtime_lane_get_state(
     app: AppHandle,
@@ -161,8 +157,6 @@ pub fn runtime_lane_get_state(
 ) -> CommandResult<RuntimeLaneState> {
     runtime_lane_state(app, paths.inner(), DEFAULT_MODEL_ESTIMATE_MB)
 }
-
-
 
 pub fn initialize_runtime_lane(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
     let _ = runtime_lane_state(app.clone(), paths, DEFAULT_MODEL_ESTIMATE_MB)?;
@@ -181,7 +175,9 @@ pub(crate) fn runtime_lane_state(
     // return the cached state directly without re-detecting.
     if let Some(ref prev) = previous {
         if let Ok(age) = chrono::DateTime::parse_from_rfc3339(&prev.detection.detected_at) {
-            let age_secs = chrono::Local::now().signed_duration_since(age).num_seconds();
+            let age_secs = chrono::Local::now()
+                .signed_duration_since(age)
+                .num_seconds();
             if age_secs < 60 {
                 return Ok(prev.clone());
             }
@@ -198,7 +194,9 @@ pub(crate) fn resolve_launch_runtime(
     profile_parallel: Option<u32>,
 ) -> CommandResult<RuntimeLaunchResolution> {
     let state = runtime_lane_state(app.clone(), paths, model_estimate_mb)?;
-    let parallel = profile_parallel.unwrap_or(state.recommended_parallel).max(1);
+    let parallel = profile_parallel
+        .unwrap_or(state.recommended_parallel)
+        .max(1);
     write_model_launch_config(paths, &state, parallel, true)?;
     Ok(RuntimeLaunchResolution {
         lane: state.resolved.lane,
@@ -244,7 +242,9 @@ fn state_from_detection(
         chunk: "T-28".to_string(),
         data_root: paths.data_root.to_string_lossy().to_string(),
         store_path: store_path(paths).to_string_lossy().to_string(),
-        model_launch_config_path: model_launch_config_path(paths).to_string_lossy().to_string(),
+        model_launch_config_path: model_launch_config_path(paths)
+            .to_string_lossy()
+            .to_string(),
         last_known_cuda: detection.cuda_version.clone(),
         last_known_gpus: detection.gpus.clone(),
         last_known_lane: final_resolved.lane,
@@ -260,52 +260,51 @@ fn state_from_detection(
     Ok(state)
 }
 
-
-
-
 fn resolve_lane(detection: &RuntimeDetection) -> RuntimeLaneResolution {
     let wsl_blocked_by_opt_in =
         detection.running_under_wsl && detection.wsl_available && !detection.wsl_opt_in_enabled;
-    let (lane, reason) = if detection.running_under_wsl
-        && detection.wsl_available
-        && detection.wsl_opt_in_enabled
-    {
-        (
-            RuntimeLane::Wsl2,
-            "Running under WSL2 and WSL integration is explicitly enabled.".to_string(),
-        )
-    } else if detection
-        .gpus
-        .iter()
-        .any(|gpu| is_blackwell_gpu(gpu) && cuda_at_least(detection, 12, 8))
-    {
-        (
-            RuntimeLane::CudaBlackwell,
-            "RTX 50-series or SM120 GPU with CUDA 12.8+ detected.".to_string(),
-        )
-    } else if detection
-        .gpus
-        .iter()
-        .any(|gpu| is_modern_cuda_gpu(gpu) && cuda_at_least(detection, 12, 0))
-    {
-        (
-            RuntimeLane::CudaModern,
-            "RTX 30/40-series GPU with CUDA 12+ detected.".to_string(),
-        )
-    } else if !detection.gpus.is_empty() && detection.cuda_major.unwrap_or(0) > 0 {
-        (
-            RuntimeLane::CudaLegacy,
-            "CUDA-capable GPU detected below the modern CUDA lane.".to_string(),
-        )
-    } else {
-        (
-            RuntimeLane::CpuOnly,
-            "No compatible CUDA GPU detected; using bundled CPU runtime.".to_string(),
-        )
-    };
+    let (lane, reason) =
+        if detection.running_under_wsl && detection.wsl_available && detection.wsl_opt_in_enabled {
+            (
+                RuntimeLane::Wsl2,
+                "Running under WSL2 and WSL integration is explicitly enabled.".to_string(),
+            )
+        } else if detection
+            .gpus
+            .iter()
+            .any(|gpu| is_blackwell_gpu(gpu) && cuda_at_least(detection, 12, 8))
+        {
+            (
+                RuntimeLane::CudaBlackwell,
+                "RTX 50-series or SM120 GPU with CUDA 12.8+ detected.".to_string(),
+            )
+        } else if detection
+            .gpus
+            .iter()
+            .any(|gpu| is_modern_cuda_gpu(gpu) && cuda_at_least(detection, 12, 0))
+        {
+            (
+                RuntimeLane::CudaModern,
+                "RTX 30/40-series GPU with CUDA 12+ detected.".to_string(),
+            )
+        } else if !detection.gpus.is_empty() && detection.cuda_major.unwrap_or(0) > 0 {
+            (
+                RuntimeLane::CudaLegacy,
+                "CUDA-capable GPU detected below the modern CUDA lane.".to_string(),
+            )
+        } else {
+            (
+                RuntimeLane::CpuOnly,
+                "No compatible CUDA GPU detected; using bundled CPU runtime.".to_string(),
+            )
+        };
 
     let compatible_fallbacks = match lane {
-        RuntimeLane::CudaBlackwell => vec![RuntimeLane::CudaModern, RuntimeLane::CudaLegacy, RuntimeLane::CpuOnly],
+        RuntimeLane::CudaBlackwell => vec![
+            RuntimeLane::CudaModern,
+            RuntimeLane::CudaLegacy,
+            RuntimeLane::CpuOnly,
+        ],
         RuntimeLane::CudaModern => vec![RuntimeLane::CudaLegacy, RuntimeLane::CpuOnly],
         RuntimeLane::CudaLegacy => vec![RuntimeLane::CpuOnly],
         RuntimeLane::Wsl2 => vec![RuntimeLane::CpuOnly],
@@ -361,7 +360,10 @@ fn detect_nvidia() -> (Vec<RuntimeGpuInfo>, Option<String>, String) {
         return (
             Vec::new(),
             None,
-            format!("nvidia-smi not found at known paths: {}", NVIDIA_SMI_PATHS.join(", ")),
+            format!(
+                "nvidia-smi not found at known paths: {}",
+                NVIDIA_SMI_PATHS.join(", ")
+            ),
         );
     };
 
@@ -397,7 +399,10 @@ fn detect_nvidia() -> (Vec<RuntimeGpuInfo>, Option<String>, String) {
         return (
             Vec::new(),
             cuda_version,
-            format!("nvidia-smi exited nonzero at known path: {}", path.display()),
+            format!(
+                "nvidia-smi exited nonzero at known path: {}",
+                path.display()
+            ),
         );
     }
     let gpus = String::from_utf8_lossy(&output.stdout)
@@ -419,7 +424,10 @@ fn parse_gpu_line(line: &str) -> Option<RuntimeGpuInfo> {
     let index = parts[0].parse::<u32>().ok()?;
     let total = parts[2].parse::<u64>().ok()?;
     let used = parts[3].parse::<u64>().ok()?;
-    let compute_capability = parts.get(4).map(|value| value.to_string()).filter(|value| !value.is_empty());
+    let compute_capability = parts
+        .get(4)
+        .map(|value| value.to_string())
+        .filter(|value| !value.is_empty());
     let sm = compute_capability
         .as_deref()
         .and_then(|value| parse_compute_capability_sm(value));
@@ -642,7 +650,10 @@ fn model_launch_config_path(paths: &CodeDwellerPaths) -> PathBuf {
     paths.config.join("model-launch.json")
 }
 
-fn read_store_state(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<Option<RuntimeLaneState>> {
+fn read_store_state(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+) -> CommandResult<Option<RuntimeLaneState>> {
     let path = store_path(paths);
     if !path.is_file() {
         return Ok(None);
@@ -655,7 +666,11 @@ fn read_store_state(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<
         .and_then(|value| serde_json::from_value::<RuntimeLaneState>(value).ok()))
 }
 
-fn write_store_state(app: &AppHandle, paths: &CodeDwellerPaths, state: &RuntimeLaneState) -> CommandResult<()> {
+fn write_store_state(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &RuntimeLaneState,
+) -> CommandResult<()> {
     let path = store_path(paths);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -713,7 +728,9 @@ fn write_model_launch_config(
             "updatedAt": now(),
         }),
     )
-    .map_err(|error| CommandError::ModelControlFailed(format!("write model launch config: {error}")))
+    .map_err(|error| {
+        CommandError::ModelControlFailed(format!("write model launch config: {error}"))
+    })
 }
 
 fn write_json<T: Serialize, P: AsRef<Path>>(path: P, value: &T) -> std::io::Result<()> {
@@ -734,4 +751,3 @@ fn read_json<P: AsRef<Path>>(path: P) -> Option<Value> {
 fn now() -> String {
     Local::now().to_rfc3339()
 }
-

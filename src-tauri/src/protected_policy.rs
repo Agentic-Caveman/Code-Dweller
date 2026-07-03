@@ -22,12 +22,12 @@
 //! file under `config/` whose name (`protected-boundary-policy.json`) is itself
 //! a hard-deny target, so the agent cannot rewrite its own policy.
 
+use crate::autonomous::AutonomousMode;
 use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
     protected_boundary::{self, ClassifiedAction},
 };
-use crate::autonomous::AutonomousMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -621,10 +621,7 @@ mod tests {
     /// Route a write to a soul/boot path (a built-in protected boundary).
     /// Existing routing tests are origin-agnostic, so they default to an
     /// agent-originated request (the historical, more-restricted behaviour).
-    fn route_soul_write(
-        config: &ProtectedPolicyConfig,
-        mode: AutonomousMode,
-    ) -> PolicyRouting {
+    fn route_soul_write(config: &ProtectedPolicyConfig, mode: AutonomousMode) -> PolicyRouting {
         route_soul_write_as(config, mode, ActionOrigin::AgentSubprocess)
     }
 
@@ -664,7 +661,10 @@ mod tests {
         let routing = route_soul_write(&ProtectedPolicyConfig::default(), AutonomousMode::Manual);
         assert!(routing.protected_boundary);
         assert!(!routing.hard_deny);
-        assert!(routing.protected_policy.is_none(), "policy inert in Manual mode");
+        assert!(
+            routing.protected_policy.is_none(),
+            "policy inert in Manual mode"
+        );
         assert_eq!(routing.policy_decision, PolicyDecision::Prompt);
     }
 
@@ -675,7 +675,10 @@ mod tests {
         let config = config_with_builtin("soul_boot", ProtectedPolicy::AlwaysAllow);
         let manual = route_soul_write(&config, AutonomousMode::Manual);
         assert_eq!(manual.policy_decision, PolicyDecision::Prompt);
-        assert!(manual.protected_policy.is_none(), "policy inert in Manual mode");
+        assert!(
+            manual.protected_policy.is_none(),
+            "policy inert in Manual mode"
+        );
 
         let autonomous = route_soul_write(&config, AutonomousMode::Autonomous);
         assert_eq!(autonomous.policy_decision, PolicyDecision::Allow);
@@ -689,7 +692,10 @@ mod tests {
         let config = config_with_builtin("soul_boot", ProtectedPolicy::AlwaysDeny);
         let manual = route_soul_write(&config, AutonomousMode::Manual);
         assert_eq!(manual.policy_decision, PolicyDecision::Prompt);
-        assert!(manual.protected_policy.is_none(), "policy inert in Manual mode");
+        assert!(
+            manual.protected_policy.is_none(),
+            "policy inert in Manual mode"
+        );
 
         let autonomous = route_soul_write(&config, AutonomousMode::Autonomous);
         assert_eq!(autonomous.policy_decision, PolicyDecision::Deny);
@@ -966,12 +972,7 @@ mod tests {
         assert_eq!(routing.policy_decision, PolicyDecision::Deny);
 
         // A sibling file in the same directory does NOT match the file entry.
-        let sibling = write_args(
-            &paths
-                .source_root
-                .join("config/other.env")
-                .to_string_lossy(),
-        );
+        let sibling = write_args(&paths.source_root.join("config/other.env").to_string_lossy());
         let classified = classify_action("write_file", &sibling, &paths);
         let routing = route_action(
             &classified,
@@ -1147,7 +1148,11 @@ mod tests {
         CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root)
     }
 
-    fn route_cmd(command: &str, config: &ProtectedPolicyConfig, mode: AutonomousMode) -> PolicyRouting {
+    fn route_cmd(
+        command: &str,
+        config: &ProtectedPolicyConfig,
+        mode: AutonomousMode,
+    ) -> PolicyRouting {
         route_cmd_as(command, config, mode, ActionOrigin::AgentSubprocess)
     }
 
@@ -1182,8 +1187,15 @@ mod tests {
             "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md x\"";
 
         // Default: prompt.
-        let routing = route_cmd(cmd, &ProtectedPolicyConfig::default(), AutonomousMode::Manual);
-        assert_eq!(routing.matched_boundary.as_deref(), Some("builtin:soul_boot"));
+        let routing = route_cmd(
+            cmd,
+            &ProtectedPolicyConfig::default(),
+            AutonomousMode::Manual,
+        );
+        assert_eq!(
+            routing.matched_boundary.as_deref(),
+            Some("builtin:soul_boot")
+        );
         assert_eq!(routing.policy_decision, PolicyDecision::Prompt);
 
         // always_deny on soul_boot denies it.
@@ -1198,24 +1210,47 @@ mod tests {
     #[test]
     fn shell_soul_read_only_distinguishes_read_from_mutation() {
         let config = config_with_builtin("soul_boot", ProtectedPolicy::ReadOnly);
-        let read_cmd = "powershell -Command \"Get-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md\"";
+        let read_cmd =
+            "powershell -Command \"Get-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md\"";
         let write_cmd = "powershell -Command \"Set-Content $env:USERPROFILE\\.codedweller\\boot\\CAVEMAN.md x\"";
 
         // Autonomous: read_only allows reads, prompts on mutations.
         let read_auto = route_cmd(read_cmd, &config, AutonomousMode::Autonomous);
-        assert_eq!(read_auto.matched_boundary.as_deref(), Some("builtin:soul_boot"));
-        assert_eq!(read_auto.policy_decision, PolicyDecision::Allow, "read under read_only in Autonomous");
+        assert_eq!(
+            read_auto.matched_boundary.as_deref(),
+            Some("builtin:soul_boot")
+        );
+        assert_eq!(
+            read_auto.policy_decision,
+            PolicyDecision::Allow,
+            "read under read_only in Autonomous"
+        );
 
         let write_auto = route_cmd(write_cmd, &config, AutonomousMode::Autonomous);
-        assert_eq!(write_auto.policy_decision, PolicyDecision::Prompt, "mutation under read_only in Autonomous");
+        assert_eq!(
+            write_auto.policy_decision,
+            PolicyDecision::Prompt,
+            "mutation under read_only in Autonomous"
+        );
 
         // Manual: policy inert — both prompt regardless of read_only setting.
         let read_manual = route_cmd(read_cmd, &config, AutonomousMode::Manual);
-        assert_eq!(read_manual.matched_boundary.as_deref(), Some("builtin:soul_boot"));
-        assert_eq!(read_manual.policy_decision, PolicyDecision::Prompt, "read in Manual always prompts");
+        assert_eq!(
+            read_manual.matched_boundary.as_deref(),
+            Some("builtin:soul_boot")
+        );
+        assert_eq!(
+            read_manual.policy_decision,
+            PolicyDecision::Prompt,
+            "read in Manual always prompts"
+        );
 
         let write_manual = route_cmd(write_cmd, &config, AutonomousMode::Manual);
-        assert_eq!(write_manual.policy_decision, PolicyDecision::Prompt, "mutation in Manual always prompts");
+        assert_eq!(
+            write_manual.policy_decision,
+            PolicyDecision::Prompt,
+            "mutation in Manual always prompts"
+        );
     }
 
     // Permission-control mutation through a shell wrapper is hard-denied and is
@@ -1255,7 +1290,10 @@ mod tests {
     #[test]
     fn origin_resolution_and_user_agent_split() {
         assert_eq!(ActionOrigin::UserUi.as_str(), "user-ui");
-        assert_eq!(ActionOrigin::UserApprovedBroker.as_str(), "user-approved-broker");
+        assert_eq!(
+            ActionOrigin::UserApprovedBroker.as_str(),
+            "user-approved-broker"
+        );
         assert_eq!(ActionOrigin::AgentSubprocess.as_str(), "agent-subprocess");
         assert_eq!(
             ActionOrigin::AutonomousPreapproved.as_str(),
@@ -1269,7 +1307,11 @@ mod tests {
 
         // A caller-declared origin always wins.
         assert_eq!(
-            ActionOrigin::resolve(Some(ActionOrigin::UserUi), AutonomousMode::Autonomous, false),
+            ActionOrigin::resolve(
+                Some(ActionOrigin::UserUi),
+                AutonomousMode::Autonomous,
+                false
+            ),
             ActionOrigin::UserUi
         );
         // An explicit per-call user grant is a broker approval.
@@ -1305,8 +1347,11 @@ mod tests {
             ActionOrigin::AgentSubprocess,
             ActionOrigin::AutonomousPreapproved,
         ] {
-            let routing =
-                route_soul_write_as(&ProtectedPolicyConfig::default(), AutonomousMode::Manual, origin);
+            let routing = route_soul_write_as(
+                &ProtectedPolicyConfig::default(),
+                AutonomousMode::Manual,
+                origin,
+            );
             assert!(
                 routing.protected_boundary,
                 "{} should reach a protected boundary",
@@ -1391,15 +1436,21 @@ mod tests {
         // Default policy: both origins prompt (no collapse, nothing to diverge).
         let default = ProtectedPolicyConfig::default();
         let user = route_persistence_as(&default, AutonomousMode::Manual, ActionOrigin::UserUi);
-        let agent =
-            route_persistence_as(&default, AutonomousMode::Manual, ActionOrigin::AgentSubprocess);
+        let agent = route_persistence_as(
+            &default,
+            AutonomousMode::Manual,
+            ActionOrigin::AgentSubprocess,
+        );
         assert_eq!(user.policy_decision, PolicyDecision::Prompt);
         assert_eq!(agent.policy_decision, PolicyDecision::Prompt);
 
         // always_deny: agent origin is still denied, not upgraded to prompt.
         let deny = config_with_builtin("host_persistence", ProtectedPolicy::AlwaysDeny);
-        let agent_deny =
-            route_persistence_as(&deny, AutonomousMode::Autonomous, ActionOrigin::AgentSubprocess);
+        let agent_deny = route_persistence_as(
+            &deny,
+            AutonomousMode::Autonomous,
+            ActionOrigin::AgentSubprocess,
+        );
         assert_eq!(agent_deny.policy_decision, PolicyDecision::Deny);
     }
 

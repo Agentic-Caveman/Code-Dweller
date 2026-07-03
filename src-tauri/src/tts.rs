@@ -263,8 +263,6 @@ pub struct TtsTranscribeResult {
     pub replaces_web_speech_noop: bool,
 }
 
-
-
 // PLACEHOLDER: tts_get_state runs on every Integrations-tab visit and Settings open.
 // Intended: hardware detection (nvidia-smi, GPU enumeration) and engine availability
 // probes before dispatching to the blocking pool.
@@ -278,7 +276,9 @@ pub async fn tts_get_state(
     let spawn_count = runtime.spawn_count();
     tauri::async_runtime::spawn_blocking(move || tts_state(&paths, spawn_count))
         .await
-        .map_err(|error| CommandError::ModelControlFailed(format!("tts state task failed: {error}")))?
+        .map_err(|error| {
+            CommandError::ModelControlFailed(format!("tts state task failed: {error}"))
+        })?
 }
 
 #[tauri::command]
@@ -323,7 +323,12 @@ pub fn tts_connect_cloud_provider(
         CommandError::ModelControlFailed(format!("store TTS provider key: {error}"))
     })?;
     let settings = load_settings(paths.inner())?;
-    provider_card(paths.inner(), request.provider, &settings, TtsEngineId::Kokoro)
+    provider_card(
+        paths.inner(),
+        request.provider,
+        &settings,
+        TtsEngineId::Kokoro,
+    )
 }
 
 #[tauri::command]
@@ -447,8 +452,6 @@ pub(crate) fn tts_transcribe_inner(
     })
 }
 
-
-
 // PLACEHOLDER: intended to probe managed sidecar status, check engine installs,
 // detect hardware (nvidia-smi / GPU), and return live provider connection state.
 // Currently reflects persisted settings only — no live engine probing.
@@ -471,9 +474,10 @@ fn tts_state(paths: &CodeDwellerPaths, spawn_count: u64) -> CommandResult<TtsSta
         data_root: paths.data_root.to_string_lossy().to_string(),
         settings_path: settings_path(paths).to_string_lossy().to_string(),
         voice_root: voice_root(paths).to_string_lossy().to_string(),
-        ffmpeg_available: false,  // PLACEHOLDER: real ffmpeg probe
-        ffmpeg_path: None,        // PLACEHOLDER: real ffmpeg path detection
-        hardware_recommendation: "PLACEHOLDER: hardware recommendation pending engine wiring.".to_string(),
+        ffmpeg_available: false, // PLACEHOLDER: real ffmpeg probe
+        ffmpeg_path: None,       // PLACEHOLDER: real ffmpeg path detection
+        hardware_recommendation: "PLACEHOLDER: hardware recommendation pending engine wiring."
+            .to_string(),
         recommended_engine: recommended,
         inference_slots_saturated: false,
         settings,
@@ -540,7 +544,10 @@ fn provider_card(
 // or FasterQwen3TTS clone), stream audio chunks to the output device, and open the
 // audio stream before generation completes.
 // Toggle state (chat_tts_enabled / system_voice_enabled) is real and respected.
-fn tts_speak_inner(paths: &CodeDwellerPaths, request: TtsSpeakRequest) -> CommandResult<TtsSpeakResult> {
+fn tts_speak_inner(
+    paths: &CodeDwellerPaths,
+    request: TtsSpeakRequest,
+) -> CommandResult<TtsSpeakResult> {
     let mut settings = load_settings(paths)?;
     let channel_enabled = match request.channel.as_str() {
         "system" => settings.system_voice_enabled,
@@ -553,8 +560,8 @@ fn tts_speak_inner(paths: &CodeDwellerPaths, request: TtsSpeakRequest) -> Comman
     Ok(TtsSpeakResult {
         spoken: channel_enabled,
         engine: settings.selected_engine,
-        route: String::new(),         // PLACEHOLDER: cpu / gpu routing
-        audio_path: String::new(),    // PLACEHOLDER: path to synthesized audio file
+        route: String::new(),      // PLACEHOLDER: cpu / gpu routing
+        audio_path: String::new(), // PLACEHOLDER: path to synthesized audio file
         first_chunk_stream_opened: false,
         ffmpeg_available: false,
         text: request.text,
@@ -572,7 +579,11 @@ fn run_voice_clone_checks(input: &TtsVoiceCheckInput) -> TtsVoiceCheckResult {
     }
     checks.push("Checking length…".to_string());
     if input.duration_seconds < 3.0 {
-        return failed("Recording too short — need at least 3 seconds.", "duration", checks);
+        return failed(
+            "Recording too short — need at least 3 seconds.",
+            "duration",
+            checks,
+        );
     }
     let auto_trimmed_to_seconds = (input.duration_seconds > 15.0).then_some(15.0);
     checks.push("Checking audio quality…".to_string());
@@ -580,7 +591,11 @@ fn run_voice_clone_checks(input: &TtsVoiceCheckInput) -> TtsVoiceCheckResult {
         return failed("Audio quality too low.", "quality", checks);
     }
     if input.active_speech_ratio < 0.60 {
-        return failed("Recording contains too much silence.", "speech-density", checks);
+        return failed(
+            "Recording contains too much silence.",
+            "speech-density",
+            checks,
+        );
     }
     if input.peak_db >= 0.0 {
         return failed(
@@ -590,7 +605,11 @@ fn run_voice_clone_checks(input: &TtsVoiceCheckInput) -> TtsVoiceCheckResult {
         );
     }
     if input.snr_db < 20.0 {
-        return failed("Background noise detected — record in a quiet room.", "snr", checks);
+        return failed(
+            "Background noise detected — record in a quiet room.",
+            "snr",
+            checks,
+        );
     }
     TtsVoiceCheckResult {
         passed: true,
@@ -612,8 +631,6 @@ fn failed(message: &str, stopped_at: &str, checks_run: Vec<String>) -> TtsVoiceC
         ref_text: None,
     }
 }
-
-
 
 fn voices_for_engine(engine: TtsEngineId) -> Vec<String> {
     match engine {

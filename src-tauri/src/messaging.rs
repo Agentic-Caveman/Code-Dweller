@@ -8,7 +8,9 @@ use crate::{
         PermissionResponseDecision,
     },
     secure_keyring,
-    task_board::{self, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus},
+    task_board::{
+        self, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
+    },
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -314,8 +316,6 @@ pub struct MessagingNotificationResult {
     pub notifications: Vec<MessagingNotification>,
 }
 
-
-
 #[tauri::command]
 pub fn messaging_get_state(
     paths: State<'_, CodeDwellerPaths>,
@@ -413,8 +413,6 @@ pub fn messaging_send_proactive_notification(
     send_proactive_notification_inner(paths.inner(), request)
 }
 
-
-
 fn messaging_state(
     paths: &CodeDwellerPaths,
     runtime: &MessagingRuntimeState,
@@ -478,11 +476,20 @@ fn connect_bridge_inner(
         bridge.dedicated_number_recommended = true;
     } else {
         // Telegram / Discord: store the bot token in the keyring (real).
-        let token = request.token.filter(|value| !value.trim().is_empty()).ok_or_else(|| {
-            CommandError::MessagingFailed(format!("{} token is required", request.bridge.label()))
-        })?;
+        let token = request
+            .token
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                CommandError::MessagingFailed(format!(
+                    "{} token is required",
+                    request.bridge.label()
+                ))
+            })?;
         secure_keyring::set(request.bridge.keyring_target(), &token).map_err(|error| {
-            CommandError::MessagingFailed(format!("store {} token: {error}", request.bridge.label()))
+            CommandError::MessagingFailed(format!(
+                "store {} token: {error}",
+                request.bridge.label()
+            ))
         })?;
     }
     save_config(paths, &mut config)?;
@@ -519,7 +526,10 @@ fn update_allowlist_inner(
         .map(|account| account.trim().to_string())
         .filter(|account| !account.is_empty())
         .collect::<Vec<_>>();
-    if !accounts.iter().any(|account| account == &bridge.registered_account) {
+    if !accounts
+        .iter()
+        .any(|account| account == &bridge.registered_account)
+    {
         accounts.insert(0, bridge.registered_account.clone());
     }
     accounts.sort();
@@ -543,10 +553,22 @@ fn receive_message_inner(
     let mut config = load_config(paths)?;
     let bridge = config_bridge_mut(&mut config, request.bridge)?;
     if !bridge.connected {
-        return Ok(rejected_message(request.bridge, request.account, "bridge is disconnected"));
+        return Ok(rejected_message(
+            request.bridge,
+            request.account,
+            "bridge is disconnected",
+        ));
     }
-    if !bridge.allowlist.iter().any(|account| account == &request.account) {
-        return Ok(rejected_message(request.bridge, request.account, "sender is outside the bridge allowlist"));
+    if !bridge
+        .allowlist
+        .iter()
+        .any(|account| account == &request.account)
+    {
+        return Ok(rejected_message(
+            request.bridge,
+            request.account,
+            "sender is outside the bridge allowlist",
+        ));
     }
     if request
         .attachment_kind
@@ -602,10 +624,10 @@ fn send_message_inner(
     save_config(paths, &mut config)?;
     Ok(MessagingSendResult {
         bridge: request.bridge,
-        sent: false,               // PLACEHOLDER: true once sidecar delivery is wired
+        sent: false, // PLACEHOLDER: true once sidecar delivery is wired
         voice_note: request.voice_note.unwrap_or(false),
         text: request.text,
-        voice_note_format: None,   // PLACEHOLDER: Opus format metadata from ffmpeg transcode
+        voice_note_format: None, // PLACEHOLDER: Opus format metadata from ffmpeg transcode
     })
 }
 
@@ -639,7 +661,9 @@ fn task_status_inner(
     let task = task_board::read_tasks(paths)?
         .into_iter()
         .find(|task| task.task_id == request.task_id)
-        .ok_or_else(|| CommandError::MessagingFailed(format!("task not found: {}", request.task_id)))?;
+        .ok_or_else(|| {
+            CommandError::MessagingFailed(format!("task not found: {}", request.task_id))
+        })?;
     Ok(MessagingTaskResult {
         bridge: request.bridge,
         account: request.account,
@@ -709,7 +733,9 @@ fn review_task_inner(
     let task = tasks
         .iter_mut()
         .find(|task| task.task_id == request.task_id)
-        .ok_or_else(|| CommandError::MessagingFailed(format!("task not found: {}", request.task_id)))?;
+        .ok_or_else(|| {
+            CommandError::MessagingFailed(format!("task not found: {}", request.task_id))
+        })?;
     if task.status != TaskStatus::PendingUserReview {
         return Err(CommandError::MessagingFailed(format!(
             "task is not pending user review: {}",
@@ -718,13 +744,23 @@ fn review_task_inner(
     }
     match request.decision {
         MessagingReviewDecision::Verify => {
-            task_board::transition_task_status(task, TaskStatus::Completed, Some("phone-verified".to_string()));
+            task_board::transition_task_status(
+                task,
+                TaskStatus::Completed,
+                Some("phone-verified".to_string()),
+            );
         }
         MessagingReviewDecision::Reject => {
-            let reason = request.reason.unwrap_or_else(|| "Rejected from phone bridge.".to_string());
+            let reason = request
+                .reason
+                .unwrap_or_else(|| "Rejected from phone bridge.".to_string());
             task.error = Some(reason.clone());
             task.reviewer_notes = Some(reason);
-            task_board::transition_task_status(task, TaskStatus::Cancelled, Some("phone-rejected".to_string()));
+            task_board::transition_task_status(
+                task,
+                TaskStatus::Cancelled,
+                Some("phone-rejected".to_string()),
+            );
         }
     }
     let next = task.clone();
@@ -781,7 +817,11 @@ fn create_bridge_task(
     description: &str,
 ) -> CommandResult<TaskBoardTask> {
     let mut tasks = task_board::read_tasks(paths)?;
-    let task_id = format!("bridge-{}-{}", bridge.as_str(), Local::now().format("%Y%m%d%H%M%S%3f"));
+    let task_id = format!(
+        "bridge-{}-{}",
+        bridge.as_str(),
+        Local::now().format("%Y%m%d%H%M%S%3f")
+    );
     let task = TaskBoardTask {
         id: task_id.clone(),
         task_id: task_id.clone(),
@@ -842,7 +882,11 @@ fn bridge_card(
         id: bridge.bridge,
         label: bridge.bridge.label().to_string(),
         connected,
-        status: if connected { bridge.status.clone() } else { "disconnected".to_string() },
+        status: if connected {
+            bridge.status.clone()
+        } else {
+            "disconnected".to_string()
+        },
         account: bridge.registered_account.clone(),
         allowlist: bridge.allowlist.clone(),
         allowlist_default_only: bridge.allowlist == vec![bridge.registered_account.clone()],
@@ -876,7 +920,11 @@ fn bridge_card(
         secondary_state_signal: format!(
             "{}:{}:{}",
             bridge.status,
-            if connected { "connected" } else { "disconnected" },
+            if connected {
+                "connected"
+            } else {
+                "disconnected"
+            },
             runtime.spawn_count()
         ),
     })
@@ -915,7 +963,11 @@ fn ensure_bridge_sender(
             bridge_id.label()
         )));
     }
-    if !bridge.allowlist.iter().any(|candidate| candidate == account) {
+    if !bridge
+        .allowlist
+        .iter()
+        .any(|candidate| candidate == account)
+    {
         return Err(CommandError::MessagingFailed(
             "sender is outside the bridge allowlist".to_string(),
         ));
@@ -923,7 +975,11 @@ fn ensure_bridge_sender(
     Ok(())
 }
 
-fn rejected_message(bridge: MessagingBridgeId, account: String, reason: &str) -> MessagingMessageResult {
+fn rejected_message(
+    bridge: MessagingBridgeId,
+    account: String,
+    reason: &str,
+) -> MessagingMessageResult {
     MessagingMessageResult {
         bridge,
         account,
@@ -945,7 +1001,10 @@ fn load_config(paths: &CodeDwellerPaths) -> CommandResult<MessagingConfig> {
         CommandError::MessagingFailed(format!("read messaging config {}: {error}", path.display()))
     })?;
     let mut config = serde_json::from_str::<MessagingConfig>(&body).map_err(|error| {
-        CommandError::MessagingFailed(format!("parse messaging config {}: {error}", path.display()))
+        CommandError::MessagingFailed(format!(
+            "parse messaging config {}: {error}",
+            path.display()
+        ))
     })?;
     normalize_config(&mut config);
     Ok(config)
@@ -956,8 +1015,9 @@ fn save_config(paths: &CodeDwellerPaths, config: &mut MessagingConfig) -> Comman
     config.updated_at = now();
     let path = config_path(paths);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::MessagingFailed(format!("create config dir: {error}")))?;
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::MessagingFailed(format!("create config dir: {error}"))
+        })?;
     }
     fs::write(
         &path,
@@ -989,7 +1049,11 @@ fn normalize_config(config: &mut MessagingConfig) {
         MessagingBridgeId::Telegram,
         MessagingBridgeId::Discord,
     ] {
-        if !config.bridges.iter().any(|candidate| candidate.bridge == bridge) {
+        if !config
+            .bridges
+            .iter()
+            .any(|candidate| candidate.bridge == bridge)
+        {
             config.bridges.push(default_bridge(bridge));
         }
     }
@@ -1034,12 +1098,17 @@ fn default_bridge(bridge: MessagingBridgeId) -> MessagingBridgeConfig {
     }
 }
 
-fn config_bridge(config: &MessagingConfig, bridge: MessagingBridgeId) -> CommandResult<&MessagingBridgeConfig> {
+fn config_bridge(
+    config: &MessagingConfig,
+    bridge: MessagingBridgeId,
+) -> CommandResult<&MessagingBridgeConfig> {
     config
         .bridges
         .iter()
         .find(|candidate| candidate.bridge == bridge)
-        .ok_or_else(|| CommandError::MessagingFailed(format!("bridge config missing: {}", bridge.as_str())))
+        .ok_or_else(|| {
+            CommandError::MessagingFailed(format!("bridge config missing: {}", bridge.as_str()))
+        })
 }
 
 fn config_bridge_mut(
@@ -1050,7 +1119,9 @@ fn config_bridge_mut(
         .bridges
         .iter_mut()
         .find(|candidate| candidate.bridge == bridge)
-        .ok_or_else(|| CommandError::MessagingFailed(format!("bridge config missing: {}", bridge.as_str())))
+        .ok_or_else(|| {
+            CommandError::MessagingFailed(format!("bridge config missing: {}", bridge.as_str()))
+        })
 }
 
 fn allowlist_warning() -> String {

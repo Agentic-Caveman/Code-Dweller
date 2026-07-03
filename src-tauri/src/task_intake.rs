@@ -212,7 +212,7 @@ pub(crate) async fn run_intake_for_task_from_app(
     )?;
 
     let messages = build_intake_messages(paths.inner(), &task);
-    match run_auxiliary_inference(app, messages, 1024, 0.1, "task-intake").await {
+    match run_auxiliary_inference(app, messages, 1024, 0.1, "task-intake", None).await {
         Ok(raw) => {
             let proposal = parse_intake_response(&raw);
             let mut tasks = read_tasks(paths.inner())?;
@@ -372,7 +372,7 @@ pub(crate) async fn ensure_ratified_criteria(
     let fallback = ratification_fallback(&task);
     let criteria = match build_ratification_messages(paths.inner(), &task) {
         Ok(messages) => {
-            match run_auxiliary_inference(app, messages, 512, 0.2, "criteria-ratify").await {
+            match run_auxiliary_inference(app, messages, 512, 0.2, "criteria-ratify", None).await {
                 Ok(raw) => {
                     let cleaned = clean_criteria_text(&raw);
                     if cleaned.is_empty() {

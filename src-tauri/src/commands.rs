@@ -42,6 +42,8 @@ pub enum CommandError {
     DataPortabilityFailed(String),
     SecretVaultFailed(String),
     SecretSessionFailed(String),
+    LogsFailed(String),
+    ParserProfileFailed(String),
 }
 
 impl From<io::Error> for CommandError {

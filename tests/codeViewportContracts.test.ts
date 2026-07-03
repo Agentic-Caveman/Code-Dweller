@@ -2,6 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 describe("Code Viewport git diff contracts", () => {
+  test("Agent viewport labels planning and failure review states honestly", () => {
+    const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+
+    expect(source).toContain('needs_planning_review: { label: "Planning Review"');
+    expect(source).toContain('failed_pending_review: { label: "Failure Review"');
+    expect(source).not.toContain('needs_planning_review: { label: "Pending Agent Review"');
+    expect(source).not.toContain('failed_pending_review: { label: "Pending User Review"');
+  });
+
   test("Live Diff tab requests and renders backend git diff bodies", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 
@@ -56,6 +65,25 @@ describe("Code Viewport git diff contracts", () => {
     expect(timelineStoreSource).toContain("useCodeModeStore.getState().recordObservedRead(event);");
     expect(viewportSource).toContain('data-code-observed-read="true"');
     expect(viewportSource).toContain("lines ${observation.startLine}-${observation.endLine}");
+  });
+
+  test("Git tool execution events hydrate Code Mode git state", () => {
+    const backendSource = readFileSync(new URL("../src-tauri/src/tools.rs", import.meta.url), "utf8");
+    const storeSource = readFileSync(new URL("../src/stores/codeModeStore.ts", import.meta.url), "utf8");
+    const timelineStoreSource = readFileSync(new URL("../src/stores/toolTimelineStore.ts", import.meta.url), "utf8");
+
+    expect(backendSource).toContain('"git_status" => git_status(app, paths)');
+    expect(backendSource).toContain('"git_diff" => git_diff(app, paths, args)');
+    expect(backendSource).toContain('"git_branches" => git_branches(app, paths)');
+    expect(backendSource).toContain('"codeModeGitDiff"');
+    expect(backendSource).toContain('"codeModeGitStatus"');
+    expect(backendSource).toContain('"codeModeGitBranches"');
+    expect(storeSource).toContain("function gitStateFromCodeModeEvent(event: ExecutionEvent)");
+    expect(storeSource).toContain('codeModeEvent === "codeModeGitDiff"');
+    expect(storeSource).toContain('codeModeEvent === "codeModeGitStatus"');
+    expect(storeSource).toContain('codeModeEvent === "codeModeGitBranches"');
+    expect(storeSource).toContain("set(gitState)");
+    expect(timelineStoreSource).toContain("useCodeModeStore.getState().recordObservedRead(event);");
   });
 
   test("Project Root aggregate diff totals come from the full git diff, not the truncated tree", () => {

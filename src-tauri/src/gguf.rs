@@ -62,7 +62,11 @@ pub fn resolve_kv_head_metadata(raw: &serde_json::Value) -> (Option<f64>, Option
         return (None, None);
     }
     if let Some(arr) = raw.as_array() {
-        let positive: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).filter(|v| *v > 0.0).collect();
+        let positive: Vec<f64> = arr
+            .iter()
+            .filter_map(|v| v.as_f64())
+            .filter(|v| *v > 0.0)
+            .collect();
         let sum: f64 = positive.iter().sum();
         let n_kv_heads = if sum > 0.0 && !positive.is_empty() {
             Some(sum / positive.len() as f64)
@@ -91,7 +95,11 @@ pub fn resolve_kv_head_metadata(raw: &serde_json::Value) -> (Option<f64>, Option
     }
 }
 
-fn read_array<R: Read + Seek>(reader: &mut R, elem_type: u32, count: u64) -> Option<serde_json::Value> {
+fn read_array<R: Read + Seek>(
+    reader: &mut R,
+    elem_type: u32,
+    count: u64,
+) -> Option<serde_json::Value> {
     let mut vec = Vec::new();
     for _ in 0..count {
         let val = match elem_type {
@@ -164,7 +172,14 @@ fn read_model_info_from<R: Read + Seek>(mut reader: R) -> Option<GgufModelInfo> 
             let have_head_kv = key_values.contains_key(&format!("{arch}.attention.head_count_kv"));
             let have_key_len = key_values.contains_key(&format!("{arch}.attention.key_length"));
             let have_val_len = key_values.contains_key(&format!("{arch}.attention.value_length"));
-            if have_block && have_ctx && have_embed && have_head && have_head_kv && have_key_len && have_val_len {
+            if have_block
+                && have_ctx
+                && have_embed
+                && have_head
+                && have_head_kv
+                && have_key_len
+                && have_val_len
+            {
                 break;
             }
         }
@@ -172,67 +187,88 @@ fn read_model_info_from<R: Read + Seek>(mut reader: R) -> Option<GgufModelInfo> 
 
     let arch = architecture?;
 
-    let block_count = key_values.get(&format!("{arch}.block_count")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let block_count = key_values
+        .get(&format!("{arch}.block_count"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let context_length = key_values.get(&format!("{arch}.context_length")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let context_length = key_values
+        .get(&format!("{arch}.context_length"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let embedding_length = key_values.get(&format!("{arch}.embedding_length")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let embedding_length = key_values
+        .get(&format!("{arch}.embedding_length"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let head_count = key_values.get(&format!("{arch}.attention.head_count")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let head_count = key_values
+        .get(&format!("{arch}.attention.head_count"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let head_count_kv = key_values.get(&format!("{arch}.attention.head_count_kv")).and_then(|v| match v {
-        Value::Number(num) => Some(serde_json::Value::from(*num)),
-        Value::Array(arr) => Some(arr.clone()),
-        _ => None,
-    });
+    let head_count_kv = key_values
+        .get(&format!("{arch}.attention.head_count_kv"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(serde_json::Value::from(*num)),
+            Value::Array(arr) => Some(arr.clone()),
+            _ => None,
+        });
 
-    let (n_kv_heads, n_attention_layers) = head_count_kv.as_ref()
+    let (n_kv_heads, n_attention_layers) = head_count_kv
+        .as_ref()
         .map(|raw| resolve_kv_head_metadata(raw))
         .unwrap_or((None, None));
 
-    let key_length = key_values.get(&format!("{arch}.attention.key_length")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let key_length = key_values
+        .get(&format!("{arch}.attention.key_length"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let value_length = key_values.get(&format!("{arch}.attention.value_length")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let value_length = key_values
+        .get(&format!("{arch}.attention.value_length"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let key_length_swa = key_values.get(&format!("{arch}.attention.key_length_swa")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let key_length_swa = key_values
+        .get(&format!("{arch}.attention.key_length_swa"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let value_length_swa = key_values.get(&format!("{arch}.attention.value_length_swa")).and_then(|v| match v {
-        Value::Number(num) => Some(*num as u32),
-        _ => None,
-    });
+    let value_length_swa = key_values
+        .get(&format!("{arch}.attention.value_length_swa"))
+        .and_then(|v| match v {
+            Value::Number(num) => Some(*num as u32),
+            _ => None,
+        });
 
-    let sliding_window_pattern = key_values.get(&format!("{arch}.attention.sliding_window_pattern")).and_then(|v| match v {
-        Value::Array(serde_json::Value::Array(arr)) => {
-            let bools: Vec<bool> = arr.iter().filter_map(|x| x.as_bool()).collect();
-            if bools.len() == arr.len() {
-                Some(bools)
-            } else {
-                None
+    let sliding_window_pattern = key_values
+        .get(&format!("{arch}.attention.sliding_window_pattern"))
+        .and_then(|v| match v {
+            Value::Array(serde_json::Value::Array(arr)) => {
+                let bools: Vec<bool> = arr.iter().filter_map(|x| x.as_bool()).collect();
+                if bools.len() == arr.len() {
+                    Some(bools)
+                } else {
+                    None
+                }
             }
-        }
-        _ => None,
-    });
+            _ => None,
+        });
 
     Some(GgufModelInfo {
         context_length,
@@ -261,7 +297,10 @@ enum Value {
 fn read_value<R: Read + Seek>(reader: &mut R, value_type: u32) -> Option<Value> {
     match value_type {
         T_UINT8 | T_INT8 => Some(Value::Number(read_exact_n(reader, 1)? as u64)),
-        T_BOOL => { let _ = read_exact_n(reader, 1)?; Some(Value::Bool) },
+        T_BOOL => {
+            let _ = read_exact_n(reader, 1)?;
+            Some(Value::Bool)
+        }
         T_UINT16 | T_INT16 => Some(Value::Number(read_exact_n(reader, 2)?)),
         T_UINT32 | T_INT32 => Some(Value::Number(read_exact_n(reader, 4)?)),
         T_UINT64 | T_INT64 => Some(Value::Number(read_exact_n(reader, 8)?)),

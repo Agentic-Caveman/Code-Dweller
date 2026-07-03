@@ -64,7 +64,12 @@ impl RetrievalRedundancyDetector {
     /// Returns a nudge when STREAK_LIMIT consecutive results each overlap a prior
     /// window by >= OVERLAP_THRESHOLD. Failed/effectful/non-retrieval results are
     /// neutral (no window/streak mutation).
-    pub fn observe(&mut self, tool_name: &str, arguments: &Value, result: &Value) -> Option<RetrievalNudge> {
+    pub fn observe(
+        &mut self,
+        tool_name: &str,
+        arguments: &Value,
+        result: &Value,
+    ) -> Option<RetrievalNudge> {
         let reduced = reduce_retrieval_tool_result(tool_name, arguments, result)?;
         let overlap = overlap_against_window(&reduced, &self.window);
         let reduced_tool = reduced.tool_name.clone();
@@ -105,17 +110,23 @@ impl RetrievalRedundancyDetector {
     }
 }
 
-fn reduce_retrieval_tool_result(tool_name: &str, arguments: &Value, result: &Value) -> Option<Reduced> {
+fn reduce_retrieval_tool_result(
+    tool_name: &str,
+    arguments: &Value,
+    result: &Value,
+) -> Option<Reduced> {
     if result.get("ok") == Some(&Value::Bool(false)) {
         return None;
     }
     let kind = match tool_name {
         "search_files" => ReducedKind::Tokens(search_file_hit_tokens(result)),
         "tavily_search" => ReducedKind::Tokens(tavily_result_tokens(result)),
-        "read_around_match" | "read_file_range" => ReducedKind::Intervals(ranged_read_intervals(result)),
-        "read_file" | "read_json" | "list_directory" => {
-            ReducedKind::Tokens(line_hash_tokens(&model_facing_output_text(result, tool_name)))
+        "read_around_match" | "read_file_range" => {
+            ReducedKind::Intervals(ranged_read_intervals(result))
         }
+        "read_file" | "read_json" | "list_directory" => ReducedKind::Tokens(line_hash_tokens(
+            &model_facing_output_text(result, tool_name),
+        )),
         "http_request" => {
             let method = arguments
                 .get("method")
@@ -123,7 +134,9 @@ fn reduce_retrieval_tool_result(tool_name: &str, arguments: &Value, result: &Val
                 .map(|m| m.to_ascii_uppercase())
                 .unwrap_or_default();
             if method == "GET" {
-                ReducedKind::Tokens(line_hash_tokens(&model_facing_output_text(result, tool_name)))
+                ReducedKind::Tokens(line_hash_tokens(&model_facing_output_text(
+                    result, tool_name,
+                )))
             } else {
                 return None;
             }
@@ -158,12 +171,18 @@ fn token_set_overlap(new_tokens: &HashSet<String>, window: &[Reduced]) -> f64 {
     if union.is_empty() {
         return 0.0;
     }
-    let overlap = new_tokens.iter().filter(|token| union.contains(*token)).count();
+    let overlap = new_tokens
+        .iter()
+        .filter(|token| union.contains(*token))
+        .count();
     overlap as f64 / new_tokens.len() as f64
 }
 
 fn interval_overlap(new_intervals: &[Interval], window: &[Reduced]) -> f64 {
-    let normalized_new: Vec<Interval> = new_intervals.iter().filter_map(normalize_interval).collect();
+    let normalized_new: Vec<Interval> = new_intervals
+        .iter()
+        .filter_map(normalize_interval)
+        .collect();
     if normalized_new.is_empty() {
         return 0.0;
     }
@@ -172,7 +191,10 @@ fn interval_overlap(new_intervals: &[Interval], window: &[Reduced]) -> f64 {
         if let ReducedKind::Intervals(intervals) = &entry.kind {
             for interval in intervals {
                 if let Some(normalized) = normalize_interval(interval) {
-                    by_file.entry(normalized.file.clone()).or_default().push(normalized);
+                    by_file
+                        .entry(normalized.file.clone())
+                        .or_default()
+                        .push(normalized);
                 }
             }
         }
@@ -388,13 +410,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn tracked(detector: &mut RetrievalRedundancyDetector, tool: &str, args: Value, output: Value) -> Option<RetrievalNudge> {
-        let result = json!({ "ok": true, "toolName": tool, "permission": "allowed", "output": output });
+    fn tracked(
+        detector: &mut RetrievalRedundancyDetector,
+        tool: &str,
+        args: Value,
+        output: Value,
+    ) -> Option<RetrievalNudge> {
+        let result =
+            json!({ "ok": true, "toolName": tool, "permission": "allowed", "output": output });
         detector.observe(tool, &args, &result)
     }
 
-    fn failed(detector: &mut RetrievalRedundancyDetector, tool: &str, args: Value) -> Option<RetrievalNudge> {
-        let result = json!({ "ok": false, "toolName": tool, "permission": "allowed", "error": "boom" });
+    fn failed(
+        detector: &mut RetrievalRedundancyDetector,
+        tool: &str,
+        args: Value,
+    ) -> Option<RetrievalNudge> {
+        let result =
+            json!({ "ok": false, "toolName": tool, "permission": "allowed", "error": "boom" });
         detector.observe(tool, &args, &result)
     }
 
@@ -403,28 +436,84 @@ mod tests {
     #[test]
     fn fires_one_nudge_after_three_consecutive_redundant_tracked_results() {
         let mut d = RetrievalRedundancyDetector::new();
-        assert!(tracked(&mut d, "read_file", json!({ "path": "a.txt" }), json!({ "content": "alpha\nbeta\ngamma\ndelta" })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "b.txt" }), json!({ "content": "alpha\nbeta\nepsilon\nzeta" })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "c.txt" }), json!({ "content": "alpha\ngamma\neta\ntheta" })).is_none());
-        let nudge = tracked(&mut d, "read_file", json!({ "path": "d.txt" }), json!({ "content": "beta\ngamma\niota\nkappa" }))
-            .expect("third consecutive >=50% overlap fires");
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "a.txt" }),
+            json!({ "content": "alpha\nbeta\ngamma\ndelta" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "b.txt" }),
+            json!({ "content": "alpha\nbeta\nepsilon\nzeta" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "c.txt" }),
+            json!({ "content": "alpha\ngamma\neta\ntheta" })
+        )
+        .is_none());
+        let nudge = tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "d.txt" }),
+            json!({ "content": "beta\ngamma\niota\nkappa" }),
+        )
+        .expect("third consecutive >=50% overlap fires");
         assert_eq!(nudge.streak_length, 3);
         assert!((nudge.overlap - 0.5).abs() < 1e-9);
-        assert_eq!(nudge.tool_names, vec!["read_file", "read_file", "read_file"]);
+        assert_eq!(
+            nudge.tool_names,
+            vec!["read_file", "read_file", "read_file"]
+        );
         assert_eq!(nudge.message, NUDGE_MESSAGE);
 
         // Cooldown suppresses immediate re-fire.
-        assert!(tracked(&mut d, "read_file", json!({ "path": "e.txt" }), json!({ "content": "alpha\nbeta\nlambda\nmu" })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "f.txt" }), json!({ "content": "alpha\ngamma\nnu\nxi" })).is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "e.txt" }),
+            json!({ "content": "alpha\nbeta\nlambda\nmu" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "f.txt" }),
+            json!({ "content": "alpha\ngamma\nnu\nxi" })
+        )
+        .is_none());
     }
 
     #[test]
     fn ignores_effectful_tools_and_non_get_http_request() {
         let mut d = RetrievalRedundancyDetector::new();
         for _ in 0..5 {
-            assert!(tracked(&mut d, "write_file", json!({ "path": "out.txt", "content": "same" }), json!({ "path": "out.txt", "bytes": 4 })).is_none());
-            assert!(tracked(&mut d, "http_request", json!({ "url": "http://localhost:3000", "method": "POST", "body": "same" }), json!({ "status": 200, "body": "same" })).is_none());
-            assert!(tracked(&mut d, "http_request", json!({ "url": "http://localhost:3000", "method": "PUT", "body": "same" }), json!({ "status": 200, "body": "same" })).is_none());
+            assert!(tracked(
+                &mut d,
+                "write_file",
+                json!({ "path": "out.txt", "content": "same" }),
+                json!({ "path": "out.txt", "bytes": 4 })
+            )
+            .is_none());
+            assert!(tracked(
+                &mut d,
+                "http_request",
+                json!({ "url": "http://localhost:3000", "method": "POST", "body": "same" }),
+                json!({ "status": 200, "body": "same" })
+            )
+            .is_none());
+            assert!(tracked(
+                &mut d,
+                "http_request",
+                json!({ "url": "http://localhost:3000", "method": "PUT", "body": "same" }),
+                json!({ "status": 200, "body": "same" })
+            )
+            .is_none());
         }
     }
 
@@ -432,45 +521,142 @@ mod tests {
     fn tracks_get_http_request_responses() {
         let mut d = RetrievalRedundancyDetector::new();
         let args = json!({ "url": "http://localhost:3000/status", "method": "GET" });
-        assert!(tracked(&mut d, "http_request", args.clone(), json!({ "status": 200, "body": "alpha\nbeta\ngamma\ndelta" })).is_none());
-        assert!(tracked(&mut d, "http_request", args.clone(), json!({ "status": 200, "body": "alpha\nbeta\nepsilon\nzeta" })).is_none());
-        assert!(tracked(&mut d, "http_request", args.clone(), json!({ "status": 200, "body": "alpha\ngamma\neta\ntheta" })).is_none());
-        let nudge = tracked(&mut d, "http_request", args, json!({ "status": 200, "body": "beta\ngamma\niota\nkappa" }))
-            .expect("GET http_request bodies are tracked");
+        assert!(tracked(
+            &mut d,
+            "http_request",
+            args.clone(),
+            json!({ "status": 200, "body": "alpha\nbeta\ngamma\ndelta" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "http_request",
+            args.clone(),
+            json!({ "status": 200, "body": "alpha\nbeta\nepsilon\nzeta" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "http_request",
+            args.clone(),
+            json!({ "status": 200, "body": "alpha\ngamma\neta\ntheta" })
+        )
+        .is_none());
+        let nudge = tracked(
+            &mut d,
+            "http_request",
+            args,
+            json!({ "status": 200, "body": "beta\ngamma\niota\nkappa" }),
+        )
+        .expect("GET http_request bodies are tracked");
         assert!((nudge.overlap - 0.5).abs() < 1e-9);
-        assert_eq!(nudge.tool_names, vec!["http_request", "http_request", "http_request"]);
+        assert_eq!(
+            nudge.tool_names,
+            vec!["http_request", "http_request", "http_request"]
+        );
     }
 
     #[test]
     fn stays_silent_when_tracked_results_are_genuinely_novel() {
         let mut d = RetrievalRedundancyDetector::new();
-        assert!(tracked(&mut d, "read_file", json!({ "path": "p1.txt" }), json!({ "content": "alpha\nbeta\ngamma\ndelta" })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "p2.txt" }), json!({ "content": "alpha\nepsilon\nzeta\neta" })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "p3.txt" }), json!({ "content": "beta\ntheta\niota\nkappa" })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "p4.txt" }), json!({ "content": "gamma\nlambda\nmu\nnu" })).is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "p1.txt" }),
+            json!({ "content": "alpha\nbeta\ngamma\ndelta" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "p2.txt" }),
+            json!({ "content": "alpha\nepsilon\nzeta\neta" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "p3.txt" }),
+            json!({ "content": "beta\ntheta\niota\nkappa" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "p4.txt" }),
+            json!({ "content": "gamma\nlambda\nmu\nnu" })
+        )
+        .is_none());
     }
 
     #[test]
     fn failed_results_are_neutral_to_window_and_streak() {
         let mut d = RetrievalRedundancyDetector::new();
-        assert!(failed(&mut d, "read_file_range", json!({ "path": "a.txt", "startLine": 1, "endLine": 5 })).is_none());
-        assert!(failed(&mut d, "read_around_match", json!({ "path": "a.txt", "line": 999 })).is_none());
+        assert!(failed(
+            &mut d,
+            "read_file_range",
+            json!({ "path": "a.txt", "startLine": 1, "endLine": 5 })
+        )
+        .is_none());
+        assert!(failed(
+            &mut d,
+            "read_around_match",
+            json!({ "path": "a.txt", "line": 999 })
+        )
+        .is_none());
         assert!(failed(&mut d, "read_file", json!({ "path": "a.txt" })).is_none());
         // Window/streak untouched: a following lone result cannot be redundant.
-        assert!(tracked(&mut d, "read_file", json!({ "path": "b.txt" }), json!({ "content": "alpha\nbeta\ngamma\ndelta" })).is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "b.txt" }),
+            json!({ "content": "alpha\nbeta\ngamma\ndelta" })
+        )
+        .is_none());
     }
 
     #[test]
     fn success_failure_success_preserves_the_redundancy_streak() {
         let mut d = RetrievalRedundancyDetector::new();
-        assert!(tracked(&mut d, "read_file", json!({ "path": "seed.txt" }), json!({ "content": "alpha\nbeta\ngamma\ndelta" })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "second.txt" }), json!({ "content": "alpha\nbeta\nepsilon\nzeta" })).is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "seed.txt" }),
+            json!({ "content": "alpha\nbeta\ngamma\ndelta" })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "second.txt" }),
+            json!({ "content": "alpha\nbeta\nepsilon\nzeta" })
+        )
+        .is_none());
         // Failure in the middle is neutral.
-        assert!(failed(&mut d, "read_file_range", json!({ "path": "missing.txt", "startLine": 1, "endLine": 5 })).is_none());
-        assert!(tracked(&mut d, "read_file", json!({ "path": "third.txt" }), json!({ "content": "alpha\ngamma\neta\ntheta" })).is_none());
-        let nudge = tracked(&mut d, "read_file", json!({ "path": "fourth.txt" }), json!({ "content": "beta\ngamma\niota\nkappa" }))
-            .expect("streak survives an intervening failure");
+        assert!(failed(
+            &mut d,
+            "read_file_range",
+            json!({ "path": "missing.txt", "startLine": 1, "endLine": 5 })
+        )
+        .is_none());
+        assert!(tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "third.txt" }),
+            json!({ "content": "alpha\ngamma\neta\ntheta" })
+        )
+        .is_none());
+        let nudge = tracked(
+            &mut d,
+            "read_file",
+            json!({ "path": "fourth.txt" }),
+            json!({ "content": "beta\ngamma\niota\nkappa" }),
+        )
+        .expect("streak survives an intervening failure");
         assert_eq!(nudge.streak_length, 3);
-        assert_eq!(nudge.tool_names, vec!["read_file", "read_file", "read_file"]);
+        assert_eq!(
+            nudge.tool_names,
+            vec!["read_file", "read_file", "read_file"]
+        );
     }
 }

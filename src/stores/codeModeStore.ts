@@ -134,6 +134,10 @@ function stringOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+function objectOrNull(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
 function recordFromExecutionEvent(
   event: ExecutionEvent,
   workspaceRoot: string | null,
@@ -170,6 +174,26 @@ function recordFromExecutionEvent(
     message,
     updatedAt: Date.now(),
   };
+}
+
+function gitStateFromCodeModeEvent(event: ExecutionEvent): Partial<CodeModeStore> | null {
+  if (event.type !== "codeWritten") return null;
+  const codeModeEvent = stringOrNull(event.codeModeEvent);
+  const payload = objectOrNull(event.payload);
+  if (!codeModeEvent || !payload) return null;
+  if (codeModeEvent === "codeModeGitDiff") {
+    const gitDiff = objectOrNull(payload.gitDiff);
+    return gitDiff ? { gitDiff: gitDiff as unknown as WorkspaceGitDiff, gitDiffLoading: false, gitDiffError: null } : null;
+  }
+  if (codeModeEvent === "codeModeGitStatus") {
+    const gitStatus = objectOrNull(payload.gitStatus);
+    return gitStatus ? { gitStatus: gitStatus as unknown as WorkspaceGitStatus, gitBranchError: null } : null;
+  }
+  if (codeModeEvent === "codeModeGitBranches") {
+    const gitBranches = objectOrNull(payload.gitBranches);
+    return gitBranches ? { gitBranches: gitBranches as unknown as WorkspaceGitBranches, gitBranchLoading: false, gitBranchError: null } : null;
+  }
+  return null;
 }
 
 function previewFromObservation(read: ObservedFileRead): WorkspaceFileContent {
@@ -435,6 +459,9 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
 
   recordObservedRead: (event) => {
     const observed = recordFromExecutionEvent(event, get().workspaceRoot);
+    const gitState = gitStateFromCodeModeEvent(event);
+    if (!observed && !gitState) return;
+    if (gitState) set(gitState);
     if (!observed) return;
     set((state) => {
       const observedReads = { ...state.observedReads, [observed.path]: observed };

@@ -93,10 +93,6 @@ pub struct BrowserSearchResult {
     pub snippet: String,
 }
 
-
-
-
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugConsoleEntry {
@@ -113,8 +109,6 @@ pub struct DebugNetworkEntry {
     pub status: Option<i64>,
     pub timestamp: String,
 }
-
-
 
 #[derive(Debug, Default)]
 pub struct BrowserControllerState {
@@ -164,14 +158,6 @@ pub fn browser_state_snapshot(
 ) -> CommandResult<BrowserViewportState> {
     Ok(state.snapshot())
 }
-
-
-
-
-
-
-
-
 
 pub(crate) async fn execute_browser_tool(
     app: &AppHandle,
@@ -957,8 +943,6 @@ pub(crate) async fn execute_debug_tool(
     }
 }
 
-
-
 async fn ensure_session<'a>(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1620,7 +1604,6 @@ fn result_type(value: &Value) -> &'static str {
     }
 }
 
-
 fn browser_action_class(args: &BTreeMap<String, Value>) -> &'static str {
     match args.get("intent").and_then(Value::as_str) {
         Some("submit" | "post" | "send" | "purchase" | "transfer") => "action:browser-submit",
@@ -1634,8 +1617,6 @@ fn string_arg(args: &BTreeMap<String, Value>, key: &str) -> Result<String, Strin
         .map(ToString::to_string)
         .ok_or_else(|| format!("missing string argument '{key}'"))
 }
-
-
 
 fn js_value(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
@@ -1653,8 +1634,6 @@ fn percent_encode(value: &str) -> String {
         })
         .collect()
 }
-
-
 
 fn browser_error(error: impl std::fmt::Display) -> String {
     format!("browser controller failed: {error}")

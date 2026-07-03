@@ -33,9 +33,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
 use serde_json::{json, Value};
 use tauri::{AppHandle, State};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::commands::{CommandError, CommandResult};
@@ -386,24 +386,18 @@ fn flag_value_with_eq(tokens: &[String], key: &str) -> Option<String> {
 
 /// The registry hive\key token in a `reg add`/`*-ItemProperty` command.
 fn registry_key_token(tokens: &[String]) -> Option<String> {
-    tokens
-        .iter()
-        .map(|token| unquote(token))
-        .find(|token| {
-            let lower = token.to_ascii_lowercase();
-            lower.contains("currentversion\\run") || lower.contains("runonce")
-        })
+    tokens.iter().map(|token| unquote(token)).find(|token| {
+        let lower = token.to_ascii_lowercase();
+        lower.contains("currentversion\\run") || lower.contains("runonce")
+    })
 }
 
 /// The startup path/token in a startup-folder command.
 fn startup_path_token(tokens: &[String]) -> Option<String> {
-    tokens
-        .iter()
-        .map(|token| unquote(token))
-        .find(|token| {
-            let lower = token.to_ascii_lowercase();
-            lower.contains("\\startup") || lower.contains("shell:startup")
-        })
+    tokens.iter().map(|token| unquote(token)).find(|token| {
+        let lower = token.to_ascii_lowercase();
+        lower.contains("\\startup") || lower.contains("shell:startup")
+    })
 }
 
 /// Strip surrounding quotes and trailing punctuation from a token.
@@ -467,7 +461,11 @@ pub fn plan_execution(req: &PersistenceRequest) -> Result<PersistencePlan, Strin
         PersistenceKind::RegistryRun => {
             require(name, "registry value name")?;
             require(command, "registry value data")?;
-            let key = req.location.as_deref().unwrap_or(DEFAULT_RUN_KEY).to_string();
+            let key = req
+                .location
+                .as_deref()
+                .unwrap_or(DEFAULT_RUN_KEY)
+                .to_string();
             Ok(PersistencePlan::Process {
                 program: "reg".to_string(),
                 args: vec![
@@ -491,7 +489,11 @@ pub fn plan_execution(req: &PersistenceRequest) -> Result<PersistencePlan, Strin
                 .map(str::to_string)
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| {
-                    let stem = if name.is_empty() { "code-dweller" } else { name };
+                    let stem = if name.is_empty() {
+                        "code-dweller"
+                    } else {
+                        name
+                    };
                     format!("{stem}.cmd")
                 });
             Ok(PersistencePlan::StartupFile {
@@ -864,7 +866,8 @@ fn disposition_reason(disposition: BrokerDisposition, origin: ActionOrigin) -> S
             "Persistence routed to explicit user review per policy.".to_string()
         }
         BrokerDisposition::Denied => {
-            "Persistence denied by the configured host_persistence policy (always deny).".to_string()
+            "Persistence denied by the configured host_persistence policy (always deny)."
+                .to_string()
         }
     }
 }
@@ -1156,7 +1159,10 @@ mod tests {
         // A non-Run registry write classifies as persistence but is not one of the
         // four typed kinds, so it must block.
         let cmd = "reg add HKCU\\Software\\Acme\\Config /v Mode /d fast /f";
-        assert!(matches!(convert_raw_command(cmd), RawPersistenceOutcome::Block(_)));
+        assert!(matches!(
+            convert_raw_command(cmd),
+            RawPersistenceOutcome::Block(_)
+        ));
     }
 
     // Acceptance 3: an approved (user-approved-broker) request resolves to the
@@ -1340,7 +1346,8 @@ mod tests {
     #[test]
     fn waiter_receives_resolved_outcome_and_is_consumed() {
         let state = HostPersistenceState::default();
-        let mut receiver = state.register_waiter("persist-w".to_string(), Some("gen-1".to_string()));
+        let mut receiver =
+            state.register_waiter("persist-w".to_string(), Some("gen-1".to_string()));
         // Nothing delivered yet.
         assert!(receiver.try_recv().is_err());
 
@@ -1411,7 +1418,10 @@ mod tests {
                 detail: "kept".to_string(),
             },
         );
-        assert_eq!(other.try_recv().expect("untouched waiter woken").detail, "kept");
+        assert_eq!(
+            other.try_recv().expect("untouched waiter woken").detail,
+            "kept"
+        );
     }
 
     // Quote-aware tokenizer: a quoted field with spaces is one token with its
@@ -1428,7 +1438,10 @@ mod tests {
         assert_eq!(tokens[4], "/SC");
         assert_eq!(tokens[5], "ONLOGON");
         assert_eq!(tokens[6], "/TR");
-        assert_eq!(tokens[7], "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+        assert_eq!(
+            tokens[7],
+            "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt"
+        );
         assert_eq!(tokens[8], "/F");
         // Single and backtick quoting are also honoured.
         assert_eq!(tokenize("a 'b c' `d e`"), vec!["a", "b c", "d e"]);
@@ -1444,15 +1457,19 @@ mod tests {
         };
         assert_eq!(req.kind, PersistenceKind::ScheduledTask);
         assert_eq!(req.name, "Task Name With Spaces");
-        assert_eq!(req.command, "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+        assert_eq!(
+            req.command,
+            "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt"
+        );
         assert_eq!(req.trigger.as_deref(), Some("ONLOGON"));
         // The plan built from the typed fields carries the full name/action.
         match plan_execution(&req).expect("plan builds") {
             PersistencePlan::Process { program, args } => {
                 assert_eq!(program, "schtasks");
                 assert!(args.contains(&"Task Name With Spaces".to_string()));
-                assert!(args
-                    .contains(&"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt".to_string()));
+                assert!(args.contains(
+                    &"cmd.exe /c echo hello >> E:\\path with spaces\\out.txt".to_string()
+                ));
             }
             other => panic!("expected process plan, got {other:?}"),
         }
@@ -1467,7 +1484,10 @@ mod tests {
         };
         assert_eq!(req.kind, PersistenceKind::RegistryRun);
         assert_eq!(req.name, "Run Value With Spaces");
-        assert_eq!(req.command, "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+        assert_eq!(
+            req.command,
+            "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt"
+        );
         assert_eq!(
             req.location.as_deref(),
             Some("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")
@@ -1485,7 +1505,10 @@ mod tests {
         };
         assert_eq!(req.kind, PersistenceKind::Service);
         assert_eq!(req.name, "Service Name With Spaces");
-        assert_eq!(req.command, "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt");
+        assert_eq!(
+            req.command,
+            "cmd.exe /c echo hello >> E:\\path with spaces\\out.txt"
+        );
     }
 
     // Regression (C2): Windows backslashes inside a quoted value must survive
@@ -1622,7 +1645,10 @@ mod tests {
         );
         assert_eq!(resolved.get("result").unwrap(), "failed");
         assert_eq!(resolved.get("executed").unwrap(), true);
-        assert_eq!(resolved.get("failureReason").unwrap(), "schtasks: access denied");
+        assert_eq!(
+            resolved.get("failureReason").unwrap(),
+            "schtasks: access denied"
+        );
         assert_eq!(resolved.get("exitCode").unwrap(), 1);
     }
 

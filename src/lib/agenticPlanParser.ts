@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// agenticPlanParser — the promotion attachment and the delimiter-based router.
+// agenticPlanParser — the promotion attachment and the planner router.
 //
 // In the promote-on-signal design the trigger net (`agenticTrigger.ts`) decides
 // whether to PRESS the model toward planning. The press is a one-directional
@@ -11,6 +11,7 @@
 // task?") but to respond with a primed affordance. Routing keys on the ARTIFACT,
 // never on a self-classification claim:
 //   • plan JSON wrapped in %%PLAN_START%% / %%PLAN_END%%  → it was work
+//   • bare JSON object from the standalone planner        → it was work
 //   • clean prose with no delimiters                      → it chose to converse
 //   • delimiters present but the JSON is unparseable      → backend repair path
 //
@@ -20,6 +21,39 @@
 
 export const PLAN_START = "%%PLAN_START%%";
 export const PLAN_END = "%%PLAN_END%%";
+
+export const AGENTIC_PLAN_JSON_GRAMMAR = String.raw`
+root ::= object
+object ::= "{" ws (member (ws "," ws member)*)? ws "}"
+member ::= string ws ":" ws value
+array ::= "[" ws (value (ws "," ws value)*)? ws "]"
+value ::= object | array | string | number | "true" | "false" | "null"
+string ::= "\"" chars "\""
+chars ::= ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))*
+number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
+hex ::= [0-9a-fA-F]
+ws ::= [ \t\n\r]*
+`;
+
+export type PlannerRouteSource = "visible" | "reasoning_recovery" | "none";
+
+export type ReasoningRecoveryRejectionReason =
+  | "reasoning_marker_mentions_only"
+  | "reasoning_plan_not_json"
+  | "reasoning_plan_markers_not_delimiter_lines";
+
+export interface ReasoningRecoveryDiagnostic {
+  source: "reasoning_recovery";
+  visibleLength: number;
+  reasoningLength: number;
+  visibleContainsPlanStart: boolean;
+  reasoningContainsDelimiterLineStart: boolean;
+  accepted: boolean;
+  rejectionReason?: ReasoningRecoveryRejectionReason;
+  startOffset?: number;
+  endOffset?: number;
+  extractedLength?: number;
+}
 
 /**
  * The promotion appended to the user turn when the net fires. It nudges toward
@@ -86,30 +120,119 @@ export function buildPromotionAttachment(): string {
   ].join("\n");
 }
 
+export function buildPlanOnlyInstruction(userName: string): string {
+  return [
+    "This request was classified as multi-step work.",
+    "",
+    "Respond only by producing a task-board plan as one JSON object. Do not write prose, delimiters, markdown, or a closing sentence. Do not attempt the task yourself - you have no tools in this turn, and the plan is the deliverable, not the work.",
+    `The application will tell ${userName} when the plan has been queued; do not include that message in your output.`,
+    "",
+    "Decompose it and produce a task-board plan as one JSON object.",
+    "",
+    "{",
+    '"goal": "one sentence",',
+    '"phases": [',
+    "{",
+    '"phase": 1,',
+    '"label": "short label",',
+    '"tasks": [',
+    "{",
+    '"id": "t1",',
+    '"description": "what the worker does",',
+    '"soul": "CODING | RESEARCH | WRITER | GENERALIST",',
+    '"completionCriteria": "specific, measurable definition of done",',
+    '"inputs": [],',
+    '"output": { "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] },',
+    '"dependsOn": []',
+    "}",
+    "]",
+    "}",
+    "]",
+    "}",
+    "",
+    "Inside plan JSON only, inputs[].kind values are planner metadata: file_read, codebase_search, web_search, dependency, external_read.",
+    "",
+    "Use file_read for repository files or manifests:",
+    '{ "kind": "file_read", "path": "package.json" }',
+    '{ "kind": "file_read", "path": "bun.lock" }',
+    '{ "kind": "file_read", "path": "src-tauri/Cargo.toml" }',
+    "",
+    "Use codebase_search for repository text/code search:",
+    '{ "kind": "codebase_search", "query": "auth OR login OR token" }',
+    "",
+    "Use web_search for live web research:",
+    '{ "kind": "web_search", "query": "current release notes" }',
+    "",
+    "Use dependency only for a deliverable from an earlier task:",
+    '{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }',
+    "",
+    "Use external_read for explicitly granted paths outside approved roots:",
+    '{ "kind": "external_read", "path": "E:\\\\outside-root\\\\context.txt", "grantRequired": true }',
+    "",
+    "Inside plan JSON only, output.kind values are planner routing metadata: the_cave, source_root_write, none.",
+    '{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }',
+    '{ "kind": "source_root_write", "path": "src/main.rs" }',
+    '{ "kind": "none", "reason": "coordination only" }',
+  ].join("\n");
+}
+
 /** The model emitted a delimited plan; route its inner JSON to backend intake. */
 export interface PlannerPlanRoute {
   kind: "plan";
+  source: PlannerRouteSource;
   /** Raw text between the delimiters — handed verbatim to the backend parser. */
   planText: string;
   /** Prose the model wrote outside the delimiters (may be empty). */
   chat: string;
+  reasoningRecovery?: ReasoningRecoveryDiagnostic;
 }
 
 /** The model chose to converse; render the whole response as a chat bubble. */
 export interface PlannerConverseRoute {
   kind: "converse";
+  source: PlannerRouteSource;
   chat: string;
+  reasoningRecovery?: ReasoningRecoveryDiagnostic;
 }
 
 export type PlannerRoute = PlannerPlanRoute | PlannerConverseRoute;
 
-function extractBoundedPlanBlock(raw: string): string | null {
-  const startIdx = raw.indexOf(PLAN_START);
-  if (startIdx === -1) return null;
-  const innerStart = startIdx + PLAN_START.length;
-  const endIdx = raw.indexOf(PLAN_END, innerStart);
-  if (endIdx === -1) return null;
-  return raw.slice(startIdx, endIdx + PLAN_END.length);
+interface DelimiterLineBlock {
+  inner: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+function extractDelimiterLinePlanBlock(raw: string): DelimiterLineBlock | null {
+  const startPattern = new RegExp(`^[\\t ]*${escapeRegExp(PLAN_START)}[\\t ]*(?:\\r?\\n|$)`, "m");
+  const startMatch = startPattern.exec(raw);
+  if (!startMatch) return null;
+  const innerStart = startMatch.index + startMatch[0].length;
+  const endPattern = new RegExp(`^[\\t ]*${escapeRegExp(PLAN_END)}[\\t ]*(?:\\r?\\n|$)`, "m");
+  endPattern.lastIndex = 0;
+  const endMatch = endPattern.exec(raw.slice(innerStart));
+  if (!endMatch) return null;
+  const endOffset = innerStart + endMatch.index;
+  return {
+    inner: raw.slice(innerStart, endOffset),
+    startOffset: startMatch.index,
+    endOffset,
+  };
+}
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isJsonObject(raw: string): "ok" | "not_json" {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return "not_json";
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? "ok" : "not_json";
+  } catch {
+    return "not_json";
+  }
 }
 
 /**
@@ -119,9 +242,13 @@ function extractBoundedPlanBlock(raw: string): string | null {
  * model conversed.
  */
 export function routePlannerResponse(raw: string): PlannerRoute {
+  const trimmed = raw.trim();
   const startIdx = raw.indexOf(PLAN_START);
   if (startIdx === -1) {
-    return { kind: "converse", chat: raw.trim() };
+    if (isJsonObject(trimmed) === "ok") {
+      return { kind: "plan", source: "visible", planText: trimmed, chat: "" };
+    }
+    return { kind: "converse", source: "none", chat: trimmed };
   }
   const innerStart = startIdx + PLAN_START.length;
   const endIdx = raw.indexOf(PLAN_END, innerStart);
@@ -129,7 +256,7 @@ export function routePlannerResponse(raw: string): PlannerRoute {
   const before = raw.slice(0, startIdx);
   const after = endIdx === -1 ? "" : raw.slice(endIdx + PLAN_END.length);
   const chat = `${before}\n${after}`.replace(/\n{3,}/g, "\n\n").trim();
-  return { kind: "plan", planText, chat };
+  return { kind: "plan", source: "visible", planText, chat };
 }
 
 export function routePlannerResponseWithReasoningRecovery(
@@ -138,9 +265,70 @@ export function routePlannerResponseWithReasoningRecovery(
 ): PlannerRoute {
   const visibleRoute = routePlannerResponse(visibleContent);
   if (visibleRoute.kind === "plan") return visibleRoute;
-  const boundedReasoningPlan = extractBoundedPlanBlock(reasoningContent);
-  if (!boundedReasoningPlan) return visibleRoute;
-  return routePlannerResponse(boundedReasoningPlan);
+  const baseDiagnostic: ReasoningRecoveryDiagnostic = {
+    source: "reasoning_recovery",
+    visibleLength: visibleContent.length,
+    reasoningLength: reasoningContent.length,
+    visibleContainsPlanStart: visibleContent.includes(PLAN_START),
+    reasoningContainsDelimiterLineStart: false,
+    accepted: false,
+  };
+  const block = extractDelimiterLinePlanBlock(reasoningContent);
+  if (!block) {
+    const trimmedReasoning = reasoningContent.trim();
+    if (isJsonObject(trimmedReasoning) === "ok") {
+      return {
+        kind: "plan",
+        source: "reasoning_recovery",
+        planText: trimmedReasoning,
+        chat: "",
+        reasoningRecovery: {
+          ...baseDiagnostic,
+          accepted: true,
+          extractedLength: trimmedReasoning.length,
+        },
+      };
+    }
+    if (!reasoningContent.includes(PLAN_START) && !reasoningContent.includes(PLAN_END)) return visibleRoute;
+    return {
+      ...visibleRoute,
+      reasoningRecovery: {
+        ...baseDiagnostic,
+        rejectionReason: reasoningContent.includes(PLAN_START)
+          ? "reasoning_plan_markers_not_delimiter_lines"
+          : "reasoning_marker_mentions_only",
+      },
+    };
+  }
+  const trimmedPlan = block.inner.trim();
+  const jsonCheck = isJsonObject(trimmedPlan);
+  if (jsonCheck !== "ok") {
+    return {
+      ...visibleRoute,
+      reasoningRecovery: {
+        ...baseDiagnostic,
+        reasoningContainsDelimiterLineStart: true,
+        rejectionReason: "reasoning_plan_not_json",
+        startOffset: block.startOffset,
+        endOffset: block.endOffset,
+        extractedLength: trimmedPlan.length,
+      },
+    };
+  }
+  return {
+    kind: "plan",
+    source: "reasoning_recovery",
+    planText: trimmedPlan,
+    chat: "",
+    reasoningRecovery: {
+      ...baseDiagnostic,
+      reasoningContainsDelimiterLineStart: true,
+      accepted: true,
+      startOffset: block.startOffset,
+      endOffset: block.endOffset,
+      extractedLength: trimmedPlan.length,
+    },
+  };
 }
 
 /**

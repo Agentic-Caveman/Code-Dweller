@@ -17,6 +17,7 @@
 interface RunState {
   nextSeq: number;
   buffer: Map<number, () => void>;
+  gapTimer: ReturnType<typeof setTimeout> | null;
 }
 
 const runs = new Map<string, RunState>();
@@ -33,9 +34,24 @@ function drain(state: RunState): void {
 function forceAdvance(runId: string): void {
   const state = runs.get(runId);
   if (!state || state.buffer.size === 0) return;
+  if (state.gapTimer) {
+    clearTimeout(state.gapTimer);
+    state.gapTimer = null;
+  }
   // Skip the missing seq and resume from the lowest buffered one.
   state.nextSeq = Math.min(...state.buffer.keys());
   drain(state);
+}
+
+function scheduleGapAdvance(runId: string, state: RunState): void {
+  if (state.gapTimer || state.buffer.size === 0) return;
+  state.gapTimer = setTimeout(() => {
+    const latest = runs.get(runId);
+    if (!latest) return;
+    latest.gapTimer = null;
+    forceAdvance(runId);
+    if (latest.buffer.size > 0) scheduleGapAdvance(runId, latest);
+  }, 0);
 }
 
 /**
@@ -57,7 +73,7 @@ export function submitOrdered(runId: string, seq: number | undefined, action: ()
     // The backend per-run counter is contiguous starting at 1, so a new run
     // expects seq 1 first — NOT whatever seq happened to arrive first. This is
     // what makes an early-delivered tool event wait for its preceding tokens.
-    state = { nextSeq: 1, buffer: new Map() };
+    state = { nextSeq: 1, buffer: new Map(), gapTimer: null };
     runs.set(runId, state);
   }
   if (seq < state.nextSeq) {
@@ -66,10 +82,14 @@ export function submitOrdered(runId: string, seq: number | undefined, action: ()
   }
   state.buffer.set(seq, action);
   drain(state);
+  scheduleGapAdvance(runId, state);
 }
 
 /** Flush all buffered work immediately and clear state (tests / teardown). */
 export function resetTimelineSequencer(): void {
+  for (const state of runs.values()) {
+    if (state.gapTimer) clearTimeout(state.gapTimer);
+  }
   runs.clear();
 }
 
@@ -77,6 +97,10 @@ export function resetTimelineSequencer(): void {
 export function flushTimelineRun(runId: string): void {
   const state = runs.get(runId);
   if (!state) return;
+  if (state.gapTimer) {
+    clearTimeout(state.gapTimer);
+    state.gapTimer = null;
+  }
   while (state.buffer.size > 0) {
     forceAdvance(runId);
   }

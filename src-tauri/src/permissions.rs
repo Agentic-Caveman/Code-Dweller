@@ -36,6 +36,8 @@ const PRE_APPROVABLE: &[&str] = &[
     "action:network-access",
     "action:read-file",
     "action:write-file",
+    "action:knowledge-query",
+    "action:knowledge-write",
     "action:browser-read",
     "action:browser-act",
     "action:debug-read",
@@ -250,6 +252,12 @@ struct PermissionInner {
     session_standing: HashMap<String, HashSet<String>>,
     pending: HashMap<String, PendingPermission>,
     prompt_count: u32,
+    /// Test-only: when set, `commit_sequence` skips the real OS keyring call and
+    /// only updates the in-memory sequence. `for_test` sets this so unit tests
+    /// never depend on the host's Windows Credential Manager / OS keyring being
+    /// available or behaving deterministically.
+    #[cfg(test)]
+    test_bypass_keyring: bool,
 }
 
 impl Default for PermissionInner {
@@ -266,6 +274,8 @@ impl Default for PermissionInner {
             session_standing: HashMap::new(),
             pending: HashMap::new(),
             prompt_count: 0,
+            #[cfg(test)]
+            test_bypass_keyring: false,
         }
     }
 }
@@ -1260,9 +1270,15 @@ impl PermissionBrokerState {
     }
 
     fn commit_sequence(&self, next: u64) -> CommandResult<()> {
-        keyring_set(SEQUENCE_TARGET, &next.to_string()).map_err(|error| {
-            CommandError::PermissionFailed(format!("persist permission sequence: {error}"))
-        })?;
+        #[cfg(test)]
+        let bypass_keyring = self.inner.lock().unwrap().test_bypass_keyring;
+        #[cfg(not(test))]
+        let bypass_keyring = false;
+        if !bypass_keyring {
+            keyring_set(SEQUENCE_TARGET, &next.to_string()).map_err(|error| {
+                CommandError::PermissionFailed(format!("persist permission sequence: {error}"))
+            })?;
+        }
         let mut inner = self.inner.lock().unwrap();
         inner.sequence = next;
         Ok(())
@@ -1791,6 +1807,7 @@ impl PermissionBrokerState {
             mode,
             key: key.map(|value| value.to_string()),
             sequence,
+            test_bypass_keyring: true,
             ..Default::default()
         };
         Self {
@@ -1991,13 +2008,24 @@ mod tests {
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
         let key = "action:reversible-local|rt:powershell|cwd:c:\\proj|cmd:git status";
         broker
-            .set_standing(&paths, key, PermissionStandingScope::Session, Some("chat-A"))
+            .set_standing(
+                &paths,
+                key,
+                PermissionStandingScope::Session,
+                Some("chat-A"),
+            )
             .unwrap();
 
         // Same chat: honored.
-        assert!(broker.check_standing(&paths, key, Some("chat-A")).unwrap().is_some());
+        assert!(broker
+            .check_standing(&paths, key, Some("chat-A"))
+            .unwrap()
+            .is_some());
         // Different chat: not honored (the original cross-chat bug).
-        assert!(broker.check_standing(&paths, key, Some("chat-B")).unwrap().is_none());
+        assert!(broker
+            .check_standing(&paths, key, Some("chat-B"))
+            .unwrap()
+            .is_none());
         // Non-chat (agent/autonomous) context: not honored.
         assert!(broker.check_standing(&paths, key, None).unwrap().is_none());
     }
@@ -2011,7 +2039,12 @@ mod tests {
         let broker = PermissionBrokerState::for_test(BrokerMode::Healthy, Some(KEY), 0);
         let git_status = "action:reversible-local|rt:powershell|cwd:c:\\proj|cmd:git status";
         broker
-            .set_standing(&paths, git_status, PermissionStandingScope::Session, Some("chat-A"))
+            .set_standing(
+                &paths,
+                git_status,
+                PermissionStandingScope::Session,
+                Some("chat-A"),
+            )
             .unwrap();
 
         // A different command in the same class/session is not authorized.
@@ -2024,7 +2057,10 @@ mod tests {
             "action:reversible-local",
         ] {
             assert!(
-                broker.check_standing(&paths, other, Some("chat-A")).unwrap().is_none(),
+                broker
+                    .check_standing(&paths, other, Some("chat-A"))
+                    .unwrap()
+                    .is_none(),
                 "grant for `git status` must not authorize `{other}`"
             );
         }

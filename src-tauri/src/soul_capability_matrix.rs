@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// Soul capability matrix — canonical source of truth (WS2).
+// Soul capability matrix - canonical source of truth (WS2).
 //
 // This module is the single owner of per-soul capability declarations.
 // All downstream consumers are DERIVED from or DRIFT-TESTED against this:
@@ -8,7 +8,7 @@
 //   - plan preflight         (agentic_plan.rs)
 //   - output write scoping   (sub_agents.rs / path_resolution.rs)
 //
-// WS2↔WS4 INVARIANT: `granted_tools` is what scoped_tools_for_soul returns
+// WS2/WS4 INVARIANT: `granted_tools` is what scoped_tools_for_soul returns
 // as the base grant. `artifact_write_tools` declares tools the soul MAY receive
 // from scoped_tools_for_task when the resolved output scope authorizes artifact
 // writes. Do NOT move conditional artifact-write tools into the base grant.
@@ -19,18 +19,65 @@ use serde::Deserialize;
 pub const BUNDLED_SOUL_CAPABILITY_JSON: &str =
     include_str!("../config/souls/capability_matrix.json");
 
+const BROWSER_AND_DEBUG_TOOLS: &[&str] = &[
+    "browser_navigate",
+    "browser_scrape",
+    "browser_search",
+    "browser_screenshot",
+    "browser_snapshot",
+    "browser_click",
+    "browser_fill",
+    "browser_select",
+    "browser_scroll",
+    "browser_press_key",
+    "browser_wait_for",
+    "debug_attach",
+    "debug_dom",
+    "debug_console",
+    "debug_network",
+    "debug_screenshot",
+    "debug_eval",
+    "debug_drive",
+    "debug_detach",
+];
+
+const WEB_BROWSER_AND_DEBUG_TOOLS: &[&str] = &[
+    "tavily_search",
+    "brave_search",
+    "duckduckgo_search",
+    "browser_navigate",
+    "browser_scrape",
+    "browser_search",
+    "browser_screenshot",
+    "browser_snapshot",
+    "browser_click",
+    "browser_fill",
+    "browser_select",
+    "browser_scroll",
+    "browser_press_key",
+    "browser_wait_for",
+    "debug_attach",
+    "debug_dom",
+    "debug_console",
+    "debug_network",
+    "debug_screenshot",
+    "debug_eval",
+    "debug_drive",
+    "debug_detach",
+];
+
 pub struct SoulCapability {
     pub id: &'static str,
     /// Closed input kinds this soul may be assigned in a plan task.
     pub allowed_input_kinds: &'static [&'static str],
     /// output.kind values this soul may be assigned.
     pub allowed_output_kinds: &'static [&'static str],
-    /// Tools returned by scoped_tools_for_soul — always granted in agentic context.
+    /// Tools returned by scoped_tools_for_soul - always granted in agentic context.
     pub granted_tools: &'static [&'static str],
     /// Tools this soul may receive when task-scoped output permits artifact write.
     /// Never included in the soul's base grant.
     pub artifact_write_tools: &'static [&'static str],
-    /// Tools explicitly forbidden for this soul — must not appear in prose or runtime grants.
+    /// Tools explicitly forbidden for this soul - must not appear in prose or runtime grants.
     pub forbidden_tools: &'static [&'static str],
     pub write_scope: &'static str,
     pub source_root_write: bool,
@@ -52,12 +99,25 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
         allowed_output_kinds: &["the_cave", "source_root_write", "none"],
         granted_tools: &[
             "read_file",
+            "read_file_range",
+            "read_around_match",
+            "read_json",
+            "search_files",
+            "list_directory",
             "write_file",
             "write_file_chunked",
+            "edit_file",
             "run_command",
+            "watch_file",
+            "watch_directory",
+            "search_large_file",
+            "read_large_file_range",
+            "git_status",
+            "git_diff",
+            "git_branches",
         ],
         artifact_write_tools: &[],
-        forbidden_tools: &["tavily_search"],
+        forbidden_tools: WEB_BROWSER_AND_DEBUG_TOOLS,
         write_scope: "source_root",
         source_root_write: true,
         may_use_web_search: false,
@@ -74,9 +134,45 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "external_read",
         ],
         allowed_output_kinds: &["the_cave", "none"],
-        granted_tools: &["read_file", "write_file", "write_file_chunked"],
+        granted_tools: &[
+            "read_file",
+            "read_file_range",
+            "read_around_match",
+            "read_json",
+            "search_files",
+            "list_directory",
+            "write_file",
+            "write_file_chunked",
+            "search_large_file",
+            "read_large_file_range",
+        ],
         artifact_write_tools: &[],
-        forbidden_tools: &["run_command", "tavily_search"],
+        forbidden_tools: &[
+            "edit_file",
+            "run_command",
+            "tavily_search",
+            "brave_search",
+            "duckduckgo_search",
+            "browser_navigate",
+            "browser_scrape",
+            "browser_search",
+            "browser_screenshot",
+            "browser_snapshot",
+            "browser_click",
+            "browser_fill",
+            "browser_select",
+            "browser_scroll",
+            "browser_press_key",
+            "browser_wait_for",
+            "debug_attach",
+            "debug_dom",
+            "debug_console",
+            "debug_network",
+            "debug_screenshot",
+            "debug_eval",
+            "debug_drive",
+            "debug_detach",
+        ],
         write_scope: "the_cave_only",
         source_root_write: false,
         may_use_web_search: false,
@@ -91,17 +187,26 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "codebase_search",
             "dependency",
             "external_read",
+            "web_search",
         ],
         allowed_output_kinds: &["the_cave", "none"],
-        // Base runtime grant; write_file_chunked is conditional on task output scope.
-        granted_tools: &["read_file", "read_json", "search_files"],
-        // write_file_chunked is declared here for scoped_tools_for_task; it is not
-        // an always-available prose/tool claim.
-        artifact_write_tools: &["write_file_chunked"],
-        forbidden_tools: &["tavily_search", "run_command", "write_file"],
+        granted_tools: &[
+            "read_file",
+            "read_json",
+            "search_files",
+            "list_directory",
+            "read_large_file_range",
+            "search_large_file",
+            "read_file_range",
+            "read_around_match",
+            "tavily_search",
+        ],
+        // Artifact writes are conditional on task output scope.
+        artifact_write_tools: &["write_file", "write_file_chunked"],
+        forbidden_tools: BROWSER_AND_DEBUG_TOOLS,
         write_scope: "the_cave_only",
         source_root_write: false,
-        may_use_web_search: false,
+        may_use_web_search: true,
         may_run_commands: false,
         deliverable_style: "research_brief",
         evidence_expectations: "every claim cited with file:line or search result",
@@ -114,15 +219,27 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "dependency",
             "external_read",
         ],
-        allowed_output_kinds: &["the_cave", "none"],
-        // Explicit arm — was falling through to default ["read_file"] before WS2.
-        granted_tools: &["read_file", "search_files"],
-        artifact_write_tools: &["write_file_chunked"],
-        forbidden_tools: &["tavily_search", "run_command", "write_file"],
-        write_scope: "the_cave_only",
-        source_root_write: false,
+        allowed_output_kinds: &["the_cave", "source_root_write", "none"],
+        granted_tools: &[
+            "read_file",
+            "read_file_range",
+            "read_around_match",
+            "read_json",
+            "search_files",
+            "list_directory",
+            "write_file",
+            "write_file_chunked",
+            "edit_file",
+            "run_command",
+            "search_large_file",
+            "read_large_file_range",
+        ],
+        artifact_write_tools: &[],
+        forbidden_tools: WEB_BROWSER_AND_DEBUG_TOOLS,
+        write_scope: "source_root",
+        source_root_write: true,
         may_use_web_search: false,
-        may_run_commands: false,
+        may_run_commands: true,
         deliverable_style: "structured_summary",
         evidence_expectations: "concrete outputs listed in artifacts field",
     },
@@ -130,17 +247,103 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
     // here so the matrix is complete and drift tests can cover its runtime grant.
     SoulCapability {
         id: "REVIEWER",
-        allowed_input_kinds: &["file_read", "dependency", "external_read"],
+        allowed_input_kinds: &[
+            "file_read",
+            "codebase_search",
+            "dependency",
+            "external_read",
+        ],
         allowed_output_kinds: &["none"],
-        granted_tools: &["read_file", "read_json"],
+        granted_tools: &[
+            "read_file",
+            "read_file_range",
+            "read_around_match",
+            "read_json",
+            "search_files",
+            "list_directory",
+            "search_large_file",
+            "read_large_file_range",
+            "git_status",
+            "git_diff",
+            "git_branches",
+        ],
         artifact_write_tools: &[],
-        forbidden_tools: &["write_file", "write_file_chunked", "run_command", "tavily_search"],
+        forbidden_tools: &[
+            "write_file",
+            "write_file_chunked",
+            "edit_file",
+            "run_command",
+            "tavily_search",
+            "brave_search",
+            "duckduckgo_search",
+            "browser_navigate",
+            "browser_scrape",
+            "browser_search",
+            "browser_screenshot",
+            "browser_snapshot",
+            "browser_click",
+            "browser_fill",
+            "browser_select",
+            "browser_scroll",
+            "browser_press_key",
+            "browser_wait_for",
+            "debug_attach",
+            "debug_dom",
+            "debug_console",
+            "debug_network",
+            "debug_screenshot",
+            "debug_eval",
+            "debug_drive",
+            "debug_detach",
+        ],
         write_scope: "none",
         source_root_write: false,
         may_use_web_search: false,
         may_run_commands: false,
         deliverable_style: "review_verdict",
         evidence_expectations: "per-criterion pass/fail with artifact reference",
+    },
+    SoulCapability {
+        id: "BROWSER",
+        allowed_input_kinds: &["file_read", "dependency", "external_read"],
+        allowed_output_kinds: &["none"],
+        granted_tools: &[
+            "browser_navigate",
+            "browser_scrape",
+            "browser_search",
+            "browser_screenshot",
+            "browser_snapshot",
+            "browser_click",
+            "browser_fill",
+            "browser_select",
+            "browser_scroll",
+            "browser_press_key",
+            "browser_wait_for",
+            "debug_attach",
+            "debug_dom",
+            "debug_console",
+            "debug_network",
+            "debug_screenshot",
+            "debug_eval",
+            "debug_drive",
+            "debug_detach",
+            "read_file",
+            "read_json",
+        ],
+        artifact_write_tools: &[],
+        forbidden_tools: &[
+            "write_file",
+            "write_file_chunked",
+            "edit_file",
+            "run_command",
+        ],
+        write_scope: "none",
+        source_root_write: false,
+        may_use_web_search: false,
+        may_run_commands: false,
+        deliverable_style: "browser_observation",
+        evidence_expectations:
+            "browser snapshots, screenshots, DOM, console, or network observations",
     },
 ];
 
@@ -222,7 +425,12 @@ pub fn assert_json_matrix_matches_runtime(json: &str) -> Result<(), String> {
             &json_soul.forbidden_tools,
             runtime.forbidden_tools,
         )?;
-        compare_scalar(runtime.id, "writeScope", &json_soul.write_scope, runtime.write_scope)?;
+        compare_scalar(
+            runtime.id,
+            "writeScope",
+            &json_soul.write_scope,
+            runtime.write_scope,
+        )?;
         compare_bool(
             runtime.id,
             "sourceRootWrite",
@@ -263,7 +471,10 @@ fn compare_list(
     json_values: &[String],
     runtime_values: &[&str],
 ) -> Result<(), String> {
-    let runtime = runtime_values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+    let runtime = runtime_values
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>();
     if json_values != runtime.as_slice() {
         return Err(format!(
             "{soul}.{field} drift: JSON {:?} != runtime {:?}",
@@ -319,9 +530,9 @@ pub fn all_permitted_tools(id: &str) -> Vec<&'static str> {
     }
 }
 
-/// WS2/§9.1 consistency invariant: the soul's declared scalar capabilities must
+/// WS2/9.1 consistency invariant: the soul's declared scalar capabilities must
 /// agree with the canonical closed lists they summarize. These declarations are
-/// design-required (§9.1) AND derivable from the lists, so they are a redundant
+/// design-required (9.1) AND derivable from the lists, so they are a redundant
 /// cross-check: a mismatch means the matrix was authored inconsistently. Returns
 /// the first inconsistency found, or `None` when the entry is internally
 /// coherent. Pure; no I/O. Called as a production `debug_assert` on the WS3
@@ -329,21 +540,21 @@ pub fn all_permitted_tools(id: &str) -> Vec<&'static str> {
 pub fn soul_capability_consistency_error(cap: &SoulCapability) -> Option<String> {
     let contains = |list: &[&str], v: &str| list.iter().any(|x| *x == v);
 
-    // source_root_write ⇔ "source_root_write" ∈ allowed_output_kinds.
+    // source_root_write <=> "source_root_write" in allowed_output_kinds.
     if cap.source_root_write != contains(cap.allowed_output_kinds, "source_root_write") {
         return Some(format!(
             "{}: source_root_write={} disagrees with allowed_output_kinds {:?}",
             cap.id, cap.source_root_write, cap.allowed_output_kinds
         ));
     }
-    // may_use_web_search ⇔ "web_search" ∈ allowed_input_kinds.
+    // may_use_web_search <=> "web_search" in allowed_input_kinds.
     if cap.may_use_web_search != contains(cap.allowed_input_kinds, "web_search") {
         return Some(format!(
             "{}: may_use_web_search={} disagrees with allowed_input_kinds {:?}",
             cap.id, cap.may_use_web_search, cap.allowed_input_kinds
         ));
     }
-    // may_run_commands ⇔ "run_command" ∈ granted_tools.
+    // may_run_commands <=> "run_command" in granted_tools.
     if cap.may_run_commands != contains(cap.granted_tools, "run_command") {
         return Some(format!(
             "{}: may_run_commands={} disagrees with granted_tools {:?}",
@@ -351,9 +562,9 @@ pub fn soul_capability_consistency_error(cap: &SoulCapability) -> Option<String>
         ));
     }
     // write_scope summarizes the broadest declared output mode:
-    //   source_root_write present        → "source_root"
-    //   else the_cave present            → "the_cave_only"
-    //   else (none only)                 → "none"
+    //   source_root_write present        -> "source_root"
+    //   else the_cave present            -> "the_cave_only"
+    //   else (none only)                 -> "none"
     let expected_write_scope = if contains(cap.allowed_output_kinds, "source_root_write") {
         "source_root"
     } else if contains(cap.allowed_output_kinds, "the_cave") {
@@ -374,7 +585,7 @@ pub fn soul_capability_consistency_error(cap: &SoulCapability) -> Option<String>
 mod tests {
     use super::*;
 
-    // Required test 3: every soul in the shipped matrix is internally consistent —
+    // Required test 3: every soul in the shipped matrix is internally consistent -
     // its declared scalar capabilities agree with the canonical closed lists. This
     // is the same invariant the WS3 preflight debug_assert enforces in production.
     #[test]
@@ -417,11 +628,22 @@ mod tests {
     }
 
     #[test]
+    fn coding_and_reviewer_have_read_only_git_tools() {
+        let coding = soul_capability("CODING").expect("CODING capability");
+        for tool in ["git_status", "git_diff", "git_branches"] {
+            assert!(coding.granted_tools.contains(&tool));
+        }
+
+        let reviewer = soul_capability("REVIEWER").expect("REVIEWER capability");
+        for tool in ["git_status", "git_diff", "git_branches"] {
+            assert!(reviewer.granted_tools.contains(&tool));
+        }
+    }
+
+    #[test]
     fn intentional_json_matrix_mismatch_fails_drift_detection() {
-        let mismatched = BUNDLED_SOUL_CAPABILITY_JSON.replace(
-            "\"mayRunCommands\": true",
-            "\"mayRunCommands\": false",
-        );
+        let mismatched = BUNDLED_SOUL_CAPABILITY_JSON
+            .replace("\"mayRunCommands\": true", "\"mayRunCommands\": false");
         let error = assert_json_matrix_matches_runtime(&mismatched)
             .expect_err("intentional mismatch must fail the hard drift test");
         assert!(error.contains("mayRunCommands"), "{error}");

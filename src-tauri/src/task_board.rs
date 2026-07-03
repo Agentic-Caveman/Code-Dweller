@@ -6,7 +6,7 @@ use crate::{
     agentic_types::{
         AgenticTaskMetadata, BlockerType, DependencyContract, EvidenceCheck, EvidenceSeverity,
         ExpectedDeliverable, ExpectedDeliverableKind, PhaseRecord, PhaseRegistry, PhaseState,
-        PlanningRepairContext, ResolvedTaskInputs, ReviewRetryState,
+        PlanningRepairContext, ResolvedOutputRoot, ResolvedTaskInputs, ReviewRetryState,
     },
     commands::{CommandError, CommandResult},
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::Mutex,
 };
 use tauri::{AppHandle, State};
@@ -237,6 +237,7 @@ fn can_archive_task_status(status: &TaskStatus) -> bool {
         TaskStatus::Completed
             | TaskStatus::Failed
             | TaskStatus::Cancelled
+            | TaskStatus::PendingAgentReview
             | TaskStatus::NeedsPlanningReview
     )
 }
@@ -249,6 +250,18 @@ fn observations_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::Path
 }
 
 pub(crate) fn read_observations(
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+) -> CommandResult<Vec<Value>> {
+    read_observations_raw(paths, task_id).map(|observations| {
+        observations
+            .into_iter()
+            .map(compact_observation_for_renderer)
+            .collect()
+    })
+}
+
+pub(crate) fn read_observations_raw(
     paths: &CodeDwellerPaths,
     task_id: &str,
 ) -> CommandResult<Vec<Value>> {
@@ -274,6 +287,136 @@ pub(crate) fn read_observations(
         })?);
     }
     Ok(observations)
+}
+
+fn compact_observation_for_renderer(mut observation: Value) -> Value {
+    let Some(object) = observation.as_object_mut() else {
+        return observation;
+    };
+    if object.contains_key("output") {
+        let output = object.remove("output").unwrap_or(Value::Null);
+        let (summary, chars, truncated) = compact_observation_value(&output);
+        object
+            .entry("outputSummary".to_string())
+            .or_insert(json!(summary));
+        let mut size = object
+            .remove("size")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        size.entry("outputChars".to_string())
+            .or_insert(json!(chars));
+        size.entry("outputTruncated".to_string())
+            .or_insert(json!(truncated));
+        object.insert("size".to_string(), Value::Object(size));
+        object
+            .entry("rawDetailRef".to_string())
+            .or_insert(Value::Null);
+    }
+    if object.contains_key("stdout") || object.contains_key("stderr") {
+        let stdout = object
+            .remove("stdout")
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let stderr = object
+            .remove("stderr")
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let (stdout_summary, stdout_chars, stdout_truncated) = cap_observation_text(&stdout);
+        let (stderr_summary, stderr_chars, stderr_truncated) = cap_observation_text(&stderr);
+        object
+            .entry("stdoutSummary".to_string())
+            .or_insert(json!(stdout_summary));
+        object
+            .entry("stderrSummary".to_string())
+            .or_insert(json!(stderr_summary));
+        let mut size = object
+            .remove("size")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        size.entry("stdoutChars".to_string())
+            .or_insert(json!(stdout_chars));
+        size.entry("stderrChars".to_string())
+            .or_insert(json!(stderr_chars));
+        size.entry("stdoutTruncated".to_string())
+            .or_insert(json!(stdout_truncated));
+        size.entry("stderrTruncated".to_string())
+            .or_insert(json!(stderr_truncated));
+        object.insert("size".to_string(), Value::Object(size));
+        object
+            .entry("rawDetailRef".to_string())
+            .or_insert(Value::Null);
+    }
+    observation
+}
+
+fn compact_observation_value(value: &Value) -> (String, usize, bool) {
+    match value {
+        Value::String(text) => cap_observation_text(text),
+        Value::Object(map) => {
+            for key in [
+                "summary",
+                "instruction",
+                "useTool",
+                "content",
+                "stdout",
+                "stderr",
+            ] {
+                if let Some(text) = map.get(key).and_then(Value::as_str) {
+                    return cap_observation_text(text);
+                }
+            }
+            cap_observation_text(&value.to_string())
+        }
+        _ => cap_observation_text(&value.to_string()),
+    }
+}
+
+fn cap_observation_text(value: &str) -> (String, usize, bool) {
+    const MAX_OBSERVATION_TEXT_CHARS: usize = 1200;
+    let char_count = value.chars().count();
+    if char_count <= MAX_OBSERVATION_TEXT_CHARS {
+        return (value.to_string(), char_count, false);
+    }
+    let head = value
+        .chars()
+        .take(MAX_OBSERVATION_TEXT_CHARS)
+        .collect::<String>();
+    (format!("{head}...[truncated]"), char_count, true)
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn renderer_observation_read_compacts_legacy_raw_tool_output() {
+        let raw = "legacy output ".repeat(2_000);
+        let compacted = compact_observation_for_renderer(json!({
+            "type": "tool_executed",
+            "toolName": "read_file",
+            "output": { "content": raw.clone() },
+        }));
+
+        assert!(compacted.get("output").is_none());
+        assert!(compacted["outputSummary"].as_str().unwrap().len() < raw.len());
+        assert_eq!(compacted["size"]["outputTruncated"], true);
+        assert_eq!(compacted["rawDetailRef"], Value::Null);
+    }
+
+    #[test]
+    fn renderer_observation_read_compacts_legacy_command_output() {
+        let stdout = "stdout ".repeat(2_000);
+        let compacted = compact_observation_for_renderer(json!({
+            "type": "commandRan",
+            "command": "cargo test",
+            "stdout": stdout.clone(),
+            "stderr": "",
+        }));
+
+        assert!(compacted.get("stdout").is_none());
+        assert!(compacted["stdoutSummary"].as_str().unwrap().len() < stdout.len());
+        assert_eq!(compacted["size"]["stdoutTruncated"], true);
+    }
 }
 
 pub fn append_observation(
@@ -1129,6 +1272,91 @@ fn map_deliverable(spec: &DeliverableSpec) -> ExpectedDeliverable {
     }
 }
 
+/// Merge a task's legacy `expectedDeliverables` with its canonical WS1
+/// `output.deliverables`, materialized against the WS4-resolved output root.
+///
+/// Plan validation already accepts `output.deliverables` as the task's
+/// deliverable truth condition (`task_has_deliverable_truth_condition`), and the
+/// live planner authors deliverables exclusively in that form. Without this
+/// mapping the subtask metadata carries an empty deliverable list, so the worker
+/// is never told what to produce and the verifier hard-blocks every submission
+/// with "no expected deliverables declared" — a dead end no retry can clear.
+fn expected_deliverables_for_task(
+    task: &TaskPlan,
+    output_root: &ResolvedOutputRoot,
+) -> Vec<ExpectedDeliverable> {
+    let mut deliverables: Vec<ExpectedDeliverable> = task
+        .expected_deliverables
+        .iter()
+        .map(map_deliverable)
+        .collect();
+    let Some(output) = task.output.as_ref() else {
+        return deliverables;
+    };
+    let root = output_root.path.trim();
+    if root.is_empty() {
+        // Coordination-only output (kind none): no writable root exists, so a
+        // declared name can never land on disk. Legacy entries pass through.
+        return deliverables;
+    }
+    for name in &output.deliverables {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Deliverable names are logical names relative to the resolved root
+        // (dependency inputs reference them verbatim). A name that would escape
+        // the root (absolute, drive-prefixed, or `..`) is confined to its file
+        // name: the declared deliverable is kept without leaving the root.
+        let named = Path::new(trimmed);
+        let escapes_root = named.is_absolute()
+            || named.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                )
+            });
+        let relative = if escapes_root {
+            PathBuf::from(named.file_name().unwrap_or_else(|| "deliverable".as_ref()))
+        } else {
+            named.to_path_buf()
+        };
+        let full_path = Path::new(root).join(&relative);
+        let full_string = full_path.to_string_lossy().to_string();
+        let file_name = full_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+        // A deliverable declared in both forms (or twice) collapses to the
+        // first entry: match by id, exact resolved path, or trailing file name.
+        let duplicate = deliverables.iter().any(|existing| {
+            existing.id == trimmed
+                || existing.path == full_string
+                || (!existing.path.trim().is_empty()
+                    && Path::new(&existing.path)
+                        .file_name()
+                        .is_some_and(|existing_name| {
+                            existing_name.to_string_lossy() == file_name
+                        }))
+        });
+        if duplicate {
+            continue;
+        }
+        let kind = if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+            ExpectedDeliverableKind::Directory
+        } else {
+            ExpectedDeliverableKind::File
+        };
+        deliverables.push(ExpectedDeliverable {
+            id: trimmed.to_string(),
+            kind,
+            path: full_string,
+            description: format!("Declared output deliverable {trimmed}"),
+        });
+    }
+    deliverables
+}
+
 fn evidence_severity(severity: Option<&str>) -> EvidenceSeverity {
     match severity.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("soft_finding") => EvidenceSeverity::SoftFinding,
@@ -1327,6 +1555,7 @@ fn build_subtask(
     // the canonical predicate (true iff there is at least one such root).
     let external_read_requests = crate::external_read_grants::external_read_grant_roots(task);
     let needs_grant = crate::external_read_grants::task_needs_external_read_grant(task);
+    let expected_deliverables = expected_deliverables_for_task(task, &resolved.output_root);
     let metadata = AgenticTaskMetadata {
         parent_task_id: Some(parent_task_id.to_string()),
         phase_id: Some(phase_id.to_string()),
@@ -1340,11 +1569,7 @@ fn build_subtask(
             None
         },
         dependency_contracts: dependency_contracts(task),
-        expected_deliverables: task
-            .expected_deliverables
-            .iter()
-            .map(map_deliverable)
-            .collect(),
+        expected_deliverables,
         evidence_checks: task
             .evidence_requirements
             .iter()
@@ -1458,6 +1683,7 @@ pub(crate) fn create_planning_parse_failure_parent(
     );
     parent.task_type = Some("agentic_parent".to_string());
     parent.intake_status = Some(TaskIntakeStatus::Failed);
+    parent.has_unread_activity = Some(true);
     parent.error = Some(format!("plan parse failed: {reason}"));
     parent.reviewer_notes = Some(format!("needs_planning_review — {reason}"));
     parent.agentic = Some(AgenticTaskMetadata {
@@ -1479,6 +1705,7 @@ pub(crate) fn create_planning_parse_failure_parent(
                 == Some("plan_parse_error")
     }) {
         existing.intake_status = Some(TaskIntakeStatus::Failed);
+        existing.has_unread_activity = Some(true);
         existing.error = parent.error.clone();
         existing.reviewer_notes = parent.reviewer_notes.clone();
         if let Some(existing_metadata) = existing.agentic.as_mut() {
@@ -2143,36 +2370,6 @@ mod intake_tests {
     }
 
     #[test]
-    fn preflight_failure_produces_needs_review_and_no_subtasks() {
-        // WS3 Test E: a plan that passes parser/graph validation but fails plan
-        // preflight (RESEARCH cannot do web_search → CAPABILITY_MISMATCH) routes
-        // to needs_planning_review and materializes ZERO subtasks.
-        let (base, paths) = temp_paths();
-        let mut envelope = valid_envelope();
-        envelope.phases[0].tasks[0].inputs = vec![InputSpec::WebSearch {
-            query: "trending niches".to_string(),
-        }];
-        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
-        let codes = match outcome {
-            IntakeOutcome::NeedsPlanningReview {
-                validation_codes, ..
-            } => validation_codes,
-            other => panic!("expected NeedsPlanningReview, got {other:?}"),
-        };
-        assert!(
-            codes.contains(&"CAPABILITY_MISMATCH".to_string()),
-            "got codes {codes:?}"
-        );
-        let tasks = read_tasks(&paths).unwrap();
-        let subtasks = tasks
-            .iter()
-            .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
-            .count();
-        assert_eq!(subtasks, 0, "no subtasks created when preflight fails");
-        let _ = fs::remove_dir_all(base);
-    }
-
-    #[test]
     fn source_input_missing_does_not_spawn_executable_work() {
         let (base, paths) = temp_paths();
         let mut envelope = valid_envelope();
@@ -2211,14 +2408,19 @@ mod intake_tests {
             root: Some("source_root".to_string()),
             query: "brand assets".to_string(),
         }];
+        // A real (the_cave) output must declare its deliverable truth condition
+        // to pass plan validation (MISSING_COMPLETION_CRITERIA otherwise).
         envelope.phases[1].tasks[0].output = Some(OutputSpec {
             kind: OutputKind::TheCave,
             path: Some(child.to_string_lossy().to_string()),
-            deliverables: vec![],
+            deliverables: vec!["report.md".to_string()],
             reason: None,
         });
         let outcome = intake_validated_plan(&paths, &envelope).unwrap();
-        assert!(matches!(outcome, IntakeOutcome::Created { .. }));
+        assert!(
+            matches!(outcome, IntakeOutcome::Created { .. }),
+            "expected Created, got {outcome:?}"
+        );
         assert!(!child.exists(), "child output root not created at intake");
         let _ = fs::remove_dir_all(base);
     }
@@ -2412,6 +2614,152 @@ mod intake_tests {
         assert!(!resolved_a.output_root.path.ends_with("a.rs"));
         assert!(!resolved_b.output_root.path.ends_with("b.rs"));
         let _ = fs::remove_dir_all(base);
+    }
+
+    // Regression (2026-07-02 incident): the live planner authors deliverables
+    // exclusively as canonical `output.deliverables`. Intake used to map only
+    // the legacy `expectedDeliverables` field, so every subtask materialized
+    // with an empty deliverable list — the worker was never told what to
+    // produce and the verifier hard-blocked all submissions with
+    // "no expected deliverables declared".
+    #[test]
+    fn intake_maps_canonical_output_deliverables_into_subtask_metadata() {
+        let (base, paths) = temp_paths();
+        fs::create_dir_all(&paths.source_root).unwrap();
+        let input_file = paths.source_root.join("package.json");
+        fs::write(&input_file, "{}").unwrap();
+
+        let envelope = PlanEnvelope {
+            user_request: "Security audit".to_string(),
+            intent_summary: "Audit the repo".to_string(),
+            parent_completion_criteria: criteria("audit done"),
+            phases: vec![phase(
+                "phase_1",
+                None,
+                vec![TaskPlan {
+                    description: "Inventory the application stack".to_string(),
+                    soul: "RESEARCH".to_string(),
+                    completion_criteria: criteria("inventory produced"),
+                    inputs: vec![InputSpec::FileRead {
+                        path: input_file.to_string_lossy().to_string(),
+                    }],
+                    output: Some(OutputSpec {
+                        kind: OutputKind::TheCave,
+                        path: Some("task-folder".to_string()),
+                        deliverables: vec![
+                            "inventory.md".to_string(),
+                            "evidence.json".to_string(),
+                        ],
+                        reason: None,
+                    }),
+                    ..Default::default()
+                }],
+            )],
+            ..Default::default()
+        };
+
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        assert!(matches!(outcome, IntakeOutcome::Created { .. }));
+
+        let tasks = read_tasks(&paths).unwrap();
+        let subtask = tasks
+            .iter()
+            .find(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .expect("subtask materialized");
+        let metadata = subtask.agentic.as_ref().unwrap();
+        let output_root = &metadata.resolved_inputs.as_ref().unwrap().output_root;
+        assert!(!output_root.path.is_empty());
+
+        let deliverables = &metadata.expected_deliverables;
+        assert_eq!(
+            deliverables.len(),
+            2,
+            "canonical output.deliverables must materialize into metadata"
+        );
+        for (deliverable, name) in deliverables.iter().zip(["inventory.md", "evidence.json"]) {
+            assert_eq!(deliverable.id, name);
+            assert!(matches!(deliverable.kind, ExpectedDeliverableKind::File));
+            let expected_path = std::path::Path::new(&output_root.path).join(name);
+            assert_eq!(
+                deliverable.path,
+                expected_path.to_string_lossy(),
+                "deliverable must resolve to the declared name under the output root"
+            );
+            // The cave root exists on disk, so containment is provable there.
+            assert!(
+                crate::path_safety::contains(
+                    &paths.the_cave,
+                    std::path::Path::new(&deliverable.path)
+                ),
+                "deliverable path {} must live under the cave",
+                deliverable.path
+            );
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn canonical_deliverables_dedupe_against_legacy_and_confine_escaping_names() {
+        let root = ResolvedOutputRoot {
+            path: "C:\\cave\\task-x".to_string(),
+            parent_exists: true,
+            approved_root: true,
+            creatable: true,
+        };
+        let task = TaskPlan {
+            description: "Dedupe test".to_string(),
+            soul: "RESEARCH".to_string(),
+            completion_criteria: criteria("done"),
+            expected_deliverables: vec![DeliverableSpec {
+                id: "inventory.md".to_string(),
+                kind: "file".to_string(),
+                path: Some("C:\\cave\\task-x\\inventory.md".to_string()),
+            }],
+            output: Some(OutputSpec {
+                kind: OutputKind::TheCave,
+                path: Some("task-x".to_string()),
+                deliverables: vec!["inventory.md".to_string(), "../../escape.md".to_string()],
+                reason: None,
+            }),
+            ..Default::default()
+        };
+
+        let deliverables = expected_deliverables_for_task(&task, &root);
+        // Legacy entry survives; the canonical duplicate collapses into it.
+        assert_eq!(deliverables.len(), 2);
+        assert_eq!(deliverables[0].id, "inventory.md");
+        // The escaping name is confined to its file name under the root.
+        assert_eq!(deliverables[1].id, "../../escape.md");
+        let confined = std::path::Path::new(&root.path).join("escape.md");
+        assert_eq!(
+            deliverables[1].path,
+            confined.to_string_lossy(),
+            "escaping names must be confined to their file name under the root"
+        );
+        assert!(!deliverables[1].path.contains(".."));
+    }
+
+    #[test]
+    fn coordination_only_output_contributes_no_deliverables() {
+        let root = ResolvedOutputRoot {
+            path: String::new(),
+            parent_exists: true,
+            approved_root: true,
+            creatable: true,
+        };
+        let task = TaskPlan {
+            description: "Coordination".to_string(),
+            soul: "RESEARCH".to_string(),
+            completion_criteria: criteria("done"),
+            output: Some(OutputSpec {
+                kind: OutputKind::None,
+                path: None,
+                deliverables: vec!["stray.md".to_string()],
+                reason: Some("coordination-only".to_string()),
+            }),
+            ..Default::default()
+        };
+        assert!(expected_deliverables_for_task(&task, &root).is_empty());
     }
 
     #[test]
@@ -2859,8 +3207,9 @@ mod tests {
     }
 
     #[test]
-    fn planning_review_status_is_archivable_but_active_work_is_not() {
+    fn review_statuses_are_archivable_but_active_work_is_not() {
         assert!(can_archive_task_status(&TaskStatus::NeedsPlanningReview));
+        assert!(can_archive_task_status(&TaskStatus::PendingAgentReview));
         assert!(can_archive_task_status(&TaskStatus::Completed));
         assert!(!can_archive_task_status(&TaskStatus::Queued));
         assert!(!can_archive_task_status(&TaskStatus::Active));

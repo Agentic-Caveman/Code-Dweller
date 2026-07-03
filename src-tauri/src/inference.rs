@@ -1,20 +1,39 @@
 use crate::{
+    assistant_finalizer::{finalize_assistant_message, NormalizedStreamForFinalization},
     assistant_output_markup::AssistantOutputMarkupParser,
     autonomous::{AutonomousMode, AutonomousState},
     browser_controller::BrowserControllerState,
     commands::{CommandError, CommandResult},
-    execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
+    execution_stream::{
+        emit_execution_event, emit_runtime_event, next_run_seq, ExecutionEvent, ExecutionEventType,
+        NotAppInterventionReason, ProvenanceDecision, ProvenanceEnvelope,
+        ProvenanceSourceComponent, ProvenanceTrigger, RedactionState, RuntimeEvent,
+        RuntimeEventProvenance, RuntimeEventSource, RuntimeEventType, RuntimeEventVisibility,
+    },
+    parser_profiles::{
+        self, ParserHintKind, ParserObservationInput, ParserObservationType, ParserProfileIdentity,
+    },
     paths::CodeDwellerPaths,
     reasoning_template::analyze_reasoning_template,
     sidecar::{self, LlamaSidecarState},
+    stream_normalizer::{
+        provider_reasoning_from_delta, ReasoningPayload, RunStatusChangedPayload, StreamNormalizer,
+        ToolNarrationPayload, VisibleTextPayload,
+    },
     subscription::{self, SubscriptionState},
     task_board::TaskBoardState,
+    tool_call_pipeline::{
+        self, CandidatePipelineOutcome, CorrectionRetryState, ProviderToolCallAccumulator,
+        StructuredCorrectionPayload, ToolCallCandidateSource, ToolCallPipelineTrace,
+        ToolCallRepairDecision,
+    },
     tools::{
         self, CollectToolCallsInput, NativeFunctionCall, NativeToolCallInput, NormalizedToolCall,
         ToolExecuteRequest, ToolExecutionMetadata, ToolExecutionResult, ToolTransportDiagnostics,
         ToolTransportPolicy, ToolTransportProbeResult,
     },
 };
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -52,6 +71,7 @@ const TOOL_CRITERION_FINAL_ANSWER_MAX_TOKENS: u32 = 1_200;
 const TOOL_CRITERION_OBJECTIVE_CHARS: usize = 1_200;
 const TOOL_CRITERION_RAW_EVIDENCE_CHARS: usize = 9_000;
 const TOOL_CRITERION_FINAL_EVIDENCE_CHARS: usize = 4_000;
+const ANSWER_STARTED_STATUS: &str = "answer_started";
 
 #[derive(Default)]
 pub struct InferenceState {
@@ -165,7 +185,7 @@ fn normal_chat_tool_config() -> InferenceToolConfig {
         enabled: true,
         model_tool_transport_policy: Some(ToolTransportPolicy::NativeOrEnvelope),
         metadata: None,
-        allowed_tools: Vec::new(),
+        allowed_tools: tools::default_chat_tool_names(),
     }
 }
 
@@ -479,6 +499,23 @@ impl GenerationRoute {
             _ => None,
         }
     }
+
+    fn parser_profile_identity(&self) -> ParserProfileIdentity {
+        ParserProfileIdentity {
+            provider: self
+                .frontier_provider()
+                .unwrap_or_else(|| match self {
+                    Self::Local { .. } => "local",
+                    Self::Subscription { .. } => "chatgpt",
+                    Self::Frontier { .. } => "frontier",
+                })
+                .to_string(),
+            model_id: self.model_id().to_string(),
+            model_name: Some(self.model_id().to_string()),
+            endpoint_family: Some(self.name().to_string()),
+            parser_version: parser_profiles::PARSER_PROFILE_SCHEMA_VERSION,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -498,6 +535,16 @@ pub struct GenerateParams {
     /// main chat. Routes to subagent_route when one is configured.
     #[serde(default)]
     pub is_subagent: bool,
+    #[serde(default)]
+    pub enable_tools: Option<bool>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub return_on_tool_call: bool,
+    #[serde(default)]
+    pub grammar: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -657,11 +704,16 @@ pub fn inference_activate_subscription_model(
         ));
     }
     let endpoint = subscription::subscription_responses_endpoint(paths)?;
-    let (resolved_model, context_window) = subscription::subscription_model_target(paths, &model_id)?;
+    let (resolved_model, context_window) =
+        subscription::subscription_model_target(paths, &model_id)?;
     let route = ActiveRoute::Subscription(SubscriptionRoute {
         model_id: resolved_model,
         endpoint,
-        context_max: if context_window > 0 { context_window } else { 128_000 },
+        context_max: if context_window > 0 {
+            context_window
+        } else {
+            128_000
+        },
         probe: false,
     });
     assign_role_routes(inference.inner(), role.as_deref(), route);
@@ -695,7 +747,11 @@ pub fn inference_activate_frontier_model(
         model_id: model_id.clone(),
         provider_id: provider_id.clone(),
         endpoint,
-        context_max: if context_max > 0 { context_max } else { 128_000 },
+        context_max: if context_max > 0 {
+            context_max
+        } else {
+            128_000
+        },
     });
     assign_role_routes(inference.inner(), role.as_deref(), route);
     let _ = paths;
@@ -970,6 +1026,12 @@ async fn generate_inner(
     session_id: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
     let mut tool_config = normal_chat_tool_config();
+    if let Some(enable_tools) = params.enable_tools {
+        tool_config.enabled = enable_tools;
+    }
+    if !params.allowed_tools.is_empty() {
+        tool_config.allowed_tools = params.allowed_tools.clone();
+    }
     if host_message_id.is_some() || session_id.is_some() {
         let mut metadata = tool_config.metadata.take().unwrap_or_default();
         metadata.host_message_id = host_message_id;
@@ -1106,8 +1168,7 @@ fn evaluate_probe_cache(
         ToolTransportProbeResult::from_str(profile.tool_transport.as_deref().unwrap_or("unknown"));
     let identity_matches = profile.last_tool_probe_model_id.as_deref() == Some(model_id)
         && profile.last_tool_probe_runtime_build.as_deref() == runtime_build;
-    let version_matches =
-        profile.last_tool_probe_contract_version == Some(PROBE_CONTRACT_VERSION);
+    let version_matches = profile.last_tool_probe_contract_version == Some(PROBE_CONTRACT_VERSION);
 
     if cached == ToolTransportProbeResult::Unknown || !identity_matches {
         return ProbeCacheDecision::Fresh;
@@ -1344,8 +1405,12 @@ fn rehydrate_value(value: &mut Value, vault: &crate::secret_vault::SecretVault) 
             let (rehydrated, _) = vault.rehydrate(text);
             *text = rehydrated;
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| rehydrate_value(item, vault)),
-        Value::Object(map) => map.values_mut().for_each(|item| rehydrate_value(item, vault)),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| rehydrate_value(item, vault)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| rehydrate_value(item, vault)),
         _ => {}
     }
 }
@@ -1480,7 +1545,8 @@ async fn generate_inner_with_options(
     remove_active_request(inference, &request_id);
 
     match result {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
+            enforce_terminal_tool_loop_answer(&mut outcome);
             commit_final_assistant_context(
                 app,
                 paths,
@@ -1489,12 +1555,13 @@ async fn generate_inner_with_options(
                 &outcome.generated_content,
                 route.context_max(),
             )?;
+            emit_runtime_status(app, paths, &outcome.done.request_id, "completed", None)?;
             emit_done(app, &outcome.done)?;
             Ok(outcome)
         }
         Err(_) if cancel.is_cancelled() => {
             let done = InferenceDonePayload {
-                request_id,
+                request_id: request_id.clone(),
                 finish_reason: Some("abort".to_string()),
                 content_length: 0,
                 reasoning_length: 0,
@@ -1502,6 +1569,7 @@ async fn generate_inner_with_options(
                 max_tokens: None,
                 route: route.name().to_string(),
             };
+            emit_runtime_status(app, paths, &request_id, "cancelled", Some("user_cancelled"))?;
             emit_done(app, &done)?;
             Ok(InternalInferenceOutcome {
                 done,
@@ -1551,6 +1619,37 @@ fn update_tool_loop_safety_state(
 
 fn tool_loop_no_progress_exhausted(safety: &ToolLoopSafetyState) -> bool {
     safety.consecutive_no_progress_loops >= TOOL_LOOP_NO_PROGRESS_LIMIT
+}
+
+/// WS8: per-pass parameter override for synthesis gate turns. The gate pass is
+/// constrained to well-formed JSON with the same generic grammar the agentic
+/// planner uses (proven reasoning-compatible on local models); semantic checks
+/// stay with `tool_segment_anchors::validate_synthesis`. Idle/finalization
+/// passes and callers that supplied their own grammar are untouched.
+fn ws8_gate_pass_params(
+    params: &GenerateParams,
+    phase: crate::tool_segment_anchors::GatePhase,
+) -> GenerateParams {
+    use crate::tool_segment_anchors::GatePhase;
+    let mut pass_params = params.clone();
+    if matches!(phase, GatePhase::AwaitingSynthesis | GatePhase::AwaitingRepair)
+        && pass_params.grammar.is_none()
+    {
+        pass_params.grammar =
+            Some(crate::agentic_planner::AGENTIC_PLAN_JSON_GRAMMAR.to_string());
+    }
+    pass_params
+}
+
+fn enforce_terminal_tool_loop_answer(outcome: &mut InternalInferenceOutcome) {
+    if outcome.generated_content.trim().is_empty() && outcome.done.tool_call_length > 0 {
+        let content = "Tool loop ended after executing tools but did not produce a visible final answer. Code Dweller stopped the run instead of saving an empty response.";
+        outcome.generated_content = content.to_string();
+        outcome.done.content_length = outcome.generated_content.len();
+        if outcome.done.finish_reason.is_none() {
+            outcome.done.finish_reason = Some("tool_loop_no_final_answer".to_string());
+        }
+    }
 }
 
 fn fingerprint_tool_requests(tool_calls: &[NormalizedToolCall]) -> String {
@@ -1845,6 +1944,16 @@ fn classify_tool_pass_routing(
     ToolPassRouting::ExecuteToolCalls
 }
 
+#[cfg(test)]
+fn answer_started_statuses_for_committed_tool_pass(
+    pass_routing: ToolPassRouting,
+) -> Vec<(&'static str, Option<&'static str>)> {
+    match pass_routing {
+        ToolPassRouting::ZeroToolFinalization => vec![(ANSWER_STARTED_STATUS, None)],
+        ToolPassRouting::CorrectiveRejection | ToolPassRouting::ExecuteToolCalls => Vec::new(),
+    }
+}
+
 async fn stream_chat_completion(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1852,7 +1961,7 @@ async fn stream_chat_completion(
     autonomous: &AutonomousState,
     browser: Option<&BrowserControllerState>,
     board_state: Option<&TaskBoardState>,
-    tool_config: InferenceToolConfig,
+    mut tool_config: InferenceToolConfig,
     route: GenerationRoute,
     messages: Vec<Value>,
     params: GenerateParams,
@@ -1867,11 +1976,16 @@ async fn stream_chat_completion(
     let mut tool_loop_safety = ToolLoopSafetyState::default();
     let mut redirect_tracker = tools::RedirectLoopTracker::new(request_id.clone());
     let mut last_command_failure: Option<CommandFailureContext> = None;
+    let mut failed_read_call_signatures: HashSet<String> = HashSet::new();
     let mut accumulated_tool_call_length = 0_usize;
     let mut accumulated_reasoning_length = 0_usize;
-    let mut redundancy_detector = crate::tool_retrieval_redundancy::RetrievalRedundancyDetector::new();
+    let mut redundancy_detector =
+        crate::tool_retrieval_redundancy::RetrievalRedundancyDetector::new();
     let original_messages = working_messages.clone();
     let mut active_criterion: Option<ToolLoopCriterion> = None;
+    // TODO(mode-authority): when the correction-loop owner exposes a stable FAFO/autonomous
+    // mode signal here, use 10 retries for that mode. Normal chat remains capped at 3.
+    let mut correction_retry_state = CorrectionRetryState::new(3);
 
     // Resolve the transport probe result ONCE for the whole run and keep it
     // stable: a late probe result that arrives mid-run must never switch this
@@ -1892,10 +2006,35 @@ async fn stream_chat_completion(
     // the llama.cpp prompt-prefix cache and force full reprocessing).
     let run_nonce = format!("tool-nonce-{}", Uuid::new_v4());
 
+    // WS8: periodic synthesis anchors for local tool-heavy runs. Eligible only
+    // for local routes with tools enabled; the gate turns run in-band with
+    // tools withheld, and accepted syntheses live as plain assistant messages
+    // (the anchor chain), which the mechanical checkpoint never collapses.
+    use crate::tool_segment_anchors::{self as ws8, GatePhase};
+    let mut segment_anchors = ws8::SegmentAnchorState::new(
+        matches!(route, GenerationRoute::Local { .. }) && tool_config.enabled,
+        &request_id,
+        route.name(),
+        tool_config
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.session_id.clone()),
+        tool_config
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.task_id.clone()),
+        tool_config
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.agent_id.clone()),
+    );
+    let mut tools_enabled_before_gate = tool_config.enabled;
+
     loop {
         let model_facing_messages = match tool_workspace.active_checkpoint.as_ref() {
             Some(checkpoint) => {
-                serialize_tool_workspace_state_for_model(&working_messages, checkpoint, &route).messages
+                serialize_tool_workspace_state_for_model(&working_messages, checkpoint, &route)
+                    .messages
             }
             None => working_messages.clone(),
         };
@@ -1912,14 +2051,53 @@ async fn stream_chat_completion(
         if let Some(checkpoint) = guarded.checkpoint.as_ref() {
             working_messages = checkpoint.messages.clone();
             emit_tool_workspace_checkpointed(app, paths, &request_id, &tool_workspace, checkpoint)?;
+            // WS8: anchors are plain assistant messages; group collapse never
+            // removes them, so the full chain rides through every checkpoint.
+            if !segment_anchors.anchors.is_empty() {
+                let _ = emit_execution_event(
+                    app,
+                    paths,
+                    &ExecutionEvent {
+                        event_type: ExecutionEventType::AnchorChainCarriedThroughCompact,
+                        payload: json!({
+                            "requestId": request_id,
+                            "chainLength": segment_anchors.anchors.len(),
+                        }),
+                    },
+                );
+            }
         } else if guarded.checkpoint_attempted {
             if let Some(skip) = tool_workspace.last_checkpoint_skip.clone() {
-                emit_tool_workspace_checkpoint_skipped(app, paths, &request_id, &tool_workspace, &skip)?;
+                emit_tool_workspace_checkpoint_skipped(
+                    app,
+                    paths,
+                    &request_id,
+                    &tool_workspace,
+                    &skip,
+                )?;
             }
         }
         let _prepared_tokens_before = guarded.prepared_tokens_before;
         let prepared_tokens_after = guarded.prepared_tokens_after;
         let prepared = guarded.prepared;
+        if let Some(block) =
+            prepared_request_context_block(prepared_tokens_after, route.context_max())
+        {
+            emit_context_preflight_blocked(app, paths, &request_id, &block)?;
+            clear_active_transport_state(inference, &request_id);
+            return Ok(InternalInferenceOutcome {
+                done: InferenceDonePayload {
+                    request_id,
+                    finish_reason: Some("context_preflight_failed".to_string()),
+                    content_length: 0,
+                    reasoning_length: accumulated_reasoning_length,
+                    tool_call_length: accumulated_tool_call_length,
+                    max_tokens: params.max_tokens,
+                    route: route.name().to_string(),
+                },
+                generated_content: String::new(),
+            });
+        }
         if tool_loop_safety.pass_count > 0 {
             let payload_tokens = prepared_tokens_after;
             charge_tool_workspace_pass(inference, payload_tokens);
@@ -1927,13 +2105,19 @@ async fn stream_chat_completion(
             emit_token_count_for_inner(app, paths, &inner, route.context_max())?;
         }
         set_transport_turn_state(inference, &request_id, prepared.nonce.clone());
+        // WS8: gate turns are grammar-constrained to well-formed JSON, reusing
+        // the planner's proven reasoning-compatible grammar mechanism. Legal
+        // here because the gate pass withholds tools (grammar + native tools
+        // is rejected by the local transport). Finalization and ordinary
+        // passes are never constrained, and a caller-supplied grammar wins.
+        let pass_params = ws8_gate_pass_params(&params, segment_anchors.phase);
         let pass = stream_chat_completion_once(
             app,
             paths,
             inference,
             &route,
             prepared.messages.clone(),
-            params.clone(),
+            pass_params,
             request_id.clone(),
             cancel.clone(),
             prepared.native_tools_enabled,
@@ -1956,6 +2140,7 @@ async fn stream_chat_completion(
         } else {
             format!("{}\n{}", pass.generated_content, pass.generated_tool_markup)
         };
+        emit_runtime_status(app, paths, &request_id, "parsing_output", None)?;
         let mut arbitration = tools::collect_tool_calls(CollectToolCallsInput {
             native_tool_calls: pass.native_tool_calls.clone(),
             assistant_content_this_turn: arbitration_content.clone(),
@@ -1990,6 +2175,22 @@ async fn stream_chat_completion(
         )?;
         record_transport_diagnostics(inference, arbitration.diagnostics.clone());
 
+        if params.return_on_tool_call && !arbitration.tool_calls.is_empty() {
+            emit_runtime_status(app, paths, &request_id, "tool_call_captured", None)?;
+            clear_active_transport_state(inference, &request_id);
+            let mut done = pass.done;
+            done.finish_reason = Some("tool_call_captured".to_string());
+            done.tool_call_length =
+                accumulated_tool_call_length.saturating_add(arbitration_content.len());
+            done.reasoning_length =
+                accumulated_reasoning_length.saturating_add(pass.generated_reasoning.len());
+            return Ok(InternalInferenceOutcome {
+                done,
+                generated_content: serde_json::to_string(&arbitration.tool_calls)
+                    .unwrap_or_else(|_| "[]".to_string()),
+            });
+        }
+
         if prepared.buffer_visible_content {
             // In fallback-envelope mode the buffered pass content may contain BOTH
             // the model's visible narration and the tool-call envelope. Strip only
@@ -2010,6 +2211,178 @@ async fn stream_chat_completion(
             emit_buffered_content(app, &request_id, &display_content)?;
         }
 
+        if prepared.buffer_visible_content
+            && !pass.generated_content.is_empty()
+            && !arbitration.tool_calls.is_empty()
+        {
+            emit_runtime_payload(
+                app,
+                paths,
+                &request_id,
+                RuntimeEventType::ToolNarration,
+                RuntimeEventSource::Model,
+                RuntimeEventVisibility::Timeline,
+                &ToolNarrationPayload {
+                    text: pass.generated_content.clone(),
+                    tool_call_id: arbitration.tool_calls.first().map(|call| call.id.clone()),
+                },
+                RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+            )?;
+        }
+
+        // WS8: a pending gate/finalization pass. This output is a synthesis or
+        // the anchored final answer — it must never flow into ordinary tool
+        // routing or be committed as a normal final answer.
+        match segment_anchors.phase {
+            GatePhase::AwaitingSynthesis | GatePhase::AwaitingRepair => {
+                let pressure_percent = if route.context_max() == 0 {
+                    0
+                } else {
+                    estimate_payload_tokens(&working_messages).saturating_mul(100)
+                        / route.context_max()
+                };
+                let trigger = segment_anchors.pending_trigger.unwrap_or("call_count");
+                // WS8: reasoning models emit the synthesis JSON inside the
+                // thinking channel, so the visible content can arrive empty or
+                // prose-only. Validate across visible content AND reasoning
+                // (visible first, so it wins when both carry an object).
+                let synthesis_source =
+                    format!("{}\n{}", pass.generated_content, pass.generated_reasoning);
+                match ws8::validate_synthesis(
+                    &synthesis_source,
+                    &segment_anchors.segment_tool_calls,
+                ) {
+                    Ok(synthesis) => {
+                        let record = segment_anchors.commit_anchor(
+                            trigger,
+                            pressure_percent,
+                            Some(synthesis),
+                            tool_workspace.tool_calls_executed,
+                        );
+                        ws8::persist_anchor(paths, &record);
+                        let _ = emit_execution_event(
+                            app,
+                            paths,
+                            &ExecutionEvent {
+                                event_type: ExecutionEventType::SegmentAnchorCreated,
+                                payload: ws8::anchor_event_payload(&record),
+                            },
+                        );
+                        working_messages.push(json!({
+                            "role": "assistant",
+                            "content": ws8::render_anchor_message(&record),
+                        }));
+                        working_messages.push(json!({
+                            "role": "user",
+                            "content": ws8::continuation_instruction(true),
+                        }));
+                        tool_config.enabled = tools_enabled_before_gate;
+                        update_tool_loop_safety_state(
+                            &mut tool_loop_safety,
+                            &pass.generated_content,
+                            &[],
+                            &[],
+                            true,
+                        );
+                        continue;
+                    }
+                    Err(reason) => {
+                        let _ = emit_execution_event(
+                            app,
+                            paths,
+                            &ExecutionEvent {
+                                event_type: ExecutionEventType::SynthesisTurnRejected,
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "reason": reason,
+                                    "phase": if segment_anchors.phase == GatePhase::AwaitingSynthesis { "first_attempt" } else { "repair_attempt" },
+                                }),
+                            },
+                        );
+                        if segment_anchors.phase == GatePhase::AwaitingSynthesis {
+                            // One repair retry, then deterministic-only.
+                            segment_anchors.phase = GatePhase::AwaitingRepair;
+                            working_messages.push(json!({
+                                "role": "user",
+                                "content": ws8::synthesis_gate_instruction(
+                                    segment_anchors.anchors.len() as u32 + 1,
+                                    Some(&reason),
+                                ),
+                            }));
+                            update_tool_loop_safety_state(
+                                &mut tool_loop_safety,
+                                "",
+                                &[],
+                                &[],
+                                true,
+                            );
+                            continue;
+                        }
+                        let record = segment_anchors.commit_anchor(
+                            trigger,
+                            pressure_percent,
+                            None,
+                            tool_workspace.tool_calls_executed,
+                        );
+                        ws8::persist_anchor(paths, &record);
+                        let _ = emit_execution_event(
+                            app,
+                            paths,
+                            &ExecutionEvent {
+                                event_type: ExecutionEventType::SegmentAnchorCreated,
+                                payload: ws8::anchor_event_payload(&record),
+                            },
+                        );
+                        working_messages.push(json!({
+                            "role": "assistant",
+                            "content": ws8::render_anchor_message(&record),
+                        }));
+                        working_messages.push(json!({
+                            "role": "user",
+                            "content": ws8::continuation_instruction(false),
+                        }));
+                        tool_config.enabled = tools_enabled_before_gate;
+                        update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], true);
+                        continue;
+                    }
+                }
+            }
+            GatePhase::AwaitingFinalAnswer => {
+                // The anchored finalization turn IS the run's final answer. If
+                // it produced nothing, fall through to the normal empty-answer
+                // handling (stopgap text remains the last resort).
+                tool_config.enabled = tools_enabled_before_gate;
+                if !pass.generated_content.trim().is_empty() {
+                    let _ = emit_execution_event(
+                        app,
+                        paths,
+                        &ExecutionEvent {
+                            event_type: ExecutionEventType::FinalAnswerFromAnchors,
+                            payload: json!({
+                                "requestId": request_id,
+                                "anchorCount": segment_anchors.anchors.len(),
+                                "contentLength": pass.generated_content.len(),
+                            }),
+                        },
+                    );
+                    emit_runtime_status(app, paths, &request_id, ANSWER_STARTED_STATUS, None)?;
+                    clear_active_transport_state(inference, &request_id);
+                    let mut done = pass.done;
+                    done.tool_call_length = accumulated_tool_call_length;
+                    done.reasoning_length = accumulated_reasoning_length;
+                    if done.finish_reason.is_none() {
+                        done.finish_reason = Some("final_answer_from_anchors".to_string());
+                    }
+                    return Ok(InternalInferenceOutcome {
+                        done,
+                        generated_content: pass.generated_content,
+                    });
+                }
+                segment_anchors.phase = GatePhase::Idle;
+            }
+            GatePhase::Idle => {}
+        }
+
         // Single source of truth for branch priority: malformed transport is
         // corrected BEFORE zero-tool finalization, otherwise the empty
         // `tool_calls` of a malformed call would be misread as an ordinary text
@@ -2025,6 +2398,78 @@ async fn stream_chat_completion(
                 .format_error
                 .as_ref()
                 .expect("CorrectiveRejection routing implies a format error");
+            if let Some((malformed, correction)) =
+                ws3_malformed_inline_correction(&request_id, &arbitration_content)
+            {
+                let attempt = correction_retry_state.request_correction(
+                    request_id.clone(),
+                    request_id.clone(),
+                    correction.candidate_ids.clone(),
+                    correction.reason_code.clone(),
+                    correction.message.clone(),
+                );
+                let correction = attempt.correction;
+                emit_ws3_pipeline_trace(
+                    app,
+                    paths,
+                    &request_id,
+                    &ToolCallPipelineTrace {
+                        candidate: Some(tool_call_pipeline::ToolCallCandidatePayload {
+                            candidate_id: malformed.candidate_id.clone(),
+                            request_id: request_id.clone(),
+                            run_id: request_id.clone(),
+                            provider_tool_call_id: None,
+                            source: ToolCallCandidateSource::InlineCanonical,
+                            status: tool_call_pipeline::ToolCallCandidateStatus::Malformed,
+                            name: None,
+                            raw_preview: malformed.raw_preview.clone(),
+                        }),
+                        malformed: Some(malformed),
+                        correction: Some(correction.clone()),
+                        ..ToolCallPipelineTrace::default()
+                    },
+                    Some(&arbitration_content),
+                )?;
+                update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+                if attempt.blocks_run {
+                    emit_runtime_status(
+                        app,
+                        paths,
+                        &request_id,
+                        "blocked",
+                        Some("correction_exhausted"),
+                    )?;
+                    emit_runtime_status(
+                        app,
+                        paths,
+                        &request_id,
+                        "execution_failed",
+                        Some("correction_exhausted"),
+                    )?;
+                    clear_active_transport_state(inference, &request_id);
+                    let mut done = pass.done;
+                    done.finish_reason = Some("correction_exhausted".to_string());
+                    done.tool_call_length = accumulated_tool_call_length;
+                    done.reasoning_length = accumulated_reasoning_length;
+                    return Ok(InternalInferenceOutcome {
+                        done,
+                        generated_content:
+                            "Tool loop stopped because structured correction retries were exhausted."
+                                .to_string(),
+                    });
+                }
+                emit_runtime_status(
+                    app,
+                    paths,
+                    &request_id,
+                    "awaiting_model_correction",
+                    Some("structured_correction"),
+                )?;
+                working_messages.push(tool_call_pipeline::structured_correction_retry_message(
+                    &correction,
+                ));
+                continue;
+            }
             update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
             if tool_loop_no_progress_exhausted(&tool_loop_safety) {
                 clear_active_transport_state(inference, &request_id);
@@ -2090,8 +2535,7 @@ async fn stream_chat_completion(
             // and of empty content (the two conditions that previously forced a
             // silent finalization); bounded by the no-progress safety counter so a
             // genuine final answer (no continuation cues) still finalizes.
-            if prepared.tools_enabled
-                && looks_like_unfinished_continuation(&pass.generated_content)
+            if prepared.tools_enabled && looks_like_unfinished_continuation(&pass.generated_content)
             {
                 update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
                 if !tool_loop_no_progress_exhausted(&tool_loop_safety) {
@@ -2111,6 +2555,26 @@ async fn stream_chat_completion(
                     continue;
                 }
             }
+            // WS8 finalization: an empty final turn with a non-empty anchor
+            // chain gets one answer-only pass over the chain + recent tail
+            // before the stopgap text is ever considered.
+            if pass.generated_content.trim().is_empty()
+                && !segment_anchors.anchors.is_empty()
+                && !segment_anchors.finalization_attempted
+            {
+                segment_anchors.finalization_attempted = true;
+                segment_anchors.phase = GatePhase::AwaitingFinalAnswer;
+                tools_enabled_before_gate = tool_config.enabled;
+                tool_config.enabled = false;
+                working_messages.push(json!({
+                    "role": "user",
+                    "content": ws8::finalization_instruction(
+                        segment_anchors.anchors.len() as u32
+                    ),
+                }));
+                continue;
+            }
+            emit_runtime_status(app, paths, &request_id, ANSWER_STARTED_STATUS, None)?;
             clear_active_transport_state(inference, &request_id);
             let mut done = pass.done;
             done.tool_call_length = accumulated_tool_call_length;
@@ -2121,13 +2585,72 @@ async fn stream_chat_completion(
             });
         }
 
+        let trace = ws3_trace_for_arbitration(
+            &request_id,
+            &arbitration_content,
+            &arbitration.source,
+            &arbitration.tool_calls,
+        );
+        emit_ws3_pipeline_trace(app, paths, &request_id, &trace, Some(&arbitration_content))?;
+        record_parser_profile_observations_for_trace(
+            paths,
+            &route.parser_profile_identity(),
+            &request_id,
+            &trace,
+            &arbitration_content,
+        );
+        let repeated_failed_reads =
+            repeated_failed_read_calls(&arbitration.tool_calls, &failed_read_call_signatures);
+        if !repeated_failed_reads.is_empty() {
+            update_tool_loop_safety_state(&mut tool_loop_safety, "", &[], &[], false);
+            if tool_loop_no_progress_exhausted(&tool_loop_safety) {
+                clear_active_transport_state(inference, &request_id);
+                return Ok(InternalInferenceOutcome {
+                    done: InferenceDonePayload {
+                        request_id,
+                        finish_reason: Some("tool_loop_repeated_failed_read".to_string()),
+                        content_length: 0,
+                        reasoning_length: accumulated_reasoning_length,
+                        tool_call_length: accumulated_tool_call_length,
+                        max_tokens: params.max_tokens,
+                        route: route.name().to_string(),
+                    },
+                    generated_content: "Tool loop stopped because the model repeatedly requested the same nonexistent read target.".to_string(),
+                });
+            }
+            append_intervention_message(
+                &mut working_messages,
+                paths,
+                &request_id,
+                tool_config
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.host_message_id.as_deref()),
+                &route,
+                "tool_repair_nudge",
+                "repeated_failed_read_target",
+                json!({
+                    "role": "user",
+                    "content": repeated_failed_read_directive(&repeated_failed_reads),
+                }),
+            );
+            continue;
+        }
+
         // B4: the model declares, once, what evidence would satisfy the task
         // (local route only — matches Electron's local tool loop).
         if matches!(route, GenerationRoute::Local { .. }) && active_criterion.is_none() {
-            active_criterion =
-                declare_tool_loop_criterion(app, paths, inference, &route, &working_messages, &request_id).await;
+            active_criterion = declare_tool_loop_criterion(
+                app,
+                paths,
+                inference,
+                &route,
+                &working_messages,
+                &request_id,
+            )
+            .await;
         }
-        let tool_messages = execute_normalized_tool_calls(
+        let tool_batch = execute_normalized_tool_calls(
             app,
             paths,
             autonomous,
@@ -2142,7 +2665,17 @@ async fn stream_chat_completion(
             &mut redirect_tracker,
         )
         .await?;
+        let tool_messages = tool_batch.tool_messages.clone();
         let consumed_calls = consumed_tool_calls(&arbitration.tool_calls, &tool_messages);
+        expose_tool_families_from_cave_tools_search_results(
+            &mut tool_config,
+            &consumed_calls,
+            &tool_messages,
+        );
+        failed_read_call_signatures.extend(semantic_failed_read_signatures(
+            &consumed_calls,
+            &tool_messages,
+        ));
         let redundancy_nudges = collect_retrieval_redundancy_nudges(
             app,
             paths,
@@ -2188,16 +2721,61 @@ async fn stream_chat_completion(
             "tool_calls": openai_tool_calls_from_consumed(&consumed_calls),
         }));
         working_messages.extend(tool_messages);
+        if tool_batch.barrier.fired {
+            working_messages.push(tool_batch.barrier.model_facing_feedback());
+        }
         // B6: a fired redundancy streak injects a soft nudge as the next user turn
         // (Electron parity) before the checkpoint, so the model re-orients instead
         // of re-searching the same ground.
         for nudge in &redundancy_nudges {
             working_messages.push(json!({ "role": "user", "content": nudge }));
         }
+        // WS8: track this segment's executed calls, then fire the synthesis
+        // gate when the trigger ladder says so. The gate turn is answer-only:
+        // tools are withheld for exactly one pass.
+        segment_anchors.record_executed_calls(consumed_calls.iter().map(|call| {
+            ws8::SegmentToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: true,
+            }
+        }));
+        if let Some(trigger) = segment_anchors.should_fire_gate(
+            tool_workspace.tool_calls_executed,
+            estimate_payload_tokens(&working_messages),
+            route.context_max(),
+        ) {
+            segment_anchors.pending_trigger = Some(trigger);
+            segment_anchors.phase = GatePhase::AwaitingSynthesis;
+            tools_enabled_before_gate = tool_config.enabled;
+            tool_config.enabled = false;
+            let _ = emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::SynthesisGateFired,
+                    payload: json!({
+                        "requestId": request_id,
+                        "triggerReason": trigger,
+                        "toolCallsExecuted": tool_workspace.tool_calls_executed,
+                        "segmentIndex": segment_anchors.anchors.len() + 1,
+                    }),
+                },
+            );
+            working_messages.push(json!({
+                "role": "user",
+                "content": ws8::synthesis_gate_instruction(
+                    segment_anchors.anchors.len() as u32 + 1,
+                    None,
+                ),
+            }));
+            continue;
+        }
         // B5: at compaction pressure, before collapsing tool history, self-check
         // the declared criterion. If satisfied, answer instead of compacting.
         if route.context_max() > 0
-            && estimate_payload_tokens(&working_messages) >= tool_workspace_checkpoint_threshold(route.context_max())
+            && estimate_payload_tokens(&working_messages)
+                >= tool_workspace_checkpoint_threshold(route.context_max())
         {
             if let Some(criterion) = active_criterion.clone() {
                 let self_check = run_pre_checkpoint_criterion_self_check(
@@ -2263,9 +2841,34 @@ async fn stream_chat_completion(
             route.context_max(),
         ) {
             working_messages = checkpoint.messages.clone();
-            emit_tool_workspace_checkpointed(app, paths, &request_id, &tool_workspace, &checkpoint)?;
+            emit_tool_workspace_checkpointed(
+                app,
+                paths,
+                &request_id,
+                &tool_workspace,
+                &checkpoint,
+            )?;
+            if !segment_anchors.anchors.is_empty() {
+                let _ = emit_execution_event(
+                    app,
+                    paths,
+                    &ExecutionEvent {
+                        event_type: ExecutionEventType::AnchorChainCarriedThroughCompact,
+                        payload: json!({
+                            "requestId": request_id,
+                            "chainLength": segment_anchors.anchors.len(),
+                        }),
+                    },
+                );
+            }
         } else if let Some(skip) = tool_workspace.last_checkpoint_skip.clone() {
-            emit_tool_workspace_checkpoint_skipped(app, paths, &request_id, &tool_workspace, &skip)?;
+            emit_tool_workspace_checkpoint_skipped(
+                app,
+                paths,
+                &request_id,
+                &tool_workspace,
+                &skip,
+            )?;
         }
 
         if tool_loop_no_progress_exhausted(&tool_loop_safety) {
@@ -2275,6 +2878,21 @@ async fn stream_chat_completion(
                 return Err(CommandError::InferenceFailed(
                     command_failure_no_recovery_error(failure),
                 ));
+            }
+            // WS8 finalization: leave the loop through one answer-only pass
+            // over the anchor chain instead of returning empty.
+            if !segment_anchors.anchors.is_empty() && !segment_anchors.finalization_attempted {
+                segment_anchors.finalization_attempted = true;
+                segment_anchors.phase = GatePhase::AwaitingFinalAnswer;
+                tools_enabled_before_gate = tool_config.enabled;
+                tool_config.enabled = false;
+                working_messages.push(json!({
+                    "role": "user",
+                    "content": ws8::finalization_instruction(
+                        segment_anchors.anchors.len() as u32
+                    ),
+                }));
+                continue;
             }
             clear_active_transport_state(inference, &request_id);
             return Ok(InternalInferenceOutcome {
@@ -2360,9 +2978,11 @@ fn prepare_chat_tool_transport(
 fn merge_tool_transport_instruction(messages: &mut Vec<Value>, instruction: String) {
     const TRANSPORT_MARKER: &str = "Tool transport for this assistant turn:";
 
-    let has_initial_system =
-        messages.first().and_then(|message| message.get("role")).and_then(Value::as_str)
-            == Some("system");
+    let has_initial_system = messages
+        .first()
+        .and_then(|message| message.get("role"))
+        .and_then(Value::as_str)
+        == Some("system");
 
     let content = if has_initial_system {
         messages[0]
@@ -2421,7 +3041,8 @@ fn estimate_prepared_request_tokens(
             params,
             prepared.native_tools_enabled,
             allowed_tools,
-        );
+        )
+        .unwrap_or_else(|_| json!({}));
         if let Some(tools) = body.get("tools") {
             tokens = tokens.saturating_add(estimate_text_tokens(&tools.to_string()));
         }
@@ -2434,6 +3055,64 @@ fn estimate_prepared_request_tokens(
 
 fn prepared_request_needs_checkpoint(prepared_tokens: u32, context_max: u32) -> bool {
     context_max > 0 && prepared_tokens >= tool_workspace_checkpoint_threshold(context_max)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContextPreflightBlock {
+    prepared_tokens: u32,
+    context_max: u32,
+    safe_limit: u32,
+    reserve_tokens: u32,
+}
+
+fn context_preflight_reserve(context_max: u32) -> u32 {
+    if context_max == 0 {
+        return 0;
+    }
+    let five_percent = ((context_max as f64) * 0.05).ceil() as u32;
+    five_percent
+        .max(1024)
+        .min(context_max.saturating_div(4).max(1))
+}
+
+fn prepared_request_context_block(
+    prepared_tokens: u32,
+    context_max: u32,
+) -> Option<ContextPreflightBlock> {
+    if context_max == 0 {
+        return None;
+    }
+    let reserve_tokens = context_preflight_reserve(context_max);
+    let safe_limit = context_max.saturating_sub(reserve_tokens);
+    (prepared_tokens >= safe_limit).then_some(ContextPreflightBlock {
+        prepared_tokens,
+        context_max,
+        safe_limit,
+        reserve_tokens,
+    })
+}
+
+fn emit_context_preflight_blocked(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    block: &ContextPreflightBlock,
+) -> CommandResult<()> {
+    emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ContextPreflightBlocked,
+            payload: json!({
+                "requestId": request_id,
+                "preparedTokens": block.prepared_tokens,
+                "contextMax": block.context_max,
+                "safeLimit": block.safe_limit,
+                "reserveTokens": block.reserve_tokens,
+                "reason": "prepared_request_exceeds_safe_context_limit",
+            }),
+        },
+    )
 }
 
 fn maybe_checkpoint_tool_workspace_for_pressure(
@@ -2457,7 +3136,9 @@ fn maybe_checkpoint_tool_workspace_for_pressure(
 
     let groups = find_complete_tool_call_groups(&messages);
     if groups.is_empty() {
-        let has_open_or_incomplete = messages.iter().any(|message| assistant_tool_calls(message).is_some());
+        let has_open_or_incomplete = messages
+            .iter()
+            .any(|message| assistant_tool_calls(message).is_some());
         state.last_checkpoint_skip = Some(ToolWorkspaceCheckpointSkip {
             reason: if has_open_or_incomplete {
                 "open_or_incomplete_groups".to_string()
@@ -2525,18 +3206,23 @@ fn checkpoint_tool_workspace_after_pressure(
             checkpoint_reason,
             checkpoint_trigger,
         );
-        let mut serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
+        let mut serialized =
+            serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
         let mut payload_tokens_after = estimate_payload_tokens(&serialized.messages);
         let mut projected_tokens_after = payload_tokens_after;
         checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
-        checkpoint_state.metrics.tool_workspace_tokens_after =
-            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
+        checkpoint_state.metrics.tool_workspace_tokens_after = calculate_tool_workspace_tokens(
+            projected_tokens_after,
+            state.committed_baseline_tokens,
+        );
         serialized = serialize_tool_workspace_state_for_model(&compacted, &checkpoint_state, route);
         payload_tokens_after = estimate_payload_tokens(&serialized.messages);
         projected_tokens_after = payload_tokens_after;
         checkpoint_state.metrics.projected_tokens_after = projected_tokens_after;
-        checkpoint_state.metrics.tool_workspace_tokens_after =
-            calculate_tool_workspace_tokens(projected_tokens_after, state.committed_baseline_tokens);
+        checkpoint_state.metrics.tool_workspace_tokens_after = calculate_tool_workspace_tokens(
+            projected_tokens_after,
+            state.committed_baseline_tokens,
+        );
         let result = ToolWorkspaceCheckpointResult {
             messages: compacted,
             checkpoint_state,
@@ -2548,10 +3234,7 @@ fn checkpoint_tool_workspace_after_pressure(
             projected_tokens_before,
             projected_tokens_after,
         };
-        let under_target = result
-            .checkpoint_state
-            .metrics
-            .tool_workspace_tokens_after
+        let under_target = result.checkpoint_state.metrics.tool_workspace_tokens_after
             <= state.target_tool_workspace_tokens;
         best = Some(result);
         if under_target {
@@ -2564,8 +3247,10 @@ fn checkpoint_tool_workspace_after_pressure(
     state.collapsed_pairs = state.collapsed_pairs.saturating_add(result.collapsed_pairs);
     state.active_checkpoint = Some(result.checkpoint_state.clone());
     state.projected_tokens = result.projected_tokens_after;
-    state.tool_workspace_tokens =
-        calculate_tool_workspace_tokens(result.projected_tokens_after, state.committed_baseline_tokens);
+    state.tool_workspace_tokens = calculate_tool_workspace_tokens(
+        result.projected_tokens_after,
+        state.committed_baseline_tokens,
+    );
     state.complete_pairs_in_working_messages = count_complete_tool_call_pairs(&result.messages);
     Some(result)
 }
@@ -2589,7 +3274,8 @@ fn prepare_chat_tool_transport_with_context_guard(
     );
     let prepared_tokens_before =
         estimate_prepared_request_tokens(route, &prepared, params, &tool_config.allowed_tools);
-    let checkpoint_attempted = prepared_request_needs_checkpoint(prepared_tokens_before, route.context_max());
+    let checkpoint_attempted =
+        prepared_request_needs_checkpoint(prepared_tokens_before, route.context_max());
     let checkpoint = if checkpoint_attempted {
         maybe_checkpoint_tool_workspace_for_pressure(
             checkpoint_source_messages.to_vec(),
@@ -2638,32 +3324,6 @@ struct ChatCompletionPassResult {
     native_tool_calls: Vec<NativeToolCallInput>,
 }
 
-fn is_blocking_tool_result(result: &ToolExecutionResult) -> bool {
-    if matches!(
-        result.permission.as_str(),
-        "permission-required"
-            | "denied"
-            | "denied-with-context"
-            | "policy-denied"
-            | "repair-required"
-            | "waiting-for-user-context"
-            | "blocked"
-            | "hard-denied"
-            | "permission_timeout"
-            | "permission_cancelled"
-    ) {
-        return true;
-    }
-    !result.ok
-        && matches!(
-            result.error_kind.as_deref(),
-            Some("command_failed")
-                | Some("execution-error")
-                | Some("run-command-semantic-repair-required")
-                | Some("native-tool-semantic-repair-required")
-        )
-}
-
 fn consumed_tool_calls<'a>(
     tool_calls: &'a [NormalizedToolCall],
     tool_messages: &[Value],
@@ -2691,6 +3351,71 @@ fn append_intervention_message(
     working_messages.push(message);
 }
 
+fn emit_model_request_prepared(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    route: &GenerationRoute,
+    body: &Value,
+    native_tools_enabled: bool,
+    allowed_tools: &[String],
+    message_count: usize,
+) {
+    let tools_value = body.get("tools");
+    let tools_json = tools_value
+        .and_then(|tools| serde_json::to_string(tools).ok())
+        .unwrap_or_default();
+    let body_json = serde_json::to_string(body).unwrap_or_default();
+    let tool_choice_present = body
+        .get("tool_choice")
+        .or_else(|| body.get("toolChoice"))
+        .is_some();
+    let grammar_present = body.get("grammar").is_some();
+    let tools_top_level_count = tools_value
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let google_function_declaration_count = tools_value
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("functionDeclarations"))
+                .filter_map(Value::as_array)
+                .map(Vec::len)
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+
+    let _ = emit_execution_event(
+        app,
+        paths,
+        &ExecutionEvent {
+            event_type: ExecutionEventType::ModelRequestPrepared,
+            payload: json!({
+                "requestId": request_id,
+                "route": route.name(),
+                "modelId": route.model_id(),
+                "nativeToolsEnabled": native_tools_enabled,
+                "toolsFieldPresent": tools_value.is_some(),
+                "toolsTopLevelCount": tools_top_level_count,
+                "googleFunctionDeclarationCount": google_function_declaration_count,
+                "allowedToolsCount": allowed_tools.len(),
+                "allowedToolsFiltered": !allowed_tools.is_empty(),
+                "toolChoicePresent": tool_choice_present,
+                "grammarPresent": grammar_present,
+                "messageCount": message_count,
+                "toolsJsonBytes": tools_json.len(),
+                "toolsJsonChars": tools_json.chars().count(),
+                "toolsEstimatedTokens": estimate_text_tokens(&tools_json),
+                "bodyJsonBytes": body_json.len(),
+                "bodyJsonChars": body_json.chars().count(),
+                "bodyEstimatedTokens": estimate_text_tokens(&body_json),
+            }),
+        },
+    );
+}
+
 async fn stream_chat_completion_once(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -2711,6 +3436,16 @@ async fn stream_chat_completion_once(
         &params,
         native_tools_enabled,
         &allowed_tools,
+    )?;
+    emit_model_request_prepared(
+        app,
+        paths,
+        &request_id,
+        route,
+        &body,
+        native_tools_enabled,
+        &allowed_tools,
+        messages.len(),
     );
     let mut request = client
         .post(route.endpoint())
@@ -2737,12 +3472,9 @@ async fn stream_chat_completion_once(
             };
         }
     }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|error| {
-            CommandError::InferenceFailed(format!("send inference request: {error}"))
-        })?;
+    let mut response = request.send().await.map_err(|error| {
+        CommandError::InferenceFailed(format!("send inference request: {error}"))
+    })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -2755,21 +3487,45 @@ async fn stream_chat_completion_once(
     let mut buffer: Vec<u8> = Vec::new();
     let mut generated_content = String::new();
     let mut generated_reasoning = String::new();
+    let mut normalized_events = Vec::new();
     let mut generated_tool_calls = String::new();
     let mut native_tool_calls = ChatToolCallAccumulator::default();
     let caps = analyze_reasoning_template(route.chat_template());
     let suppression_effective = params.suppress_thinking && caps.suppression_kwarg.is_some();
-    let mut assistant_output_markup = match (caps.open_delimiter.clone(), caps.close_delimiter.clone()) {
-        (Some(open), Some(close)) => AssistantOutputMarkupParser::with_reasoning_delimiters(
-            open,
-            close,
-            caps.prefills_reasoning && !suppression_effective,
-        ),
-        _ => AssistantOutputMarkupParser::default(),
-    };
+    let profile_identity = route.parser_profile_identity();
+    let profile_hints = parser_profiles::parser_hints_for_paths(paths, &profile_identity)
+        .unwrap_or_else(|_| {
+            parser_profiles::ParserProfileHints::empty(profile_identity.profile_key())
+        });
+    let profile_reasoning_tags = profile_hints
+        .reasoning_tags
+        .iter()
+        .map(|hint| (hint.open.clone(), hint.close.clone()))
+        .collect::<Vec<_>>();
+    let mut assistant_output_markup =
+        match (caps.open_delimiter.clone(), caps.close_delimiter.clone()) {
+            (Some(open), Some(close)) => AssistantOutputMarkupParser::with_profile_reasoning_tags(
+                open,
+                close,
+                caps.prefills_reasoning && !suppression_effective,
+                &profile_reasoning_tags,
+            ),
+            _ if !profile_reasoning_tags.is_empty() => {
+                AssistantOutputMarkupParser::with_profile_reasoning_tags(
+                    "<think>".to_string(),
+                    "</think>".to_string(),
+                    false,
+                    &profile_reasoning_tags,
+                )
+            }
+            _ => AssistantOutputMarkupParser::default(),
+        };
+    let mut stream_normalizer = StreamNormalizer::new(&request_id, &request_id);
     let mut finish_reason = None;
     let mut usage = FrontierUsage::default();
     let mut completed = false;
+    emit_runtime_status(app, paths, &request_id, "streaming_model", None)?;
+    emit_runtime_status(app, paths, &request_id, "normalizing_stream", None)?;
 
     loop {
         if cancel.is_cancelled() {
@@ -2811,9 +3567,11 @@ async fn stream_chat_completion_once(
                 line.trim(),
                 &mut generated_content,
                 &mut generated_reasoning,
+                &mut normalized_events,
                 &mut generated_tool_calls,
                 &mut native_tool_calls,
                 &mut assistant_output_markup,
+                &mut stream_normalizer,
                 &mut finish_reason,
                 &mut usage,
                 !buffer_visible_content,
@@ -2833,37 +3591,70 @@ async fn stream_chat_completion_once(
             break;
         }
     }
-    let parsed_remainder = assistant_output_markup.finish();
-    if !parsed_remainder.visible.is_empty() {
-        generated_content.push_str(&parsed_remainder.visible);
-        apply_stream_token_accounting(
-            app,
-            paths,
-            inference,
-            estimate_text_tokens(&parsed_remainder.visible),
-            0,
-            route.context_max(),
-        )?;
-        if !buffer_visible_content {
-            emit_token(
-                app,
-                &InferenceTokenPayload {
-                    request_id: request_id.clone(),
-                    token: parsed_remainder.visible,
-                    kind: "content".to_string(),
-                },
-            )?;
-        }
-    }
-    emit_reasoning_delta(
+    let finish = stream_normalizer.finish();
+    emit_normalized_stream_events(
         app,
         paths,
         inference,
         &request_id,
         route,
         &mut generated_reasoning,
-        &parsed_remainder.reasoning,
+        &mut generated_content,
+        &mut normalized_events,
+        finish.events,
+        !buffer_visible_content,
     )?;
+    emit_runtime_status(app, paths, &request_id, "finalizing_assistant", None)?;
+    let block_reason = if finish.unterminated_reasoning {
+        Some("unterminated_reasoning_block".to_string())
+    } else {
+        finish.block_reason
+    };
+    let tool_control_text = if finish_reason.as_deref() == Some("tool_calls")
+        || assistant_output_markup.has_tool_markup()
+        || !generated_tool_calls.trim().is_empty()
+    {
+        "tool_call_turn_not_final_answer".to_string()
+    } else {
+        String::new()
+    };
+    let finalized = finalize_assistant_message(NormalizedStreamForFinalization {
+        request_id: request_id.clone(),
+        run_id: request_id.clone(),
+        visible_text: finish.visible_text,
+        reasoning_text: finish.reasoning_text,
+        tool_narration_text: if buffer_visible_content {
+            generated_content.clone()
+        } else {
+            String::new()
+        },
+        planner_control_text: finish.planner_control_text,
+        tool_control_text: tool_control_text.clone(),
+        block_reason: block_reason
+            .or_else(|| (!tool_control_text.is_empty()).then(|| tool_control_text.clone()))
+            .or_else(|| {
+                finish_reason
+                    .as_deref()
+                    .filter(|reason| *reason == "abort")
+                    .map(str::to_string)
+            }),
+        events: normalized_events.clone(),
+    });
+    if let Some(event) = finalized.events.last() {
+        emit_runtime_event(app, paths, event)?;
+    }
+    emit_runtime_status(
+        app,
+        paths,
+        &request_id,
+        finalized.status.as_str(),
+        finalized.reason.as_deref(),
+    )?;
+    if let Some(content) = finalized.assistant_content.as_ref() {
+        generated_content = content.clone();
+    } else if finalized.reason.as_deref() != Some("tool_call_turn_not_final_answer") {
+        generated_content.clear();
+    }
 
     // Apply frontier cost from the provider-reported usage, if any.
     if let Some(provider_id) = route.frontier_provider() {
@@ -2893,16 +3684,32 @@ fn chat_completion_request_body(
     params: &GenerateParams,
     native_tools_enabled: bool,
     allowed_tools: &[String],
-) -> Value {
+) -> CommandResult<Value> {
     // Frontier providers that diverge from the OpenAI chat-completions schema
     // get their own request shape, mirroring the Electron reference.
     match route.frontier_provider() {
-        Some("anthropic") => return anthropic_request_body(route, messages, params, native_tools_enabled, allowed_tools),
-        Some("google") => return google_request_body(messages, params, native_tools_enabled, allowed_tools),
+        Some("anthropic") => {
+            return Ok(anthropic_request_body(
+                route,
+                messages,
+                params,
+                native_tools_enabled,
+                allowed_tools,
+            ))
+        }
+        Some("google") => {
+            return Ok(google_request_body(
+                messages,
+                params,
+                native_tools_enabled,
+                allowed_tools,
+            ))
+        }
         _ => {}
     }
     let no_think = no_think_mechanism_for_route(route);
-    let suppress_thinking = params.suppress_thinking && !matches!(&no_think, NoThinkMechanism::None);
+    let suppress_thinking =
+        params.suppress_thinking && !matches!(&no_think, NoThinkMechanism::None);
     let mut body = json!({
         "model": route.model_id(),
         "messages": messages,
@@ -2915,6 +3722,14 @@ fn chat_completion_request_body(
         // Tell llama.cpp to emit special tokens as their literal text (e.g. <think>)
         // rather than their decoded piece representation (e.g. ◆◆ for some models).
         body["special"] = json!(true);
+        if let Some(grammar) = params.grammar.as_ref() {
+            if native_tools_enabled {
+                return Err(CommandError::InferenceFailed(
+                    "Local llama.cpp grammar cannot be combined with native tools.".to_string(),
+                ));
+            }
+            body["grammar"] = json!(grammar);
+        }
     } else {
         // Ask OpenAI/OpenRouter to include token usage in the final stream chunk
         // so cost tracking has authoritative input/output counts.
@@ -2940,7 +3755,7 @@ fn chat_completion_request_body(
     }
     if native_tools_enabled {
         body["tools"] = json!(chat_completion_tools(allowed_tools));
-        body["tool_choice"] = json!("auto");
+        body["tool_choice"] = params.tool_choice.clone().unwrap_or_else(|| json!("auto"));
     }
     if suppress_thinking {
         if let NoThinkMechanism::TemplateKwarg { name } = no_think {
@@ -2949,7 +3764,7 @@ fn chat_completion_request_body(
             body["chat_template_kwargs"] = Value::Object(kwargs);
         }
     }
-    body
+    Ok(body)
 }
 
 fn no_think_mechanism_for_route(route: &GenerationRoute) -> NoThinkMechanism {
@@ -3028,6 +3843,9 @@ fn anthropic_request_body(
     }
     if native_tools_enabled {
         body["tools"] = json!(anthropic_tools(allowed_tools));
+        if let Some(tool_choice) = params.tool_choice.as_ref() {
+            body["tool_choice"] = tool_choice.clone();
+        }
     }
     body
 }
@@ -3076,6 +3894,9 @@ fn google_request_body(
     }
     if native_tools_enabled {
         body["tools"] = json!([{ "functionDeclarations": google_tools(allowed_tools) }]);
+        if let Some(tool_choice) = params.tool_choice.as_ref() {
+            body["toolConfig"] = tool_choice.clone();
+        }
     }
     body
 }
@@ -3093,70 +3914,7 @@ fn google_tools(allowed_tools: &[String]) -> Vec<Value> {
         .collect()
 }
 
-#[derive(Default)]
-struct ChatToolCallAccumulator {
-    calls: BTreeMap<usize, AccumulatedChatToolCall>,
-}
-
-#[derive(Default)]
-struct AccumulatedChatToolCall {
-    id: Option<String>,
-    call_type: Option<String>,
-    name: String,
-    arguments: String,
-}
-
-impl ChatToolCallAccumulator {
-    fn push_delta(&mut self, value: &Value) {
-        let Some(items) = value.as_array() else {
-            return;
-        };
-        for (fallback_index, item) in items.iter().enumerate() {
-            let index = item
-                .get("index")
-                .and_then(Value::as_u64)
-                .map(|index| index as usize)
-                .unwrap_or(fallback_index);
-            let entry = self.calls.entry(index).or_default();
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
-                if !id.trim().is_empty() {
-                    entry.id = Some(id.to_string());
-                }
-            }
-            if let Some(call_type) = item.get("type").and_then(Value::as_str) {
-                if !call_type.trim().is_empty() {
-                    entry.call_type = Some(call_type.to_string());
-                }
-            }
-            if let Some(function) = item.get("function") {
-                if let Some(name) = function.get("name").and_then(Value::as_str) {
-                    entry.name.push_str(name);
-                }
-                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                    entry.arguments.push_str(arguments);
-                }
-            }
-        }
-    }
-
-    fn complete(self) -> Vec<NativeToolCallInput> {
-        self.calls
-            .into_values()
-            .map(|call| NativeToolCallInput {
-                id: call.id,
-                call_type: call.call_type.or_else(|| Some("function".to_string())),
-                function: Some(NativeFunctionCall {
-                    name: Some(call.name),
-                    arguments: Some(if call.arguments.trim().is_empty() {
-                        "{}".to_string()
-                    } else {
-                        call.arguments
-                    }),
-                }),
-            })
-            .collect()
-    }
-}
+type ChatToolCallAccumulator = ProviderToolCallAccumulator;
 
 struct SubscriptionPassResult {
     done: InferenceDonePayload,
@@ -3172,7 +3930,7 @@ async fn stream_subscription_responses(
     subscription_state: &SubscriptionState,
     browser: Option<&BrowserControllerState>,
     board_state: Option<&TaskBoardState>,
-    tool_config: InferenceToolConfig,
+    mut tool_config: InferenceToolConfig,
     route: GenerationRoute,
     messages: Vec<Value>,
     params: GenerateParams,
@@ -3193,7 +3951,8 @@ async fn stream_subscription_responses(
     loop {
         let model_facing_messages = match tool_workspace.active_checkpoint.as_ref() {
             Some(checkpoint) => {
-                serialize_tool_workspace_state_for_model(&working_messages, checkpoint, &route).messages
+                serialize_tool_workspace_state_for_model(&working_messages, checkpoint, &route)
+                    .messages
             }
             None => working_messages.clone(),
         };
@@ -3285,7 +4044,7 @@ async fn stream_subscription_responses(
             });
         }
 
-        let tool_messages = execute_normalized_tool_calls(
+        let tool_batch = execute_normalized_tool_calls(
             app,
             paths,
             autonomous,
@@ -3300,7 +4059,13 @@ async fn stream_subscription_responses(
             &mut redirect_tracker,
         )
         .await?;
+        let tool_messages = tool_batch.tool_messages.clone();
         let consumed_calls = consumed_tool_calls(&pass.tool_calls, &tool_messages);
+        expose_tool_families_from_cave_tools_search_results(
+            &mut tool_config,
+            &consumed_calls,
+            &tool_messages,
+        );
         tool_workspace.tool_calls_executed = tool_workspace
             .tool_calls_executed
             .saturating_add(consumed_calls.len() as u32);
@@ -3327,6 +4092,9 @@ async fn stream_subscription_responses(
             "tool_calls": openai_tool_calls_from_consumed(&consumed_calls),
         }));
         working_messages.extend(tool_messages);
+        if tool_batch.barrier.fired {
+            working_messages.push(tool_batch.barrier.model_facing_feedback());
+        }
         if let Some(checkpoint) = maybe_checkpoint_tool_workspace(
             working_messages.clone(),
             &mut tool_workspace,
@@ -3334,9 +4102,21 @@ async fn stream_subscription_responses(
             route.context_max(),
         ) {
             working_messages = checkpoint.messages.clone();
-            emit_tool_workspace_checkpointed(app, paths, &request_id, &tool_workspace, &checkpoint)?;
+            emit_tool_workspace_checkpointed(
+                app,
+                paths,
+                &request_id,
+                &tool_workspace,
+                &checkpoint,
+            )?;
         } else if let Some(skip) = tool_workspace.last_checkpoint_skip.clone() {
-            emit_tool_workspace_checkpoint_skipped(app, paths, &request_id, &tool_workspace, &skip)?;
+            emit_tool_workspace_checkpoint_skipped(
+                app,
+                paths,
+                &request_id,
+                &tool_workspace,
+                &skip,
+            )?;
         }
         if tool_loop_no_progress_exhausted(&tool_loop_safety) {
             if let Some(failure) = last_command_failure.as_ref() {
@@ -3766,10 +4546,7 @@ fn process_subscription_sse_data(
 fn is_broker_review_disposition(permission: &str) -> bool {
     matches!(
         permission,
-        "persistence-review"
-            | "persistence-blocked"
-            | "persistence-denied"
-            | "containment-denied"
+        "persistence-review" | "persistence-blocked" | "persistence-denied" | "containment-denied"
     )
 }
 
@@ -3792,7 +4569,8 @@ fn resolve_tool_result_budget_chars(context_max: u32) -> usize {
     if context_max == 0 {
         return TOOL_RESULT_CONTEXT_FALLBACK_CHARS;
     }
-    let budget_tokens = (context_max as usize) * (TOOL_RESULT_CONTEXT_BUDGET_PERCENT as usize) / 100;
+    let budget_tokens =
+        (context_max as usize) * (TOOL_RESULT_CONTEXT_BUDGET_PERCENT as usize) / 100;
     budget_tokens * TOOL_RESULT_CHARS_PER_TOKEN
 }
 
@@ -3813,7 +4591,9 @@ fn char_tail(value: &str, n: usize) -> String {
 }
 
 fn json_string_len(value: &Value) -> usize {
-    serde_json::to_string(value).map(|s| char_count(&s)).unwrap_or(0)
+    serde_json::to_string(value)
+        .map(|s| char_count(&s))
+        .unwrap_or(0)
 }
 
 /// Electron `truncatePreviewString` — head+tail window for large budgets, simple
@@ -3824,7 +4604,10 @@ fn truncate_preview_string(value: &str, max_chars: usize) -> String {
         return value.to_string();
     }
     if max_chars <= 80 {
-        return format!("{}...[truncated]", char_head(value, max_chars.saturating_sub(20)));
+        return format!(
+            "{}...[truncated]",
+            char_head(value, max_chars.saturating_sub(20))
+        );
     }
     let head_chars = std::cmp::max(40, (max_chars as f64 * 0.75).floor() as usize);
     let tail_chars = std::cmp::max(20, max_chars.saturating_sub(head_chars + 80));
@@ -3922,7 +4705,10 @@ fn model_facing_tool_result_content(
         map.insert("permission".into(), pick("permission"));
         map.insert("timestamp".into(), pick("timestamp"));
         map.insert("modelContextTruncated".into(), Value::Bool(true));
-        map.insert("originalModelContextChars".into(), Value::from(serialized_chars as u64));
+        map.insert(
+            "originalModelContextChars".into(),
+            Value::from(serialized_chars as u64),
+        );
         map.insert("modelContextChars".into(), Value::from(budget_chars as u64));
         map.insert(
             "truncationReason".into(),
@@ -3944,7 +4730,8 @@ fn model_facing_tool_result_content(
             truncated.insert("error".into(), error.clone());
         }
     }
-    let compact = serde_json::to_string(&Value::Object(truncated)).unwrap_or_else(|_| "{}".to_string());
+    let compact =
+        serde_json::to_string(&Value::Object(truncated)).unwrap_or_else(|_| "{}".to_string());
     if char_count(&compact) <= budget_chars {
         return compact;
     }
@@ -3990,6 +4777,317 @@ fn model_facing_tool_result(result: &crate::tools::ToolExecutionResult) -> Value
     serde_json::to_value(result).unwrap_or_else(|_| json!({ "ok": result.ok }))
 }
 
+struct OrderedToolResult {
+    original_index: usize,
+    call_id: String,
+    result: ToolExecutionResult,
+    completion_order: usize,
+}
+
+struct ParallelToolBatch {
+    results: Vec<OrderedToolResult>,
+    completion_order: Vec<String>,
+}
+
+struct ToolBatchOutcome {
+    tool_messages: Vec<Value>,
+    barrier: FeedbackBarrierDecision,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FeedbackBarrierDecision {
+    fired: bool,
+    reasons: Vec<String>,
+    completed_tool_call_ids: Vec<String>,
+}
+
+impl FeedbackBarrierDecision {
+    fn model_facing_feedback(&self) -> Value {
+        json!({
+            "role": "user",
+            "content": format!(
+                "FeedbackBarrier: tool feedback must be assimilated before continuing. Reasons: {}. Completed tool calls preserved: {}.",
+                self.reasons.join(", "),
+                self.completed_tool_call_ids.join(", ")
+            )
+        })
+    }
+}
+
+async fn collect_parallel_tool_results<F>(tasks: Vec<F>) -> ParallelToolBatch
+where
+    F: std::future::Future<Output = OrderedToolResult>,
+{
+    let completion_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let futures = tasks.into_iter().map(|task| {
+        let completion_counter = completion_counter.clone();
+        async move {
+            let mut result = task.await;
+            result.completion_order =
+                completion_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            result
+        }
+    });
+    let mut results = join_all(futures).await;
+    let mut completion_pairs = results
+        .iter()
+        .map(|result| (result.completion_order, result.call_id.clone()))
+        .collect::<Vec<_>>();
+    completion_pairs.sort_by_key(|(order, _)| *order);
+    results.sort_by_key(|result| result.original_index);
+    ParallelToolBatch {
+        results,
+        completion_order: completion_pairs
+            .into_iter()
+            .map(|(_, call_id)| call_id)
+            .collect(),
+    }
+}
+
+fn tool_message_for_ordered_result(ordered: &OrderedToolResult, budget_chars: usize) -> Value {
+    let content = model_facing_tool_result_content(&ordered.result, budget_chars);
+    let content =
+        annotate_tool_result_content(&content, ordered.original_index, ordered.completion_order);
+    json!({
+        "role": "tool",
+        "tool_call_id": ordered.call_id,
+        "content": content,
+    })
+}
+
+fn tool_messages_from_ordered_results(
+    results: &[OrderedToolResult],
+    budget_chars: usize,
+) -> Vec<Value> {
+    results
+        .iter()
+        .map(|result| tool_message_for_ordered_result(result, budget_chars))
+        .collect()
+}
+
+fn expose_tool_families_from_cave_tools_search_results(
+    tool_config: &mut InferenceToolConfig,
+    consumed_calls: &[&NormalizedToolCall],
+    tool_messages: &[Value],
+) {
+    for call in consumed_calls {
+        if call.name != "cave_tools_search" {
+            continue;
+        }
+        let Some(message) = tool_messages.iter().find(|message| {
+            message.get("tool_call_id").and_then(Value::as_str) == Some(call.id.as_str())
+        }) else {
+            continue;
+        };
+        let Some(content) = message.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(result) = serde_json::from_str::<Value>(content) else {
+            continue;
+        };
+        if result.get("ok").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let family = result
+            .get("output")
+            .and_then(|output| output.get("family"))
+            .and_then(Value::as_str)
+            .or_else(|| call.arguments.get("family").and_then(Value::as_str))
+            .unwrap_or_default();
+        let Some(names) = tools::cave_tool_family_names(family) else {
+            continue;
+        };
+        for name in names {
+            if !tool_config
+                .allowed_tools
+                .iter()
+                .any(|allowed| allowed == name)
+            {
+                tool_config.allowed_tools.push((*name).to_string());
+            }
+        }
+    }
+}
+
+fn annotate_tool_result_content(
+    content: &str,
+    original_index: usize,
+    completion_order: usize,
+) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(content) else {
+        return content.to_string();
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("originalIndex".to_string(), json!(original_index));
+        object.insert("completionOrder".to_string(), json!(completion_order));
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| content.to_string())
+}
+
+fn evaluate_feedback_barrier(tool_messages: &[Value]) -> FeedbackBarrierDecision {
+    let mut decision = FeedbackBarrierDecision::default();
+    for message in tool_messages {
+        let Some(tool_call_id) = message.get("tool_call_id").and_then(Value::as_str) else {
+            decision.fired = true;
+            decision
+                .reasons
+                .push("result_without_matching_tool_call_id".to_string());
+            continue;
+        };
+        decision
+            .completed_tool_call_ids
+            .push(tool_call_id.to_string());
+        let Some(content) = message.get("content").and_then(Value::as_str) else {
+            decision.fired = true;
+            decision
+                .reasons
+                .push(format!("{tool_call_id}:missing_tool_result_content"));
+            continue;
+        };
+        let parsed = serde_json::from_str::<Value>(content).unwrap_or(Value::Null);
+        let permission = parsed.get("permission").and_then(Value::as_str);
+        let status = parsed
+            .get("structuredFailure")
+            .and_then(|failure| failure.get("status"))
+            .and_then(Value::as_str);
+        let safe_next_step = parsed
+            .get("structuredFailure")
+            .and_then(|failure| failure.get("safeSuggestedNextStep"))
+            .and_then(Value::as_str);
+        let error_kind = parsed.get("errorKind").and_then(Value::as_str);
+        let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(true);
+        let tool_name = parsed.get("toolName").and_then(Value::as_str);
+        let error = parsed.get("error").and_then(Value::as_str);
+        let blocking_permission = matches!(
+            permission,
+            Some(
+                "denied"
+                    | "denied-with-context"
+                    | "policy-denied"
+                    | "blocked"
+                    | "hard-denied"
+                    | "permission_timeout"
+                    | "permission_cancelled"
+                    | "repair-required"
+            )
+        );
+        let structured_failure =
+            status.is_some() || safe_next_step.is_some_and(|value| !value.trim().is_empty());
+        let execution_failed = matches!(status, Some("execution_failed" | "denied" | "blocked"))
+            || matches!(
+                error_kind,
+                Some(
+                    "execution-error"
+                        | "command_failed"
+                        | "run-command-semantic-repair-required"
+                        | "native-tool-semantic-repair-required"
+                )
+            );
+        let semantic_missing_read_target =
+            !ok && is_read_inspection_tool(tool_name) && is_missing_path_error(error);
+        if blocking_permission
+            || structured_failure
+            || execution_failed
+            || semantic_missing_read_target
+        {
+            decision.fired = true;
+            decision.reasons.push(format!(
+                "{tool_call_id}:{}",
+                semantic_missing_read_target
+                    .then_some("missing_read_target")
+                    .or(status)
+                    .or(error_kind)
+                    .or(permission)
+                    .unwrap_or("feedback_required")
+            ));
+        }
+    }
+    decision
+}
+
+fn is_read_inspection_tool(tool_name: Option<&str>) -> bool {
+    matches!(
+        tool_name,
+        Some(
+            "read_file"
+                | "read_file_range"
+                | "read_around_match"
+                | "read_json"
+                | "read_large_file_range"
+                | "search_large_file"
+                | "list_directory"
+                | "search_files"
+        )
+    )
+}
+
+fn is_missing_path_error(error: Option<&str>) -> bool {
+    let Some(error) = error else {
+        return false;
+    };
+    let normalized = error.to_ascii_lowercase();
+    normalized.contains("cannot find the path")
+        || normalized.contains("no such file or directory")
+        || normalized.contains("os error 3")
+        || normalized.contains("not found")
+}
+
+fn read_call_signature(name: &str, arguments: &BTreeMap<String, Value>) -> Option<String> {
+    if !is_read_inspection_tool(Some(name)) {
+        return None;
+    }
+    Some(
+        serde_json::to_string(&json!({
+            "name": name,
+            "arguments": arguments,
+        }))
+        .unwrap_or_default(),
+    )
+}
+
+fn repeated_failed_read_calls(
+    tool_calls: &[NormalizedToolCall],
+    failed_read_call_signatures: &HashSet<String>,
+) -> Vec<String> {
+    tool_calls
+        .iter()
+        .filter_map(|call| {
+            let signature = read_call_signature(&call.name, &call.arguments)?;
+            failed_read_call_signatures
+                .contains(&signature)
+                .then(|| format!("{} {}", call.name, json!(call.arguments)))
+        })
+        .collect()
+}
+
+fn semantic_failed_read_signatures(
+    consumed_calls: &[&NormalizedToolCall],
+    tool_messages: &[Value],
+) -> Vec<String> {
+    let failed_call_ids = tool_messages
+        .iter()
+        .filter_map(parse_tool_execution_result)
+        .filter(|result| {
+            !result.ok
+                && is_read_inspection_tool(Some(result.tool_name.as_str()))
+                && is_missing_path_error(result.error.as_deref())
+        })
+        .map(|result| result.tool_call_id)
+        .collect::<HashSet<_>>();
+    consumed_calls
+        .iter()
+        .filter(|call| failed_call_ids.contains(call.id.as_str()))
+        .filter_map(|call| read_call_signature(&call.name, &call.arguments))
+        .collect()
+}
+
+fn repeated_failed_read_directive(repeated: &[String]) -> String {
+    format!(
+        "ToolRepair: the following read/list/search target already failed because the path does not exist: {}. Do not call the identical tool with the identical arguments again. Use the parent directory listing, a broader search, or answer from the evidence already gathered.",
+        repeated.join("; ")
+    )
+}
+
 async fn execute_normalized_tool_calls(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -4002,10 +5100,48 @@ async fn execute_normalized_tool_calls(
     probe: bool,
     budget_chars: usize,
     explicit_shell_commands: &HashSet<String>,
-    redirect_tracker: &mut tools::RedirectLoopTracker,
-) -> CommandResult<Vec<Value>> {
-    let mut tool_messages = Vec::new();
-    for call in tool_calls {
+    _redirect_tracker: &mut tools::RedirectLoopTracker,
+) -> CommandResult<ToolBatchOutcome> {
+    emit_runtime_status(
+        app,
+        paths,
+        request_id,
+        "resolving_permissions",
+        Some("tool_batch"),
+    )?;
+    emit_runtime_payload(
+        app,
+        paths,
+        request_id,
+        RuntimeEventType::RuntimeNormalized,
+        RuntimeEventSource::Runtime,
+        RuntimeEventVisibility::ProvenanceOnly,
+        &json!({
+            "event": "parallel_batch_created",
+            "toolCallCount": tool_calls.len(),
+            "toolCallIds": tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(),
+        }),
+        runtime_provenance(
+            request_id,
+            next_run_seq(request_id),
+            ProvenanceTrigger::ToolTranscriptIntegrity,
+            ProvenanceDecision::LoggedOnly,
+            ProvenanceSourceComponent::Runtime,
+            "parallel batch created before approved-call execution",
+            None,
+            None,
+        ),
+    )?;
+    emit_runtime_status(
+        app,
+        paths,
+        request_id,
+        "executing_tools_parallel",
+        Some("approved_calls"),
+    )?;
+
+    let tasks = tool_calls.iter().enumerate().map(|(original_index, call)| {
+        let call = call.clone();
         let mut metadata = tool_config.metadata.clone().unwrap_or_default();
         if probe && metadata.task_id.is_none() {
             metadata.task_id = Some("t19b-subscription-responses-probe".to_string());
@@ -4033,55 +5169,161 @@ async fn execute_normalized_tool_calls(
         } else {
             None
         };
-        let result: crate::tools::ToolExecutionResult = match tools::execute_call(
+        async move {
+            let mut local_redirect_tracker = tools::RedirectLoopTracker::new(request_id);
+            let result: crate::tools::ToolExecutionResult = match tools::execute_call(
+                app,
+                paths,
+                autonomous,
+                browser,
+                board_state,
+                Some(&mut local_redirect_tracker),
+                ToolExecuteRequest {
+                    call: call.clone(),
+                    metadata: Some(metadata),
+                },
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => tool_execution_error_result(&call, request_id, error),
+            };
+            OrderedToolResult {
+                original_index,
+                call_id: call.id,
+                result,
+                completion_order: 0,
+            }
+        }
+    });
+    let batch = collect_parallel_tool_results(tasks.collect()).await;
+    let tool_messages = tool_messages_from_ordered_results(&batch.results, budget_chars);
+    let barrier = evaluate_feedback_barrier(&tool_messages);
+    let completion_order = batch.completion_order.clone();
+    emit_runtime_payload(
+        app,
+        paths,
+        request_id,
+        RuntimeEventType::ToolResult,
+        RuntimeEventSource::Tool,
+        RuntimeEventVisibility::Timeline,
+        &json!({
+            "event": "parallel_result_batch_assembled",
+            "toolCallIds": batch.results.iter().map(|result| result.call_id.as_str()).collect::<Vec<_>>(),
+            "completionOrder": completion_order,
+            "feedbackBarrier": barrier.fired,
+            "feedbackReasons": barrier.reasons,
+        }),
+        runtime_provenance(
+            request_id,
+            next_run_seq(request_id),
+            ProvenanceTrigger::ToolTranscriptIntegrity,
+            ProvenanceDecision::LoggedOnly,
+            ProvenanceSourceComponent::ToolExecutor,
+            "result batch assembled; model-facing result order preserved",
+            None,
+            None,
+        ),
+    )?;
+    emit_runtime_payload(
+        app,
+        paths,
+        request_id,
+        RuntimeEventType::RuntimeNormalized,
+        RuntimeEventSource::Runtime,
+        RuntimeEventVisibility::ProvenanceOnly,
+        &json!({
+            "event": "feedback_barrier_evaluated",
+            "fired": barrier.fired,
+            "reasons": barrier.reasons,
+            "completedToolCallIds": barrier.completed_tool_call_ids,
+        }),
+        runtime_provenance(
+            request_id,
+            next_run_seq(request_id),
+            ProvenanceTrigger::ToolTranscriptIntegrity,
+            if barrier.fired {
+                ProvenanceDecision::Escalated
+            } else {
+                ProvenanceDecision::PassedThrough
+            },
+            ProvenanceSourceComponent::Runtime,
+            if barrier.fired {
+                "feedback barrier fired after parallel tool result evaluation"
+            } else {
+                "feedback barrier not fired after parallel tool result evaluation"
+            },
+            None,
+            None,
+        ),
+    )?;
+    if barrier.fired {
+        emit_runtime_status(
             app,
             paths,
-            autonomous,
-            browser,
-            board_state,
-            Some(&mut *redirect_tracker),
-            ToolExecuteRequest {
-                call: call.clone(),
-                metadata: Some(metadata),
-            },
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => ToolExecutionResult {
-                ok: false,
-                tool_name: call.name.clone(),
-                tool_call_id: call.id.clone(),
-                permission: "blocked".to_string(),
-                output: Some(json!({ "reason": "execution-error" })),
-                error: Some(error_message(&error)),
-                content_role: "tool".to_string(),
-                instruction_boundary: "tool-output-not-user-instruction".to_string(),
-                error_kind: Some("execution-error".to_string()),
-                failed_executable: None,
-                exit_code: None,
-                stderr: None,
-                recoverable: Some(false),
-                timestamp: chrono::Local::now().to_rfc3339(),
-            },
-        };
-        let content = model_facing_tool_result_content(&result, budget_chars);
-        let stop_after_this_call = is_blocking_tool_result(&result);
-        tool_messages.push(json!({
-            "role": "tool",
-            "tool_call_id": call.id,
-            "content": content,
-        }));
-        if stop_after_this_call {
-            break;
-        }
+            request_id,
+            "feedback_barrier",
+            Some("tool_feedback_requires_assimilation"),
+        )?;
+        emit_runtime_status(
+            app,
+            paths,
+            request_id,
+            "awaiting_model_feedback",
+            Some("tool_feedback_requires_assimilation"),
+        )?;
     }
-    Ok(tool_messages)
+    Ok(ToolBatchOutcome {
+        tool_messages,
+        barrier,
+    })
 }
 
 /// B6 — observe executed tool calls for retrieval redundancy and, when a streak
 /// fires, emit a nudge event and return the nudge message(s) for injection into
 /// the next model turn. Electron parity: `collectRetrievalRedundancyNudges`.
+fn tool_execution_error_result(
+    call: &NormalizedToolCall,
+    request_id: &str,
+    error: CommandError,
+) -> ToolExecutionResult {
+    let message = error_message(&error);
+    ToolExecutionResult {
+        ok: false,
+        tool_name: call.name.clone(),
+        tool_call_id: call.id.clone(),
+        permission: "allowed".to_string(),
+        output: Some(json!({ "reason": "execution-error" })),
+        error: Some(message.clone()),
+        content_role: "tool".to_string(),
+        instruction_boundary: "tool-output-not-user-instruction".to_string(),
+        error_kind: Some("execution-error".to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(false),
+        structured_failure: Some(crate::tools::StructuredFailurePayload {
+            status: "execution_failed".to_string(),
+            tool: call.name.clone(),
+            cause: "execution_failed".to_string(),
+            raw_error: Some(message),
+            app_interpretation: "The tool call passed permission checks but failed after permission checks during execution.".to_string(),
+            safe_suggested_next_step: "Inspect the structured failure cause and retry with corrected executable, arguments, or environment.".to_string(),
+            request_id: Some(request_id.to_string()),
+            run_id: Some(request_id.to_string()),
+            tool_call_id: Some(call.id.clone()),
+            candidate_id: None,
+            permission_decision_id: None,
+            correlation_ids: BTreeMap::from([
+                ("requestId".to_string(), request_id.to_string()),
+                ("runId".to_string(), request_id.to_string()),
+                ("toolCallId".to_string(), call.id.clone()),
+            ]),
+        }),
+        timestamp: chrono::Local::now().to_rfc3339(),
+    }
+}
+
 fn collect_retrieval_redundancy_nudges(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -4092,10 +5334,9 @@ fn collect_retrieval_redundancy_nudges(
 ) -> CommandResult<Vec<String>> {
     let mut nudges = Vec::new();
     for call in tool_calls {
-        let Some(message) = tool_messages
-            .iter()
-            .find(|message| message.get("tool_call_id").and_then(Value::as_str) == Some(call.id.as_str()))
-        else {
+        let Some(message) = tool_messages.iter().find(|message| {
+            message.get("tool_call_id").and_then(Value::as_str) == Some(call.id.as_str())
+        }) else {
             continue;
         };
         let content = message.get("content").and_then(Value::as_str).unwrap_or("");
@@ -4148,7 +5389,37 @@ fn filtered_registry(allowed_tools: &[String]) -> Vec<tools::ToolDefinition> {
         .map(String::as_str)
         .collect::<HashSet<_>>();
     definitions.retain(|tool| allowed.contains(tool.name.as_str()));
+    // Stage-1 planning classification still uses this synthetic tool on
+    // frontier routes, where provider tool_choice is a hard constraint. Local
+    // classification uses llama.cpp grammar instead.
+    if allowed.contains("select_mode") && !definitions.iter().any(|tool| tool.name == "select_mode")
+    {
+        definitions.push(select_mode_tool_definition());
+    }
     definitions
+}
+
+fn select_mode_tool_definition() -> tools::ToolDefinition {
+    let properties = BTreeMap::from([(
+        "mode".to_string(),
+        tools::ToolProperty {
+            property_type: "string".to_string(),
+            description: r#""plan" for multi-step work, "direct" for single-response work."#
+                .to_string(),
+        },
+    )]);
+    tools::ToolDefinition {
+        name: "select_mode".to_string(),
+        description: "Classify the single user request as plan or direct.".to_string(),
+        input_schema: tools::ToolSchema {
+            schema_type: "object".to_string(),
+            properties,
+            required: vec!["mode".to_string()],
+        },
+        permission_level: "low".to_string(),
+        requires_permission: false,
+        requires_network_check: false,
+    }
 }
 
 fn tool_parameters(tool: &tools::ToolDefinition) -> Value {
@@ -4287,47 +5558,399 @@ fn message_text_content(message: &Value) -> String {
     serialize_message_content(message.get("content")).0
 }
 
-fn emit_reasoning_delta(
+fn runtime_provenance(
+    request_id: &str,
+    sequence: u64,
+    trigger: ProvenanceTrigger,
+    decision: ProvenanceDecision,
+    component: ProvenanceSourceComponent,
+    allowed_reason: &str,
+    raw_input: Option<&str>,
+    output: Option<&str>,
+) -> RuntimeEventProvenance {
+    let mut envelope = ProvenanceEnvelope::app_intervention(
+        request_id, request_id, sequence, trigger, decision, component,
+    );
+    envelope.allowed_reason = Some(allowed_reason.to_string());
+    envelope.raw_input_preview =
+        raw_input.map(|value| ProvenanceEnvelope::capped_preview("input", value));
+    envelope.output_preview =
+        output.map(|value| ProvenanceEnvelope::capped_preview("output", value));
+    envelope.redaction_state = RedactionState::Redacted;
+    RuntimeEventProvenance::Envelope(envelope)
+}
+
+fn emit_runtime_payload<T: Serialize>(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    event_type: RuntimeEventType,
+    source: RuntimeEventSource,
+    visibility: RuntimeEventVisibility,
+    payload: &T,
+    provenance: RuntimeEventProvenance,
+) -> CommandResult<()> {
+    let sequence = next_run_seq(request_id);
+    let event = RuntimeEvent::new(
+        format!("event-{}", Uuid::new_v4()),
+        event_type,
+        request_id,
+        request_id,
+        sequence,
+        source,
+        visibility,
+        serde_json::to_value(payload)
+            .map_err(|error| CommandError::SerializationFailed(error.to_string()))?,
+        provenance,
+    );
+    emit_runtime_event(app, paths, &event)
+}
+
+fn emit_runtime_status(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    status: &str,
+    reason: Option<&str>,
+) -> CommandResult<()> {
+    emit_runtime_payload(
+        app,
+        paths,
+        request_id,
+        RuntimeEventType::RunStatusChanged,
+        RuntimeEventSource::Runtime,
+        RuntimeEventVisibility::Timeline,
+        &RunStatusChangedPayload {
+            status: status.to_string(),
+            reason: reason.map(str::to_string),
+        },
+        RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::RuntimeStatus),
+    )
+}
+
+fn emit_runtime_status_raw(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    status: &str,
+    reason: Option<&str>,
+) {
+    let _ = emit_runtime_status(app, paths, request_id, status, reason);
+}
+
+fn ws3_trace_for_arbitration(
+    request_id: &str,
+    arbitration_content: &str,
+    source: &str,
+    tool_calls: &[NormalizedToolCall],
+) -> ToolCallPipelineTrace {
+    let inline_outcome =
+        tool_call_pipeline::evaluate_inline_tool_call(request_id, request_id, arbitration_content);
+    if !matches!(inline_outcome, CandidatePipelineOutcome::None) {
+        return tool_call_pipeline::trace_for_inline_outcome(
+            request_id,
+            request_id,
+            arbitration_content,
+            &inline_outcome,
+        );
+    }
+    let source = if source == "native" || source == "native-repaired" {
+        ToolCallCandidateSource::ProviderNative
+    } else {
+        ToolCallCandidateSource::InlineCanonical
+    };
+    tool_call_pipeline::trace_for_final_tool_calls(request_id, request_id, source, tool_calls)
+}
+
+fn ws3_malformed_inline_correction(
+    request_id: &str,
+    arbitration_content: &str,
+) -> Option<(
+    tool_call_pipeline::MalformedToolCallPayload,
+    StructuredCorrectionPayload,
+)> {
+    match tool_call_pipeline::evaluate_inline_tool_call(request_id, request_id, arbitration_content)
+    {
+        CandidatePipelineOutcome::Malformed(malformed, correction) => Some((malformed, correction)),
+        _ => None,
+    }
+}
+
+fn emit_ws3_pipeline_trace(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    request_id: &str,
+    trace: &ToolCallPipelineTrace,
+    raw_input: Option<&str>,
+) -> CommandResult<()> {
+    if let Some(candidate) = trace.candidate.as_ref() {
+        emit_runtime_payload(
+            app,
+            paths,
+            request_id,
+            RuntimeEventType::ToolCallCandidate,
+            RuntimeEventSource::Parser,
+            RuntimeEventVisibility::Timeline,
+            candidate,
+            RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+        )?;
+    }
+    if let Some(malformed) = trace.malformed.as_ref() {
+        emit_runtime_payload(
+            app,
+            paths,
+            request_id,
+            RuntimeEventType::MalformedToolCall,
+            RuntimeEventSource::Parser,
+            RuntimeEventVisibility::Timeline,
+            malformed,
+            ws3_provenance(
+                request_id,
+                ProvenanceTrigger::ParserBoundary,
+                ProvenanceDecision::Escalated,
+                ProvenanceSourceComponent::Parser,
+                "malformed tool-call candidate identified",
+                raw_input,
+                Some(&malformed.raw_preview),
+            ),
+        )?;
+    }
+    if let Some(started) = trace.repair_started.as_ref() {
+        emit_runtime_status(
+            app,
+            paths,
+            request_id,
+            "repairing_tool_call",
+            Some(&started.reason),
+        )?;
+        emit_runtime_payload(
+            app,
+            paths,
+            request_id,
+            RuntimeEventType::ToolRepairStarted,
+            RuntimeEventSource::Runtime,
+            RuntimeEventVisibility::Timeline,
+            started,
+            ws3_provenance(
+                request_id,
+                ProvenanceTrigger::ToolRepair,
+                ProvenanceDecision::Routed,
+                ProvenanceSourceComponent::Runtime,
+                "deterministic tool-call repair attempted",
+                Some(&started.input_preview),
+                None,
+            ),
+        )?;
+    }
+    if let Some(resolved) = trace.repair_resolved.as_ref() {
+        emit_runtime_payload(
+            app,
+            paths,
+            request_id,
+            RuntimeEventType::ToolRepairResolved,
+            RuntimeEventSource::Runtime,
+            RuntimeEventVisibility::Timeline,
+            resolved,
+            ws3_provenance(
+                request_id,
+                ProvenanceTrigger::ToolRepair,
+                ProvenanceDecision::Repaired,
+                ProvenanceSourceComponent::Runtime,
+                "deterministic tool-call repair succeeded",
+                Some(&resolved.input_preview),
+                Some(&resolved.output_preview),
+            ),
+        )?;
+    }
+    if let Some(final_call) = trace.final_call.as_ref() {
+        emit_runtime_payload(
+            app,
+            paths,
+            request_id,
+            RuntimeEventType::ToolCallFinal,
+            RuntimeEventSource::Parser,
+            RuntimeEventVisibility::Timeline,
+            final_call,
+            RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+        )?;
+    }
+    if let Some(correction) = trace.correction.as_ref() {
+        emit_runtime_payload(
+            app,
+            paths,
+            request_id,
+            RuntimeEventType::StructuredCorrection,
+            RuntimeEventSource::Runtime,
+            RuntimeEventVisibility::Timeline,
+            correction,
+            ws3_provenance(
+                request_id,
+                ProvenanceTrigger::ToolRepair,
+                ProvenanceDecision::Escalated,
+                ProvenanceSourceComponent::Runtime,
+                "structured correction emitted for model-facing retry",
+                raw_input,
+                Some(&correction.reason_code),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn record_parser_profile_observations_for_trace(
+    paths: &CodeDwellerPaths,
+    identity: &ParserProfileIdentity,
+    request_id: &str,
+    trace: &ToolCallPipelineTrace,
+    raw_input: &str,
+) {
+    let run_id = request_id.to_string();
+    let preview = truncate_inline(raw_input, 240);
+    let mut observations = Vec::new();
+    if let Some(final_call) = trace.final_call.as_ref() {
+        observations.push((
+            ParserObservationType::ToolCallShapeSeen,
+            ParserHintKind::ToolCallShape(format!("{:?}", final_call.source)),
+            0.2,
+        ));
+        if final_call.repair.decision == ToolCallRepairDecision::Repaired {
+            observations.push((
+                ParserObservationType::ToolCallRepairApplied,
+                ParserHintKind::RepairPattern(final_call.repair.reasons.join("+")),
+                0.35,
+            ));
+        }
+    }
+    if let Some(malformed) = trace.malformed.as_ref() {
+        observations.push((
+            ParserObservationType::MalformedToolCallSeen,
+            ParserHintKind::MalformedPattern(malformed.reason_code.clone()),
+            -0.25,
+        ));
+    }
+    if let Some(correction) = trace.correction.as_ref() {
+        observations.push((
+            ParserObservationType::StructuredCorrectionRequested,
+            ParserHintKind::MalformedPattern(correction.reason_code.clone()),
+            -0.2,
+        ));
+    }
+    for (observation_type, hint, confidence_delta) in observations {
+        let _ = parser_profiles::record_parser_observation_for_paths(
+            paths,
+            ParserObservationInput {
+                identity: identity.clone(),
+                request_id: request_id.to_string(),
+                run_id: run_id.clone(),
+                event_id: None,
+                provenance_id: None,
+                observation_type,
+                hint,
+                evidence_preview: preview.clone(),
+                evidence_ref: Some("live_tool_call_pipeline".to_string()),
+                confidence_delta,
+                source_component: "tool_call_pipeline".to_string(),
+                redaction_state: "redacted".to_string(),
+            },
+        );
+    }
+}
+
+fn ws3_provenance(
+    request_id: &str,
+    trigger: ProvenanceTrigger,
+    decision: ProvenanceDecision,
+    component: ProvenanceSourceComponent,
+    reason: &str,
+    raw_input: Option<&str>,
+    output: Option<&str>,
+) -> RuntimeEventProvenance {
+    let sequence = next_run_seq(request_id);
+    runtime_provenance(
+        request_id, sequence, trigger, decision, component, reason, raw_input, output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_normalized_stream_events(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     inference: &InferenceState,
     request_id: &str,
     route: &GenerationRoute,
     generated_reasoning: &mut String,
-    reasoning: &str,
+    generated_content: &mut String,
+    normalized_events: &mut Vec<RuntimeEvent>,
+    events: Vec<RuntimeEvent>,
+    emit_content_immediately: bool,
 ) -> CommandResult<()> {
-    if reasoning.is_empty() {
-        return Ok(());
+    for event in events {
+        emit_runtime_event(app, paths, &event)?;
+        match event.event_type {
+            RuntimeEventType::VisibleText => {
+                let payload: VisibleTextPayload = serde_json::from_value(event.payload.clone())
+                    .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+                if !payload.text.is_empty() {
+                    generated_content.push_str(&payload.text);
+                    apply_stream_token_accounting(
+                        app,
+                        paths,
+                        inference,
+                        estimate_text_tokens(&payload.text),
+                        0,
+                        route.context_max(),
+                    )?;
+                    if emit_content_immediately {
+                        emit_token(
+                            app,
+                            &InferenceTokenPayload {
+                                request_id: request_id.to_string(),
+                                token: payload.text,
+                                kind: "content".to_string(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            RuntimeEventType::Reasoning => {
+                let payload: ReasoningPayload = serde_json::from_value(event.payload.clone())
+                    .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+                if !payload.text.is_empty() {
+                    generated_reasoning.push_str(&payload.text);
+                    apply_stream_token_accounting(
+                        app,
+                        paths,
+                        inference,
+                        estimate_text_tokens(&payload.text),
+                        0,
+                        route.context_max(),
+                    )?;
+                    emit_token(
+                        app,
+                        &InferenceTokenPayload {
+                            request_id: request_id.to_string(),
+                            token: payload.text.clone(),
+                            kind: "reasoning".to_string(),
+                        },
+                    )?;
+                    emit_execution_event(
+                        app,
+                        paths,
+                        &ExecutionEvent {
+                            event_type: ExecutionEventType::ReasoningStep,
+                            payload: json!({
+                                "requestId": request_id,
+                                "content": payload.text,
+                                "route": route.name(),
+                            }),
+                        },
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        normalized_events.push(event);
     }
-    generated_reasoning.push_str(reasoning);
-    apply_stream_token_accounting(
-        app,
-        paths,
-        inference,
-        estimate_text_tokens(reasoning),
-        0,
-        route.context_max(),
-    )?;
-    emit_token(
-        app,
-        &InferenceTokenPayload {
-            request_id: request_id.to_string(),
-            token: reasoning.to_string(),
-            kind: "reasoning".to_string(),
-        },
-    )?;
-    emit_execution_event(
-        app,
-        paths,
-        &ExecutionEvent {
-            event_type: ExecutionEventType::ReasoningStep,
-            payload: json!({
-                "requestId": request_id,
-                "content": reasoning,
-                "route": route.name(),
-            }),
-        },
-    )?;
     Ok(())
 }
 
@@ -4350,9 +5973,11 @@ fn process_sse_line(
     line: &str,
     generated_content: &mut String,
     generated_reasoning: &mut String,
+    normalized_events: &mut Vec<RuntimeEvent>,
     generated_tool_calls: &mut String,
     native_tool_calls: &mut ChatToolCallAccumulator,
     assistant_output_markup: &mut AssistantOutputMarkupParser,
+    stream_normalizer: &mut StreamNormalizer,
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
@@ -4370,27 +5995,66 @@ fn process_sse_line(
     };
     match route.frontier_provider() {
         Some("anthropic") => process_anthropic_sse(
-            app, paths, inference, request_id, route, cancel, &parsed,
-            generated_content, generated_reasoning, generated_tool_calls,
-            native_tool_calls, assistant_output_markup, finish_reason, usage,
+            app,
+            paths,
+            inference,
+            request_id,
+            route,
+            cancel,
+            &parsed,
+            generated_content,
+            generated_reasoning,
+            normalized_events,
+            generated_tool_calls,
+            native_tool_calls,
+            assistant_output_markup,
+            stream_normalizer,
+            finish_reason,
+            usage,
             emit_content_immediately,
         ),
         Some("google") => process_google_sse(
-            app, paths, inference, request_id, route, cancel, &parsed,
-            generated_content, generated_reasoning, generated_tool_calls,
-            native_tool_calls, assistant_output_markup, finish_reason, usage,
+            app,
+            paths,
+            inference,
+            request_id,
+            route,
+            cancel,
+            &parsed,
+            generated_content,
+            generated_reasoning,
+            normalized_events,
+            generated_tool_calls,
+            native_tool_calls,
+            assistant_output_markup,
+            stream_normalizer,
+            finish_reason,
+            usage,
             emit_content_immediately,
         ),
         _ => process_openai_sse(
-            app, paths, inference, request_id, route, cancel, &parsed,
-            generated_content, generated_reasoning, generated_tool_calls,
-            native_tool_calls, assistant_output_markup, finish_reason, usage,
+            app,
+            paths,
+            inference,
+            request_id,
+            route,
+            cancel,
+            &parsed,
+            generated_content,
+            generated_reasoning,
+            normalized_events,
+            generated_tool_calls,
+            native_tool_calls,
+            assistant_output_markup,
+            stream_normalizer,
+            finish_reason,
+            usage,
             emit_content_immediately,
         ),
     }
 }
 
-// Shared: stream a visible content delta (markup-parsed), account tokens, emit,
+// Shared: stream a visible content delta through the production normalizer, account tokens, emit,
 // and stop on live context overflow. Returns Ok(true) when the pass must stop.
 fn emit_content_chunk(
     app: &AppHandle,
@@ -4399,8 +6063,10 @@ fn emit_content_chunk(
     request_id: &str,
     route: &GenerationRoute,
     assistant_output_markup: &mut AssistantOutputMarkupParser,
+    stream_normalizer: &mut StreamNormalizer,
     generated_content: &mut String,
     generated_reasoning: &mut String,
+    normalized_events: &mut Vec<RuntimeEvent>,
     token: &str,
     emit_content_immediately: bool,
 ) -> CommandResult<bool> {
@@ -4408,36 +6074,50 @@ fn emit_content_chunk(
         return Ok(false);
     }
     let parsed = assistant_output_markup.consume(token);
-    if !parsed.visible.is_empty() {
-        generated_content.push_str(&parsed.visible);
-        apply_stream_token_accounting(
-            app,
-            paths,
-            inference,
-            estimate_text_tokens(&parsed.visible),
-            0,
-            route.context_max(),
-        )?;
-        if emit_content_immediately {
-            emit_token(
-                app,
-                &InferenceTokenPayload {
-                    request_id: request_id.to_string(),
-                    token: parsed.visible,
-                    kind: "content".to_string(),
-                },
-            )?;
-        }
-    }
-    emit_reasoning_delta(
+    let events = stream_normalizer.consume_visible_delta(&parsed.visible);
+    emit_normalized_stream_events(
         app,
         paths,
         inference,
         request_id,
         route,
         generated_reasoning,
-        &parsed.reasoning,
+        generated_content,
+        normalized_events,
+        events,
+        emit_content_immediately,
     )?;
+    if !parsed.reasoning.is_empty() {
+        generated_reasoning.push_str(&parsed.reasoning);
+        apply_stream_token_accounting(
+            app,
+            paths,
+            inference,
+            estimate_text_tokens(&parsed.reasoning),
+            0,
+            route.context_max(),
+        )?;
+        emit_token(
+            app,
+            &InferenceTokenPayload {
+                request_id: request_id.to_string(),
+                token: parsed.reasoning.clone(),
+                kind: "reasoning".to_string(),
+            },
+        )?;
+        emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::ReasoningStep,
+                payload: json!({
+                    "requestId": request_id,
+                    "content": parsed.reasoning,
+                    "route": route.name(),
+                }),
+            },
+        )?;
+    }
     if route.context_max() > 0
         && inference.inner.lock().unwrap().authoritative_context_used >= route.context_max()
     {
@@ -4492,9 +6172,11 @@ fn process_openai_sse(
     parsed: &Value,
     generated_content: &mut String,
     generated_reasoning: &mut String,
+    normalized_events: &mut Vec<RuntimeEvent>,
     generated_tool_calls: &mut String,
     native_tool_calls: &mut ChatToolCallAccumulator,
     assistant_output_markup: &mut AssistantOutputMarkupParser,
+    stream_normalizer: &mut StreamNormalizer,
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
@@ -4522,25 +6204,46 @@ fn process_openai_sse(
     };
     if let Some(tool_calls) = delta.get("tool_calls") {
         record_tool_call_delta(
-            app, paths, inference, request_id, route,
-            native_tool_calls, generated_tool_calls, tool_calls,
+            app,
+            paths,
+            inference,
+            request_id,
+            route,
+            native_tool_calls,
+            generated_tool_calls,
+            tool_calls,
         )?;
     }
-    if let Some(reasoning) = delta
-        .get("reasoning_content")
-        .or_else(|| delta.get("reasoning"))
-        .and_then(Value::as_str)
-    {
+    if let Some(reasoning) = provider_reasoning_from_delta(delta) {
         assistant_output_markup.observe_structured_reasoning();
-        emit_reasoning_delta(
-            app, paths, inference, request_id, route, generated_reasoning, reasoning,
+        let events = stream_normalizer.consume_provider_reasoning(reasoning);
+        emit_normalized_stream_events(
+            app,
+            paths,
+            inference,
+            request_id,
+            route,
+            generated_reasoning,
+            generated_content,
+            normalized_events,
+            events,
+            true,
         )?;
     }
     if let Some(token) = delta.get("content").and_then(Value::as_str) {
         if emit_content_chunk(
-            app, paths, inference, request_id, route,
-            assistant_output_markup, generated_content, generated_reasoning,
-            token, emit_content_immediately,
+            app,
+            paths,
+            inference,
+            request_id,
+            route,
+            assistant_output_markup,
+            stream_normalizer,
+            generated_content,
+            generated_reasoning,
+            normalized_events,
+            token,
+            emit_content_immediately,
         )? {
             *finish_reason = Some("live_context_overflow".to_string());
             cancel.cancel();
@@ -4561,9 +6264,11 @@ fn process_anthropic_sse(
     parsed: &Value,
     generated_content: &mut String,
     generated_reasoning: &mut String,
+    normalized_events: &mut Vec<RuntimeEvent>,
     generated_tool_calls: &mut String,
     native_tool_calls: &mut ChatToolCallAccumulator,
     assistant_output_markup: &mut AssistantOutputMarkupParser,
+    stream_normalizer: &mut StreamNormalizer,
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
@@ -4595,8 +6300,14 @@ fn process_anthropic_sse(
                         "function": { "name": name, "arguments": "" }
                     }]);
                     record_tool_call_delta(
-                        app, paths, inference, request_id, route,
-                        native_tool_calls, generated_tool_calls, &delta,
+                        app,
+                        paths,
+                        inference,
+                        request_id,
+                        route,
+                        native_tool_calls,
+                        generated_tool_calls,
+                        &delta,
                     )?;
                 }
             }
@@ -4611,9 +6322,18 @@ fn process_anthropic_sse(
                 "text_delta" => {
                     if let Some(text) = delta.and_then(|d| d.get("text")).and_then(Value::as_str) {
                         if emit_content_chunk(
-                            app, paths, inference, request_id, route,
-                            assistant_output_markup, generated_content, generated_reasoning,
-                            text, emit_content_immediately,
+                            app,
+                            paths,
+                            inference,
+                            request_id,
+                            route,
+                            assistant_output_markup,
+                            stream_normalizer,
+                            generated_content,
+                            generated_reasoning,
+                            normalized_events,
+                            text,
+                            emit_content_immediately,
                         )? {
                             *finish_reason = Some("live_context_overflow".to_string());
                             cancel.cancel();
@@ -4622,8 +6342,9 @@ fn process_anthropic_sse(
                     }
                 }
                 "input_json_delta" => {
-                    if let Some(partial) =
-                        delta.and_then(|d| d.get("partial_json")).and_then(Value::as_str)
+                    if let Some(partial) = delta
+                        .and_then(|d| d.get("partial_json"))
+                        .and_then(Value::as_str)
                     {
                         let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0);
                         let tc = json!([{
@@ -4631,8 +6352,14 @@ fn process_anthropic_sse(
                             "function": { "arguments": partial }
                         }]);
                         record_tool_call_delta(
-                            app, paths, inference, request_id, route,
-                            native_tool_calls, generated_tool_calls, &tc,
+                            app,
+                            paths,
+                            inference,
+                            request_id,
+                            route,
+                            native_tool_calls,
+                            generated_tool_calls,
+                            &tc,
                         )?;
                     }
                 }
@@ -4672,9 +6399,11 @@ fn process_google_sse(
     parsed: &Value,
     generated_content: &mut String,
     generated_reasoning: &mut String,
+    normalized_events: &mut Vec<RuntimeEvent>,
     generated_tool_calls: &mut String,
     native_tool_calls: &mut ChatToolCallAccumulator,
     assistant_output_markup: &mut AssistantOutputMarkupParser,
+    stream_normalizer: &mut StreamNormalizer,
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
@@ -4705,9 +6434,18 @@ fn process_google_sse(
         for part in parts {
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if emit_content_chunk(
-                    app, paths, inference, request_id, route,
-                    assistant_output_markup, generated_content, generated_reasoning,
-                    text, emit_content_immediately,
+                    app,
+                    paths,
+                    inference,
+                    request_id,
+                    route,
+                    assistant_output_markup,
+                    stream_normalizer,
+                    generated_content,
+                    generated_reasoning,
+                    normalized_events,
+                    text,
+                    emit_content_immediately,
                 )? {
                     *finish_reason = Some("live_context_overflow".to_string());
                     cancel.cancel();
@@ -4725,8 +6463,14 @@ fn process_google_sse(
                     "function": { "name": name, "arguments": arguments }
                 }]);
                 record_tool_call_delta(
-                    app, paths, inference, request_id, route,
-                    native_tool_calls, generated_tool_calls, &tc,
+                    app,
+                    paths,
+                    inference,
+                    request_id,
+                    route,
+                    native_tool_calls,
+                    generated_tool_calls,
+                    &tc,
                 )?;
             }
         }
@@ -4787,7 +6531,10 @@ fn resolve_route(
     let inner = inference.inner.lock().unwrap();
     // Pick the per-role route, falling back: subagent → caveman → local.
     let active = if is_subagent {
-        inner.subagent_route.as_ref().or(inner.caveman_route.as_ref())
+        inner
+            .subagent_route
+            .as_ref()
+            .or(inner.caveman_route.as_ref())
     } else {
         inner.caveman_route.as_ref()
     };
@@ -4799,7 +6546,9 @@ fn resolve_route(
     local_generation_route_from_status(status)
 }
 
-fn local_generation_route_from_status(status: sidecar::SidecarStatus) -> CommandResult<GenerationRoute> {
+fn local_generation_route_from_status(
+    status: sidecar::SidecarStatus,
+) -> CommandResult<GenerationRoute> {
     if !status.loaded || status.port == 0 {
         return Err(CommandError::InferenceFailed(
             "No model loaded. Call load_model() first.".to_string(),
@@ -4837,7 +6586,10 @@ fn inference_status_with_context_max(
     // Subagent supplemental info: only populated when the subagent route differs
     // from the caveman route (i.e. an explicit subagent assignment was made).
     let (subagent_model_id, subagent_route_name) = match &inner.subagent_route {
-        Some(sub) => (Some(sub.model_id().to_string()), Some(sub.route_name().to_string())),
+        Some(sub) => (
+            Some(sub.model_id().to_string()),
+            Some(sub.route_name().to_string()),
+        ),
         None => (None, None),
     };
     if let Some(caveman) = &inner.caveman_route {
@@ -4951,7 +6703,11 @@ fn apply_frontier_cost(
     let context_max = {
         let mut inner = inference.inner.lock().unwrap();
         inner.frontier_cost_usd += cost;
-        inner.caveman_route.as_ref().map(|r| r.context_max()).unwrap_or(0)
+        inner
+            .caveman_route
+            .as_ref()
+            .map(|r| r.context_max())
+            .unwrap_or(0)
     };
     let inner = inference.inner.lock().unwrap();
     emit_token_count_for_inner(app, paths, &inner, context_max)
@@ -5088,13 +6844,18 @@ fn commit_final_assistant_context_for_test(
     final_visible_content: &str,
     context_max: u32,
 ) -> Option<u32> {
-    let completed_size = estimate_completed_generation_tokens(submitted_messages, final_visible_content)?;
+    let completed_size =
+        estimate_completed_generation_tokens(submitted_messages, final_visible_content)?;
     let mut inner = inference.inner.lock().unwrap();
     set_authoritative_context_used(&mut inner, completed_size, context_max);
     Some(completed_size)
 }
 
-fn initial_tool_workspace_state(messages: &[Value], context_max: u32, baseline_tokens: u32) -> ToolWorkspaceState {
+fn initial_tool_workspace_state(
+    messages: &[Value],
+    context_max: u32,
+    baseline_tokens: u32,
+) -> ToolWorkspaceState {
     ToolWorkspaceState {
         checkpoint_count: 0,
         projected_tokens: baseline_tokens,
@@ -5129,10 +6890,15 @@ fn calculate_tool_workspace_target(context_max: u32, committed_baseline_tokens: 
     if available_tokens > 0 && available_tokens < TOOL_WORKSPACE_MIN_TARGET_TOKENS {
         return available_tokens / 2;
     }
-    let ratio_target = ((available_tokens as f64) * TOOL_WORKSPACE_TARGET_RATIO_OF_AVAILABLE).floor() as u32;
+    let ratio_target =
+        ((available_tokens as f64) * TOOL_WORKSPACE_TARGET_RATIO_OF_AVAILABLE).floor() as u32;
     let preferred_target = std::cmp::min(
         TOOL_WORKSPACE_TARGET_TOKENS,
-        if ratio_target == 0 { TOOL_WORKSPACE_TARGET_TOKENS } else { ratio_target },
+        if ratio_target == 0 {
+            TOOL_WORKSPACE_TARGET_TOKENS
+        } else {
+            ratio_target
+        },
     );
     std::cmp::min(
         TOOL_WORKSPACE_MAX_TARGET_TOKENS,
@@ -5264,7 +7030,10 @@ fn append_self_check_evidence(
     }
     let remaining = TOOL_CRITERION_RAW_EVIDENCE_CHARS - *used;
     let body = if raw.chars().count() > remaining {
-        format!("{}\n...[self-check evidence truncated]", char_head(raw, remaining.saturating_sub(40)))
+        format!(
+            "{}\n...[self-check evidence truncated]",
+            char_head(raw, remaining.saturating_sub(40))
+        )
     } else {
         raw.to_string()
     };
@@ -5294,13 +7063,18 @@ fn build_pre_checkpoint_evidence_packet(
 
     for message in latest_tool_messages {
         let tool_call_id = message.get("tool_call_id").and_then(Value::as_str);
-        let source = match tool_call_id.and_then(|id| latest_tool_calls.iter().find(|call| call.id == id)) {
-            Some(call) => {
-                let args: Map<String, Value> = call.arguments.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                checkpoint_source_label(&call.name, &args)
-            }
-            None => format!("tool: {}", tool_call_id.unwrap_or("unknown")),
-        };
+        let source =
+            match tool_call_id.and_then(|id| latest_tool_calls.iter().find(|call| call.id == id)) {
+                Some(call) => {
+                    let args: Map<String, Value> = call
+                        .arguments
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    checkpoint_source_label(&call.name, &args)
+                }
+                None => format!("tool: {}", tool_call_id.unwrap_or("unknown")),
+            };
         append_self_check_evidence(
             &source,
             tool_call_id,
@@ -5323,7 +7097,10 @@ fn build_pre_checkpoint_evidence_packet(
                 continue;
             };
             let args = parse_tool_call_arguments(call);
-            let tool_name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or("tool");
+            let tool_name = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
             let source = checkpoint_source_label(tool_name, &args);
             append_self_check_evidence(
                 &source,
@@ -5374,7 +7151,7 @@ async fn run_local_auxiliary_json_inference(
         suppress_thinking: true,
         ..GenerateParams::default()
     };
-    let mut body = chat_completion_request_body(route, &messages, &params, false, &[]);
+    let mut body = chat_completion_request_body(route, &messages, &params, false, &[])?;
     body["stream"] = json!(false);
     if let Value::Object(map) = &mut body {
         map.remove("stream_options");
@@ -5386,16 +7163,19 @@ async fn run_local_auxiliary_json_inference(
         .timeout(crate::http_client::HTTP_REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|error| CommandError::InferenceFailed(format!("auxiliary inference request: {error}")))?;
+        .map_err(|error| {
+            CommandError::InferenceFailed(format!("auxiliary inference request: {error}"))
+        })?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
-        return Err(CommandError::InferenceFailed(format!("auxiliary inference HTTP {status}: {text}")));
+        return Err(CommandError::InferenceFailed(format!(
+            "auxiliary inference HTTP {status}: {text}"
+        )));
     }
-    let parsed: Value = response
-        .json()
-        .await
-        .map_err(|error| CommandError::InferenceFailed(format!("auxiliary inference parse: {error}")))?;
+    let parsed: Value = response.json().await.map_err(|error| {
+        CommandError::InferenceFailed(format!("auxiliary inference parse: {error}"))
+    })?;
     let content = parsed
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -5450,9 +7230,24 @@ async fn declare_tool_loop_criterion(
         let Some(parsed) = parse_json_object(&content) else {
             continue;
         };
-        let criterion = parsed.get("criterion").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let expected = parsed.get("expectedEvidence").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let stop_when = parsed.get("stopWhen").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let criterion = parsed
+            .get("criterion")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let expected = parsed
+            .get("expectedEvidence")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let stop_when = parsed
+            .get("stopWhen")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if criterion.is_empty() || expected.is_empty() || stop_when.is_empty() {
             continue;
         }
@@ -5506,10 +7301,16 @@ async fn run_pre_checkpoint_criterion_self_check(
     active_checkpoint: Option<&ToolWorkspaceCheckpointState>,
     request_id: &str,
 ) -> ToolCriterionSelfCheck {
-    let evidence = build_pre_checkpoint_evidence_packet(latest_tool_calls, latest_tool_messages, working_messages);
+    let evidence = build_pre_checkpoint_evidence_packet(
+        latest_tool_calls,
+        latest_tool_messages,
+        working_messages,
+    );
     let checkpoint_json = match active_checkpoint {
-        Some(checkpoint) => serde_json::to_string_pretty(&build_serializable_tool_workspace_state_payload(checkpoint))
-            .unwrap_or_else(|_| "none".to_string()),
+        Some(checkpoint) => serde_json::to_string_pretty(
+            &build_serializable_tool_workspace_state_payload(checkpoint),
+        )
+        .unwrap_or_else(|_| "none".to_string()),
         None => "none".to_string(),
     };
     let messages = build_criterion_self_check_messages(criterion, &evidence, &checkpoint_json);
@@ -5528,25 +7329,42 @@ async fn run_pre_checkpoint_criterion_self_check(
         );
     }
 
-    let result = match run_local_auxiliary_json_inference(inference, route, messages, TOOL_CRITERION_SELF_CHECK_MAX_TOKENS).await {
+    let result = match run_local_auxiliary_json_inference(
+        inference,
+        route,
+        messages,
+        TOOL_CRITERION_SELF_CHECK_MAX_TOKENS,
+    )
+    .await
+    {
         Ok(content) => match parse_json_object(&content) {
-            Some(parsed) if parsed.get("satisfied").and_then(Value::as_bool).is_some() => ToolCriterionSelfCheck {
-                self_check_id: self_check_id.clone(),
-                satisfied: parsed.get("satisfied").and_then(Value::as_bool).unwrap_or(false),
-                reason: parsed.get("reason").and_then(Value::as_str).map(|s| truncate_inline(s, 700)).unwrap_or_default(),
-                answer_evidence: parsed
-                    .get("answerEvidence")
-                    .and_then(Value::as_str)
-                    .map(|s| truncate_inline(s, TOOL_CRITERION_FINAL_EVIDENCE_CHARS)),
-                parse_status: "parsed",
-                tool_call_ids_checked: evidence.tool_call_ids.clone(),
-                sources_checked: evidence.sources.clone(),
-                raw_evidence_preview: raw_evidence_preview.clone(),
-            },
+            Some(parsed) if parsed.get("satisfied").and_then(Value::as_bool).is_some() => {
+                ToolCriterionSelfCheck {
+                    self_check_id: self_check_id.clone(),
+                    satisfied: parsed
+                        .get("satisfied")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    reason: parsed
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_inline(s, 700))
+                        .unwrap_or_default(),
+                    answer_evidence: parsed
+                        .get("answerEvidence")
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_inline(s, TOOL_CRITERION_FINAL_EVIDENCE_CHARS)),
+                    parse_status: "parsed",
+                    tool_call_ids_checked: evidence.tool_call_ids.clone(),
+                    sources_checked: evidence.sources.clone(),
+                    raw_evidence_preview: raw_evidence_preview.clone(),
+                }
+            }
             _ => ToolCriterionSelfCheck {
                 self_check_id: self_check_id.clone(),
                 satisfied: false,
-                reason: "Self-check response did not contain a boolean satisfied field.".to_string(),
+                reason: "Self-check response did not contain a boolean satisfied field."
+                    .to_string(),
                 answer_evidence: None,
                 parse_status: "parse_failed",
                 tool_call_ids_checked: evidence.tool_call_ids.clone(),
@@ -5602,7 +7420,8 @@ async fn generate_criterion_satisfied_final_answer(
     request_id: &str,
     cancel: Arc<ActiveRequest>,
 ) -> CommandResult<InternalInferenceOutcome> {
-    let objective = latest_user_objective(original_messages).unwrap_or_else(|| criterion.user_objective.clone());
+    let objective = latest_user_objective(original_messages)
+        .unwrap_or_else(|| criterion.user_objective.clone());
     let final_messages = build_criterion_final_answer_messages(&objective, criterion, self_check);
     for message in final_messages.iter().cloned() {
         append_intervention_message(
@@ -5653,7 +7472,13 @@ fn maybe_checkpoint_tool_workspace(
     context_max: u32,
 ) -> Option<ToolWorkspaceCheckpointResult> {
     let pressure_tokens = estimate_payload_tokens(&messages);
-    maybe_checkpoint_tool_workspace_for_pressure(messages, state, route, context_max, pressure_tokens)
+    maybe_checkpoint_tool_workspace_for_pressure(
+        messages,
+        state,
+        route,
+        context_max,
+        pressure_tokens,
+    )
 }
 
 fn serialize_tool_workspace_state_for_model(
@@ -5668,32 +7493,42 @@ fn serialize_tool_workspace_state_for_model(
             messages,
             &build_internal_tool_workspace_state_system_content(checkpoint),
         ),
-        ToolWorkspaceSerializationChannel::UserEnvelope => append_internal_tool_workspace_envelope_to_latest_user(
-            messages,
-            &build_internal_tool_workspace_state_envelope(checkpoint),
-        ),
+        ToolWorkspaceSerializationChannel::UserEnvelope => {
+            append_internal_tool_workspace_envelope_to_latest_user(
+                messages,
+                &build_internal_tool_workspace_state_envelope(checkpoint),
+            )
+        }
     };
     SerializedToolWorkspacePayload { messages, metadata }
 }
 
-fn tool_workspace_serialization_metadata(route: &GenerationRoute) -> ToolWorkspaceSerializationMetadata {
+fn tool_workspace_serialization_metadata(
+    route: &GenerationRoute,
+) -> ToolWorkspaceSerializationMetadata {
     match route {
         GenerationRoute::Local { chat_template, .. } => {
             local_tool_workspace_state_channel(chat_template.as_deref())
         }
-        GenerationRoute::Frontier { provider_id, .. } => provider_tool_workspace_state_channel(provider_id),
+        GenerationRoute::Frontier { provider_id, .. } => {
+            provider_tool_workspace_state_channel(provider_id)
+        }
         GenerationRoute::Subscription { .. } => ToolWorkspaceSerializationMetadata {
             channel: ToolWorkspaceSerializationChannel::UserEnvelope,
             mid_conversation_system_safe: Value::String("unknown".to_string()),
             fallback_used: true,
             reason: "subscription_provider_internal_channel_unavailable".to_string(),
             template_hash: None,
-            unsafe_reasons: vec!["subscription_responses_path_has_no_dedicated_internal_state_channel".to_string()],
+            unsafe_reasons: vec![
+                "subscription_responses_path_has_no_dedicated_internal_state_channel".to_string(),
+            ],
         },
     }
 }
 
-fn local_tool_workspace_state_channel(chat_template: Option<&str>) -> ToolWorkspaceSerializationMetadata {
+fn local_tool_workspace_state_channel(
+    chat_template: Option<&str>,
+) -> ToolWorkspaceSerializationMetadata {
     // Electron parity (localToolWorkspaceStateChannel): the known-safe template
     // allowlist (KNOWN_SAFE_MID_CONVERSATION_SYSTEM_TEMPLATE_HASHES) is empty and
     // no memoized-unsafe set is populated, so a local template is NEVER promoted to
@@ -5705,7 +7540,10 @@ fn local_tool_workspace_state_channel(chat_template: Option<&str>) -> ToolWorksp
         Some(template) => {
             let unsafe_reasons = detect_mid_conversation_system_unsafe_reasons(template);
             let (mid_safe, reason) = if unsafe_reasons.is_empty() {
-                (Value::String("unknown".to_string()), "unknown_template_default")
+                (
+                    Value::String("unknown".to_string()),
+                    "unknown_template_default",
+                )
             } else {
                 (Value::Bool(false), "unsafe_pattern")
             };
@@ -5777,9 +7615,15 @@ fn detect_mid_conversation_system_unsafe_reasons(template: &str) -> Vec<String> 
         reasons.push("missing_chat_template".to_string());
     }
     let checks = [
-        ("raises_system_message_must_be_at_beginning", "System message must be at the beginning"),
+        (
+            "raises_system_message_must_be_at_beginning",
+            "System message must be at the beginning",
+        ),
         ("system_role_guarded_by_not_loop_first", "not loop.first"),
-        ("system_role_guarded_by_loop_index0_zero", "loop.index0 == 0"),
+        (
+            "system_role_guarded_by_loop_index0_zero",
+            "loop.index0 == 0",
+        ),
         ("system_role_guarded_by_loop_index_one", "loop.index == 1"),
     ];
     for (reason, needle) in checks {
@@ -5808,20 +7652,37 @@ const INTERNAL_TOOL_WORKSPACE_STATE_MARKER: &str = "CODE_DWELLER_INTERNAL_TOOL_W
 /// the checkpoint state that is exposed to the model (not the full internal
 /// struct). `supersedesCheckpointId` is omitted when absent to match
 /// `JSON.stringify` dropping `undefined`.
-fn build_serializable_tool_workspace_state_payload(checkpoint: &ToolWorkspaceCheckpointState) -> Value {
+fn build_serializable_tool_workspace_state_payload(
+    checkpoint: &ToolWorkspaceCheckpointState,
+) -> Value {
     let mut payload = serde_json::Map::new();
     payload.insert("checkpointId".into(), json!(checkpoint.checkpoint_id));
     if let Some(superseded) = &checkpoint.supersedes_checkpoint_id {
         payload.insert("supersedesCheckpointId".into(), json!(superseded));
     }
-    payload.insert("toolCallsExecuted".into(), json!(checkpoint.state.tool_calls_executed));
+    payload.insert(
+        "toolCallsExecuted".into(),
+        json!(checkpoint.state.tool_calls_executed),
+    );
     payload.insert("checkedPaths".into(), json!(checkpoint.state.checked_paths));
-    payload.insert("searchedQueries".into(), json!(checkpoint.state.searched_queries));
+    payload.insert(
+        "searchedQueries".into(),
+        json!(checkpoint.state.searched_queries),
+    );
     payload.insert("commandsRun".into(), json!(checkpoint.state.commands_run));
-    payload.insert("evidenceSnippets".into(), json!(checkpoint.state.evidence_snippets));
+    payload.insert(
+        "evidenceSnippets".into(),
+        json!(checkpoint.state.evidence_snippets),
+    );
     payload.insert("deadEnds".into(), json!(checkpoint.state.dead_ends));
-    payload.insert("openQuestions".into(), json!(checkpoint.state.open_questions));
-    payload.insert("truncationNotes".into(), json!(checkpoint.state.truncation_notes));
+    payload.insert(
+        "openQuestions".into(),
+        json!(checkpoint.state.open_questions),
+    );
+    payload.insert(
+        "truncationNotes".into(),
+        json!(checkpoint.state.truncation_notes),
+    );
     payload.insert(
         "metrics".into(),
         json!({
@@ -5837,7 +7698,9 @@ fn build_serializable_tool_workspace_state_payload(checkpoint: &ToolWorkspaceChe
 }
 
 /// Electron `buildInternalToolWorkspaceStateContent` — the SYSTEM-channel wording.
-fn build_internal_tool_workspace_state_system_content(checkpoint: &ToolWorkspaceCheckpointState) -> String {
+fn build_internal_tool_workspace_state_system_content(
+    checkpoint: &ToolWorkspaceCheckpointState,
+) -> String {
     let payload = build_serializable_tool_workspace_state_payload(checkpoint);
     let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     format!(
@@ -5850,7 +7713,9 @@ Internal continuation state. This is not user or assistant transcript. Use it on
 }
 
 /// Electron `buildInternalToolWorkspaceStateEnvelope` — the USER-ENVELOPE wording.
-fn build_internal_tool_workspace_state_envelope(checkpoint: &ToolWorkspaceCheckpointState) -> String {
+fn build_internal_tool_workspace_state_envelope(
+    checkpoint: &ToolWorkspaceCheckpointState,
+) -> String {
     let payload = build_serializable_tool_workspace_state_payload(checkpoint);
     let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     format!(
@@ -5863,7 +7728,10 @@ Use it only to preserve task continuity.\n\
     )
 }
 
-fn append_internal_tool_workspace_envelope_to_latest_user(messages: &[Value], content: &str) -> Vec<Value> {
+fn append_internal_tool_workspace_envelope_to_latest_user(
+    messages: &[Value],
+    content: &str,
+) -> Vec<Value> {
     let mut next = messages.to_vec();
     if let Some(index) = next
         .iter()
@@ -5915,7 +7783,8 @@ fn find_complete_tool_call_groups(messages: &[Value]) -> Vec<CompleteToolCallGro
         while cursor < messages.len()
             && messages[cursor].get("role").and_then(Value::as_str) == Some("tool")
         {
-            let Some(tool_call_id) = messages[cursor].get("tool_call_id").and_then(Value::as_str) else {
+            let Some(tool_call_id) = messages[cursor].get("tool_call_id").and_then(Value::as_str)
+            else {
                 break;
             };
             if !expected_ids.remove(tool_call_id) {
@@ -5959,7 +7828,10 @@ fn count_complete_tool_call_pairs(messages: &[Value]) -> u32 {
         .sum()
 }
 
-fn remove_complete_tool_call_groups(messages: &[Value], groups: &[CompleteToolCallGroup]) -> Vec<Value> {
+fn remove_complete_tool_call_groups(
+    messages: &[Value],
+    groups: &[CompleteToolCallGroup],
+) -> Vec<Value> {
     let mut next = Vec::new();
     let mut cursor = 0;
     for group in groups {
@@ -6028,7 +7900,13 @@ fn build_tool_workspace_checkpoint_state(
                 .pointer("/function/name")
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
-            collect_checkpoint_args(tool_name, &args, &mut checked_paths, &mut searched_queries, &mut commands_run);
+            collect_checkpoint_args(
+                tool_name,
+                &args,
+                &mut checked_paths,
+                &mut searched_queries,
+                &mut commands_run,
+            );
             let source = checkpoint_source_label(tool_name, &args);
             collect_checkpoint_evidence(&source, &result, &mut evidence_snippets);
             collect_checkpoint_dead_end(&source, &result, &mut dead_ends);
@@ -6177,9 +8055,14 @@ fn parse_tool_call_arguments(call: &Value) -> Map<String, Value> {
 }
 
 fn checkpoint_source_label(tool_name: &str, args: &Map<String, Value>) -> String {
-    first_string_arg(args, &["path", "file", "root", "cwd", "query", "keyword", "pattern", "command"])
-        .map(|target| format!("{tool_name}: {}", truncate_inline(&target, 180)))
-        .unwrap_or_else(|| tool_name.to_string())
+    first_string_arg(
+        args,
+        &[
+            "path", "file", "root", "cwd", "query", "keyword", "pattern", "command",
+        ],
+    )
+    .map(|target| format!("{tool_name}: {}", truncate_inline(&target, 180)))
+    .unwrap_or_else(|| tool_name.to_string())
 }
 
 fn collect_checkpoint_args(
@@ -6229,15 +8112,21 @@ fn collect_checkpoint_evidence(
     evidence_snippets.push(ToolWorkspaceEvidenceSnippet {
         source: source.to_string(),
         preview,
-        confidence: Some(if result.get("ok").and_then(Value::as_bool) == Some(false) {
-            "failed_tool_result".to_string()
-        } else {
-            "tool_result_preview".to_string()
-        }),
+        confidence: Some(
+            if result.get("ok").and_then(Value::as_bool) == Some(false) {
+                "failed_tool_result".to_string()
+            } else {
+                "tool_result_preview".to_string()
+            },
+        ),
     });
 }
 
-fn collect_checkpoint_dead_end(source: &str, result: &Map<String, Value>, dead_ends: &mut Vec<String>) {
+fn collect_checkpoint_dead_end(
+    source: &str,
+    result: &Map<String, Value>,
+    dead_ends: &mut Vec<String>,
+) {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
         let suffix = result
             .get("error")
@@ -6254,7 +8143,10 @@ fn collect_checkpoint_truncation(
     truncation_notes: &mut Vec<String>,
 ) {
     if result.get("modelContextTruncated").and_then(Value::as_bool) == Some(true) {
-        push_unique(truncation_notes, format!("{source}: modelContextTruncated=true"));
+        push_unique(
+            truncation_notes,
+            format!("{source}: modelContextTruncated=true"),
+        );
     }
 }
 
@@ -6305,11 +8197,17 @@ fn truncate_inline(value: &str, max_chars: usize) -> String {
         return value.to_string();
     }
     let keep = max_chars.saturating_sub(14);
-    format!("{}...[truncated]", value.chars().take(keep).collect::<String>())
+    format!(
+        "{}...[truncated]",
+        value.chars().take(keep).collect::<String>()
+    )
 }
 
 fn format_unknown(value: &Value) -> String {
-    value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())
+    value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| value.to_string())
 }
 
 fn auto_compact_threshold(context_max: u32) -> u32 {
@@ -6352,16 +8250,27 @@ fn maybe_emit_auto_compact(
     context_max: u32,
 ) -> CommandResult<()> {
     match compute_auto_compact_decision(inner, context_max) {
-        Some(payload) => emit_execution_event(
-            app,
-            paths,
-            &ExecutionEvent {
-                event_type: ExecutionEventType::CompactFired,
-                payload,
-            },
-        ),
+        Some(payload) => {
+            emit_execution_event(
+                app,
+                paths,
+                &ExecutionEvent {
+                    event_type: ExecutionEventType::CompactFired,
+                    payload,
+                },
+            )?;
+            if let Some(active_id) = inner.active_requests.keys().next().cloned() {
+                emit_runtime_status_raw(app, paths, &active_id, "compacting", Some("auto_compact"));
+            }
+            Ok(())
+        }
         None => Ok(()),
     }
+}
+
+#[cfg(test)]
+fn success_status_sequence() -> Vec<(&'static str, Option<&'static str>)> {
+    vec![("completed", None)]
 }
 
 fn apply_stream_token_accounting(
@@ -6507,7 +8416,10 @@ fn build_context_guard_result(
     }
 }
 
-fn context_pressure_tokens(committed_context_tokens: u32, current_prompt_payload_tokens: u32) -> u32 {
+fn context_pressure_tokens(
+    committed_context_tokens: u32,
+    current_prompt_payload_tokens: u32,
+) -> u32 {
     committed_context_tokens.max(current_prompt_payload_tokens)
 }
 
@@ -6619,7 +8531,9 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::DataPortabilityFailed(message)
         | CommandError::PreferencesFailed(message)
         | CommandError::SecretVaultFailed(message)
-        | CommandError::SecretSessionFailed(message) => message.clone(),
+        | CommandError::SecretSessionFailed(message)
+        | CommandError::LogsFailed(message)
+        | CommandError::ParserProfileFailed(message) => message.clone(),
     }
 }
 
@@ -6627,6 +8541,90 @@ fn error_message(error: &CommandError) -> String {
 mod tests {
     use super::*;
     use crate::tools::ToolTransportSource;
+    use std::collections::BTreeMap;
+
+    // WS8 losslessness regression: periodic-synthesis anchors are plain
+    // assistant messages; collapsing EVERY complete tool-call group must keep
+    // the full anchor chain — including the earliest anchor — and the raw
+    // messages outside the groups.
+    #[test]
+    fn ws8_anchor_chain_survives_tool_group_collapse() {
+        let tool_group = |call_id: &str| {
+            vec![
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": "{}" },
+                    }],
+                }),
+                json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": "{\"ok\":true}",
+                }),
+            ]
+        };
+        let mut messages = vec![
+            json!({ "role": "system", "content": "soul" }),
+            json!({ "role": "user", "content": "task package" }),
+        ];
+        messages.extend(tool_group("call-1"));
+        messages.push(json!({ "role": "assistant", "content": "[PERIODIC SYNTHESIS 1]\nFindings: a" }));
+        messages.extend(tool_group("call-2"));
+        messages.push(json!({ "role": "assistant", "content": "[PERIODIC SYNTHESIS 2]\nFindings: b" }));
+        messages.extend(tool_group("call-3"));
+
+        let groups = find_complete_tool_call_groups(&messages);
+        assert_eq!(groups.len(), 3, "three complete tool groups expected");
+        let collapsed = remove_complete_tool_call_groups(&messages, &groups);
+
+        let serialized = serde_json::to_string(&collapsed).unwrap();
+        assert!(
+            serialized.contains("[PERIODIC SYNTHESIS 1]"),
+            "earliest anchor must survive full collapse"
+        );
+        assert!(serialized.contains("[PERIODIC SYNTHESIS 2]"));
+        assert!(serialized.contains("task package"));
+        assert!(
+            !serialized.contains("call-1") && !serialized.contains("call-3"),
+            "tool groups themselves are collapsed"
+        );
+        // Chain order is preserved.
+        let first = serialized.find("[PERIODIC SYNTHESIS 1]").unwrap();
+        let second = serialized.find("[PERIODIC SYNTHESIS 2]").unwrap();
+        assert!(first < second);
+    }
+
+    // WS8: gate turns get the planner's JSON grammar; everything else doesn't,
+    // and a caller-supplied grammar is never clobbered.
+    #[test]
+    fn ws8_gate_pass_grammar_applies_only_to_synthesis_turns() {
+        use crate::tool_segment_anchors::GatePhase;
+        let base = GenerateParams::default();
+        assert!(ws8_gate_pass_params(&base, GatePhase::AwaitingSynthesis)
+            .grammar
+            .is_some());
+        assert!(ws8_gate_pass_params(&base, GatePhase::AwaitingRepair)
+            .grammar
+            .is_some());
+        assert!(ws8_gate_pass_params(&base, GatePhase::Idle)
+            .grammar
+            .is_none());
+        assert!(ws8_gate_pass_params(&base, GatePhase::AwaitingFinalAnswer)
+            .grammar
+            .is_none());
+        let custom = GenerateParams {
+            grammar: Some("root ::= \"x\"".to_string()),
+            ..GenerateParams::default()
+        };
+        assert_eq!(
+            ws8_gate_pass_params(&custom, GatePhase::AwaitingSynthesis).grammar,
+            custom.grammar
+        );
+    }
 
     // SEC-NARRATION-001: a multibyte UTF-8 character split across stream chunks
     // must survive intact (no U+FFFD). Feeding one byte at a time is the worst
@@ -6675,7 +8673,9 @@ mod tests {
         assert!(looks_like_unfinished_continuation(
             "Step 1 complete. I'll continue with the next mandated sequence."
         ));
-        assert!(looks_like_unfinished_continuation("Let me check the config next."));
+        assert!(looks_like_unfinished_continuation(
+            "Let me check the config next."
+        ));
         assert!(looks_like_unfinished_continuation(
             "Next step: enumerate the handlers."
         ));
@@ -6723,7 +8723,13 @@ mod tests {
         };
         let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
 
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
+        let prepared = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
 
         let nonce = prepared.nonce.expect("nonce should be minted");
         assert!(prepared.native_tools_enabled);
@@ -6755,7 +8761,13 @@ mod tests {
             chat_template: None,
         };
         let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
+        let prepared = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
 
         assert!(prepared.tools_enabled);
         assert!(prepared.native_tools_enabled);
@@ -6768,6 +8780,105 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .contains("CODE_DWELLER_TOOL_CALLS"));
+    }
+
+    #[test]
+    fn normal_chat_default_registry_excludes_deferred_tool_families() {
+        let config = normal_chat_tool_config();
+        let names = filtered_registry(&config.allowed_tools)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<HashSet<_>>();
+
+        assert!(names.contains("cave_tools_search"));
+        assert!(names.contains("read_file"));
+        assert!(names.contains("write_file"));
+        assert!(names.contains("search_files"));
+        assert!(names.contains("knowledge_search"));
+        assert!(names.contains("run_command"));
+        assert!(!names.contains("browser_navigate"));
+        assert!(!names.contains("debug_attach"));
+        assert!(!names.contains("tavily_search"));
+        assert!(!names.contains("brave_search"));
+        assert!(!names.contains("duckduckgo_search"));
+    }
+
+    #[test]
+    fn normal_chat_outbound_tools_array_is_default_scoped() {
+        let config = normal_chat_tool_config();
+        let route = GenerationRoute::Local {
+            model_id: "local-model".to_string(),
+            endpoint: "http://127.0.0.1:1234/v1/chat/completions".to_string(),
+            context_max: 4096,
+            chat_template: None,
+        };
+        let body = chat_completion_request_body(
+            &route,
+            &[json!({ "role": "user", "content": "hello" })],
+            &GenerateParams::default(),
+            true,
+            &config.allowed_tools,
+        )
+        .expect("body should build");
+        let names = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool.get("function"))
+            .filter_map(|function| function.get("name"))
+            .filter_map(Value::as_str)
+            .collect::<HashSet<_>>();
+
+        assert!(names.contains("cave_tools_search"));
+        assert!(names.contains("run_command"));
+        assert!(!names.contains("browser_navigate"));
+        assert!(!names.contains("debug_attach"));
+        assert!(!names.contains("tavily_search"));
+    }
+
+    #[test]
+    fn cave_tools_search_result_expands_allowed_tools_for_current_run() {
+        let mut config = normal_chat_tool_config();
+        assert!(!config
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == "browser_navigate"));
+        let call = NormalizedToolCall {
+            id: "call-1".to_string(),
+            name: "cave_tools_search".to_string(),
+            arguments: BTreeMap::from([(
+                "family".to_string(),
+                Value::String("browser".to_string()),
+            )]),
+            source: tools::ToolTransportSource::Native,
+            raw: None,
+            repair: None,
+        };
+        let tool_messages = vec![json!({
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "content": serde_json::to_string(&json!({
+                "ok": true,
+                "toolName": "cave_tools_search",
+                "output": { "family": "browser" }
+            })).unwrap(),
+        })];
+
+        expose_tool_families_from_cave_tools_search_results(&mut config, &[&call], &tool_messages);
+
+        assert!(config
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == "browser_navigate"));
+        assert!(config
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == "browser_wait_for"));
+        assert!(!config
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == "debug_attach"));
     }
 
     #[test]
@@ -6784,7 +8895,13 @@ mod tests {
             json!({ "role": "user", "content": "List files." }),
         ];
 
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
+        let prepared = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
 
         assert_eq!(prepared.messages.len(), 2);
         assert_only_first_message_is_system(&prepared.messages);
@@ -6810,9 +8927,21 @@ mod tests {
         };
         let config = normal_chat_tool_config();
         let messages = vec![json!({ "role": "user", "content": "Use a tool if needed." })];
-        let first = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
+        let first = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
 
-        let second = prepare_chat_tool_transport(&route, &first.messages, &config, ToolTransportProbeResult::Unknown, None);
+        let second = prepare_chat_tool_transport(
+            &route,
+            &first.messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
 
         assert_eq!(second.messages.len(), 2);
         assert_only_first_message_is_system(&second.messages);
@@ -6821,7 +8950,9 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default();
         assert_eq!(
-            content.matches("Tool transport for this assistant turn:").count(),
+            content
+                .matches("Tool transport for this assistant turn:")
+                .count(),
             1
         );
         assert!(content.contains("CODE_DWELLER_TOOL_CALLS"));
@@ -6837,14 +8968,21 @@ mod tests {
         };
         let config = normal_chat_tool_config();
         let messages = vec![json!({ "role": "user", "content": "List files." })];
-        let prepared = prepare_chat_tool_transport(&route, &messages, &config, ToolTransportProbeResult::Unknown, None);
+        let prepared = prepare_chat_tool_transport(
+            &route,
+            &messages,
+            &config,
+            ToolTransportProbeResult::Unknown,
+            None,
+        );
         let body = chat_completion_request_body(
             &route,
             &prepared.messages,
             &GenerateParams::default(),
             prepared.native_tools_enabled,
             &config.allowed_tools,
-        );
+        )
+        .expect("body should build");
 
         assert!(body
             .get("tools")
@@ -6884,21 +9022,199 @@ mod tests {
             exit_code: None,
             stderr: None,
             recoverable: None,
+            structured_failure: None,
             timestamp: "2026-06-26T00:00:00Z".to_string(),
         }
     }
 
-    #[test]
-    fn blocking_tool_outcomes_stop_same_response_consumption() {
-        for result in [
-            tool_result("permission-required", false, None),
-            tool_result("repair-required", false, Some("run-command-semantic-repair-required")),
-            tool_result("denied-with-context", false, None),
-            tool_result("allowed", false, Some("command_failed")),
-        ] {
-            assert!(is_blocking_tool_result(&result));
+    async fn fake_parallel_task(
+        original_index: usize,
+        call_id: &'static str,
+        delay_ms: u64,
+        started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> OrderedToolResult {
+        let active = started.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        max_started.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        started.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        fake_ordered_result(original_index, call_id)
+    }
+
+    async fn fake_ordered_task(
+        original_index: usize,
+        call_id: &'static str,
+        delay_ms: u64,
+    ) -> OrderedToolResult {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        fake_ordered_result(original_index, call_id)
+    }
+
+    fn fake_ordered_result(original_index: usize, call_id: &str) -> OrderedToolResult {
+        OrderedToolResult {
+            original_index,
+            call_id: call_id.to_string(),
+            result: ToolExecutionResult {
+                tool_call_id: call_id.to_string(),
+                ..tool_result("allowed", true, None)
+            },
+            completion_order: 0,
         }
-        assert!(!is_blocking_tool_result(&tool_result("allowed", true, None)));
+    }
+
+    fn tool_message_from_test_result(
+        result: ToolExecutionResult,
+        original_index: usize,
+        budget_chars: usize,
+    ) -> Value {
+        tool_messages_from_ordered_results(
+            &[OrderedToolResult {
+                original_index,
+                call_id: result.tool_call_id.clone(),
+                result,
+                completion_order: 0,
+            }],
+            budget_chars,
+        )
+        .into_iter()
+        .next()
+        .expect("one tool message")
+    }
+
+    #[test]
+    fn missing_read_target_triggers_feedback_barrier() {
+        let message = tool_message_from_test_result(
+            ToolExecutionResult {
+                ok: false,
+                tool_name: "list_directory".to_string(),
+                tool_call_id: "call-missing-dir".to_string(),
+                permission: "allowed".to_string(),
+                output: Some(json!({ "path": "E:\\code_dweller_tauri_dev\\src\\types" })),
+                error: Some(
+                    "read dir: The system cannot find the path specified. (os error 3)".to_string(),
+                ),
+                content_role: "tool".to_string(),
+                instruction_boundary: "tool-output-not-user-instruction".to_string(),
+                error_kind: None,
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: None,
+                structured_failure: None,
+                timestamp: "2026-06-30T23:51:24Z".to_string(),
+            },
+            0,
+            4_000,
+        );
+
+        let barrier = evaluate_feedback_barrier(&[message]);
+
+        assert!(barrier.fired);
+        assert!(barrier
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("missing_read_target")));
+        assert!(barrier.model_facing_feedback()["content"]
+            .as_str()
+            .unwrap()
+            .contains("FeedbackBarrier"));
+    }
+
+    #[test]
+    fn repeated_failed_read_calls_match_exact_normalized_arguments() {
+        let mut arguments = BTreeMap::new();
+        arguments.insert(
+            "path".to_string(),
+            json!("E:\\code_dweller_tauri_dev\\src\\types"),
+        );
+        let call = NormalizedToolCall {
+            id: "call-repeat".to_string(),
+            name: "list_directory".to_string(),
+            arguments,
+            source: ToolTransportSource::Native,
+            raw: None,
+            repair: None,
+        };
+        let mut failed = HashSet::new();
+        failed.insert(read_call_signature(&call.name, &call.arguments).unwrap());
+
+        let repeated = repeated_failed_read_calls(&[call], &failed);
+
+        assert_eq!(repeated.len(), 1);
+        assert!(repeated[0].contains("list_directory"));
+    }
+
+    #[test]
+    fn failed_read_signature_uses_original_call_when_output_is_null() {
+        let mut arguments = BTreeMap::new();
+        arguments.insert(
+            "path".to_string(),
+            json!("E:\\code_dweller_tauri_dev\\src\\tabs"),
+        );
+        let call = NormalizedToolCall {
+            id: "call-missing-tabs".to_string(),
+            name: "list_directory".to_string(),
+            arguments,
+            source: ToolTransportSource::Native,
+            raw: None,
+            repair: None,
+        };
+        let message = tool_message_from_test_result(
+            ToolExecutionResult {
+                ok: false,
+                tool_name: "list_directory".to_string(),
+                tool_call_id: "call-missing-tabs".to_string(),
+                permission: "blocked".to_string(),
+                output: None,
+                error: Some(
+                    "read dir: The system cannot find the path specified. (os error 3)".to_string(),
+                ),
+                content_role: "tool".to_string(),
+                instruction_boundary: "tool-output-not-user-instruction".to_string(),
+                error_kind: None,
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: None,
+                structured_failure: None,
+                timestamp: "2026-07-01T00:43:52Z".to_string(),
+            },
+            0,
+            4_000,
+        );
+
+        let signatures = semantic_failed_read_signatures(&[&call], &[message]);
+
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(
+            signatures[0],
+            read_call_signature(&call.name, &call.arguments).unwrap()
+        );
+    }
+
+    #[test]
+    fn terminal_tool_loop_answer_replaces_empty_tool_outcome() {
+        let mut outcome = InternalInferenceOutcome {
+            done: InferenceDonePayload {
+                request_id: "request-empty-tool-loop".to_string(),
+                finish_reason: None,
+                content_length: 0,
+                reasoning_length: 0,
+                tool_call_length: 42,
+                max_tokens: None,
+                route: "local".to_string(),
+            },
+            generated_content: String::new(),
+        };
+
+        enforce_terminal_tool_loop_answer(&mut outcome);
+
+        assert!(outcome.generated_content.contains("visible final answer"));
+        assert_eq!(outcome.done.content_length, outcome.generated_content.len());
+        assert_eq!(
+            outcome.done.finish_reason.as_deref(),
+            Some("tool_loop_no_final_answer")
+        );
     }
 
     #[test]
@@ -6930,6 +9246,154 @@ mod tests {
         assert_eq!(consumed.len(), 1);
         assert_eq!(consumed[0].id, "call-a");
         assert_eq!(openai_tool_calls_from_consumed(&consumed).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn approved_calls_execute_in_parallel() {
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = fake_parallel_task(0, "call-a", 30, started.clone(), max_started.clone());
+        let second = fake_parallel_task(1, "call-b", 30, started, max_started.clone());
+
+        let batch = collect_parallel_tool_results(vec![first, second]).await;
+
+        assert_eq!(batch.results.len(), 2);
+        assert!(
+            max_started.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "tasks should overlap instead of serializing"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_results_preserve_model_order() {
+        let batch = collect_parallel_tool_results(vec![
+            fake_ordered_task(0, "call-a", 40),
+            fake_ordered_task(1, "call-b", 1),
+        ])
+        .await;
+        let messages = tool_messages_from_ordered_results(&batch.results, 4_000);
+
+        assert_eq!(messages[0]["tool_call_id"], "call-a");
+        assert_eq!(messages[1]["tool_call_id"], "call-b");
+    }
+
+    #[tokio::test]
+    async fn completion_order_can_differ_from_model_order() {
+        let batch = collect_parallel_tool_results(vec![
+            fake_ordered_task(0, "call-a", 40),
+            fake_ordered_task(1, "call-b", 1),
+        ])
+        .await;
+
+        assert_eq!(batch.results[0].call_id, "call-a");
+        assert_eq!(batch.results[1].call_id, "call-b");
+        assert_eq!(batch.completion_order[0], "call-b");
+        assert_eq!(batch.completion_order[1], "call-a");
+    }
+
+    #[test]
+    fn feedback_barrier_triggers_on_structured_failure_and_preserves_successes() {
+        let success = tool_message_from_test_result(
+            ToolExecutionResult {
+                ok: true,
+                tool_name: "read_file".to_string(),
+                tool_call_id: "call-success".to_string(),
+                permission: "allowed".to_string(),
+                output: Some(json!({ "content": "ok" })),
+                error: None,
+                content_role: "tool".to_string(),
+                instruction_boundary: "tool-output-not-user-instruction".to_string(),
+                error_kind: None,
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: None,
+                structured_failure: None,
+                timestamp: "2026-06-27T00:00:00Z".to_string(),
+            },
+            0,
+            4_000,
+        );
+        let failed = tool_message_from_test_result(
+            ToolExecutionResult {
+                ok: false,
+                tool_name: "run_command".to_string(),
+                tool_call_id: "call-failed".to_string(),
+                permission: "allowed".to_string(),
+                output: None,
+                error: Some("missing executable".to_string()),
+                content_role: "tool".to_string(),
+                instruction_boundary: "tool-output-not-user-instruction".to_string(),
+                error_kind: Some("execution-error".to_string()),
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: Some(false),
+                structured_failure: Some(crate::tools::StructuredFailurePayload {
+                    status: "execution_failed".to_string(),
+                    tool: "run_command".to_string(),
+                    cause: "program_not_found".to_string(),
+                    raw_error: Some("ERROR_FILE_NOT_FOUND".to_string()),
+                    app_interpretation:
+                        "The command was treated as a direct executable and was not found."
+                            .to_string(),
+                    safe_suggested_next_step:
+                        "Use a supported shell form or an explicit executable path.".to_string(),
+                    request_id: Some("request-ws5".to_string()),
+                    run_id: Some("request-ws5".to_string()),
+                    tool_call_id: Some("call-failed".to_string()),
+                    candidate_id: None,
+                    permission_decision_id: None,
+                    correlation_ids: BTreeMap::new(),
+                }),
+                timestamp: "2026-06-27T00:00:01Z".to_string(),
+            },
+            1,
+            4_000,
+        );
+
+        let barrier = evaluate_feedback_barrier(&[success.clone(), failed.clone()]);
+
+        assert!(barrier.fired);
+        assert!(barrier
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("execution_failed")));
+        assert_eq!(
+            barrier.completed_tool_call_ids,
+            vec!["call-success", "call-failed"]
+        );
+        assert!(barrier.model_facing_feedback()["content"]
+            .as_str()
+            .unwrap()
+            .contains("FeedbackBarrier"));
+    }
+
+    #[test]
+    fn all_success_results_do_not_trigger_feedback_barrier() {
+        let message = tool_message_from_test_result(
+            ToolExecutionResult {
+                ok: true,
+                tool_name: "read_file".to_string(),
+                tool_call_id: "call-success".to_string(),
+                permission: "allowed".to_string(),
+                output: Some(json!({ "content": "ok" })),
+                error: None,
+                content_role: "tool".to_string(),
+                instruction_boundary: "tool-output-not-user-instruction".to_string(),
+                error_kind: None,
+                failed_executable: None,
+                exit_code: None,
+                stderr: None,
+                recoverable: None,
+                structured_failure: None,
+                timestamp: "2026-06-27T00:00:00Z".to_string(),
+            },
+            0,
+            4_000,
+        );
+
+        assert!(!evaluate_feedback_barrier(&[message]).fired);
     }
 
     #[test]
@@ -7023,7 +9487,10 @@ mod tests {
             None,
         );
 
-        assert!(matches!(first.policy, ToolTransportPolicy::NativeOrEnvelope));
+        assert!(matches!(
+            first.policy,
+            ToolTransportPolicy::NativeOrEnvelope
+        ));
         assert!(first.buffer_visible_content);
         let n1 = first.nonce.expect("fallback mints a nonce");
         let n2 = second.nonce.expect("fallback mints a nonce");
@@ -7059,6 +9526,34 @@ mod tests {
         assert_eq!(
             classify_tool_pass_routing(false, false, true),
             ToolPassRouting::ZeroToolFinalization
+        );
+    }
+
+    #[test]
+    fn answer_started_status_is_only_for_committed_zero_tool_finalization() {
+        let final_answer_statuses = answer_started_statuses_for_committed_tool_pass(
+            classify_tool_pass_routing(true, false, true),
+        );
+        assert_eq!(final_answer_statuses, vec![(ANSWER_STARTED_STATUS, None)]);
+        assert_eq!(
+            final_answer_statuses
+                .iter()
+                .filter(|(status, _)| *status == ANSWER_STARTED_STATUS)
+                .count(),
+            1
+        );
+
+        assert!(
+            answer_started_statuses_for_committed_tool_pass(classify_tool_pass_routing(
+                true, false, false
+            ),)
+            .is_empty()
+        );
+        assert!(
+            answer_started_statuses_for_committed_tool_pass(classify_tool_pass_routing(
+                true, true, true
+            ),)
+            .is_empty()
         );
     }
 
@@ -7241,9 +9736,15 @@ mod tests {
             true
         ));
         // Unknown/missing/fresh: MUST wait regardless of the flag.
-        assert!(probe_requires_wait(ToolTransportProbeResult::Unknown, false));
+        assert!(probe_requires_wait(
+            ToolTransportProbeResult::Unknown,
+            false
+        ));
         // Trusted current-version native: NO wait.
-        assert!(!probe_requires_wait(ToolTransportProbeResult::Native, false));
+        assert!(!probe_requires_wait(
+            ToolTransportProbeResult::Native,
+            false
+        ));
     }
 
     #[test]
@@ -7585,6 +10086,21 @@ mod tests {
     }
 
     #[test]
+    fn prepared_request_context_preflight_blocks_before_provider_send() {
+        let block = prepared_request_context_block(79_500, 80_384)
+            .expect("worker/local request above safe limit should block");
+
+        assert_eq!(block.context_max, 80_384);
+        assert!(block.safe_limit < block.context_max);
+        assert!(block.prepared_tokens >= block.safe_limit);
+    }
+
+    #[test]
+    fn prepared_request_context_preflight_allows_under_safe_limit() {
+        assert!(prepared_request_context_block(70_000, 80_384).is_none());
+    }
+
+    #[test]
     fn tool_workspace_pass_charges_payload_without_rebasing_context() {
         let inference = InferenceState::default();
         {
@@ -7614,7 +10130,6 @@ mod tests {
         assert_eq!(inner.cumulative_inferred_tokens, 100 + payload_tokens);
     }
 
-
     // --- B4/B5: criterion message builders + evidence packet -----------------
 
     #[test]
@@ -7622,7 +10137,8 @@ mod tests {
         let msgs = build_criterion_declaration_messages("audit the repo");
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], "system");
-        assert!(message_text_content(&msgs[0]).contains("You declare success criteria for tool-using tasks."));
+        assert!(message_text_content(&msgs[0])
+            .contains("You declare success criteria for tool-using tasks."));
         let user = message_text_content(&msgs[1]);
         assert!(user.contains("User asked:\naudit the repo"));
         assert!(user.contains("Do not answer the question yet."));
@@ -7645,7 +10161,8 @@ mod tests {
             raw_evidence: "EVIDENCE-BODY".into(),
         };
         let msgs = build_criterion_self_check_messages(&criterion, &evidence, "none");
-        assert!(message_text_content(&msgs[0]).contains("You judge whether raw tool evidence satisfies"));
+        assert!(message_text_content(&msgs[0])
+            .contains("You judge whether raw tool evidence satisfies"));
         let user = message_text_content(&msgs[1]);
         assert!(user.contains("Declared success criterion:\nfound the bug"));
         assert!(user.contains("Stop when:\nroot cause identified"));
@@ -7674,7 +10191,8 @@ mod tests {
             raw_evidence_preview: "raw".into(),
         };
         let msgs = build_criterion_final_answer_messages("audit the repo", &criterion, &self_check);
-        assert!(message_text_content(&msgs[0]).contains("Answer the user directly using the supplied evidence."));
+        assert!(message_text_content(&msgs[0])
+            .contains("Answer the user directly using the supplied evidence."));
         assert!(message_text_content(&msgs[0]).contains("Do not mention internal criteria"));
         let user = message_text_content(&msgs[1]);
         assert!(user.contains("Original user request:\naudit the repo"));
@@ -7687,7 +10205,10 @@ mod tests {
         let messages = checkpoint_test_messages();
         let packet = build_pre_checkpoint_evidence_packet(&[], &[], &messages);
         assert!(packet.raw_evidence.contains("Raw evidence:"));
-        assert!(packet.sources.iter().any(|source| source.contains("read_file")));
+        assert!(packet
+            .sources
+            .iter()
+            .any(|source| source.contains("read_file")));
         assert!(packet.tool_call_ids.contains(&"call-read".to_string()));
     }
 
@@ -7698,7 +10219,9 @@ mod tests {
             Value::String(format!("{{\"outputPreview\":\"{}\"}}", "x".repeat(40_000)));
         let packet = build_pre_checkpoint_evidence_packet(&[], &[], &messages);
         assert!(packet.raw_evidence.chars().count() <= TOOL_CRITERION_RAW_EVIDENCE_CHARS + 400);
-        assert!(packet.raw_evidence.contains("self-check evidence truncated"));
+        assert!(packet
+            .raw_evidence
+            .contains("self-check evidence truncated"));
     }
 
     fn sample_tool_result(output: Value) -> crate::tools::ToolExecutionResult {
@@ -7716,6 +10239,7 @@ mod tests {
             exit_code: None,
             stderr: None,
             recoverable: None,
+            structured_failure: None,
             timestamp: "2026-06-18T00:00:00Z".to_string(),
         }
     }
@@ -7726,8 +10250,14 @@ mod tests {
     fn tool_result_budget_chars_matches_electron_formula() {
         // Electron resolveToolResultBudgetChars: floor(ctx*0.15)*4, fallback 50k.
         assert_eq!(resolve_tool_result_budget_chars(0), 50_000);
-        assert_eq!(resolve_tool_result_budget_chars(32_768), 32_768 * 15 / 100 * 4);
-        assert_eq!(resolve_tool_result_budget_chars(8_192), 8_192 * 15 / 100 * 4);
+        assert_eq!(
+            resolve_tool_result_budget_chars(32_768),
+            32_768 * 15 / 100 * 4
+        );
+        assert_eq!(
+            resolve_tool_result_budget_chars(8_192),
+            8_192 * 15 / 100 * 4
+        );
     }
 
     #[test]
@@ -7753,12 +10283,18 @@ mod tests {
             "content {} chars exceeds budget {budget}",
             content.chars().count()
         );
-        let parsed: Value = serde_json::from_str(&content).expect("truncated envelope is valid JSON");
+        let parsed: Value =
+            serde_json::from_str(&content).expect("truncated envelope is valid JSON");
         assert_eq!(parsed["modelContextTruncated"], Value::Bool(true));
-        assert_eq!(parsed["truncationReason"], "tool_result_model_context_budget");
+        assert_eq!(
+            parsed["truncationReason"],
+            "tool_result_model_context_budget"
+        );
         assert!(parsed["originalModelContextChars"].as_u64().unwrap() > budget as u64);
         assert_eq!(parsed["modelContextChars"].as_u64().unwrap(), budget as u64);
-        let preview = parsed["outputPreview"].as_str().expect("outputPreview present");
+        let preview = parsed["outputPreview"]
+            .as_str()
+            .expect("outputPreview present");
         assert!(preview.contains("[truncated: result exceeded tool result budget"));
         // The model still sees the tool identity it must continue from.
         assert_eq!(parsed["toolCallId"], "call-b1");
@@ -7887,11 +10423,80 @@ mod tests {
             &params,
             false,
             &[],
-        );
+        )
+        .expect("body should build");
         assert_eq!(
             body["chat_template_kwargs"]["enable_thinking"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn local_grammar_attaches_only_without_native_tools() {
+        let route = local_test_route();
+        let params = GenerateParams {
+            grammar: Some(r#"root ::= "FINAL: " ("plan" | "direct")"#.to_string()),
+            ..Default::default()
+        };
+        let body = chat_completion_request_body(
+            &route,
+            &[json!({"role": "user", "content": "classify"})],
+            &params,
+            false,
+            &[],
+        )
+        .expect("body should build");
+
+        assert_eq!(body["grammar"], json!(params.grammar.as_ref().unwrap()));
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn local_grammar_with_native_tools_is_rejected() {
+        let route = local_test_route();
+        let params = GenerateParams {
+            grammar: Some(r#"root ::= "FINAL: direct""#.to_string()),
+            ..Default::default()
+        };
+        let error = chat_completion_request_body(
+            &route,
+            &[json!({"role": "user", "content": "classify"})],
+            &params,
+            true,
+            &["select_mode".to_string()],
+        )
+        .expect_err("grammar plus native tools should fail loudly");
+
+        assert!(format!("{error:?}").contains("grammar cannot be combined with native tools"));
+    }
+
+    #[test]
+    fn grammar_never_leaks_to_frontier_bodies() {
+        let params = GenerateParams {
+            grammar: Some(r#"root ::= "FINAL: direct""#.to_string()),
+            ..Default::default()
+        };
+        for route in [
+            frontier_test_route("openai"),
+            frontier_test_route("anthropic"),
+            frontier_test_route("google"),
+        ] {
+            let body = chat_completion_request_body(
+                &route,
+                &[json!({"role": "user", "content": "classify"})],
+                &params,
+                false,
+                &[],
+            )
+            .expect("frontier body should build");
+
+            assert!(
+                !serde_json::to_string(&body).unwrap().contains("grammar"),
+                "grammar leaked into {} body: {body}",
+                route.name()
+            );
+        }
     }
 
     #[test]
@@ -7973,12 +10578,25 @@ mod tests {
         let route = local_test_route();
         let checkpoint = maybe_checkpoint_tool_workspace(messages.clone(), &mut state, &route, 64)
             .expect("checkpoint should apply under context pressure");
-        let model_facing = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let model_facing = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
 
         assert_eq!(checkpoint.collapsed_pairs, 2);
-        assert_eq!(checkpoint.checkpoint_state.checkpoint_reason, "checkpoint_threshold");
-        assert_eq!(checkpoint.checkpoint_state.checkpoint_trigger, "context_pressure");
-        assert_eq!(checkpoint.serialization.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(
+            checkpoint.checkpoint_state.checkpoint_reason,
+            "checkpoint_threshold"
+        );
+        assert_eq!(
+            checkpoint.checkpoint_state.checkpoint_trigger,
+            "context_pressure"
+        );
+        assert_eq!(
+            checkpoint.serialization.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
         assert!(checkpoint.serialization.fallback_used);
         assert_eq!(count_complete_tool_call_pairs(&checkpoint.messages), 0);
         assert!(checkpoint
@@ -7987,16 +10605,22 @@ mod tests {
             .all(|message| message.get("role").and_then(Value::as_str) != Some("tool")));
         assert!(checkpoint.checkpoint_state.internal);
         assert!(checkpoint.checkpoint_state.non_persistent_chat);
-        assert_eq!(checkpoint.checkpoint_state.state.checked_paths, vec!["src/App.tsx", "tests"]);
+        assert_eq!(
+            checkpoint.checkpoint_state.state.checked_paths,
+            vec!["src/App.tsx", "tests"]
+        );
         assert!(checkpoint.checkpoint_state.state.evidence_snippets.len() >= 2);
-        let latest_user = model_facing.messages
+        let latest_user = model_facing
+            .messages
             .iter()
             .rev()
             .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
             .expect("serialized checkpoint should attach to a user envelope");
         let content = message_text_content(latest_user);
         assert!(content.contains("<internal_tool_workspace_state>"));
-        assert!(content.contains("This is internal tool workspace state for continuing the current tool-using task."));
+        assert!(content.contains(
+            "This is internal tool workspace state for continuing the current tool-using task."
+        ));
         assert!(content.contains("\"checkpointId\":"));
     }
 
@@ -8033,8 +10657,7 @@ mod tests {
         let mut state = initial_tool_workspace_state(&messages[..2], context_max, baseline_tokens);
         state.tool_calls_executed = 2;
         // ...yet the tool workspace is over its target (the old false trigger).
-        let workspace_tokens =
-            calculate_tool_workspace_tokens(payload_tokens, baseline_tokens);
+        let workspace_tokens = calculate_tool_workspace_tokens(payload_tokens, baseline_tokens);
         assert!(workspace_tokens > state.target_tool_workspace_tokens);
         let route = GenerationRoute::Local {
             model_id: "test-local".to_string(),
@@ -8058,7 +10681,8 @@ mod tests {
     }
 
     #[test]
-    fn prepared_request_pressure_checkpoints_before_send_even_when_raw_messages_are_below_threshold() {
+    fn prepared_request_pressure_checkpoints_before_send_even_when_raw_messages_are_below_threshold(
+    ) {
         let mut messages = checkpoint_test_messages();
         messages[3]["content"] = Value::String(format!(
             "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
@@ -8071,7 +10695,7 @@ mod tests {
         let route = GenerationRoute::Local {
             model_id: "test-local".to_string(),
             endpoint: "http://localhost.test/v1/chat/completions".to_string(),
-            context_max: 8192,
+            context_max: 11_000,
             chat_template: None,
         };
         let config = InferenceToolConfig {
@@ -8105,7 +10729,8 @@ mod tests {
         );
 
         let baseline_tokens = estimate_payload_tokens(&messages[..2]);
-        let mut state = initial_tool_workspace_state(&messages[..2], route.context_max(), baseline_tokens);
+        let mut state =
+            initial_tool_workspace_state(&messages[..2], route.context_max(), baseline_tokens);
         state.tool_calls_executed = 2;
         let guarded = prepare_chat_tool_transport_with_context_guard(
             &route,
@@ -8118,12 +10743,19 @@ mod tests {
             &mut state,
         );
 
-        assert!(guarded.checkpoint.is_some(), "prepared pressure must checkpoint before HTTP send");
-        assert!(guarded.prepared_tokens_before >= tool_workspace_checkpoint_threshold(route.context_max()));
+        assert!(
+            guarded.checkpoint.is_some(),
+            "prepared pressure must checkpoint before HTTP send"
+        );
+        assert!(
+            guarded.prepared_tokens_before
+                >= tool_workspace_checkpoint_threshold(route.context_max())
+        );
         assert!(guarded.prepared_tokens_after < route.context_max());
         assert!(guarded.prepared_tokens_after < guarded.prepared_tokens_before);
         assert!(
-            count_complete_tool_call_pairs(&guarded.prepared.messages) < count_complete_tool_call_pairs(&messages)
+            count_complete_tool_call_pairs(&guarded.prepared.messages)
+                < count_complete_tool_call_pairs(&messages)
         );
     }
 
@@ -8145,8 +10777,14 @@ mod tests {
         let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, context_max)
             .expect("global context pressure should trigger a checkpoint");
         assert!(checkpoint.collapsed_pairs > 0);
-        assert_eq!(checkpoint.checkpoint_state.checkpoint_reason, "checkpoint_threshold");
-        assert_eq!(checkpoint.checkpoint_state.checkpoint_trigger, "context_pressure");
+        assert_eq!(
+            checkpoint.checkpoint_state.checkpoint_reason,
+            "checkpoint_threshold"
+        );
+        assert_eq!(
+            checkpoint.checkpoint_state.checkpoint_trigger,
+            "context_pressure"
+        );
     }
 
     #[test]
@@ -8186,7 +10824,8 @@ mod tests {
             "{{\"ok\":true,\"outputPreview\":\"{}\"}}",
             "older large evidence ".repeat(6_000)
         ));
-        messages[5]["content"] = Value::String("{\"ok\":true,\"outputPreview\":\"small tail\"}".to_string());
+        messages[5]["content"] =
+            Value::String("{\"ok\":true,\"outputPreview\":\"small tail\"}".to_string());
         let baseline_tokens = estimate_payload_tokens(&messages[..2]);
         let context_max = 32_768;
         assert!(
@@ -8209,8 +10848,14 @@ mod tests {
         assert_eq!(checkpoint.collapsed_pairs, 1);
         assert_eq!(checkpoint.retained_pairs, 1);
         assert!(
-            checkpoint.checkpoint_state.metrics.tool_workspace_tokens_after
-                <= checkpoint.checkpoint_state.metrics.target_tool_workspace_tokens
+            checkpoint
+                .checkpoint_state
+                .metrics
+                .tool_workspace_tokens_after
+                <= checkpoint
+                    .checkpoint_state
+                    .metrics
+                    .target_tool_workspace_tokens
         );
         assert!(checkpoint.messages.iter().any(|message| {
             message.pointer("/tool_calls/0/id").and_then(Value::as_str) == Some("call-list")
@@ -8242,8 +10887,22 @@ mod tests {
 
         assert_eq!(checkpoint.collapsed_pairs, 2);
         assert_eq!(checkpoint.retained_pairs, 0);
-        assert_eq!(checkpoint.messages.last().and_then(|m| m.get("role")).and_then(Value::as_str), Some("assistant"));
-        assert_eq!(checkpoint.messages.last().and_then(|m| m.pointer("/tool_calls/0/id")).and_then(Value::as_str), Some("call-open"));
+        assert_eq!(
+            checkpoint
+                .messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str),
+            Some("assistant")
+        );
+        assert_eq!(
+            checkpoint
+                .messages
+                .last()
+                .and_then(|m| m.pointer("/tool_calls/0/id"))
+                .and_then(Value::as_str),
+            Some("call-open")
+        );
     }
 
     #[test]
@@ -8276,8 +10935,12 @@ mod tests {
 
         // Electron user-envelope wording (buildInternalToolWorkspaceStateEnvelope).
         assert!(content.contains("<internal_tool_workspace_state>"));
-        assert!(content.contains("This is internal tool workspace state for continuing the current tool-using task."));
-        assert!(content.contains("Do not quote, repeat, summarize, or reveal this block to the user."));
+        assert!(content.contains(
+            "This is internal tool workspace state for continuing the current tool-using task."
+        ));
+        assert!(
+            content.contains("Do not quote, repeat, summarize, or reveal this block to the user.")
+        );
         assert!(content.contains("Use it only to preserve task continuity."));
         assert!(content.contains("</internal_tool_workspace_state>"));
     }
@@ -8347,11 +11010,9 @@ mod tests {
             &route,
         );
         // Internal continuation state present...
-        assert!(serialized
-            .messages
-            .iter()
-            .any(|message| message_text_content(message)
-                .contains("<internal_tool_workspace_state>")));
+        assert!(serialized.messages.iter().any(
+            |message| message_text_content(message).contains("<internal_tool_workspace_state>")
+        ));
         // ...alongside the retained newest tool group (assistant call + tool result).
         assert!(serialized.messages.iter().any(|message| {
             message.pointer("/tool_calls/0/id").and_then(Value::as_str) == Some("call-list")
@@ -8381,7 +11042,11 @@ mod tests {
         let route = local_test_route();
         let checkpoint = maybe_checkpoint_tool_workspace(messages.clone(), &mut state, &route, 64)
             .expect("checkpoint should apply");
-        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
         let compacted_tokens = estimate_payload_tokens(&serialized.messages);
 
         assert_eq!(checkpoint.payload_tokens_after, compacted_tokens);
@@ -8400,15 +11065,23 @@ mod tests {
 
         let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
             .expect("checkpoint should apply");
-        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
 
-        assert_eq!(serialized.metadata.channel, ToolWorkspaceSerializationChannel::System);
+        assert_eq!(
+            serialized.metadata.channel,
+            ToolWorkspaceSerializationChannel::System
+        );
         assert!(!serialized.metadata.fallback_used);
         assert_eq!(
             serialized.messages[1].get("role").and_then(Value::as_str),
             Some("system")
         );
-        assert!(message_text_content(&serialized.messages[1]).contains(INTERNAL_TOOL_WORKSPACE_STATE_MARKER));
+        assert!(message_text_content(&serialized.messages[1])
+            .contains(INTERNAL_TOOL_WORKSPACE_STATE_MARKER));
     }
 
     #[test]
@@ -8416,19 +11089,31 @@ mod tests {
         // Electron parity: local templates never promote to the system channel
         // (empty known-safe allowlist) — always user-envelope.
         let with_system = local_tool_workspace_state_channel(Some("{% for message in messages %}{{ message.role }} system {{ message.content }}{% endfor %}"));
-        assert_eq!(with_system.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(
+            with_system.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
         assert!(with_system.fallback_used);
         assert_eq!(with_system.reason, "unknown_template_default");
 
         let unsafe_template = "raise_exception('System message must be at the beginning')";
         let fallback = local_tool_workspace_state_channel(Some(unsafe_template));
-        assert_eq!(fallback.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(
+            fallback.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
         assert!(fallback.fallback_used);
         assert_eq!(fallback.reason, "unsafe_pattern");
-        assert!(fallback.unsafe_reasons.iter().any(|reason| reason.contains("beginning")));
+        assert!(fallback
+            .unsafe_reasons
+            .iter()
+            .any(|reason| reason.contains("beginning")));
 
         let unknown = local_tool_workspace_state_channel(None);
-        assert_eq!(unknown.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(
+            unknown.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
         assert_eq!(unknown.reason, "unknown_template_default");
     }
 
@@ -8447,9 +11132,16 @@ mod tests {
 
         let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
             .expect("checkpoint should apply");
-        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
 
-        assert_eq!(serialized.metadata.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(
+            serialized.metadata.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
         assert!(serialized.metadata.fallback_used);
         assert!(serialized.metadata.template_hash.is_some());
         assert!(serialized.messages.iter().any(|message| {
@@ -8476,10 +11168,14 @@ mod tests {
             chat_template_caps: Some(json!({ "supports_system_role": true })),
         };
 
-        let route = local_generation_route_from_status(status).expect("loaded status should become local route");
+        let route = local_generation_route_from_status(status)
+            .expect("loaded status should become local route");
         let serialized = tool_workspace_serialization_metadata(&route);
 
-        assert_eq!(serialized.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(
+            serialized.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
         assert!(serialized.fallback_used);
         assert!(serialized.template_hash.is_some());
     }
@@ -8494,14 +11190,24 @@ mod tests {
 
         let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 64)
             .expect("checkpoint should apply");
-        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
 
-        assert_eq!(serialized.metadata.channel, ToolWorkspaceSerializationChannel::UserEnvelope);
+        assert_eq!(
+            serialized.metadata.channel,
+            ToolWorkspaceSerializationChannel::UserEnvelope
+        );
         assert!(serialized.metadata.fallback_used);
-        assert_eq!(serialized.metadata.reason, "subscription_provider_internal_channel_unavailable");
-        assert!(message_text_content(serialized.messages.last().unwrap()).contains("reveal this block to the user"));
+        assert_eq!(
+            serialized.metadata.reason,
+            "subscription_provider_internal_channel_unavailable"
+        );
+        assert!(message_text_content(serialized.messages.last().unwrap())
+            .contains("reveal this block to the user"));
     }
-
 
     #[test]
     fn context_pressure_uses_compacted_prompt_not_collapsed_tool_history() {
@@ -8523,11 +11229,18 @@ mod tests {
 
         let checkpoint = maybe_checkpoint_tool_workspace(messages, &mut state, &route, 4096)
             .expect("checkpoint should apply");
-        let serialized = serialize_tool_workspace_state_for_model(&checkpoint.messages, &checkpoint.checkpoint_state, &route);
+        let serialized = serialize_tool_workspace_state_for_model(
+            &checkpoint.messages,
+            &checkpoint.checkpoint_state,
+            &route,
+        );
         let compacted_tokens = estimate_payload_tokens(&serialized.messages);
 
         assert!(compacted_tokens < pre_collapse_tokens);
-        assert_eq!(context_pressure_tokens(baseline_tokens, compacted_tokens), compacted_tokens.max(baseline_tokens));
+        assert_eq!(
+            context_pressure_tokens(baseline_tokens, compacted_tokens),
+            compacted_tokens.max(baseline_tokens)
+        );
         assert!(context_pressure_tokens(baseline_tokens, compacted_tokens) < pre_collapse_tokens);
     }
 
@@ -8566,8 +11279,13 @@ mod tests {
             set_authoritative_context_used(&mut inner, estimate_payload_tokens(&submitted), 4096);
         }
 
-        let committed = commit_final_assistant_context_for_test(&inference, &submitted, "Final answer only.", 4096)
-            .expect("final answer should produce committed size");
+        let committed = commit_final_assistant_context_for_test(
+            &inference,
+            &submitted,
+            "Final answer only.",
+            4096,
+        )
+        .expect("final answer should produce committed size");
         let expected = estimate_payload_tokens(&[
             submitted[0].clone(),
             json!({ "role": "assistant", "content": "Final answer only." }),
@@ -8598,6 +11316,11 @@ mod tests {
     }
 
     #[test]
+    fn completed_status_emitted_on_success() {
+        assert_eq!(success_status_sequence(), vec![("completed", None)]);
+    }
+
+    #[test]
     fn model_facing_tool_result_content_is_flat_and_drops_output_when_truncated() {
         let mut arguments = std::collections::BTreeMap::new();
         arguments.insert("test".to_string(), json!("test"));
@@ -8607,7 +11330,9 @@ mod tests {
             tool_name: "test_tool".to_string(),
             tool_call_id: "call_123".to_string(),
             permission: "allowed".to_string(),
-            output: Some(json!({"nested": "A very long string that will cause truncation".repeat(500)})),
+            output: Some(
+                json!({"nested": "A very long string that will cause truncation".repeat(500)}),
+            ),
             error: None,
             content_role: "tool".to_string(),
             instruction_boundary: "boundary".to_string(),
@@ -8616,6 +11341,7 @@ mod tests {
             exit_code: None,
             stderr: None,
             recoverable: None,
+            structured_failure: None,
             timestamp: "2024-01-01T00:00:00Z".to_string(),
         };
 
@@ -8626,10 +11352,13 @@ mod tests {
 
         // 1. over-budget model-facing result has root-level outputPreview
         assert!(content.get("outputPreview").is_some());
-        
+
         // 2. root-level modelContextTruncated is present
-        assert_eq!(content.get("modelContextTruncated"), Some(&Value::Bool(true)));
-        
+        assert_eq!(
+            content.get("modelContextTruncated"),
+            Some(&Value::Bool(true))
+        );
+
         // 3. full output is removed/omitted when Electron would omit it
         assert!(content.get("output").is_none());
 
@@ -8662,6 +11391,7 @@ mod tests {
             exit_code: None,
             stderr: None,
             recoverable: Some(true),
+            structured_failure: None,
             timestamp: "2026-06-22T00:00:00Z".to_string(),
         };
 
@@ -8699,7 +11429,9 @@ mod tests {
 
         for messages in [
             vec![json!({ "role": "user", "content": "Example: `Get-ChildItem C:\\work`" })],
-            vec![json!({ "role": "assistant", "content": "Run `Get-ChildItem C:\\work` verbatim." })],
+            vec![
+                json!({ "role": "assistant", "content": "Run `Get-ChildItem C:\\work` verbatim." }),
+            ],
             vec![json!({ "role": "user", "content": "Get-ChildItem C:\\work" })],
         ] {
             assert!(explicit_verbatim_shell_commands(&messages).is_empty());

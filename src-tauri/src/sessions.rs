@@ -202,10 +202,6 @@ pub struct AutoPurgeSessionTrashResult {
     snapshot_id: Option<String>,
 }
 
-
-
-
-
 #[tauri::command]
 pub fn create_session(
     paths: State<'_, CodeDwellerPaths>,
@@ -427,12 +423,7 @@ pub fn empty_session_trash(
         ));
     }
     let items = list_trashed_session_metadata(&paths)?;
-    delete_trash_items_sync(
-        &app,
-        &paths,
-        items,
-        force_snapshot_failure.unwrap_or(false),
-    )
+    delete_trash_items_sync(&app, &paths, items, force_snapshot_failure.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -463,10 +454,6 @@ pub fn run_session_trash_auto_purge(
 ) -> CommandResult<AutoPurgeSessionTrashResult> {
     run_session_trash_auto_purge_sync(&app, &paths)
 }
-
-
-
-
 
 fn generate_session_id() -> String {
     let nanos = SystemTime::now()
@@ -685,7 +672,9 @@ fn metadata_for(session: &SessionData) -> SessionMetadata {
     }
 }
 
-fn list_trashed_session_metadata(paths: &CodeDwellerPaths) -> CommandResult<Vec<TrashSessionMetadata>> {
+fn list_trashed_session_metadata(
+    paths: &CodeDwellerPaths,
+) -> CommandResult<Vec<TrashSessionMetadata>> {
     let mut sessions = Vec::new();
     let trash = trash_dir(paths);
     if !trash.exists() {
@@ -878,14 +867,11 @@ fn create_destructive_snapshot(
     }
     let id = format!("t31a-blocked-{}", unique_stamp());
     let blocker = paths.snapshots.join(&id);
-    fs::create_dir_all(&blocker)
-        .map_err(|error| CommandError::SnapshotFailed(format!("create snapshot blocker: {error}")))?;
-    let result = snapshot::create_snapshot_with_id_for_probe(
-        app,
-        paths,
-        DESTRUCTIVE_SNAPSHOT_TRIGGER,
-        id,
-    );
+    fs::create_dir_all(&blocker).map_err(|error| {
+        CommandError::SnapshotFailed(format!("create snapshot blocker: {error}"))
+    })?;
+    let result =
+        snapshot::create_snapshot_with_id_for_probe(app, paths, DESTRUCTIVE_SNAPSHOT_TRIGGER, id);
     let _ = fs::remove_dir_all(&blocker);
     result
 }
@@ -905,8 +891,9 @@ fn permanently_delete_trashed_session_sync(
         });
     }
     let snapshot = create_destructive_snapshot(app, paths, force_snapshot_failure)?;
-    fs::remove_file(&source)
-        .map_err(|error| CommandError::SessionFailed(format!("permanently delete session: {error}")))?;
+    fs::remove_file(&source).map_err(|error| {
+        CommandError::SessionFailed(format!("permanently delete session: {error}"))
+    })?;
     Ok(PermanentDeleteSessionResult {
         trash_id: trash_id.to_string(),
         deleted: true,
@@ -970,11 +957,11 @@ fn read_trash_settings(paths: &CodeDwellerPaths) -> CommandResult<SessionTrashSe
     if !path.is_file() {
         return Ok(default_trash_settings());
     }
-    let mut settings: SessionTrashSettings = serde_json::from_str(
-        &fs::read_to_string(&path)
-            .map_err(|error| CommandError::SessionFailed(format!("read trash settings: {error}")))?,
-    )
-    .map_err(|error| CommandError::SessionFailed(format!("parse trash settings: {error}")))?;
+    let mut settings: SessionTrashSettings =
+        serde_json::from_str(&fs::read_to_string(&path).map_err(|error| {
+            CommandError::SessionFailed(format!("read trash settings: {error}"))
+        })?)
+        .map_err(|error| CommandError::SessionFailed(format!("parse trash settings: {error}")))?;
     settings.auto_purge_days = normalize_auto_purge_days(settings.auto_purge_days).unwrap_or(30);
     Ok(settings)
 }
@@ -987,8 +974,9 @@ fn write_trash_settings(
         .map_err(|error| CommandError::SessionFailed(format!("create config dir: {error}")))?;
     fs::write(
         trash_settings_path(paths),
-        serde_json::to_vec_pretty(settings)
-            .map_err(|error| CommandError::SessionFailed(format!("serialize trash settings: {error}")))?,
+        serde_json::to_vec_pretty(settings).map_err(|error| {
+            CommandError::SessionFailed(format!("serialize trash settings: {error}"))
+        })?,
     )
     .map_err(|error| CommandError::SessionFailed(format!("write trash settings: {error}")))
 }
@@ -996,8 +984,7 @@ fn write_trash_settings(
 fn trash_item_is_older_than(item: &TrashSessionMetadata, days: u32) -> bool {
     chrono::DateTime::parse_from_rfc3339(&item.deleted_at)
         .map(|deleted| {
-            Local::now()
-                .signed_duration_since(deleted.with_timezone(&Local))
+            Local::now().signed_duration_since(deleted.with_timezone(&Local))
                 >= ChronoDuration::days(days as i64)
         })
         .unwrap_or(false)
@@ -1072,25 +1059,21 @@ mod timeline_persistence_tests {
         // attachment) must be replaced by an opaque handle before serialization,
         // regardless of what the renderer sent.
         let vault = crate::secret_vault::SecretVault::in_memory_for_test();
-        // Assembled at runtime so the raw source holds no full scanner-flagged
-        // literal, while the values still trip the sanitizer's detectors.
-        let aws_secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
-        let stripe_secret = format!("sk_{}_{}", "live", "abcdef0123456789ABCD");
         let mut messages = vec![parse_message(json!({
             "id": "m1",
             "role": "user",
-            "content": format!("deploy with {aws_secret} then continue"),
-            "attachments": [{ "text": format!("stripe {stripe_secret} here") }],
+            "content": "deploy with AKIAIOSFODNN7EXAMPLE then continue",
+            "attachments": [{ "text": "stripe sk_live_abcdef0123456789ABCD here" }],
         }))];
         let changed = sanitize_persisted_messages(&mut messages, &vault).unwrap();
         assert!(changed);
         let serialized = serde_json::to_string(&messages).unwrap();
         assert!(
-            !serialized.contains(&aws_secret),
+            !serialized.contains("AKIAIOSFODNN7EXAMPLE"),
             "raw user secret persisted to session JSON: {serialized}"
         );
         assert!(
-            !serialized.contains(&stripe_secret),
+            !serialized.contains("sk_live_abcdef0123456789ABCD"),
             "raw attachment secret persisted to session JSON"
         );
         assert!(serialized.contains("{{secret:ref-"));
@@ -1106,7 +1089,10 @@ mod timeline_persistence_tests {
         }))];
         let changed = sanitize_persisted_messages(&mut messages, &vault).unwrap();
         assert!(!changed);
-        assert_eq!(messages[0].content, "Please refactor the build script for clarity.");
+        assert_eq!(
+            messages[0].content,
+            "Please refactor the build script for clarity."
+        );
     }
 
     #[test]
@@ -1166,6 +1152,21 @@ mod timeline_persistence_tests {
         let message = parse_message(message_json_with_timeline(bad));
         assert!(message.tool_timeline.is_none());
         assert_eq!(message.content, "done");
+    }
+
+    #[test]
+    fn legacy_execution_failed_timeline_loads_and_saves_as_failed() {
+        let mut timeline = valid_timeline_json();
+        timeline["items"][0]["tools"][0]["status"] = json!("execution_failed");
+        let message = parse_message(message_json_with_timeline(timeline));
+        let restored = message
+            .tool_timeline
+            .as_ref()
+            .expect("legacy execution_failed timeline should be migrated, not quarantined");
+        assert_eq!(restored.items.len(), 1);
+        let serialized = serde_json::to_string(&message).expect("serialize migrated message");
+        assert!(serialized.contains("\"status\":\"failed\""));
+        assert!(!serialized.contains("execution_failed"));
     }
 
     #[test]
@@ -1234,5 +1235,3 @@ mod timeline_persistence_tests {
         assert!(messages[0].tool_timeline.is_none());
     }
 }
-
-

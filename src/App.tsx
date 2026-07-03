@@ -46,6 +46,7 @@ import {
   History,
   KeyRound,
   Layers,
+  ListTree,
   Mic,
   Minus,
   PenLine,
@@ -90,6 +91,7 @@ import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SessionSecurityBanner } from "./components/SessionSecurityBanner";
 import { SubAgentLanePanel } from "./components/SubAgentLanePanel";
+import { LogsWorkspace } from "./components/LogsWorkspace";
 import { ActiveModelIndicator, shortModelId } from "./components/ActiveModelIndicator";
 import { ModelControlCenter } from "./components/ModelControlCenter";
 import { contextRingMetrics } from "./components/chat/contextMetrics";
@@ -110,7 +112,7 @@ import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type 
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
 import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
-import { agenticPlanRequest } from "./ipc/agenticPlanner";
+import { agenticPlanIntake, agenticPlanRequest } from "./ipc/agenticPlanner";
 import { formatGenerationDuration } from "./lib/chatGenerationMetrics";
 import { userMessageDisplay } from "./lib/chatMessageDisplay";
 import {
@@ -154,6 +156,7 @@ import type { MessagingBridgeId } from "./ipc/messaging";
 
 import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
 import {
+  repairReplacedStaleCard,
   taskCardControls,
   taskReviewDetails,
   taskStatusMeta,
@@ -172,6 +175,7 @@ type ViewId =
   | "dashboard"
   | "chat"
   | "models"
+  | "logs"
   | "sessions"
   | "workshop"
   | "paintings"
@@ -194,6 +198,7 @@ const navItems = [
   { id: "chat", icon: MessageCircle, label: "Chat" },
   { id: "tools", icon: Box, label: "Tools" },
   { id: "sessions", icon: History, label: "Sessions" },
+  { id: "logs", icon: ListTree, label: "Runtime Logs" },
   { id: "models", icon: Cpu, label: "Model Control Center" },
   { id: "workshop", icon: Layers, label: "Cave Workshop" },
   { id: "paintings", icon: PenLine, label: "Cave Paintings" },
@@ -414,7 +419,7 @@ function LeftRail({
                 : item.id === "chat"
                   ? inChatView || activeDrawer === "chat"
                   : item.id === activeView;
-            const isRealView = ["dashboard", "chat", "models", "sessions", "workshop", "paintings"].includes(item.id);
+            const isRealView = ["dashboard", "chat", "models", "logs", "sessions", "workshop", "paintings"].includes(item.id);
 
             return (
               <button
@@ -542,6 +547,12 @@ function ViewContent({
         <ModelCenter />
       </div>
       {view === "dashboard" && <Dashboard />}
+      {view === "logs" && (
+        <>
+          <TopStrip title="Runtime Logs" subtitle="indexed local event store" />
+          <LogsWorkspace />
+        </>
+      )}
       {view === "sessions" && <SessionsView setActiveView={setActiveView} />}
       {view === "workshop" && <WorkshopView />}
       {view === "paintings" && <DrawingsView />}
@@ -1668,7 +1679,7 @@ function TaskBoardDrawer({
         >
           {Object.values(bindings.byAgent).filter(Boolean).length} bound
         </span>
-        <button title="Add task" onClick={() => void handleCreate()} className="text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+        <button aria-label="Add task" data-help="Add task" onClick={() => void handleCreate()} className="text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
           <Plus size={13} />
         </button>
       </div>
@@ -1689,7 +1700,8 @@ function TaskBoardDrawer({
         />
         <button
           type="submit"
-          title="Add task"
+          aria-label="Add task"
+          data-help="Add task"
           className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(201,168,76,0.28)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
         >
           <Plus size={13} />
@@ -1740,7 +1752,7 @@ function TaskBoardDrawer({
       </div>
       <div className="border-t border-[var(--glass-border)] px-4 py-3">
         <div
-          title="Reactive via Tauri events"
+          aria-label="Reactive via Tauri events"
           className="mono mb-2 flex items-center justify-between text-[9.5px] font-semibold tracking-[1.2px] text-[var(--text-secondary)]"
         >
           <span>{tasks.length} tasks · live</span>
@@ -1755,6 +1767,144 @@ function TaskBoardDrawer({
 }
 
 type FailureDecisionMode = "retry" | "accept_partial" | "abandon" | "insert_prerequisite";
+
+function taskStateStripeClass(status: TaskStatus): string {
+  switch (status) {
+    case "active":
+      return "bg-[var(--accent-blue)]";
+    case "delegated":
+      return "bg-[var(--accent-cyan)]";
+    case "needs_planning_review":
+    case "pending_agent_review":
+      return "bg-[var(--accent-gold)]";
+    case "failed_pending_review":
+    case "failed":
+      return "bg-[var(--status-red)]";
+    case "pending_user_review":
+    case "blocked_pending_external_read_grant":
+      return "bg-[var(--status-amber)]";
+    case "completed":
+      return "bg-[var(--status-green)]";
+    case "cancelled":
+      return "bg-[var(--text-muted)]";
+    case "queued":
+    default:
+      return "bg-[var(--text-secondary)]";
+  }
+}
+
+function taskStateActionClass(status: TaskStatus): string {
+  switch (status) {
+    case "active":
+      return "border-[rgba(58,123,213,0.38)] text-[var(--accent-blue)] hover:bg-[rgba(58,123,213,0.1)]";
+    case "delegated":
+      return "border-[rgba(77,184,200,0.36)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.1)]";
+    case "needs_planning_review":
+    case "pending_agent_review":
+      return "border-[rgba(201,168,76,0.34)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.1)]";
+    case "failed_pending_review":
+    case "failed":
+      return "border-[rgba(217,85,85,0.36)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.1)]";
+    case "pending_user_review":
+    case "blocked_pending_external_read_grant":
+      return "border-[rgba(217,144,58,0.36)] text-[var(--status-amber)] hover:bg-[rgba(217,144,58,0.1)]";
+    case "completed":
+      return "border-[rgba(61,186,110,0.32)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.1)]";
+    case "cancelled":
+      return "border-[var(--glass-border)] text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.05)]";
+    case "queued":
+    default:
+      return "border-[var(--glass-border)] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.05)]";
+  }
+}
+
+function compactTaskCardDetail(value: string | null | undefined, limit = 118): string | null {
+  const text = value?.replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}...` : text;
+}
+
+function taskCardInlineDetail(task: TaskBoardTask): { label: string; value: string; tone: "normal" | "warning" | "danger" } | null {
+  const review = taskReviewDetails(task);
+  if (task.status === "failed" || task.status === "failed_pending_review") {
+    const value = compactTaskCardDetail(review.error || review.blockedReason || review.reviewerNotes || review.reviewVerdict);
+    return value ? { label: task.status === "failed_pending_review" ? "Review" : "Error", value, tone: "danger" } : null;
+  }
+  if (task.status === "pending_agent_review") {
+    const value = compactTaskCardDetail(review.agentSummary || review.reviewVerdict || "Awaiting reviewer judgment.");
+    return value ? { label: "Submitted", value, tone: "warning" } : null;
+  }
+  if (task.status === "pending_user_review") {
+    const value = compactTaskCardDetail(review.agentSummary || review.reviewerNotes || "Awaiting user verification.");
+    return value ? { label: "Ready", value, tone: "warning" } : null;
+  }
+  if (task.status === "needs_planning_review") {
+    const value = compactTaskCardDetail(review.error || review.planningRepairContext?.parseError || "Planner output needs repair.");
+    return value ? { label: "Plan", value, tone: "warning" } : null;
+  }
+  const blocked = compactTaskCardDetail(review.blockedReason);
+  return blocked ? { label: "Blocked", value: blocked, tone: "warning" } : null;
+}
+
+function taskCardNextStep(task: TaskBoardTask): string | null {
+  if (task.status === "needs_planning_review") {
+    if (task.agentic?.planningRepairContext) {
+      return "Next: use Repair plan to regenerate a corrected executable plan, or open details to inspect the schema error.";
+    }
+    return "Next: open details to inspect why planning stopped, then re-run the request with a clearer instruction.";
+  }
+  if (task.status === "failed_pending_review") {
+    return "Next: choose retry, accept partial, abandon, or insert a prerequisite.";
+  }
+  if (task.status === "pending_user_review") {
+    return "Next: open details, then verify or reject with notes.";
+  }
+  if (task.status === "blocked_pending_external_read_grant") {
+    return "Next: grant or deny the requested external-read access.";
+  }
+  return null;
+}
+
+function repairPromptSection(prompt: string, heading: string, stopHeadings: string[]): string | null {
+  const marker = `${heading}:`;
+  const start = prompt.indexOf(marker);
+  if (start < 0) return null;
+  const bodyStart = start + marker.length;
+  let end = prompt.length;
+  for (const stopHeading of stopHeadings) {
+    const stop = prompt.indexOf(`\n${stopHeading}:`, bodyStart);
+    if (stop >= 0 && stop < end) end = stop;
+  }
+  const value = prompt.slice(bodyStart, end).trim();
+  return value.length > 0 ? value : null;
+}
+
+// Must match the heading emitted below in submitPlanningRepair's
+// agenticPlanRequest call. If either side changes, replayablePlanningRepairContext
+// silently stops unwrapping and a repaired-again card would recursively wrap
+// the repair prompt around itself.
+const PLANNING_REPAIR_PROMPT_HEADING = "Repair and replan this malformed task-board plan.";
+
+function replayablePlanningRepairContext(context: NonNullable<NonNullable<TaskBoardTask["agentic"]>["planningRepairContext"]>) {
+  const nestedPrompt = context.originalUserRequest;
+  if (!nestedPrompt.trimStart().startsWith(PLANNING_REPAIR_PROMPT_HEADING)) {
+    return context;
+  }
+  const stopHeadings = [
+    "Parse/intake error",
+    "Failed field/path",
+    "Actionable schema correction",
+    "Raw failed planner response",
+  ];
+  const originalUserRequest = repairPromptSection(nestedPrompt, "Original user request", stopHeadings);
+  const rawResponse = repairPromptSection(nestedPrompt, "Raw failed planner response", []);
+  return {
+    ...context,
+    originalUserRequest: originalUserRequest ?? context.originalUserRequest,
+    rawResponse: rawResponse ?? context.rawResponse,
+  };
+}
+
 
 function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const [open, setOpen] = useState(false);
@@ -1777,6 +1927,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const controls = taskCardControls(task);
   const live = task.status === "active" || task.status === "delegated";
   const StateIcon = meta.icon;
+  const inlineDetail = taskCardInlineDetail(task);
+  const nextStep = taskCardNextStep(task);
   const taskExternalReadHistory = externalReadGrantHistory.filter((record) => record.taskId === task.taskId);
 
   const submitReject = () => {
@@ -1814,14 +1966,28 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const submitPlanningRepair = async () => {
     const context = task.agentic?.planningRepairContext;
     if (!context || repairingPlan) return;
+    const repairContext = replayablePlanningRepairContext(context);
     setRepairingPlan(true);
     try {
-      await agenticPlanRequest({
+      const hostMessageId = task.hostMessageId ?? task.taskId;
+      const deterministicRepair = await agenticPlanIntake({
+        rawResponse: repairContext.rawResponse,
+        userRequest: repairContext.originalUserRequest,
+        hostMessageId,
+        mode: "agentic",
+      });
+      await useTaskBoardStore.getState().loadSnapshot();
+      if (repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, deterministicRepair)) {
+        await removeTask(task.taskId);
+        return;
+      }
+
+      const response = await agenticPlanRequest({
         userRequest: [
-          "Repair and replan this malformed task-board plan.",
+          PLANNING_REPAIR_PROMPT_HEADING,
           "",
           "Original user request:",
-          context.originalUserRequest,
+          repairContext.originalUserRequest,
           "",
           "Parse/intake error:",
           context.parseError,
@@ -1832,13 +1998,16 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           context.actionableSchemaCorrection,
           "",
           "Raw failed planner response:",
-          context.rawResponse,
+          repairContext.rawResponse,
         ].filter(Boolean).join("\n"),
-        hostMessageId: task.hostMessageId ?? task.taskId,
+        displayUserRequest: repairContext.originalUserRequest,
+        hostMessageId,
         mode: "agentic",
       });
       await useTaskBoardStore.getState().loadSnapshot();
-      await removeTask(task.taskId);
+      if (repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, response)) {
+        await removeTask(task.taskId);
+      }
     } finally {
       setRepairingPlan(false);
     }
@@ -1850,10 +2019,14 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
       data-task-card
       data-task-id={task.taskId}
       data-task-status={task.status}
-      className={cn("rounded-[10px] border px-3 py-3", meta.cardClass)}
+      className={cn("relative overflow-hidden rounded-[8px] border py-3 pl-4 pr-3", meta.cardClass)}
     >
+      <span
+        data-task-state-stripe={task.status}
+        className={cn("absolute bottom-0 left-0 top-0 w-[4px]", taskStateStripeClass(task.status))}
+      />
       <div className="mb-2 flex items-center gap-2">
-        <span data-task-state-icon={task.status} className={cn("flex items-center", meta.accentClass)}>
+        <span data-task-state-icon={task.status} className={cn("flex shrink-0 items-center", meta.accentClass)}>
           <StateIcon size={12} className={live ? "animate-pulse" : undefined} />
         </span>
         {task.status === "active" && (
@@ -1862,12 +2035,36 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             className="h-2 w-2 rounded-full bg-[var(--accent-cyan)] shadow-[0_0_10px_rgba(77,184,200,0.75)]"
           />
         )}
-        <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold tracking-[1px] text-[var(--text-secondary)]">{task.taskId}</span>
-        <span className={cn("mono text-[8.5px] font-semibold uppercase tracking-[1px]", meta.accentClass)}>
+        <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-muted)]">{task.taskId}</span>
+        <span className={cn("mono shrink-0 rounded-[4px] border border-current bg-[color-mix(in_srgb,currentColor_10%,transparent)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.8px]", meta.accentClass)}>
           {meta.label}
         </span>
       </div>
-      <div data-task-title className="line-clamp-2 text-[12px] font-semibold leading-[1.35] text-[var(--text-primary)]">{task.description}</div>
+      <div data-task-title className="line-clamp-2 text-[13px] font-bold leading-[1.3] text-[var(--text-primary)]">{task.description}</div>
+      {inlineDetail && (
+        <div
+          data-task-inline-detail
+          className={cn(
+            "mt-1.5 line-clamp-2 text-[11px] font-semibold leading-[1.35]",
+            inlineDetail.tone === "danger"
+              ? "text-[var(--status-red)]"
+              : inlineDetail.tone === "warning"
+                ? "text-[var(--status-amber)]"
+                : "text-[var(--text-secondary)]",
+          )}
+        >
+          <span className="mono text-[9px] uppercase tracking-[0.8px] opacity-80">{inlineDetail.label}</span>{" "}
+          {inlineDetail.value}
+        </div>
+      )}
+      {nextStep && (
+        <div
+          data-task-next-step
+          className="mt-2 rounded-[6px] border border-[rgba(201,168,76,0.24)] bg-[rgba(201,168,76,0.07)] px-2 py-1.5 text-[10.5px] font-semibold leading-[1.35] text-[var(--text-secondary)]"
+        >
+          {nextStep}
+        </div>
+      )}
       {task.status === "blocked_pending_external_read_grant" && (
         <div
           data-task-external-read-grant-notice
@@ -1908,23 +2105,25 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         </span>
         <button
           type="button"
-          title="Task activity & review details"
+          aria-label="Task activity and review details"
+          data-help="Task activity and review details"
           data-task-activity-button
           onClick={() => setOpen(true)}
-          className="relative flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
+          className={cn("relative flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border", taskStateActionClass(task.status))}
         >
           <History size={12} />
           {task.hasUnreadActivity && (
             <span
               data-task-activity-dot="true"
-              className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-[var(--status-amber)] shadow-[0_0_8px_rgba(217,144,58,0.75)]"
+              className={cn("absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full shadow-[0_0_8px_currentColor]", taskStateStripeClass(task.status))}
             />
           )}
         </button>
         {controls.cancel && (
           <button
             type="button"
-            title="Cancel task"
+            aria-label="Cancel task"
+            data-help="Cancel task"
             data-task-cancel-button
             onClick={() => void setStatus(task.taskId, "cancelled", "user-cancelled")}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
@@ -1935,7 +2134,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.verify && (
           <button
             type="button"
-            title="Verify task"
+            aria-label="Verify task"
+            data-help="Verify task"
             data-task-verify-button
             onClick={() => void verifyTask(task.taskId)}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
@@ -1946,7 +2146,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.rejectWithNotes && (
           <button
             type="button"
-            title="Reject task with notes"
+            aria-label="Reject task with notes"
+            data-help="Reject task with notes"
             data-task-reject-button
             onClick={() => setRejecting((prev) => !prev)}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
@@ -1957,7 +2158,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.retryFailure && (
           <button
             type="button"
-            title="Retry failed task"
+            aria-label="Retry failed task"
+            data-help="Retry failed task"
             data-task-failure-retry-button
             onClick={() => setFailureMode("retry")}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(77,184,200,0.32)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)]"
@@ -1968,7 +2170,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.acceptPartialFailure && (
           <button
             type="button"
-            title="Accept partial result"
+            aria-label="Accept partial result"
+            data-help="Accept partial result"
             data-task-failure-accept-partial-button
             onClick={() => setFailureMode("accept_partial")}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
@@ -1979,7 +2182,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.abandonFailure && (
           <button
             type="button"
-            title="Abandon failed task"
+            aria-label="Abandon failed task"
+            data-help="Abandon failed task"
             data-task-failure-abandon-button
             onClick={() => setFailureMode("abandon")}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
@@ -1990,7 +2194,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.insertPrerequisite && (
           <button
             type="button"
-            title="Insert prerequisite task"
+            aria-label="Insert prerequisite task"
+            data-help="Insert prerequisite task"
             data-task-failure-insert-prerequisite-button
             onClick={() => setFailureMode("insert_prerequisite")}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.32)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
@@ -2001,19 +2206,22 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.repairPlan && (
           <button
             type="button"
-            title="Repair and replan"
+            aria-label="Repair and replan"
+            data-help="Repair and replan"
             data-task-planning-repair-button
             disabled={repairingPlan}
             onClick={() => void submitPlanningRepair()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(77,184,200,0.32)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(77,184,200,0.32)] px-2 text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RefreshCw size={12} />
+            <span>Repair</span>
           </button>
         )}
         {controls.grantExternalRead && (
           <button
             type="button"
-            title="Grant external-read access and resume"
+            aria-label="Grant external-read access and resume"
+            data-help="Grant external-read access and resume"
             data-task-grant-external-read-button
             onClick={() => void grantExternalRead(task.taskId)}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
@@ -2024,7 +2232,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.denyExternalRead && (
           <button
             type="button"
-            title="Deny external-read access"
+            aria-label="Deny external-read access"
+            data-help="Deny external-read access"
             data-task-deny-external-read-button
             onClick={() => void denyExternalRead(task.taskId, "External-read access denied by user")}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
@@ -2035,7 +2244,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {controls.archive && (
           <button
             type="button"
-            title="Archive task"
+            aria-label="Archive task"
+            data-help="Archive task"
             data-task-archive-button
             onClick={() => void removeTask(task.taskId)}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.28)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
@@ -2063,7 +2273,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           />
           <button
             type="submit"
-            title="Confirm rejection"
+            aria-label="Confirm rejection"
+            data-help="Confirm rejection"
             className="mono rounded-[6px] border border-[rgba(217,85,85,0.32)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
           >
             Reject
@@ -2150,6 +2361,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
   const loadObservations = useTaskBoardStore((state) => state.loadObservations);
   const [observations, setObservations] = useState<unknown[]>([]);
   const normalizedObservations = normalizeTaskObservations(observations);
+  const taskDescription = task.description.trim();
 
   useEffect(() => {
     let cancelled = false;
@@ -2161,25 +2373,40 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
     };
   }, [loadObservations, task.taskId]);
 
-  return (
-    <div data-task-activity-modal className="absolute inset-0 z-[90] flex items-center justify-center bg-[rgba(3,8,14,0.58)] px-4">
-      <div className="flex max-h-[90%] w-[min(520px,92vw)] flex-col overflow-y-auto rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.96)] p-4 shadow-[0_22px_60px_rgba(0,0,0,0.48)]">
-        <div className="mb-3 flex items-center gap-2">
+  return createPortal(
+    <div
+      data-task-activity-modal
+      role="dialog"
+      aria-label={`Task activity details: ${taskDescription}`}
+      className="fixed inset-0 z-[160] flex items-center justify-center bg-[rgba(3,8,14,0.66)] p-3 sm:p-5"
+    >
+      <div className="flex max-h-[min(86vh,880px)] w-[min(760px,calc(100vw-24px))] min-w-0 flex-col overflow-hidden rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.97)] shadow-[0_24px_70px_rgba(0,0,0,0.54)]">
+        <div className="flex shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(13,27,46,0.98)] px-4 py-3 sm:px-5">
           <StatusDot tone={meta.tone} size={6} />
           <span className="mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--text-secondary)]">{meta.label}</span>
-          <button title="Close" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+          <button aria-label="Close task activity details" data-help="Close task activity details" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
             <X size={16} />
           </button>
         </div>
-        <h3 className="m-0 text-[15px] font-extrabold text-[var(--text-primary)]">{task.description}</h3>
-        <div className="mono mt-3 grid grid-cols-[120px_1fr] gap-y-2 text-[10px] text-[var(--text-secondary)]">
-          <span>task</span><span className="truncate text-[var(--text-primary)]">{task.taskId}</span>
-          <span>source</span><span>{task.source}</span>
-          <span>created</span><span>{new Date(task.created).toLocaleString()}</span>
-          <span>agent</span><span>{task.assignedAgent ?? "unbound"}</span>
-          {review.soulId && (<><span>soul</span><span>{review.soulId}</span></>)}
-          {review.phaseId && (<><span>phase</span><span>{review.phaseId}</span></>)}
-          {review.parentTaskId && (<><span>parent</span><span className="truncate">{review.parentTaskId}</span></>)}
+        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5">
+        <h3 className="m-0 line-clamp-2 text-[15px] font-extrabold leading-[1.25] text-[var(--text-primary)] sm:text-[16px]">{taskDescription}</h3>
+        <div className="mono mt-3 grid grid-cols-[74px_minmax(0,1fr)] gap-x-3 gap-y-2 text-[10px] text-[var(--text-secondary)] sm:grid-cols-[120px_minmax(0,1fr)]">
+          <span>task</span><span className="min-w-0 truncate text-[var(--text-primary)]">{task.taskId}</span>
+          <span>source</span><span className="min-w-0 break-words">{task.source}</span>
+          <span>created</span><span className="min-w-0 break-words">{new Date(task.created).toLocaleString()}</span>
+          <span>agent</span><span className="min-w-0 break-words">{task.assignedAgent ?? "unbound"}</span>
+          {review.soulId && (<><span>soul</span><span className="min-w-0 break-words">{review.soulId}</span></>)}
+          {review.phaseId && (<><span>phase</span><span className="min-w-0 break-words">{review.phaseId}</span></>)}
+          {review.parentTaskId && (<><span>parent</span><span className="min-w-0 truncate">{review.parentTaskId}</span></>)}
+        </div>
+        <div
+          data-task-prompt
+          className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)] p-3"
+        >
+          <div className="mono mb-1 text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Task prompt</div>
+          <div className="max-h-[132px] overflow-y-auto overscroll-contain pr-1 text-[11px] font-semibold leading-[1.45] text-[var(--text-secondary)]">
+            {taskDescription}
+          </div>
         </div>
         <div
           data-task-review-details
@@ -2211,7 +2438,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
                   {review.planningRepairContext.failedFieldPath}
                 </div>
               )}
-              <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-[6px] border border-[var(--glass-border)] bg-[rgba(3,8,14,0.32)] p-2 text-[10px] leading-[1.45] text-[var(--text-secondary)]">
+              <pre className="mt-1 max-h-[180px] overflow-auto overscroll-contain whitespace-pre-wrap rounded-[6px] border border-[var(--glass-border)] bg-[rgba(3,8,14,0.32)] p-2 text-[10px] leading-[1.45] text-[var(--text-secondary)]">
                 {review.planningRepairContext.actionableSchemaCorrection}
               </pre>
             </div>
@@ -2220,7 +2447,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
             <div data-review-deliverables>
               <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Expected deliverables</div>
               {review.expectedDeliverables.map((deliverable) => (
-                <div key={deliverable.id} className="mono truncate text-[10px] text-[var(--text-secondary)]">
+                <div key={deliverable.id} className="mono break-all text-[10px] text-[var(--text-secondary)]">
                   {deliverable.id} ({deliverable.kind}){deliverable.path ? ` — ${deliverable.path}` : ""}
                 </div>
               ))}
@@ -2230,7 +2457,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
             <div data-review-evidence-checks>
               <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Evidence checks</div>
               {review.evidenceChecks.map((check) => (
-                <div key={check.id} className="mono truncate text-[10px] text-[var(--text-secondary)]">
+                <div key={check.id} className="mono break-words text-[10px] text-[var(--text-secondary)]">
                   <span className={check.satisfied ? "text-[var(--status-green)]" : "text-[var(--status-amber)]"}>
                     {check.satisfied ? "✓" : "·"}
                   </span>{" "}
@@ -2254,13 +2481,13 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
               <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-gold)]">Attempt ledger</div>
               {review.attemptLedger.map((entry, index) => (
                 <div key={`${entry.at}-${index}`} className="mb-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                  <div className="mono truncate text-[10px]">
+                  <div className="mono break-all text-[10px]">
                     {entry.actor} {entry.decision}
                     {entry.rejectionClass ? ` | ${entry.rejectionClass}` : ""}
                     {entry.deltaFingerprint ? ` | ${entry.deltaFingerprint}` : ""}
                   </div>
                   {entry.correctionPacket?.requiredDelta?.length ? (
-                    <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                    <div className="mt-0.5 break-words text-[10px] text-[var(--text-muted)]">
                       {entry.correctionPacket.requiredDelta.join(" | ")}
                     </div>
                   ) : null}
@@ -2282,7 +2509,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <div
             data-observation-list
             data-no-raw-jsonl="true"
-            className="mt-4 flex flex-col gap-2 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
+            className="mt-4 flex max-h-[260px] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
           >
             <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Observations</div>
             {normalizedObservations.map((entry) => {
@@ -2322,16 +2549,16 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
                     <div className={`mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] ${commandFailed ? "text-[var(--status-red)]" : "text-[var(--accent-blue)]"}`}>
                       {commandFailed ? "Command Failed" : "Command + Tool"}
                     </div>
-                    <div className="mono text-[10px] text-[var(--text-secondary)]">{command}</div>
+                    <div className="mono break-all text-[10px] text-[var(--text-secondary)]">{command}</div>
                     <div className="mono mt-1 text-[9.5px] text-[var(--text-muted)]">
                       status <span className={commandFailed ? "text-[var(--status-red)]" : "text-[var(--status-green)]"}>{statusLabel}</span>
                       {exitCode !== null ? ` · exit ${String(exitCode)}` : ""}
                     </div>
                     {output.stdout !== undefined && (
-                      <div className="mt-1 text-[10px] font-semibold text-[var(--text-secondary)]">{compactObservationText(output.stdout, 180)}</div>
+                      <div className="mt-1 break-words text-[10px] font-semibold text-[var(--text-secondary)]">{compactObservationText(output.stdout, 180)}</div>
                     )}
                     {output.stderr !== undefined && stringValue(output.stderr).trim() !== "" && (
-                      <div className="mt-1 text-[10px] font-semibold text-[var(--status-red)]">{compactObservationText(output.stderr, 220)}</div>
+                      <div className="mt-1 break-words text-[10px] font-semibold text-[var(--status-red)]">{compactObservationText(output.stderr, 220)}</div>
                     )}
                   </div>
                 );
@@ -2341,7 +2568,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
                   <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">
                     {stringValue(entry.event.type) || "Event"}
                   </div>
-                  <div className="text-[10px] font-semibold leading-[1.45] text-[var(--text-secondary)]">{compactObservationText(entry.event, 220)}</div>
+                  <div className="break-words text-[10px] font-semibold leading-[1.45] text-[var(--text-secondary)]">{compactObservationText(entry.event, 220)}</div>
                 </div>
               );
             })}
@@ -2361,8 +2588,10 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
             </div>
           )}
         </div>
+        </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -2924,7 +3153,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             <ToolTimelineBlock
               timeline={message.toolTimeline}
               streaming={message.status === "streaming"}
-              answering={message.status === "streaming" && liveContent.trim().length > 0}
+              answerStarted={message.answerStarted === true}
             />
             <StreamingAwareMarkdown
               content={liveContent}

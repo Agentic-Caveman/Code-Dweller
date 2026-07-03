@@ -139,8 +139,6 @@ pub struct DataImportReport {
     post_import_report_accurate: bool,
 }
 
-
-
 #[derive(Clone)]
 struct CategorySpec {
     id: &'static str,
@@ -191,10 +189,6 @@ pub async fn data_portability_import(
 pub fn data_portability_selective_defaults() -> Vec<DataImportCategoryOption> {
     default_category_options()
 }
-
-
-
-
 
 async fn run_portability_blocking<F, T>(task: F) -> CommandResult<T>
 where
@@ -282,9 +276,20 @@ fn import_data_sync(
     let skipped_count = reports.iter().map(|report| report.skipped_files).sum();
     let conflict_count = reports.iter().map(|report| report.conflicts.len()).sum();
     let post_import_report_accurate = imported_count
-        == reports.iter().map(|report| report.imported_files).sum::<usize>()
-        && skipped_count == reports.iter().map(|report| report.skipped_files).sum::<usize>()
-        && conflict_count == reports.iter().map(|report| report.conflicts.len()).sum::<usize>();
+        == reports
+            .iter()
+            .map(|report| report.imported_files)
+            .sum::<usize>()
+        && skipped_count
+            == reports
+                .iter()
+                .map(|report| report.skipped_files)
+                .sum::<usize>()
+        && conflict_count
+            == reports
+                .iter()
+                .map(|report| report.conflicts.len())
+                .sum::<usize>();
 
     Ok(DataImportReport {
         mode: request.mode,
@@ -400,7 +405,9 @@ fn resolve_export_path(
             .set_file_name("code-dweller-export.zip")
             .blocking_save_file()
             .ok_or_else(|| {
-                CommandError::DataPortabilityFailed("export location selection was cancelled".to_string())
+                CommandError::DataPortabilityFailed(
+                    "export location selection was cancelled".to_string(),
+                )
             })?;
         return selected
             .into_path()
@@ -432,7 +439,9 @@ fn resolve_import_path(
             .add_filter("Code Dweller export", &["zip"])
             .blocking_pick_file()
             .ok_or_else(|| {
-                CommandError::DataPortabilityFailed("import archive selection was cancelled".to_string())
+                CommandError::DataPortabilityFailed(
+                    "import archive selection was cancelled".to_string(),
+                )
             })?;
         return selected
             .into_path()
@@ -446,7 +455,9 @@ fn resolve_import_path(
     ))
 }
 
-fn choices_for_request(request: &DataImportRequest) -> CommandResult<BTreeMap<String, ImportChoice>> {
+fn choices_for_request(
+    request: &DataImportRequest,
+) -> CommandResult<BTreeMap<String, ImportChoice>> {
     let mut choices = BTreeMap::new();
     for item in request.choices.clone().unwrap_or_default() {
         validate_choice(&item.category, item.choice)?;
@@ -598,7 +609,10 @@ fn add_flat_json_category(
     })? {
         let path = entry
             .map_err(|error| {
-                CommandError::DataPortabilityFailed(format!("read {} entry: {error}", root.display()))
+                CommandError::DataPortabilityFailed(format!(
+                    "read {} entry: {error}",
+                    root.display()
+                ))
             })?
             .path();
         if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("json") {
@@ -655,15 +669,18 @@ fn add_settings_files(
     }
     let excluded = ["model-profiles.json", "hints.json"];
     let mut files = Vec::new();
-    for entry in fs::read_dir(&paths.config).map_err(|error| {
-        CommandError::DataPortabilityFailed(format!("read config dir: {error}"))
-    })? {
+    for entry in fs::read_dir(&paths.config)
+        .map_err(|error| CommandError::DataPortabilityFailed(format!("read config dir: {error}")))?
+    {
         let path = entry
             .map_err(|error| {
                 CommandError::DataPortabilityFailed(format!("read config entry: {error}"))
             })?
             .path();
-        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
         if path.is_file()
             && path.extension().and_then(|ext| ext.to_str()) == Some("json")
             && !excluded.contains(&name)
@@ -745,7 +762,10 @@ fn collect_files(root: &Path, current: &Path, files: &mut Vec<PathBuf>) -> Comma
         CommandError::DataPortabilityFailed(format!("read {}: {error}", current.display()))
     })? {
         let entry = entry.map_err(|error| {
-            CommandError::DataPortabilityFailed(format!("read {} entry: {error}", current.display()))
+            CommandError::DataPortabilityFailed(format!(
+                "read {} entry: {error}",
+                current.display()
+            ))
         })?;
         let path = entry.path();
         if path.is_dir() {
@@ -800,7 +820,10 @@ fn apply_sessions(
     let mut imported = 0;
     for payload in payloads {
         let mut value = serde_json::from_slice::<Value>(&payload.bytes).map_err(|error| {
-            CommandError::DataPortabilityFailed(format!("parse session {}: {error}", payload.archive_name))
+            CommandError::DataPortabilityFailed(format!(
+                "parse session {}: {error}",
+                payload.archive_name
+            ))
         })?;
         let original_id = value
             .get("sessionId")
@@ -1117,7 +1140,10 @@ fn clear_category(paths: &CodeDwellerPaths, category: &str) -> CommandResult<()>
                         CommandError::DataPortabilityFailed(format!("read config entry: {error}"))
                     })?
                     .path();
-                let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
+                let name = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("");
                 if path.is_file()
                     && path.extension().and_then(|ext| ext.to_str()) == Some("json")
                     && name != "model-profiles.json"
@@ -1173,9 +1199,9 @@ fn repair_tts_voice_paths_if_imported(
     paths: &CodeDwellerPaths,
     reports: &[CategoryImportReport],
 ) -> CommandResult<()> {
-    let imported_voice = reports.iter().any(|report| {
-        report.category == "ttsVoiceReference" && report.imported_files > 0
-    });
+    let imported_voice = reports
+        .iter()
+        .any(|report| report.category == "ttsVoiceReference" && report.imported_files > 0);
     if !imported_voice {
         return Ok(());
     }
@@ -1193,7 +1219,10 @@ fn repair_tts_voice_paths_if_imported(
     let settings_path = paths.config.join("tts-settings.json");
     let mut settings = read_json_map(&settings_path)?;
     let voice_path = first_voice.to_string_lossy().to_string();
-    settings.insert("refAudioPath".to_string(), Value::String(voice_path.clone()));
+    settings.insert(
+        "refAudioPath".to_string(),
+        Value::String(voice_path.clone()),
+    );
     settings.insert("previewAudioPath".to_string(), Value::String(voice_path));
     settings.insert("voiceProfileSaved".to_string(), Value::Bool(true));
     write_json_value(&settings_path, &Value::Object(settings))
@@ -1212,12 +1241,8 @@ fn create_destructive_snapshot(
     fs::create_dir_all(&blocker).map_err(|error| {
         CommandError::DataPortabilityFailed(format!("create snapshot blocker: {error}"))
     })?;
-    let result = snapshot::create_snapshot_with_id_for_probe(
-        app,
-        paths,
-        DESTRUCTIVE_SNAPSHOT_TRIGGER,
-        id,
-    );
+    let result =
+        snapshot::create_snapshot_with_id_for_probe(app, paths, DESTRUCTIVE_SNAPSHOT_TRIGGER, id);
     let _ = fs::remove_dir_all(&blocker);
     result
 }
@@ -1230,9 +1255,10 @@ fn read_zip_archive(path: &Path) -> CommandResult<Archive> {
     let manifest_bytes = entries.get(MANIFEST_ENTRY).ok_or_else(|| {
         CommandError::DataPortabilityFailed("archive is missing manifest.json".to_string())
     })?;
-    let _manifest = serde_json::from_slice::<DataExportManifest>(manifest_bytes).map_err(|error| {
-        CommandError::DataPortabilityFailed(format!("parse manifest.json: {error}"))
-    })?;
+    let _manifest =
+        serde_json::from_slice::<DataExportManifest>(manifest_bytes).map_err(|error| {
+            CommandError::DataPortabilityFailed(format!("parse manifest.json: {error}"))
+        })?;
     Ok(Archive { entries })
 }
 
@@ -1366,12 +1392,6 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
         .find(|offset| data.get(*offset..*offset + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]))
 }
 
-
-
-
-
-
-
 fn ensure_data_dirs(paths: &CodeDwellerPaths) -> CommandResult<()> {
     for dir in [
         &paths.sessions,
@@ -1435,7 +1455,6 @@ fn read_json_map(path: &Path) -> CommandResult<Map<String, Value>> {
             CommandError::DataPortabilityFailed(format!("parse {}: {error}", path.display()))
         })
 }
-
 
 fn unique_json_id(root: &Path, original_id: &str, extension: &str) -> String {
     if !root.join(format!("{original_id}.{extension}")).exists() {
@@ -1581,14 +1600,16 @@ fn file_name_string(path: &Path) -> CommandResult<String> {
         .and_then(|value| value.to_str())
         .map(str::to_string)
         .ok_or_else(|| {
-            CommandError::DataPortabilityFailed(format!("file name unavailable: {}", path.display()))
+            CommandError::DataPortabilityFailed(format!(
+                "file name unavailable: {}",
+                path.display()
+            ))
         })
 }
 
 fn checked_add(left: usize, right: usize) -> CommandResult<usize> {
-    left.checked_add(right).ok_or_else(|| {
-        CommandError::DataPortabilityFailed("zip offset overflow".to_string())
-    })
+    left.checked_add(right)
+        .ok_or_else(|| CommandError::DataPortabilityFailed("zip offset overflow".to_string()))
 }
 
 fn read_range(data: &[u8], start: usize, end: usize) -> CommandResult<&[u8]> {
@@ -1616,15 +1637,13 @@ fn push_u32(buf: &mut Vec<u8>, value: u32) {
 }
 
 fn u16_len(value: usize, label: &str) -> CommandResult<u16> {
-    u16::try_from(value).map_err(|_| {
-        CommandError::DataPortabilityFailed(format!("{label} exceeds zip u16 limit"))
-    })
+    u16::try_from(value)
+        .map_err(|_| CommandError::DataPortabilityFailed(format!("{label} exceeds zip u16 limit")))
 }
 
 fn u32_len(value: usize, label: &str) -> CommandResult<u32> {
-    u32::try_from(value).map_err(|_| {
-        CommandError::DataPortabilityFailed(format!("{label} exceeds zip u32 limit"))
-    })
+    u32::try_from(value)
+        .map_err(|_| CommandError::DataPortabilityFailed(format!("{label} exceeds zip u32 limit")))
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -1702,5 +1721,3 @@ mod tests {
         let _ = fs::remove_dir_all(&data_root);
     }
 }
-
-

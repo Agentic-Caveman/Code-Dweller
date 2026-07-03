@@ -108,8 +108,9 @@ describe("chat generation metrics persistence", () => {
     const tokenRecord = source.indexOf("generationMetricsTracker.recordToken(payload);");
     const completion = source.indexOf(
       "const generationMetrics = generationMetricsTracker.complete(Date.now());",
+      streamStart,
     );
-    const durableCompletion = source.indexOf('status: stopped ? "stopped" : "ready"');
+    const durableCompletion = source.indexOf('status: stopped ? "stopped" : "ready"', completion);
 
     expect(trackerCreation).toBeGreaterThan(-1);
     expect(trackerCreation).toBeLessThan(streamStart);

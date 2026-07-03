@@ -20,7 +20,6 @@ const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers.json");
 const CREDENTIAL_TARGET: &str = "CodeDweller_Subscription_ChatGPT";
 
-
 const ACCESS_TOKEN_SAFETY_WINDOW_MS: u64 = 60_000;
 const SUBSCRIPTION_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -130,8 +129,6 @@ pub struct SubscriptionStatus {
     timestamp: String,
 }
 
-
-
 #[derive(Debug, Deserialize)]
 struct DeviceCodeResponse {
     device_auth_id: String,
@@ -182,7 +179,9 @@ impl SubscriptionState {
 
     /// Whether a usable refresh token is present (volatile or in the keyring).
     pub fn is_connected(&self, paths: &CodeDwellerPaths) -> bool {
-        self.snapshot(paths).map(|status| status.connected).unwrap_or(false)
+        self.snapshot(paths)
+            .map(|status| status.connected)
+            .unwrap_or(false)
     }
 }
 
@@ -347,14 +346,6 @@ pub fn subscription_disconnect(
     emit_status_changed(&app, paths.inner(), &state)?;
     state.snapshot(paths.inner())
 }
-
-
-
-
-
-
-
-
 
 pub(crate) async fn subscription_access_token(
     app: &AppHandle,
@@ -762,8 +753,6 @@ fn encode_query_component(value: &str) -> String {
         })
         .collect()
 }
-
-
 
 fn now() -> String {
     Local::now().to_rfc3339()

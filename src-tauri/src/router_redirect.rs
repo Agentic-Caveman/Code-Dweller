@@ -122,7 +122,8 @@ fn classify_read(matched: &str, args: &[String]) -> RedirectClassification {
         return RedirectClassification::Redirect(ToolRedirect {
             matched_command: matched.to_string(),
             use_tool: "read_file_range",
-            reason: "A bounded native file-range tool preserves this simple line-count read intent.",
+            reason:
+                "A bounded native file-range tool preserves this simple line-count read intent.",
             example: json!({
                 "tool": "read_file_range",
                 "args": { "path": args[2], "startLine": 1, "endLine": end_line }
@@ -169,7 +170,11 @@ fn has_file_extension(path: &str) -> bool {
     }
 }
 
-fn rejected(matched: &str, reason_code: &'static str, shape: impl AsRef<str>) -> RedirectClassification {
+fn rejected(
+    matched: &str,
+    reason_code: &'static str,
+    shape: impl AsRef<str>,
+) -> RedirectClassification {
     RedirectClassification::Rejected(RejectedRedirectCandidate {
         matched_command: matched.to_string(),
         reason_code,

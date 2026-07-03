@@ -3,7 +3,9 @@ import { createElement, Fragment } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   ToolTimelineBlock,
+  resolveToolGroupAutoOpen,
   resolveToolGroupOpen,
+  resolveTaskWorkOpenTransition,
 } from "../src/components/chat/ToolTimelineBlock";
 import type { ChatTimelineMessage } from "../src/stores/chatHistoryStore";
 import type { ToolCallStatus, ToolTimeline } from "../src/lib/toolTimeline";
@@ -99,13 +101,14 @@ describe("ToolTimelineBlock rendering", () => {
     expect(resolveToolGroupOpen({ auto: false, override: true, streaming: false, wasStreaming: true })).toBe(false);
     expect(resolveToolGroupOpen({ auto: false, override: true, streaming: false, wasStreaming: false })).toBe(true);
 
-    // Mid-stream final answer collapses groups even over a manual expand.
+    // Final-answer text no longer collapses child groups; parent Task Work owns
+    // the answer_started collapse.
     expect(
-      resolveToolGroupOpen({ auto: true, override: true, streaming: true, wasStreaming: true, answering: true }),
-    ).toBe(false);
+      resolveToolGroupOpen({ auto: true, override: true, streaming: true, wasStreaming: true }),
+    ).toBe(true);
     // Without trailing answer content, a manual expand still wins while streaming.
     expect(
-      resolveToolGroupOpen({ auto: false, override: true, streaming: true, wasStreaming: true, answering: false }),
+      resolveToolGroupOpen({ auto: false, override: true, streaming: true, wasStreaming: true }),
     ).toBe(true);
 
     const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
@@ -117,7 +120,44 @@ describe("ToolTimelineBlock rendering", () => {
     expect(appSource).toContain("setOpen(false)");
   });
 
-  test("while streaming, completed groups stay collapsed after the progress line", () => {
+  test("answer_started authoritatively collapses Task Work once, then allows manual reopen", () => {
+    let transition = resolveTaskWorkOpenTransition({
+      currentOpen: true,
+      streaming: true,
+      answerStarted: false,
+      authoritativeCollapseApplied: false,
+    });
+    expect(transition).toEqual({ taskOpen: true, authoritativeCollapseApplied: false });
+
+    transition = resolveTaskWorkOpenTransition({
+      currentOpen: true,
+      streaming: true,
+      answerStarted: true,
+      authoritativeCollapseApplied: transition.authoritativeCollapseApplied,
+    });
+    expect(transition).toEqual({ taskOpen: false, authoritativeCollapseApplied: true });
+
+    transition = resolveTaskWorkOpenTransition({
+      currentOpen: true,
+      streaming: true,
+      answerStarted: true,
+      authoritativeCollapseApplied: transition.authoritativeCollapseApplied,
+    });
+    expect(transition).toEqual({ taskOpen: true, authoritativeCollapseApplied: true });
+
+    expect(
+      resolveToolGroupOpen({ auto: false, override: true, streaming: true, wasStreaming: true }),
+    ).toBe(true);
+  });
+
+  test("while streaming, groups that were live stay open after permission resolves", () => {
+    expect(resolveToolGroupAutoOpen({ isLive: true, streaming: true, wasLiveDuringStream: false })).toBe(true);
+    expect(resolveToolGroupAutoOpen({ isLive: false, streaming: true, wasLiveDuringStream: true })).toBe(true);
+    expect(resolveToolGroupAutoOpen({ isLive: false, streaming: true, wasLiveDuringStream: false })).toBe(false);
+    expect(resolveToolGroupAutoOpen({ isLive: false, streaming: false, wasLiveDuringStream: true })).toBe(false);
+  });
+
+  test("while streaming, never-live completed groups stay collapsed after the progress line", () => {
     const message: ChatTimelineMessage = {
       id: "assistant-render-1",
       role: "assistant",
@@ -167,6 +207,18 @@ describe("ToolTimelineBlock rendering", () => {
     expect(markup).not.toContain("Checkpointed 2 completed tool pairs");
     expect(markup).not.toContain('data-tool-call-id="call-render-1"');
     expect(markup).not.toContain("Ran workspace listing");
+  });
+
+  test("answer_started hides Task Work even while the message is streaming", () => {
+    const markup = renderToStaticMarkup(
+      createElement(ToolTimelineBlock, { timeline: timelineFor("running"), streaming: true, answerStarted: true }),
+    );
+
+    expect(markup).toContain("Task work");
+    expect(markup).toContain("1 tool call");
+    expect(markup).not.toContain("Ran 1 command");
+    expect(markup).not.toContain('data-tool-call-id="call-render-1"');
+    expect(markup).not.toContain("Checkpointed 2 completed tool pairs");
   });
 
   test("streaming completed rows stay collapsed until manually opened", () => {

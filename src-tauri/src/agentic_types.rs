@@ -509,6 +509,11 @@ pub enum InferenceFailureClass {
     RateLimit,
     AuthenticationFailure,
     PermanentConfigurationError,
+    /// Generation was truncated (finish reason `length`) before a parseable
+    /// verdict was emitted — with uncapped reviewer output this means the
+    /// context bound itself was hit. Deterministic for an identical request,
+    /// so it gets exactly one retry, not the blind transient-retry ladder.
+    OutputBudgetExhausted,
     Unknown,
 }
 

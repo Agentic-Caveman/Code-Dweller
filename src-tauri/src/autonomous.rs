@@ -365,7 +365,11 @@ impl AutonomousState {
 
     // -- initialization / detection -----------------------------------------
 
-    fn initialize_chain(&self, app: Option<&AppHandle>, paths: &CodeDwellerPaths) -> CommandResult<()> {
+    fn initialize_chain(
+        &self,
+        app: Option<&AppHandle>,
+        paths: &CodeDwellerPaths,
+    ) -> CommandResult<()> {
         fs::create_dir_all(&paths.logs)
             .map_err(|error| CommandError::AutonomousFailed(format!("create logs dir: {error}")))?;
 
@@ -435,17 +439,14 @@ impl AutonomousState {
                 offset: internal.entry_count,
                 entry_count: internal.entry_count,
             };
-            return self.begin_recovery(
-                app,
-                paths,
-                &anchor,
-                "action-log-internally-invalid",
-                true,
-            );
+            return self.begin_recovery(app, paths, &anchor, "action-log-internally-invalid", true);
         }
 
         // Internally valid (possibly empty). Consider one-time legacy migration.
-        let legacy = self.read_chain_head(CHAIN_HEAD_TARGET_LEGACY).ok().flatten();
+        let legacy = self
+            .read_chain_head(CHAIN_HEAD_TARGET_LEGACY)
+            .ok()
+            .flatten();
         let legacy_matches = legacy
             .as_ref()
             .map(|legacy| validate_lines_against_head(lines, Some(legacy)).valid)
@@ -462,7 +463,9 @@ impl AutonomousState {
             }
             self.write_chain_head(&self.head_target, &legacy)
                 .map_err(|error| {
-                    CommandError::AutonomousFailed(format!("migrate action-log chain head: {error}"))
+                    CommandError::AutonomousFailed(format!(
+                        "migrate action-log chain head: {error}"
+                    ))
                 })?;
             // Preserve crash-consistency for any valid trailing entries.
             self.recover_uncommitted_trailing(app, paths, lines, &legacy)?;
@@ -1759,7 +1762,11 @@ mod tests {
         fn init_for_test(&self, paths: &CodeDwellerPaths) -> CommandResult<()> {
             self.initialize_chain(None, paths)
         }
-        fn append_for_test(&self, paths: &CodeDwellerPaths, action_type: &str) -> CommandResult<()> {
+        fn append_for_test(
+            &self,
+            paths: &CodeDwellerPaths,
+            action_type: &str,
+        ) -> CommandResult<()> {
             self.append_internal(
                 None,
                 paths,
@@ -1821,7 +1828,7 @@ mod tests {
 
     #[test]
     fn distinct_roots_derive_distinct_targets() {
-        let a = paths_for_root(PathBuf::from(r"C:\Users\test\.codedweller"));
+        let a = paths_for_root(PathBuf::from(r"C:\Users\munii\.codedweller"));
         let b = paths_for_root(PathBuf::from(r"E:\.codedweller"));
         assert_ne!(data_root_id(&a), data_root_id(&b));
         assert_ne!(scoped_target_for(&a), scoped_target_for(&b));
@@ -1832,22 +1839,30 @@ mod tests {
 
     #[test]
     fn equivalent_spellings_derive_the_same_target() {
-        let base = data_root_id(&paths_for_root(PathBuf::from(r"C:\Users\test\.codedweller")));
+        let base = data_root_id(&paths_for_root(PathBuf::from(
+            r"C:\Users\munii\.codedweller",
+        )));
         // Forward slashes.
         assert_eq!(
             base,
-            data_root_id(&paths_for_root(PathBuf::from(r"C:/Users/test/.codedweller")))
+            data_root_id(&paths_for_root(PathBuf::from(
+                r"C:/Users/munii/.codedweller"
+            )))
         );
         // Trailing separator.
         assert_eq!(
             base,
-            data_root_id(&paths_for_root(PathBuf::from(r"C:\Users\test\.codedweller\")))
+            data_root_id(&paths_for_root(PathBuf::from(
+                r"C:\Users\munii\.codedweller\"
+            )))
         );
         // Drive-letter / path case (Windows is case-insensitive).
         if cfg!(windows) {
             assert_eq!(
                 base,
-                data_root_id(&paths_for_root(PathBuf::from(r"c:\users\test\.codedweller")))
+                data_root_id(&paths_for_root(PathBuf::from(
+                    r"c:\users\munii\.codedweller"
+                )))
             );
         }
     }
@@ -1856,7 +1871,7 @@ mod tests {
     // raw filesystem path so Credential Manager entries are not path-readable.
     #[test]
     fn raw_path_not_in_scoped_target() {
-        let raw = r"C:\Users\test\.codedweller";
+        let raw = r"C:\Users\munii\.codedweller";
         let paths = paths_for_root(PathBuf::from(raw));
         let target = scoped_target_for(&paths);
         let raw_lower = raw.to_ascii_lowercase().replace('\\', "/");
@@ -1883,7 +1898,10 @@ mod tests {
         state_b.append_for_test(&b, "tool:write_file").unwrap();
 
         // Root A's anchor is untouched and A still validates on restart.
-        assert_eq!(store.raw_get(&scoped_target_for(&a)).as_deref(), Some(anchor_a.as_str()));
+        assert_eq!(
+            store.raw_get(&scoped_target_for(&a)).as_deref(),
+            Some(anchor_a.as_str())
+        );
         let restart_a = AutonomousState::with_store(&a, store.clone());
         restart_a.init_for_test(&a).unwrap();
         assert!(!restart_a.tamper_active_for_test());
@@ -1987,9 +2005,15 @@ mod tests {
         // Restart: scoped wins; no tamper, no incident, legacy unchanged.
         let restart = AutonomousState::with_store(&paths, store.clone());
         restart.init_for_test(&paths).unwrap();
-        assert!(!restart.tamper_active_for_test(), "scoped target must win over legacy");
+        assert!(
+            !restart.tamper_active_for_test(),
+            "scoped target must win over legacy"
+        );
         assert!(restart.incident_for_test().is_none());
-        assert_eq!(store.raw_get(CHAIN_HEAD_TARGET_LEGACY).as_deref(), Some(foreign.as_str()));
+        assert_eq!(
+            store.raw_get(CHAIN_HEAD_TARGET_LEGACY).as_deref(),
+            Some(foreign.as_str())
+        );
         assert_eq!(
             store.raw_get(&scoped_target_for(&paths)).as_deref(),
             Some(scoped_anchor.as_str()),
@@ -2035,7 +2059,11 @@ mod tests {
         // A durable migration entry was appended.
         let last = read_chained_lines(&action_log_path(&paths)).unwrap();
         assert_eq!(
-            last.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            last.last()
+                .unwrap()
+                .entry
+                .get("actionType")
+                .and_then(Value::as_str),
             Some("security:action-log:legacy-migration")
         );
     }
@@ -2066,10 +2094,18 @@ mod tests {
         assert!(!fresh.tamper_active_for_test());
         assert!(fresh.incident_for_test().is_none());
         assert!(store.raw_get(&scoped_target_for(&paths)).is_some());
-        assert_eq!(store.raw_get(CHAIN_HEAD_TARGET_LEGACY).as_deref(), Some(foreign.as_str()));
+        assert_eq!(
+            store.raw_get(CHAIN_HEAD_TARGET_LEGACY).as_deref(),
+            Some(foreign.as_str())
+        );
         let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
         assert_eq!(
-            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            lines
+                .last()
+                .unwrap()
+                .entry
+                .get("actionType")
+                .and_then(Value::as_str),
             Some("security:action-log:legacy-collision")
         );
     }
@@ -2120,7 +2156,12 @@ mod tests {
         assert!(state.scoped_head_for_test().is_some());
         let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
         assert_eq!(
-            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            lines
+                .last()
+                .unwrap()
+                .entry
+                .get("actionType")
+                .and_then(Value::as_str),
             Some("security:action-log:scoped-bootstrap")
         );
     }
@@ -2260,7 +2301,12 @@ mod tests {
         let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(
-            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            lines
+                .last()
+                .unwrap()
+                .entry
+                .get("actionType")
+                .and_then(Value::as_str),
             Some("security:action-log:incident-acknowledged")
         );
         // Scoped head advanced to the ack entry and validates.
@@ -2268,7 +2314,10 @@ mod tests {
         assert_eq!(scoped.entry_count, 2);
         assert!(validate_lines_against_head(&lines, Some(&scoped)).valid);
         // Incident marked acknowledged; quarantine untouched.
-        assert_eq!(r1.incident_for_test().unwrap().status, IncidentStatus::Acknowledged);
+        assert_eq!(
+            r1.incident_for_test().unwrap().status,
+            IncidentStatus::Acknowledged
+        );
         assert_eq!(quarantine_files(&paths), quarantine_before);
         assert_eq!(
             fs::read(paths.logs.join(&quarantine_before[0])).unwrap(),
@@ -2351,7 +2400,10 @@ mod tests {
 
     /// Arrange an interrupted incident at `stage` with the filesystem in the
     /// matching partial state, then resume via init and assert convergence.
-    fn run_crash_resume(stage: IncidentStage, arrange: impl Fn(&AutonomousState, &CodeDwellerPaths, &mut ActionLogIncident)) {
+    fn run_crash_resume(
+        stage: IncidentStage,
+        arrange: impl Fn(&AutonomousState, &CodeDwellerPaths, &mut ActionLogIncident),
+    ) {
         let store = MemoryKeyStore::default();
         let paths = temp_paths("crash");
         let state = AutonomousState::with_store(&paths, store.clone());
@@ -2463,7 +2515,11 @@ mod tests {
             state
                 .write_chain_head(
                     &state.head_target,
-                    &ChainHeadState { head, offset: count, entry_count: count },
+                    &ChainHeadState {
+                        head,
+                        offset: count,
+                        entry_count: count,
+                    },
                 )
                 .unwrap();
         });
@@ -2479,7 +2535,9 @@ mod tests {
         // 3 committed entries; capture the count-3 head.
         state.append_for_test(&paths, "tool:write_file").unwrap();
         state.append_for_test(&paths, "tool:read_file").unwrap();
-        state.append_for_test(&paths, "tool:network_access").unwrap();
+        state
+            .append_for_test(&paths, "tool:network_access")
+            .unwrap();
         let head3 = state.scoped_head_for_test().unwrap();
         // Two more (uncommitted) trailing entries, then roll the anchor back.
         state.append_for_test(&paths, "tool:write_file").unwrap();
@@ -2498,7 +2556,12 @@ mod tests {
         assert_eq!(quarantine_files(&paths).len(), 1);
         let lines = read_chained_lines(&action_log_path(&paths)).unwrap();
         assert_eq!(
-            lines.last().unwrap().entry.get("actionType").and_then(Value::as_str),
+            lines
+                .last()
+                .unwrap()
+                .entry
+                .get("actionType")
+                .and_then(Value::as_str),
             Some("security:action-log:crash-recovery")
         );
     }
@@ -2545,13 +2608,16 @@ mod tests {
 
     #[cfg(test)]
     impl AutonomousState {
-        fn with_failing_head_store(
-            paths: &CodeDwellerPaths,
-            inner: MemoryKeyStore,
-        ) -> Self {
+        fn with_failing_head_store(paths: &CodeDwellerPaths, inner: MemoryKeyStore) -> Self {
             let root_id = data_root_id(paths);
             let head_target = format!("{CHAIN_HEAD_PREFIX}{root_id}");
-            Self::new(paths, Box::new(FailOnSetKeyStore { inner, fail_target: head_target }))
+            Self::new(
+                paths,
+                Box::new(FailOnSetKeyStore {
+                    inner,
+                    fail_target: head_target,
+                }),
+            )
         }
     }
 
@@ -2580,9 +2646,14 @@ mod tests {
 
         // The incident record was persisted (INCIDENT_PREFIX target is writable)
         // and is at stage FreshChain, not yet HeadCommitted.
-        let incident = failing.incident_for_test().expect("incident must be durable");
-        assert_eq!(incident.stage, IncidentStage::FreshChain,
-            "incident must not advance past the failed stage");
+        let incident = failing
+            .incident_for_test()
+            .expect("incident must be durable");
+        assert_eq!(
+            incident.stage,
+            IncidentStage::FreshChain,
+            "incident must not advance past the failed stage"
+        );
         assert_eq!(incident.status, IncidentStatus::Unresolved);
 
         // The quarantine evidence exists and the original anchor is untouched.

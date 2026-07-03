@@ -18,7 +18,7 @@ export interface HelpAuditResult {
 export interface TooltipPosition {
   left: number;
   top: number;
-  placement: "top" | "bottom";
+  placement: "top" | "bottom" | "left" | "right";
 }
 
 export function closestInteractive(target: EventTarget | null): HTMLElement | null {
@@ -112,9 +112,21 @@ export function collectHelpAudit(root: ParentNode = document): HelpAuditResult {
 
 export function positionTooltip(rect: DOMRect, tooltipWidth: number, tooltipHeight: number): TooltipPosition {
   const margin = 8;
-  const gap = 10;
+  const gap = 14;
   const viewportWidth = window.innerWidth || 1;
   const viewportHeight = window.innerHeight || 1;
+  const centeredTop = Math.min(
+    Math.max(margin, rect.top + rect.height / 2 - tooltipHeight / 2),
+    Math.max(margin, viewportHeight - tooltipHeight - margin),
+  );
+  const rightCandidate = rect.right + gap;
+  if (rightCandidate + tooltipWidth <= viewportWidth - margin) {
+    return { left: rightCandidate, top: centeredTop, placement: "right" };
+  }
+  const leftCandidate = rect.left - tooltipWidth - gap;
+  if (leftCandidate >= margin) {
+    return { left: leftCandidate, top: centeredTop, placement: "left" };
+  }
   const left = Math.min(
     Math.max(margin, rect.left + rect.width / 2 - tooltipWidth / 2),
     Math.max(margin, viewportWidth - tooltipWidth - margin),

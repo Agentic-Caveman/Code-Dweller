@@ -119,10 +119,10 @@ fn verifier_readiness_failure_result(
     });
     crate::agentic_evidence::sanitize_json_value(&mut observation);
     VerifierReadinessFailureResult {
-        status: TaskStatus::Failed,
-        transition_by: Some("SYSTEM_VERIFIER".to_string()),
-        lane_status: AgentLaneStatus::Blocked,
-        event_type: ExecutionEventType::TaskFailed,
+        status: TaskStatus::PendingAgentReview,
+        transition_by: Some(normalize_agent(agent_id)),
+        lane_status: AgentLaneStatus::PendingReview,
+        event_type: ExecutionEventType::SubtaskPendingReview,
         observation,
         error,
     }
@@ -147,18 +147,13 @@ fn scoped_tools_for_soul(soul_id: &str) -> Vec<String> {
         // worker is handed a forbidden tool. Production consumer of `forbidden_tools`;
         // the prose-drift direction is covered by test A.
         debug_assert!(
-            !cap
-                .granted_tools
+            !cap.granted_tools
                 .iter()
                 .any(|tool| cap.forbidden_tools.contains(tool)),
             "soul {} grants a forbidden tool (granted_tools ∩ forbidden_tools must be empty)",
             cap.id,
         );
-        return cap
-            .granted_tools
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        return cap.granted_tools.iter().map(|s| s.to_string()).collect();
     }
     // Unknown soul: safe minimum grant.
     vec!["read_file".to_string()]
@@ -344,6 +339,38 @@ pub(crate) fn worker_slot_available(tasks: &[TaskBoardTask]) -> bool {
     active_worker_count(tasks) < DEFAULT_PARALLEL_WORKER_SLOTS
 }
 
+/// Extend a retry attempt's tool grant with reviewer-mandated tools
+/// (`RetryConstraints.required_tools`). A rejection like "retry with
+/// write_file_chunked" must actually equip the next attempt, not just be
+/// narrated in the payload. Bounded by the WS2 matrix (granted ∪ conditional
+/// artifact-write tools) and the WS4 write scope, so a reviewer can never
+/// demand a tool the soul or the task's output scope forbids.
+fn apply_required_retry_tools(
+    scoped_tools: &mut Vec<String>,
+    soul_id: &str,
+    artifact_write: bool,
+    required_tools: &[String],
+) {
+    use crate::soul_capability_matrix::soul_capability;
+    let Some(cap) = soul_capability(soul_id) else {
+        return;
+    };
+    for tool in required_tools {
+        let tool = tool.trim();
+        if tool.is_empty() || scoped_tools.iter().any(|granted| granted == tool) {
+            continue;
+        }
+        let matrix_permits = cap.granted_tools.iter().any(|permitted| *permitted == tool)
+            || cap
+                .artifact_write_tools
+                .iter()
+                .any(|permitted| *permitted == tool);
+        if matrix_permits && (artifact_write || !is_write_tool(tool)) {
+            scoped_tools.push(tool.to_string());
+        }
+    }
+}
+
 pub(crate) fn build_context_package(
     paths: &CodeDwellerPaths,
     task: &TaskBoardTask,
@@ -361,18 +388,26 @@ pub(crate) fn build_context_package(
     let soul_file = fs::read_to_string(&soul_path).map_err(|error| {
         CommandError::SubAgentFailed(format!("read soul {}: {error}", soul_path.display()))
     })?;
-    let scoped_tools = if metadata.scoped_tools.is_empty() {
-        // WS4: write tools are granted only when the task's derived output scope
-        // authorizes an artifact write (output.kind != none).
-        let artifact_write = metadata
-            .resolved_inputs
-            .as_ref()
-            .map(|inputs| inputs.artifact_write)
-            .unwrap_or(false);
+    // WS4: write tools are granted only when the task's derived output scope
+    // authorizes an artifact write (output.kind != none).
+    let artifact_write = metadata
+        .resolved_inputs
+        .as_ref()
+        .map(|inputs| inputs.artifact_write)
+        .unwrap_or(false);
+    let mut scoped_tools = if metadata.scoped_tools.is_empty() {
         scoped_tools_for_task(soul_id, artifact_write)
     } else {
         metadata.scoped_tools.clone()
     };
+    if let Some(retry) = metadata.retry_constraints.as_ref() {
+        apply_required_retry_tools(
+            &mut scoped_tools,
+            soul_id,
+            artifact_write,
+            &retry.required_tools,
+        );
+    }
     // §9.1: surface the soul's declared deliverable style + evidence expectations
     // to the worker. Empty for an unknown soul (no matrix entry).
     let (deliverable_style, evidence_expectations) =
@@ -538,6 +573,7 @@ pub(crate) fn submit_subagent_for_review_inner(
             }),
         )?;
         emit_board_updated(app, paths)?;
+        crate::reviewer_lane::start_reviewer_for_task(app, task_id);
         Ok(next)
     }
 }
@@ -580,6 +616,11 @@ pub(crate) fn fail_subagent_for_review_inner(
         json!({ "taskId": task_id, "agentId": normalize_agent(agent_id), "error": error }),
     )?;
     emit_board_updated(app, paths)?;
+    // "worker failure requires higher-level decision" (E2E §13.1): a hard
+    // execution failure escalates to the automated CAVEMAN failure lane.
+    if crate::reviewer_lane::failure_lane_eligible(&next) {
+        crate::reviewer_lane::start_failure_lane_for_task(app, task_id);
+    }
     Ok(next)
 }
 
@@ -1184,7 +1225,7 @@ mod readiness_tests {
     }
 
     #[test]
-    fn readiness_failure_result_is_not_reviewer_rejection() {
+    fn readiness_failure_result_routes_to_reviewer() {
         let report = crate::agentic_evidence::VerifierReport {
             review_ready: false,
             hard_blockers: vec!["Source input not read: C:/cave/input.json".to_string()],
@@ -1197,10 +1238,10 @@ mod readiness_tests {
 
         let result = verifier_readiness_failure_result("CODING", "task-1", &report);
 
-        assert_eq!(result.status, TaskStatus::Failed);
-        assert_eq!(result.transition_by.as_deref(), Some("SYSTEM_VERIFIER"));
-        assert_eq!(result.lane_status, AgentLaneStatus::Blocked);
-        assert_eq!(result.event_type, ExecutionEventType::TaskFailed);
+        assert_eq!(result.status, TaskStatus::PendingAgentReview);
+        assert_eq!(result.transition_by.as_deref(), Some("CODING"));
+        assert_eq!(result.lane_status, AgentLaneStatus::PendingReview);
+        assert_eq!(result.event_type, ExecutionEventType::SubtaskPendingReview);
         assert_eq!(
             result.observation.get("type").and_then(Value::as_str),
             Some("readiness_failure")
@@ -1502,7 +1543,7 @@ mod readiness_tests {
 //         matrix `granted_tools` for that soul — no undeclared grants.
 //
 // Additional focused tests:
-// - RESEARCH no longer claims tavily_search or web search.
+// - RESEARCH claims tavily_search as its live web search path.
 // - GENERALIST has an explicit scoped-tools arm (not the default ["read_file"]).
 // - Each worker soul's runtime grant matches the matrix exactly.
 // - REVIEWER runtime grant is preserved and matches the matrix.
@@ -1510,9 +1551,9 @@ mod readiness_tests {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod ws2_capability_drift_tests {
+    use super::scoped_tools_for_soul;
     use crate::soul_capability_matrix::{soul_capability, SOUL_CAPABILITY_MATRIX};
     use crate::soul_defaults::{CODING_MD, GENERALIST_MD, RESEARCH_MD, REVIEWER_MD, WRITER_MD};
-    use super::scoped_tools_for_soul;
 
     // ---------------------------------------------------------------------------
     // Helpers
@@ -1589,27 +1630,22 @@ mod ws2_capability_drift_tests {
     }
 
     // ---------------------------------------------------------------------------
-    // Focused: RESEARCH has no tavily_search or web search mentions in prose.
+    // Focused: RESEARCH advertises its granted live web search tool.
     // ---------------------------------------------------------------------------
     #[test]
-    fn research_prose_has_no_tavily_search() {
+    fn research_prose_has_tavily_search() {
         assert!(
-            !RESEARCH_MD.contains("tavily_search"),
-            "RESEARCH_MD must not claim tavily_search — no web tool is granted."
+            RESEARCH_MD.contains("tavily_search"),
+            "RESEARCH_MD must claim tavily_search when the matrix grants it."
         );
     }
 
     #[test]
-    fn research_prose_has_no_web_search_claim() {
-        // "Web search is your primary tool" and similar phrases must be gone.
+    fn research_prose_has_web_search_claim() {
         let lower = RESEARCH_MD.to_lowercase();
         assert!(
-            !lower.contains("web search is your primary"),
-            "RESEARCH_MD must not claim web search as a primary tool."
-        );
-        assert!(
-            !lower.contains("search the web"),
-            "RESEARCH_MD must not contain 'search the web' workflow step."
+            lower.contains("web search") || lower.contains("live web"),
+            "RESEARCH_MD must describe live web search capability."
         );
     }
 
@@ -1637,8 +1673,8 @@ mod ws2_capability_drift_tests {
     // Focused: each worker soul runtime grant matches the matrix exactly.
     // ---------------------------------------------------------------------------
     fn assert_grant_matches_matrix(soul_id: &str) {
-        let cap = soul_capability(soul_id)
-            .unwrap_or_else(|| panic!("{soul_id} missing from matrix"));
+        let cap =
+            soul_capability(soul_id).unwrap_or_else(|| panic!("{soul_id} missing from matrix"));
         let owned = scoped_tools_for_soul(soul_id);
         let mut runtime: Vec<&str> = owned.iter().map(String::as_str).collect();
         let mut expected: Vec<&str> = cap.granted_tools.to_vec();
@@ -1712,7 +1748,6 @@ mod ws2_capability_drift_tests {
             }
         }
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,6 +1776,56 @@ mod ws4_write_scope_tests {
         assert!(!has(&tools, "run_command"));
     }
 
+    // Reviewer-mandated retry tools are enforced in the grant, bounded by the
+    // WS2 matrix and the WS4 write scope.
+    #[test]
+    fn required_retry_tools_enforced_within_matrix_and_write_scope() {
+        use super::apply_required_retry_tools;
+
+        // A narrowed persisted grant gains a matrix-permitted required tool
+        // when the task authorizes artifact writes.
+        let mut narrowed = vec!["read_file".to_string()];
+        apply_required_retry_tools(
+            &mut narrowed,
+            "RESEARCH",
+            true,
+            &["write_file_chunked".to_string()],
+        );
+        assert!(has(&narrowed, "write_file_chunked"));
+
+        // The same demand on a no-write task is refused: WS4 scope wins.
+        let mut no_write = vec!["read_file".to_string()];
+        apply_required_retry_tools(
+            &mut no_write,
+            "RESEARCH",
+            false,
+            &["write_file_chunked".to_string()],
+        );
+        assert!(!has(&no_write, "write_file_chunked"));
+
+        // A tool outside the soul's matrix is never granted, whatever the
+        // reviewer says.
+        let mut matrix_bound = vec!["read_file".to_string()];
+        apply_required_retry_tools(
+            &mut matrix_bound,
+            "RESEARCH",
+            true,
+            &["run_command".to_string()],
+        );
+        assert!(!has(&matrix_bound, "run_command"));
+
+        // Already-granted tools do not duplicate.
+        let mut deduped = scoped_tools_for_task("RESEARCH", true);
+        let before = deduped.len();
+        apply_required_retry_tools(
+            &mut deduped,
+            "RESEARCH",
+            true,
+            &["write_file_chunked".to_string()],
+        );
+        assert_eq!(deduped.len(), before);
+    }
+
     // Test E — CODING on source_root_write/the_cave (artifact_write) keeps its
     // write + command tools.
     #[test]
@@ -1764,21 +1849,21 @@ mod ws4_write_scope_tests {
     }
 
     // WS2↔WS4 invariant — RESEARCH/GENERALIST receive write_file_chunked ONLY
-    // when the derived output scope authorizes an artifact write; never in the
-    // base grant.
+    // when the derived output scope authorizes an artifact write.
     #[test]
     fn research_conditional_chunked_write_requires_artifact_scope() {
         let granted = scoped_tools_for_task("RESEARCH", true);
         assert!(has(&granted, "write_file_chunked"));
         let withheld = scoped_tools_for_task("RESEARCH", false);
         assert!(!has(&withheld, "write_file_chunked"));
-        // RESEARCH never gets the broad write_file tool.
-        assert!(!has(&granted, "write_file"));
     }
 
     #[test]
     fn generalist_conditional_chunked_write_requires_artifact_scope() {
-        assert!(has(&scoped_tools_for_task("GENERALIST", true), "write_file_chunked"));
+        assert!(has(
+            &scoped_tools_for_task("GENERALIST", true),
+            "write_file_chunked"
+        ));
         assert!(!has(
             &scoped_tools_for_task("GENERALIST", false),
             "write_file_chunked"

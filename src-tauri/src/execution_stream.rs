@@ -6,14 +6,17 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
-    fs::{File, OpenOptions},
+    collections::{BTreeMap, HashMap},
+    fs::{self, File, OpenOptions},
     io::Write,
     sync::{Mutex, OnceLock},
 };
 use tauri::Emitter;
+use uuid::Uuid;
 
 pub const EXECUTION_EVENT_NAME: &str = "execution-event";
+pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 1;
+pub const MAX_PROVENANCE_PREVIEW_CHARS: usize = 512;
 
 // ---------------------------------------------------------------------------
 // Per-run monotonic sequence (TIMELINE-ORDER-001)
@@ -44,6 +47,445 @@ pub fn next_run_seq(run_id: &str) -> u64 {
 /// Drop a finished run's counter so the table does not grow unbounded.
 pub fn clear_run_seq(run_id: &str) {
     run_seq_table().lock().unwrap().remove(run_id);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuntimeEventType {
+    VisibleText,
+    Reasoning,
+    ToolNarration,
+    ToolCallCandidate,
+    ToolCallFinal,
+    ToolResult,
+    MalformedToolCall,
+    StructuredCorrection,
+    PermissionRequired,
+    PermissionResolved,
+    ToolRepairStarted,
+    ToolRepairResolved,
+    CompactionNotice,
+    RuntimeNormalized,
+    AssistantFinalized,
+    RunStatusChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEventSource {
+    Model,
+    Provider,
+    Parser,
+    Runtime,
+    Tool,
+    PermissionBroker,
+    ProtectedPolicy,
+    Compactor,
+    Finalizer,
+    User,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEventVisibility {
+    Chat,
+    Timeline,
+    Debug,
+    ProvenanceOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCorrelation {
+    pub request_id: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalization_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceTrigger {
+    ParserBoundary,
+    RuntimeNormalization,
+    ToolRepair,
+    PermissionPrompt,
+    Finalization,
+    Compaction,
+    ToolTranscriptIntegrity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceDecision {
+    PassedThrough,
+    Normalized,
+    Suppressed,
+    Routed,
+    Repaired,
+    Escalated,
+    Finalized,
+    LoggedOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceSourceComponent {
+    Parser,
+    Runtime,
+    ToolExecutor,
+    PermissionBroker,
+    ProtectedPolicy,
+    Compactor,
+    Finalizer,
+    TranscriptValidator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactionState {
+    NotNeeded,
+    Redacted,
+    ReferenceOnly,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotAppInterventionReason {
+    PassThrough,
+    RuntimeStatus,
+    PermissionPrompt,
+    ToolResult,
+    UserAuthored,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvenanceEnvelope {
+    pub provenance_id: String,
+    pub request_id: String,
+    pub run_id: String,
+    pub sequence: u64,
+    pub trigger: ProvenanceTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input_ref: Option<String>,
+    pub decision: ProvenanceDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_reason: Option<String>,
+    pub source_component: ProvenanceSourceComponent,
+    pub correlation_ids: BTreeMap<String, String>,
+    pub redaction_state: RedactionState,
+}
+
+impl ProvenanceEnvelope {
+    pub fn app_intervention(
+        request_id: impl Into<String>,
+        run_id: impl Into<String>,
+        sequence: u64,
+        trigger: ProvenanceTrigger,
+        decision: ProvenanceDecision,
+        source_component: ProvenanceSourceComponent,
+    ) -> Self {
+        Self {
+            provenance_id: format!("prov-{}", Uuid::new_v4()),
+            request_id: request_id.into(),
+            run_id: run_id.into(),
+            sequence,
+            trigger,
+            raw_input_preview: None,
+            raw_input_ref: None,
+            decision,
+            output_preview: None,
+            output_ref: None,
+            allowed_reason: None,
+            source_component,
+            correlation_ids: BTreeMap::new(),
+            redaction_state: RedactionState::Unknown,
+        }
+    }
+
+    pub fn capped_preview(label: &str, value: &str) -> String {
+        let label = label.trim();
+        let prefix = if label.is_empty() {
+            String::new()
+        } else {
+            format!("{label}: ")
+        };
+        let available = MAX_PROVENANCE_PREVIEW_CHARS.saturating_sub(prefix.len());
+        let mut preview = String::new();
+        for ch in value.chars().take(available) {
+            preview.push(ch);
+        }
+        format!("{prefix}{preview}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum RuntimeEventProvenance {
+    Envelope(ProvenanceEnvelope),
+    NotAppIntervention { reason: NotAppInterventionReason },
+}
+
+impl RuntimeEventProvenance {
+    pub fn not_app_intervention(reason: NotAppInterventionReason) -> Self {
+        Self::NotAppIntervention { reason }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeEvent {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    pub event_id: String,
+    pub event_type: RuntimeEventType,
+    pub timestamp: String,
+    pub request_id: String,
+    pub run_id: String,
+    #[serde(rename = "seq", alias = "sequence")]
+    pub sequence: u64,
+    pub source: RuntimeEventSource,
+    pub visibility: RuntimeEventVisibility,
+    pub payload: Value,
+    pub provenance: RuntimeEventProvenance,
+}
+
+impl RuntimeEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        event_id: impl Into<String>,
+        event_type: RuntimeEventType,
+        request_id: impl Into<String>,
+        run_id: impl Into<String>,
+        sequence: u64,
+        source: RuntimeEventSource,
+        visibility: RuntimeEventVisibility,
+        payload: Value,
+        provenance: RuntimeEventProvenance,
+    ) -> Self {
+        Self {
+            schema_version: RUNTIME_EVENT_SCHEMA_VERSION,
+            event_id: event_id.into(),
+            event_type,
+            timestamp: Local::now().to_rfc3339(),
+            request_id: request_id.into(),
+            run_id: run_id.into(),
+            sequence,
+            source,
+            visibility,
+            payload,
+            provenance,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeEventBuilder {
+    request_id: String,
+    run_id: String,
+    next_sequence: u64,
+}
+
+impl RuntimeEventBuilder {
+    pub fn new(request_id: impl Into<String>, run_id: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            run_id: run_id.into(),
+            next_sequence: 0,
+        }
+    }
+
+    pub fn event(
+        &mut self,
+        event_type: RuntimeEventType,
+        source: RuntimeEventSource,
+        visibility: RuntimeEventVisibility,
+        payload: Value,
+        provenance: RuntimeEventProvenance,
+    ) -> RuntimeEvent {
+        self.next_sequence = next_run_seq(&self.run_id);
+        RuntimeEvent::new(
+            format!("event-{}", Uuid::new_v4()),
+            event_type,
+            self.request_id.clone(),
+            self.run_id.clone(),
+            self.next_sequence,
+            source,
+            visibility,
+            payload,
+            provenance,
+        )
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn next_sequence_preview(&self) -> u64 {
+        self.next_sequence + 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIntentSource {
+    AgentStated,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionAttributionPayload {
+    pub request_id: String,
+    pub run_id: String,
+    pub tool_call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    pub agent_intent_source: AgentIntentSource,
+    pub agent_intent_text: String,
+    pub agent_intent_available: bool,
+    pub app_assessment_text: String,
+    pub policy_decision: String,
+    pub protected_boundary: bool,
+    pub action_class: String,
+    pub risk_scope: String,
+    pub requested_grant_scope: String,
+    pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_trace_ref: Option<String>,
+    pub correlation: RuntimeCorrelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+}
+
+impl PermissionAttributionPayload {
+    pub fn new(
+        request_id: impl Into<String>,
+        run_id: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        candidate_id: Option<&str>,
+        agent_intent_text: Option<&str>,
+        app_assessment_text: impl Into<String>,
+        policy_decision: impl Into<String>,
+        protected_boundary: bool,
+        action_class: impl Into<String>,
+        risk_scope: impl Into<String>,
+        requested_grant_scope: impl Into<String>,
+        correlation: RuntimeCorrelation,
+    ) -> Self {
+        let agent_intent_text = agent_intent_text
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let agent_intent_available = agent_intent_text.is_some();
+        Self {
+            request_id: request_id.into(),
+            run_id: run_id.into(),
+            tool_call_id: tool_call_id.into(),
+            candidate_id: candidate_id.map(str::to_string),
+            agent_intent_source: if agent_intent_available {
+                AgentIntentSource::AgentStated
+            } else {
+                AgentIntentSource::Missing
+            },
+            agent_intent_text: agent_intent_text
+                .unwrap_or("No agent-stated intent available.")
+                .to_string(),
+            agent_intent_available,
+            app_assessment_text: app_assessment_text.into(),
+            policy_decision: policy_decision.into(),
+            protected_boundary,
+            action_class: action_class.into(),
+            risk_scope: risk_scope.into(),
+            requested_grant_scope: requested_grant_scope.into(),
+            fallback_used: !agent_intent_available,
+            fallback_reason: if agent_intent_available {
+                None
+            } else {
+                Some("missing_agent_stated_intent".to_string())
+            },
+            classifier_trace_ref: None,
+            correlation,
+            decision: None,
+        }
+    }
+}
+
+pub fn current_provenance_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
+    paths.logs.join("provenance").join(format!(
+        "provenance-{}.jsonl",
+        Local::now().format("%Y-%m-%d")
+    ))
+}
+
+pub fn append_provenance_record(
+    paths: &CodeDwellerPaths,
+    event: &RuntimeEvent,
+) -> CommandResult<()> {
+    if !is_durable_provenance_event(event) {
+        return Ok(());
+    }
+    let path = current_provenance_log_path(paths);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            CommandError::ExecutionLogWriteFailed(format!("provenance log mkdir: {error}"))
+        })?;
+    }
+    append_json_line(&path, event, "provenance log")
+}
+
+pub fn emit_runtime_event<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    event: &RuntimeEvent,
+) -> CommandResult<()> {
+    let value = serde_json::to_value(event)
+        .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    if is_durable_runtime_event(event) {
+        append_daily_log_line(paths, &value)?;
+    }
+    if is_durable_provenance_event(event) {
+        append_provenance_record(paths, event)?;
+    }
+    app.emit(EXECUTION_EVENT_NAME, &value)
+        .map_err(|error| CommandError::EventEmitFailed(error.to_string()))?;
+    Ok(())
+}
+
+fn is_low_value_stream_runtime_event(event_type: RuntimeEventType) -> bool {
+    matches!(
+        event_type,
+        RuntimeEventType::VisibleText
+            | RuntimeEventType::Reasoning
+            | RuntimeEventType::RuntimeNormalized
+    )
+}
+
+fn is_durable_runtime_event(event: &RuntimeEvent) -> bool {
+    !is_low_value_stream_runtime_event(event.event_type)
+}
+
+fn is_durable_provenance_event(event: &RuntimeEvent) -> bool {
+    matches!(event.provenance, RuntimeEventProvenance::Envelope(_))
+        && !is_low_value_stream_runtime_event(event.event_type)
 }
 
 /// The run id an execution event belongs to, used to key its sequence. Permission
@@ -131,6 +573,8 @@ pub enum ExecutionEventType {
     CompactContinuationStarted,
     #[serde(rename = "compactFired")]
     CompactFired,
+    #[serde(rename = "contextPreflightBlocked")]
+    ContextPreflightBlocked,
     #[serde(rename = "compactQualityFailed")]
     CompactQualityFailed,
     #[serde(rename = "compactQualityRejected")]
@@ -187,6 +631,8 @@ pub enum ExecutionEventType {
     ModelLoaded,
     #[serde(rename = "modelPlacement")]
     ModelPlacement,
+    #[serde(rename = "modelRequestPrepared")]
+    ModelRequestPrepared,
     #[serde(rename = "modelUnloaded")]
     ModelUnloaded,
     #[serde(rename = "permissionDenied")]
@@ -269,6 +715,22 @@ pub enum ExecutionEventType {
     ReviewRetryScheduled,
     #[serde(rename = "reviewRetryStarted")]
     ReviewRetryStarted,
+    #[serde(rename = "failureLaneStarted")]
+    FailureLaneStarted,
+    #[serde(rename = "failureLaneDeferredToUser")]
+    FailureLaneDeferredToUser,
+    #[serde(rename = "synthesisGateFired")]
+    SynthesisGateFired,
+    #[serde(rename = "synthesisTurnRejected")]
+    SynthesisTurnRejected,
+    #[serde(rename = "segmentAnchorCreated")]
+    SegmentAnchorCreated,
+    #[serde(rename = "segmentAnchorSkipped")]
+    SegmentAnchorSkipped,
+    #[serde(rename = "anchorChainCarriedThroughCompact")]
+    AnchorChainCarriedThroughCompact,
+    #[serde(rename = "finalAnswerFromAnchors")]
+    FinalAnswerFromAnchors,
     #[serde(rename = "securityDestructiveActionCancelled")]
     SecurityDestructiveActionCancelled,
     #[serde(rename = "securityDestructiveActionExecuted")]
@@ -381,8 +843,6 @@ pub enum ExecutionEventType {
     VisionStateChanged,
 }
 
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEvent {
     #[serde(rename = "type")]
@@ -390,8 +850,6 @@ pub struct ExecutionEvent {
     #[serde(flatten)]
     pub payload: Value,
 }
-
-
 
 pub fn emit_execution_event<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -408,7 +866,9 @@ pub fn emit_execution_event<R: tauri::Runtime>(
         }
     }
 
-    append_daily_log_line(paths, &value)?;
+    if is_durable_execution_event_value(&value) {
+        append_daily_log_line(paths, &value)?;
+    }
 
     if event.event_type == ExecutionEventType::ErrorOccurred {
         append_json_line(&paths.logs.join("errors.log"), &value, "errors log")?;
@@ -419,11 +879,16 @@ pub fn emit_execution_event<R: tauri::Runtime>(
     Ok(())
 }
 
-
-
-
-
-
+fn is_durable_execution_event_value(value: &Value) -> bool {
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("eventType").and_then(Value::as_str));
+    !matches!(
+        event_type,
+        Some("tokenCount" | "visibleText" | "reasoning" | "reasoningStep")
+    )
+}
 
 pub fn current_daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths
@@ -494,10 +959,7 @@ fn append_daily_log_line(paths: &CodeDwellerPaths, value: &Value) -> CommandResu
             .map_err(|error| {
                 CommandError::ExecutionLogWriteFailed(format!("execution log open: {error}"))
             })?;
-        *guard = Some(DailyLogWriter {
-            path: target,
-            file,
-        });
+        *guard = Some(DailyLogWriter { path: target, file });
     }
 
     let writer = guard
@@ -505,8 +967,9 @@ fn append_daily_log_line(paths: &CodeDwellerPaths, value: &Value) -> CommandResu
         .expect("daily log writer is present after open");
     let line = serde_json::to_string(value)
         .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
-    writeln!(writer.file, "{line}")
-        .map_err(|error| CommandError::ExecutionLogWriteFailed(format!("execution log: {error}")))?;
+    writeln!(writer.file, "{line}").map_err(|error| {
+        CommandError::ExecutionLogWriteFailed(format!("execution log: {error}"))
+    })?;
     Ok(())
 }
 
@@ -530,6 +993,547 @@ fn append_json_line<T: Serialize>(
 #[cfg(test)]
 mod seq_tests {
     use super::*;
+    use serde_json::json;
+    use std::fs;
+    use uuid::Uuid;
+
+    fn ws1_correlation() -> RuntimeCorrelation {
+        RuntimeCorrelation {
+            request_id: "request-ws1".to_string(),
+            run_id: "run-ws1".to_string(),
+            tool_call_id: Some("tool-ws1".to_string()),
+            permission_id: Some("permission-ws1".to_string()),
+            finalization_id: Some("final-ws1".to_string()),
+        }
+    }
+
+    fn ws1_app_provenance() -> RuntimeEventProvenance {
+        RuntimeEventProvenance::Envelope(ProvenanceEnvelope::app_intervention(
+            "request-ws1",
+            "run-ws1",
+            1,
+            ProvenanceTrigger::RuntimeNormalization,
+            ProvenanceDecision::Normalized,
+            ProvenanceSourceComponent::Runtime,
+        ))
+    }
+
+    #[test]
+    fn typed_event_shape_has_required_fields() {
+        let kinds = [
+            RuntimeEventType::VisibleText,
+            RuntimeEventType::Reasoning,
+            RuntimeEventType::ToolNarration,
+            RuntimeEventType::ToolCallCandidate,
+            RuntimeEventType::ToolCallFinal,
+            RuntimeEventType::ToolResult,
+            RuntimeEventType::MalformedToolCall,
+            RuntimeEventType::StructuredCorrection,
+            RuntimeEventType::PermissionRequired,
+            RuntimeEventType::PermissionResolved,
+            RuntimeEventType::ToolRepairStarted,
+            RuntimeEventType::ToolRepairResolved,
+            RuntimeEventType::CompactionNotice,
+            RuntimeEventType::RuntimeNormalized,
+            RuntimeEventType::AssistantFinalized,
+            RuntimeEventType::RunStatusChanged,
+        ];
+
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let event = RuntimeEvent::new(
+                format!("event-{index}"),
+                kind,
+                "request-ws1",
+                "run-ws1",
+                (index + 1) as u64,
+                RuntimeEventSource::Runtime,
+                RuntimeEventVisibility::Debug,
+                json!({ "index": index }),
+                RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+            );
+            let value = serde_json::to_value(&event).unwrap();
+            for field in [
+                "eventId",
+                "eventType",
+                "timestamp",
+                "requestId",
+                "runId",
+                "seq",
+                "source",
+                "visibility",
+                "payload",
+                "provenance",
+            ] {
+                assert!(value.get(field).is_some(), "missing {field} for {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_event_serialization_sequence_compatibility() {
+        let event = RuntimeEvent::new(
+            "event-seq",
+            RuntimeEventType::RunStatusChanged,
+            "request-ws1",
+            "run-ws1",
+            1,
+            RuntimeEventSource::Runtime,
+            RuntimeEventVisibility::Timeline,
+            json!({ "status": "running" }),
+            RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::RuntimeStatus),
+        );
+
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["seq"], 1);
+        assert!(value.get("sequence").is_none());
+
+        let legacy = json!({
+            "schemaVersion": 1,
+            "eventId": "event-seq",
+            "eventType": "runStatusChanged",
+            "timestamp": "2026-06-26T12:00:00Z",
+            "requestId": "request-ws1",
+            "runId": "run-ws1",
+            "sequence": 7,
+            "source": "runtime",
+            "visibility": "timeline",
+            "payload": { "status": "running" },
+            "provenance": { "kind": "not_app_intervention", "reason": "runtime_status" }
+        });
+        let decoded: RuntimeEvent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.sequence, 7);
+    }
+
+    #[test]
+    fn provenance_envelope_records_app_intervention() {
+        let mut envelope = ProvenanceEnvelope::app_intervention(
+            "request-ws1",
+            "run-ws1",
+            7,
+            ProvenanceTrigger::RuntimeNormalization,
+            ProvenanceDecision::Normalized,
+            ProvenanceSourceComponent::Runtime,
+        );
+        envelope.raw_input_preview = Some(ProvenanceEnvelope::capped_preview(
+            "input",
+            &(0..10_000).map(|_| "x").collect::<String>(),
+        ));
+        envelope.output_preview = Some(ProvenanceEnvelope::capped_preview("output", "normalized"));
+        envelope.allowed_reason = Some("normalization is internal display routing".to_string());
+        envelope
+            .correlation_ids
+            .insert("toolCallId".to_string(), "tool-ws1".to_string());
+        envelope.redaction_state = RedactionState::Redacted;
+
+        assert_eq!(envelope.trigger, ProvenanceTrigger::RuntimeNormalization);
+        assert_eq!(envelope.decision, ProvenanceDecision::Normalized);
+        assert_eq!(
+            envelope.allowed_reason.as_deref(),
+            Some("normalization is internal display routing")
+        );
+        assert_eq!(
+            envelope.source_component,
+            ProvenanceSourceComponent::Runtime
+        );
+        assert_eq!(
+            envelope
+                .correlation_ids
+                .get("toolCallId")
+                .map(String::as_str),
+            Some("tool-ws1")
+        );
+        assert_eq!(envelope.redaction_state, RedactionState::Redacted);
+        assert!(envelope.raw_input_preview.as_ref().unwrap().len() <= MAX_PROVENANCE_PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn compaction_notice_carries_provenance_envelope() {
+        let seq = next_run_seq("session-compact");
+        let mut envelope = ProvenanceEnvelope::app_intervention(
+            "session-compact",
+            "session-compact",
+            seq,
+            ProvenanceTrigger::Compaction,
+            ProvenanceDecision::Normalized,
+            ProvenanceSourceComponent::Compactor,
+        );
+        envelope.allowed_reason =
+            Some("compaction triggered to reduce context pressure".to_string());
+        envelope.redaction_state = RedactionState::NotNeeded;
+
+        let event = RuntimeEvent::new(
+            "event-compact",
+            RuntimeEventType::CompactionNotice,
+            "session-compact",
+            "session-compact",
+            seq,
+            RuntimeEventSource::Compactor,
+            RuntimeEventVisibility::Timeline,
+            json!({
+                "trigger": "auto",
+                "sessionId": "session-compact",
+                "contextBefore": 3000,
+                "contextMax": 4096
+            }),
+            RuntimeEventProvenance::Envelope(envelope),
+        );
+
+        let RuntimeEventProvenance::Envelope(actual) = event.provenance else {
+            panic!("expected envelope provenance");
+        };
+
+        assert_eq!(event.event_type, RuntimeEventType::CompactionNotice);
+        assert_eq!(actual.trigger, ProvenanceTrigger::Compaction);
+        assert_eq!(actual.decision, ProvenanceDecision::Normalized);
+        assert_eq!(
+            actual.source_component,
+            ProvenanceSourceComponent::Compactor
+        );
+        assert_eq!(
+            actual.allowed_reason.as_deref(),
+            Some("compaction triggered to reduce context pressure")
+        );
+        assert_eq!(actual.redaction_state, RedactionState::NotNeeded);
+    }
+
+    #[test]
+    fn provenance_log_appends_jsonl_without_rewrite() {
+        let unique = Uuid::new_v4();
+        let data_root = std::env::temp_dir().join(format!("cd-provenance-{unique}"));
+        fs::create_dir_all(data_root.join("logs")).unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            data_root.clone(),
+            "test".to_string(),
+            data_root.join("project"),
+        );
+
+        let first = RuntimeEvent::new(
+            "event-a",
+            RuntimeEventType::ToolResult,
+            "request-ws1",
+            "run-ws1",
+            1,
+            RuntimeEventSource::Tool,
+            RuntimeEventVisibility::Timeline,
+            json!({ "letter": "a" }),
+            ws1_app_provenance(),
+        );
+        let second = RuntimeEvent::new(
+            "event-b",
+            RuntimeEventType::ToolResult,
+            "request-ws1",
+            "run-ws1",
+            2,
+            RuntimeEventSource::Tool,
+            RuntimeEventVisibility::Timeline,
+            json!({ "letter": "b" }),
+            ws1_app_provenance(),
+        );
+
+        append_provenance_record(&paths, &first).unwrap();
+        let first_line_before = fs::read_to_string(current_provenance_log_path(&paths))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        append_provenance_record(&paths, &second).unwrap();
+
+        let log = fs::read_to_string(current_provenance_log_path(&paths)).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], first_line_before);
+        assert!(lines[0].contains("\"eventId\":\"event-a\""));
+        assert!(lines[1].contains("\"eventId\":\"event-b\""));
+
+        let _ = fs::remove_dir_all(data_root);
+    }
+
+    #[test]
+    fn token_count_events_are_not_durable_by_default() {
+        let value = json!({ "type": "tokenCount", "requestId": "run-a", "count": 1 });
+
+        assert!(!is_durable_execution_event_value(&value));
+    }
+
+    #[test]
+    fn visible_text_chunk_events_are_not_durable_by_default() {
+        let event = RuntimeEvent::new(
+            "event-visible",
+            RuntimeEventType::VisibleText,
+            "request-ws1",
+            "run-ws1",
+            1,
+            RuntimeEventSource::Model,
+            RuntimeEventVisibility::Chat,
+            json!({ "text": "hello" }),
+            RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+        );
+
+        assert!(!is_durable_runtime_event(&event));
+    }
+
+    #[test]
+    fn reasoning_chunk_events_are_not_written_to_provenance_per_token() {
+        let event = RuntimeEvent::new(
+            "event-reasoning",
+            RuntimeEventType::Reasoning,
+            "request-ws1",
+            "run-ws1",
+            1,
+            RuntimeEventSource::Runtime,
+            RuntimeEventVisibility::Debug,
+            json!({ "text": "hidden" }),
+            ws1_app_provenance(),
+        );
+
+        assert!(!is_durable_provenance_event(&event));
+    }
+
+    #[test]
+    fn durable_policy_keeps_permission_tool_finalization_events() {
+        for event_type in [
+            RuntimeEventType::PermissionRequired,
+            RuntimeEventType::PermissionResolved,
+            RuntimeEventType::ToolCallCandidate,
+            RuntimeEventType::ToolCallFinal,
+            RuntimeEventType::ToolResult,
+            RuntimeEventType::StructuredCorrection,
+            RuntimeEventType::AssistantFinalized,
+        ] {
+            let event = RuntimeEvent::new(
+                format!("event-{event_type:?}"),
+                event_type,
+                "request-ws1",
+                "run-ws1",
+                1,
+                RuntimeEventSource::Runtime,
+                RuntimeEventVisibility::Timeline,
+                json!({ "status": "ok" }),
+                RuntimeEventProvenance::not_app_intervention(
+                    NotAppInterventionReason::RuntimeStatus,
+                ),
+            );
+            assert!(is_durable_runtime_event(&event), "{event_type:?}");
+        }
+    }
+
+    #[test]
+    fn event_sequence_monotonic_per_run() {
+        let mut builder = RuntimeEventBuilder::new("request-ws1", "run-ws1");
+        let first = builder.event(
+            RuntimeEventType::VisibleText,
+            RuntimeEventSource::Model,
+            RuntimeEventVisibility::Chat,
+            json!({ "text": "hello" }),
+            RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+        );
+        let second = builder.event(
+            RuntimeEventType::RunStatusChanged,
+            RuntimeEventSource::Runtime,
+            RuntimeEventVisibility::Timeline,
+            json!({ "status": "running" }),
+            RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::RuntimeStatus),
+        );
+        let third = builder.event(
+            RuntimeEventType::RuntimeNormalized,
+            RuntimeEventSource::Runtime,
+            RuntimeEventVisibility::ProvenanceOnly,
+            json!({ "normalized": true }),
+            ws1_app_provenance(),
+        );
+
+        assert_eq!(first.sequence, 1);
+        assert_eq!(second.sequence, 2);
+        assert_eq!(third.sequence, 3);
+    }
+
+    #[test]
+    fn non_intervention_event_can_mark_provenance_not_app_intervention() {
+        let event = RuntimeEvent::new(
+            "event-visible",
+            RuntimeEventType::VisibleText,
+            "request-ws1",
+            "run-ws1",
+            1,
+            RuntimeEventSource::Model,
+            RuntimeEventVisibility::Chat,
+            json!({ "text": "plain token" }),
+            RuntimeEventProvenance::not_app_intervention(NotAppInterventionReason::PassThrough),
+        );
+
+        match event.provenance {
+            RuntimeEventProvenance::NotAppIntervention { reason } => {
+                assert_eq!(reason, NotAppInterventionReason::PassThrough);
+            }
+            RuntimeEventProvenance::Envelope(_) => {
+                panic!("visible pass-through must not pretend to have app provenance")
+            }
+        }
+    }
+
+    #[test]
+    fn permission_event_carries_attribution_fields_without_changing_decision() {
+        let payload = PermissionAttributionPayload {
+            request_id: "request-ws1".to_string(),
+            run_id: "run-ws1".to_string(),
+            tool_call_id: "tool-call-ws1".to_string(),
+            candidate_id: Some("candidate-ws1".to_string()),
+            agent_intent_source: AgentIntentSource::AgentStated,
+            agent_intent_text: "write the requested file".to_string(),
+            agent_intent_available: true,
+            app_assessment_text: "Protected file write".to_string(),
+            policy_decision: "prompt".to_string(),
+            protected_boundary: true,
+            action_class: "action:write-protected-file".to_string(),
+            risk_scope: "tool=write_file; target=protected file; mutation=write".to_string(),
+            requested_grant_scope: "once".to_string(),
+            fallback_used: false,
+            fallback_reason: None,
+            classifier_trace_ref: Some("classifier-trace-ws1".to_string()),
+            correlation: ws1_correlation(),
+            decision: Some("pending".to_string()),
+        };
+        let event = RuntimeEvent::new(
+            "event-permission",
+            RuntimeEventType::PermissionRequired,
+            "request-ws1",
+            "run-ws1",
+            1,
+            RuntimeEventSource::PermissionBroker,
+            RuntimeEventVisibility::Timeline,
+            serde_json::to_value(&payload).unwrap(),
+            RuntimeEventProvenance::not_app_intervention(
+                NotAppInterventionReason::PermissionPrompt,
+            ),
+        );
+
+        assert_eq!(payload.agent_intent_source, AgentIntentSource::AgentStated);
+        assert_eq!(payload.agent_intent_text, "write the requested file");
+        assert!(payload.agent_intent_available);
+        assert_eq!(payload.app_assessment_text, "Protected file write");
+        assert_eq!(payload.policy_decision, "prompt");
+        assert_eq!(payload.protected_boundary, true);
+        assert_eq!(
+            payload.risk_scope,
+            "tool=write_file; target=protected file; mutation=write"
+        );
+        assert_eq!(payload.requested_grant_scope, "once");
+        assert!(!payload.fallback_used);
+        assert_eq!(payload.decision.as_deref(), Some("pending"));
+        assert_eq!(event.event_type, RuntimeEventType::PermissionRequired);
+    }
+
+    #[test]
+    fn permission_attribution_missing_agent_intent_uses_explicit_fallback() {
+        let payload = PermissionAttributionPayload::new(
+            "request-ws4",
+            "run-ws4",
+            "tool-call-ws4",
+            None,
+            None,
+            "Code Dweller assessed a protected shell command.",
+            "prompt",
+            true,
+            "action:run-command",
+            "tool=run_command; target=powershell; mutation=unknown",
+            "session",
+            ws1_correlation(),
+        );
+
+        assert_eq!(payload.agent_intent_source, AgentIntentSource::Missing);
+        assert!(!payload.agent_intent_available);
+        assert_eq!(
+            payload.agent_intent_text,
+            "No agent-stated intent available."
+        );
+        assert!(payload.fallback_used);
+        assert_eq!(
+            payload.fallback_reason.as_deref(),
+            Some("missing_agent_stated_intent")
+        );
+        assert_eq!(
+            payload.app_assessment_text,
+            "Code Dweller assessed a protected shell command."
+        );
+    }
+
+    #[test]
+    fn classifier_assessment_does_not_appear_as_agent_says() {
+        let payload = PermissionAttributionPayload::new(
+            "request-ws4",
+            "run-ws4",
+            "tool-call-ws4",
+            None,
+            None,
+            "Classifier says this edits permission controls.",
+            "blocked",
+            true,
+            "action:permission-control-mutation",
+            "tool=edit_file; target=permissions.json; mutation=write",
+            "none",
+            ws1_correlation(),
+        );
+
+        assert_ne!(payload.agent_intent_text, payload.app_assessment_text);
+        assert_eq!(
+            payload.agent_intent_text,
+            "No agent-stated intent available."
+        );
+    }
+
+    #[test]
+    fn permission_required_event_contains_risk_scope_and_correlation_ids() {
+        let payload = PermissionAttributionPayload::new(
+            "request-ws4",
+            "run-ws4",
+            "tool-call-ws4",
+            Some("candidate-ws4"),
+            Some("Agent stated intent."),
+            "App assessment.",
+            "prompt",
+            false,
+            "action:write-file",
+            "tool=write_file; target=workspace; mutation=write",
+            "once",
+            ws1_correlation(),
+        );
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(
+            value["riskScope"],
+            "tool=write_file; target=workspace; mutation=write"
+        );
+        assert_eq!(value["requestId"], "request-ws4");
+        assert_eq!(value["runId"], "run-ws4");
+        assert_eq!(value["toolCallId"], "tool-call-ws4");
+        assert_eq!(value["candidateId"], "candidate-ws4");
+        assert_eq!(value["correlation"]["requestId"], "request-ws1");
+    }
+
+    #[test]
+    fn permission_attribution_payload_carries_resolution_decision() {
+        let mut payload = PermissionAttributionPayload::new(
+            "request-ws2",
+            "run-ws2",
+            "tool-call-ws2",
+            Some("candidate-ws2"),
+            Some("Agent requested a file write."),
+            "Protected write requires confirmation.",
+            "prompt",
+            true,
+            "action:write-file",
+            "tool=write_file; target=workspace; mutation=write",
+            "once",
+            ws1_correlation(),
+        );
+        payload.decision = Some("allow".to_string());
+
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(value["decision"], "allow");
+        assert_eq!(value["toolCallId"], "tool-call-ws2");
+    }
 
     #[test]
     fn next_run_seq_is_contiguous_per_run_and_isolated_across_runs() {

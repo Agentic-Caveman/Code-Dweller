@@ -38,6 +38,28 @@ export type ToolCallStatus =
   | "redirect"
   | "cancelled";
 
+const TOOL_CALL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
+  "pending",
+  "permission_required",
+  "running",
+  "success",
+  "failed",
+  "denied",
+  "blocked",
+  "repairing",
+  "repaired",
+  "review",
+  "redirect",
+  "cancelled",
+]);
+
+export function normalizeToolCallStatus(status: unknown): ToolCallStatus | null {
+  if (status === "execution_failed") return "failed";
+  return typeof status === "string" && TOOL_CALL_STATUSES.has(status as ToolCallStatus)
+    ? (status as ToolCallStatus)
+    : null;
+}
+
 export type ToolTimelineSource = "chat" | "agentic" | "code";
 
 export interface ToolCorrelation {
@@ -135,6 +157,34 @@ export interface ToolTimeline {
   schemaVersion: number;
   host: ToolTimelineHost;
   items: ToolTimelineItem[];
+}
+
+export function normalizeToolTimeline(timeline: unknown): ToolTimeline | undefined {
+  if (!timeline || typeof timeline !== "object") return undefined;
+  const candidate = timeline as ToolTimeline;
+  if (!candidate.host || !Array.isArray(candidate.items)) return undefined;
+  const items: ToolTimelineItem[] = [];
+  for (const item of candidate.items as unknown[]) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as ToolTimelineItem;
+    if (entry.kind === "progress" || entry.kind === "checkpoint") {
+      items.push(entry);
+      continue;
+    }
+    if (entry.kind !== "toolGroup" || !Array.isArray(entry.tools)) continue;
+    const tools = entry.tools
+      .map((tool) => {
+        const status = normalizeToolCallStatus((tool as ToolCall).status);
+        return status ? { ...tool, status } : null;
+      })
+      .filter((tool): tool is ToolCall => tool !== null);
+    if (tools.length > 0) items.push({ ...entry, tools });
+  }
+  return {
+    ...candidate,
+    schemaVersion: candidate.schemaVersion || TOOL_TIMELINE_SCHEMA_VERSION,
+    items,
+  };
 }
 
 const TERMINAL_STATUSES: ReadonlySet<ToolCallStatus> = new Set([
@@ -264,6 +314,12 @@ function str(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+export function eventSequence(event: Pick<ExecutionEvent, "seq" | "sequence">): number | undefined {
+  if (typeof event.seq === "number") return event.seq;
+  if (typeof event.sequence === "number") return event.sequence;
+  return undefined;
+}
+
 function asTargetView(value: unknown): ToolTargetView | undefined {
   if (!value || typeof value !== "object") return undefined;
   const record = value as Record<string, unknown>;
@@ -310,7 +366,7 @@ function correlationFrom(event: ExecutionEvent, toolCallId: string): ToolCorrela
 export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEvent | null {
   const type = str(event.type);
   if (!type) return null;
-  const seq = typeof event.seq === "number" ? event.seq : undefined;
+  const seq = eventSequence(event);
   const withSeq = (body: NormalizedToolEventBody): NormalizedToolEvent => ({ ...body, seq });
   const timestamp = str(event.timestamp);
   if (type === "toolWorkspaceCheckpointed") {
@@ -392,7 +448,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
     case "permissionTimedOut":
       return withSeq({ kind: "timedOut", toolCallId, correlation, timestamp });
     case "toolExecuted": {
-      const status = (str(event.status) as ToolCallStatus | undefined) ?? (event.ok === true ? "success" : "failed");
+      const status = normalizeToolCallStatus(event.status) ?? (event.ok === true ? "success" : "failed");
       return withSeq({
         kind: "executed",
         toolCallId,

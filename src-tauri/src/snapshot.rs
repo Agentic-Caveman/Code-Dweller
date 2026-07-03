@@ -69,8 +69,6 @@ pub struct SnapshotRestoreResult {
     pub timestamp: String,
 }
 
-
-
 #[derive(Clone)]
 struct RestoreOptions {
     pre_restore_id_override: Option<String>,
@@ -103,8 +101,6 @@ pub async fn snapshot_list(
     let paths = paths.inner().clone();
     run_snapshot_blocking(move || list_snapshots_sync(&paths)).await
 }
-
-
 
 pub fn create_snapshot_sync(
     app: &AppHandle,
@@ -299,8 +295,6 @@ fn list_snapshots_sync(paths: &CodeDwellerPaths) -> CommandResult<Vec<SnapshotMe
     Ok(snapshots)
 }
 
-
-
 fn write_snapshot_payload(
     _app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -449,8 +443,6 @@ fn dir_size_bytes(path: &Path) -> CommandResult<u64> {
     Ok(size)
 }
 
-
-
 fn snapshot_dir_for_id(paths: &CodeDwellerPaths, id: &str) -> CommandResult<PathBuf> {
     if id.trim().is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
         return Err(CommandError::SnapshotFailed(format!(
@@ -486,8 +478,6 @@ fn make_snapshot_id(trigger: &str) -> String {
     format!("{timestamp}-{safe_trigger}")
 }
 
-
-
 fn command_error_message(error: &CommandError) -> String {
     match error {
         CommandError::VerificationWriteFailed(message)
@@ -522,6 +512,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::DataPortabilityFailed(message)
         | CommandError::PreferencesFailed(message)
         | CommandError::SecretVaultFailed(message)
-        | CommandError::SecretSessionFailed(message) => message.clone(),
+        | CommandError::SecretSessionFailed(message)
+        | CommandError::LogsFailed(message)
+        | CommandError::ParserProfileFailed(message) => message.clone(),
     }
 }

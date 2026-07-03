@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   isTerminalTaskStatus,
+  repairReplacedStaleCard,
   taskCardControls,
   taskReviewDetails,
   taskStatusMeta,
   taskStatusOrder,
+  type PlanningRepairOutcome,
 } from "../src/components/taskBoardModel";
 import type { TaskBoardTask, TaskStatus } from "../src/ipc/taskBoard";
 
@@ -81,16 +83,16 @@ describe("taskCardControls", () => {
     expect(controls.cancel).toBe(false);
   });
 
-  test("agent-review state exposes details only — no fake accept/reject", () => {
+  test("agent-review state exposes details plus archive for stuck review artifacts", () => {
     const controls = taskCardControls({ status: "pending_agent_review" });
-      expect(controls.verify).toBe(false);
-      expect(controls.rejectWithNotes).toBe(false);
-      expect(controls.retryFailure).toBe(false);
-      expect(controls.acceptPartialFailure).toBe(false);
-      expect(controls.abandonFailure).toBe(false);
-      expect(controls.insertPrerequisite).toBe(false);
-      expect(controls.archive).toBe(false);
-      expect(controls.details).toBe(true);
+    expect(controls.verify).toBe(false);
+    expect(controls.rejectWithNotes).toBe(false);
+    expect(controls.retryFailure).toBe(false);
+    expect(controls.acceptPartialFailure).toBe(false);
+    expect(controls.abandonFailure).toBe(false);
+    expect(controls.insertPrerequisite).toBe(false);
+    expect(controls.archive).toBe(true);
+    expect(controls.details).toBe(true);
   });
 
   test("planning review exposes details plus safe archive so stale parse failures are removable", () => {
@@ -209,15 +211,37 @@ describe("failure lane decision wiring", () => {
     expect(appSource).toContain("failureDecision(task.taskId");
   });
 
-  test("Planning Review repair control routes through planner request then archives stale card", () => {
+  test("Planning Review repair control retries raw plan first, then archives stale repair cards", () => {
     const appSource = readFileSync("src/App.tsx", "utf-8");
+    expect(appSource).toContain("data-task-next-step");
+    expect(appSource).toContain("Next: use Repair plan");
+    expect(appSource).toContain("data-task-prompt");
+    expect(appSource).toContain("max-h-[132px] overflow-y-auto overscroll-contain");
+    expect(appSource).toContain("max-h-[260px] flex-col gap-2 overflow-y-auto overscroll-contain");
+    expect(appSource).toContain("return createPortal(");
+    expect(appSource).toContain("document.body");
     expect(appSource).toContain("data-task-planning-repair-button");
+    expect(appSource).toContain("<span>Repair</span>");
+    expect(appSource).toContain("function replayablePlanningRepairContext");
+    expect(appSource).toContain("Original user request");
+    expect(appSource).toContain("Raw failed planner response");
+    expect(appSource).toContain("repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, deterministicRepair)");
+    expect(appSource).toContain("agenticPlanIntake({");
+    expect(appSource).toContain("rawResponse: repairContext.rawResponse");
     expect(appSource).toContain("agenticPlanRequest({");
+    expect(appSource).toContain("displayUserRequest: repairContext.originalUserRequest");
     expect(appSource).toContain("Repair and replan this malformed task-board plan.");
     expect(appSource).toContain("context.parseError");
     expect(appSource).toContain("context.actionableSchemaCorrection");
     expect(appSource).toContain("await removeTask(task.taskId)");
     expect(appSource).toContain("data-planning-repair-context");
+
+    const plannerSource = readFileSync("src-tauri/src/agentic_planner.rs", "utf-8");
+    const boardSource = readFileSync("src-tauri/src/task_board.rs", "utf-8");
+    expect(plannerSource).toContain("pub display_user_request: Option<String>");
+    expect(plannerSource).toContain("&display_user_request");
+    expect(boardSource).toContain("parent.has_unread_activity = Some(true)");
+    expect(boardSource).toContain("existing.has_unread_activity = Some(true)");
   });
 });
 
@@ -337,5 +361,61 @@ describe("taskReviewDetails", () => {
     expect(details.planningRepairContext?.actionableSchemaCorrection).toContain("file_read");
     expect(details.expectedDeliverables).toEqual([]);
     expect(details.evidenceChecks).toEqual([]);
+  });
+});
+
+describe("repairReplacedStaleCard", () => {
+  const reviewCard = (taskId: string, description: string): TaskBoardTask =>
+    ({
+      id: taskId,
+      taskId,
+      description,
+      status: "needs_planning_review",
+      created: "2026-06-10T00:00:00Z",
+      source: "agentic-intake",
+      stateHistory: [],
+    } as TaskBoardTask);
+
+  const outcome = (
+    kind: PlanningRepairOutcome["outcome"],
+    parentTaskId: string | null,
+  ): PlanningRepairOutcome => ({ outcome: kind, parentTaskId });
+
+  test("created always replaces the stale card", () => {
+    expect(repairReplacedStaleCard([], "stale-1", outcome("created", null))).toBe(true);
+  });
+
+  test("parse_failed removes the stale card once its replacement parent exists", () => {
+    const tasks = [reviewCard("parent-99", "Fix live regression")];
+    expect(repairReplacedStaleCard(tasks, "stale-1", outcome("parse_failed", "parent-99"))).toBe(true);
+  });
+
+  test("needs_planning_review (validation failure) also removes the stale card", () => {
+    const tasks = [reviewCard("parent-99", "Fix live regression")];
+    expect(
+      repairReplacedStaleCard(tasks, "stale-1", outcome("needs_planning_review", "parent-99")),
+    ).toBe(true);
+  });
+
+  test("no replacement when the parent id is not yet on the board", () => {
+    expect(repairReplacedStaleCard([], "stale-1", outcome("parse_failed", "parent-99"))).toBe(false);
+  });
+
+  test("matches by id, never by description — identical request text does not cross-match", () => {
+    // Two independent review cards with identical descriptions. Repairing one
+    // must never remove it just because the other shares its request text.
+    const staleId = "stale-1";
+    const twin = "stale-2";
+    const tasks = [reviewCard(staleId, "same request"), reviewCard(twin, "same request")];
+    // Backend re-wrote the same parent (updated in place) → its id is returned.
+    expect(repairReplacedStaleCard(tasks, staleId, outcome("parse_failed", staleId))).toBe(false);
+    // A distinct new parent id does replace it; the twin is untouched.
+    expect(repairReplacedStaleCard(tasks, staleId, outcome("parse_failed", twin))).toBe(true);
+  });
+
+  test("blocked / inference_failed never remove the stale card", () => {
+    const tasks = [reviewCard("parent-99", "x")];
+    expect(repairReplacedStaleCard(tasks, "stale-1", outcome("blocked", "parent-99"))).toBe(false);
+    expect(repairReplacedStaleCard(tasks, "stale-1", outcome("inference_failed", null))).toBe(false);
   });
 });
