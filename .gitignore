@@ -25,3 +25,11 @@ dist-ssr
 *.sw?
 Code Dweller/
 /docs/
+
+# Runtime sidecars / binary payloads are not stable source
+src-tauri/binaries/**
+!src-tauri/binaries/
+!src-tauri/binaries/.gitkeep
+!src-tauri/binaries/README.md
+src-tauri/target/
+target/

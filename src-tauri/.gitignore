@@ -8,3 +8,9 @@
 
 # llama-server help output (local reference artifacts)
 llama_server_help*.txt
+
+# Runtime sidecars / binary payloads are not stable source
+/binaries/**
+!/binaries/
+!/binaries/.gitkeep
+!/binaries/README.md
