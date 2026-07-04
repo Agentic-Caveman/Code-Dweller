@@ -437,6 +437,24 @@ pub fn commit(text: &str, vault: &SecretVault) -> Result<SanitizeOutcome, String
     })
 }
 
+/// Image payload fields are binary transport encoding, never secrets. A PNG
+/// base64 blob is indistinguishable from a high-entropy token to the scanner,
+/// and vaulting one blows the OS keyring value limit (Windows: 2560 chars) and
+/// destroys the image. Skip exactly these fields — manifest text, notes, and
+/// every other string still get scanned.
+fn is_image_payload_key(key: &str) -> bool {
+    matches!(
+        key,
+        "imageBase64" | "image_base64" | "pngBase64" | "png_base64" | "frameBase64" | "thumbnailBase64"
+    )
+}
+
+/// `data:image/...;base64,` URLs (multimodal `image_url` parts) are image
+/// transport, not secret material.
+fn is_image_data_url(s: &str) -> bool {
+    s.starts_with("data:image/")
+}
+
 /// Recursively commit-vault every string inside a JSON value (tool output, a
 /// message array, etc). Returns the set of vaulted handles discovered.
 pub fn commit_json_value(
@@ -455,6 +473,9 @@ fn commit_json_inner(
 ) -> Result<(), String> {
     match value {
         Value::String(s) => {
+            if is_image_data_url(s) {
+                return Ok(());
+            }
             let outcome = commit(s, vault)?;
             if outcome.had_secrets {
                 *s = outcome.text;
@@ -467,7 +488,10 @@ fn commit_json_inner(
             }
         }
         Value::Object(obj) => {
-            for (_key, child) in obj.iter_mut() {
+            for (key, child) in obj.iter_mut() {
+                if is_image_payload_key(key) && child.is_string() {
+                    continue;
+                }
                 commit_json_inner(child, vault, vaulted)?;
             }
         }
@@ -477,12 +501,19 @@ fn commit_json_inner(
 }
 
 /// Detect-only over a JSON value (no side effects). True if any string holds a
-/// secret.
+/// secret. Applies the same image-payload skips as `commit_json_value` so the
+/// fail-closed re-check never flags a payload the committer deliberately kept.
 pub fn detect_json_value(value: &Value) -> bool {
     match value {
-        Value::String(s) => detect(s).has_secret(),
+        Value::String(s) => !is_image_data_url(s) && detect(s).has_secret(),
         Value::Array(arr) => arr.iter().any(detect_json_value),
-        Value::Object(obj) => obj.values().any(detect_json_value),
+        Value::Object(obj) => obj.iter().any(|(key, child)| {
+            if is_image_payload_key(key) && child.is_string() {
+                false
+            } else {
+                detect_json_value(child)
+            }
+        }),
         _ => false,
     }
 }
@@ -505,6 +536,9 @@ pub fn redact_detected(text: &str) -> String {
 pub fn redact_detected_json_value(value: &mut Value) {
     match value {
         Value::String(s) => {
+            if is_image_data_url(s) {
+                return;
+            }
             let redacted = redact_detected(s);
             if redacted != *s {
                 *s = redacted;
@@ -516,7 +550,10 @@ pub fn redact_detected_json_value(value: &mut Value) {
             }
         }
         Value::Object(obj) => {
-            for child in obj.values_mut() {
+            for (key, child) in obj.iter_mut() {
+                if is_image_payload_key(key) && child.is_string() {
+                    continue;
+                }
                 redact_detected_json_value(child);
             }
         }
@@ -620,5 +657,59 @@ mod tests {
         let second = commit(&first.text, &vault).unwrap();
         assert!(!second.had_secrets);
         assert_eq!(second.text, first.text);
+    }
+
+    /// A base64 image payload stand-in: long and high-entropy enough that the
+    /// scanner WOULD flag it — exactly what tripped the keyring 2560-char
+    /// limit before the image skips landed.
+    fn fake_png_base64() -> String {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(50)
+    }
+
+    #[test]
+    fn image_base64_fields_are_never_vaulted() {
+        let vault = SecretVault::in_memory_for_test();
+        let blob = fake_png_base64();
+        // Sanity: without the field skip, this payload reads as a secret.
+        assert!(detect(&blob).has_secret());
+        let mut value = serde_json::json!({
+            "kind": "painting",
+            "imageBase64": blob,
+            "text": "manifest with AKIAIOSFODNN7EXAMPLE inside",
+        });
+        let vaulted = commit_json_value(&mut value, &vault).unwrap();
+        // The image payload is untouched; the manifest secret is still vaulted.
+        assert_eq!(value["imageBase64"].as_str().unwrap(), blob);
+        assert!(!value["text"].as_str().unwrap().contains("AKIAIOSFODNN7EXAMPLE"));
+        assert_eq!(vaulted.len(), 1);
+    }
+
+    #[test]
+    fn data_image_urls_are_never_vaulted_or_redacted() {
+        let vault = SecretVault::in_memory_for_test();
+        let url = format!("data:image/png;base64,{}", fake_png_base64());
+        let mut value = serde_json::json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "look at this" },
+                { "type": "image_url", "image_url": { "url": url } },
+            ],
+        });
+        commit_json_value(&mut value, &vault).unwrap();
+        assert_eq!(value["content"][1]["image_url"]["url"].as_str().unwrap(), url);
+        // The fail-closed re-check must not flag the payload the committer kept.
+        assert!(!detect_json_value(&value));
+        let mut redacted = value.clone();
+        redact_detected_json_value(&mut redacted);
+        assert_eq!(redacted, value);
+    }
+
+    #[test]
+    fn detect_json_still_flags_secrets_next_to_image_payloads() {
+        let value = serde_json::json!({
+            "imageBase64": fake_png_base64(),
+            "note": "key AKIAIOSFODNN7EXAMPLE",
+        });
+        assert!(detect_json_value(&value));
     }
 }

@@ -1,30 +1,15 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Check, Pause, Play, Power, RotateCw, SplitSquareHorizontal, Terminal, ToggleLeft, ToggleRight } from "lucide-react";
+import { Check, Play, RotateCw, Terminal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { CONSOLE_OUTPUT_EVENT_NAME, type ConsoleShell } from "../ipc/console";
+import { exitMarkerCommand, shellLabel } from "../lib/consoleCommands";
 import { useSessionUiStore } from "../stores/sessionUiStore";
 
 interface ConsoleOutputEvent {
   sessionId: string;
   chunk: string;
-}
-
-function shellLabel(shell: ConsoleShell) {
-  return shell === "wslBash" ? "WSL bash" : "PowerShell";
-}
-
-function exitMarkerCommand(shell: ConsoleShell) {
-  if (shell === "wslBash") {
-    return "printf '__CODEDWELLER_EXIT:%s\\n' \"$?\"\n";
-  }
-  return [
-    "$__codedweller_ok=$?;",
-    "$__codedweller_code=if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } elseif ($__codedweller_ok) { 0 } else { 1 };",
-    "Write-Host \"__CODEDWELLER_EXIT:$__codedweller_code\"",
-    "\r",
-  ].join(" ");
 }
 
 function normalizeInputForBuffer(current: string, data: string) {
@@ -195,8 +180,10 @@ export function BuiltInConsolePanel({
   const lastCommand = commands[commandCount - 1] ?? null;
   const outputStreamed = Boolean(snapshot?.output?.length);
   const activeShell = snapshot?.shell ?? preferences?.shell ?? "powerShell";
+  const requestedShell = snapshot?.requestedShell ?? activeShell;
   const cwd = snapshot?.cwd ?? "";
-  const wslEnabled = preferences?.wslEnabled ?? snapshot?.wslEnabled ?? false;
+  const wslAvailable = snapshot?.wslAvailable ?? false;
+  const fallbackReason = requestedShell !== activeShell ? snapshot?.fallbackReason : null;
   const statusText = useMemo(() => {
     if (loading) return "starting";
     if (snapshot?.running) return "running";
@@ -240,51 +227,28 @@ export function BuiltInConsolePanel({
               <div className="mono truncate text-[10px] text-[var(--text-muted)]">{cwd || "workspace"}</div>
             </div>
           </div>
-          <button
-            type="button"
-            title="Use PowerShell"
-            onClick={() => void switchShell("powerShell").catch(() => undefined)}
-            className={`flex h-7 w-7 items-center justify-center rounded-[7px] border ${
-              activeShell === "powerShell"
-                ? "border-[rgba(77,184,200,0.36)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
-                : "border-[var(--glass-border)] text-[var(--text-secondary)]"
-            }`}
+          <label
+            title="Choose the console shell."
+            className="relative h-7 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.62)] px-2 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
           >
-            <Power size={13} />
-          </button>
+            <select
+              aria-label="Console shell"
+              value={requestedShell}
+              onChange={(event) => void switchShell(event.target.value as ConsoleShell).catch(() => undefined)}
+              className="h-full appearance-none bg-transparent pr-4 outline-none"
+            >
+              <option value="powerShell">PowerShell</option>
+              <option value="wslBash">WSL bash{wslAvailable ? "" : " (unavailable)"}</option>
+            </select>
+            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[9px]">▾</span>
+          </label>
           <button
             type="button"
-            title="Use WSL bash"
-            onClick={() => void switchShell("wslBash").catch(() => undefined)}
-            className={`flex h-7 w-7 items-center justify-center rounded-[7px] border ${
-              activeShell === "wslBash"
-                ? "border-[rgba(201,168,76,0.38)] bg-[rgba(201,168,76,0.12)] text-[var(--accent-gold)]"
-                : "border-[var(--glass-border)] text-[var(--text-secondary)]"
-            }`}
-          >
-            <SplitSquareHorizontal size={13} />
-          </button>
-          <button
-            type="button"
-            title={wslEnabled ? "WSL opt-in enabled" : "WSL opt-in disabled"}
-            onClick={() =>
-              void setPreferences({
-                shell: preferences?.shell ?? activeShell,
-                wslEnabled: !wslEnabled,
-                dockMode: preferences?.dockMode ?? mode,
-              }).catch(() => undefined)
-            }
-            className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)]"
-          >
-            {wslEnabled ? <ToggleRight size={14} /> : <ToggleLeft size={14} />}
-          </button>
-          <button
-            type="button"
-            title="Restart console"
+            title="Restart the console."
             onClick={() => {
               outputLoadedRef.current = false;
               terminalRef.current?.clear();
-              void start(activeShell).catch(() => undefined);
+              void start(requestedShell).catch(() => undefined);
             }}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)]"
           >
@@ -292,19 +256,19 @@ export function BuiltInConsolePanel({
           </button>
           <button
             type="button"
-            title={snapshot?.running ? "Stop console" : "Start console"}
-            onClick={() => void (snapshot?.running ? stop() : start(activeShell)).catch(() => undefined)}
+            title={snapshot?.running ? "Stop the console." : "Start the console."}
+            onClick={() => void (snapshot?.running ? stop() : start(requestedShell)).catch(() => undefined)}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)]"
           >
-            {snapshot?.running ? <Pause size={13} /> : <Play size={13} />}
+            {snapshot?.running ? <span className="text-[13px] leading-none">■</span> : <Play size={13} />}
           </button>
         </div>
-        {snapshot?.fallbackReason && (
+        {fallbackReason && (
           <div
             data-console-fallback="true"
             className="mono border-b border-[rgba(217,144,58,0.24)] bg-[rgba(217,144,58,0.1)] px-3 py-2 text-[10px] text-[var(--status-amber)]"
           >
-            {snapshot.fallbackReason}
+            {fallbackReason}
           </div>
         )}
         <div className="min-h-0 flex-1 overflow-hidden p-2">

@@ -13,16 +13,40 @@ use std::{
     process::Command,
     sync::Mutex,
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 const CONFIG_FILE: &str = "code-mode.json";
 const MAX_TREE_FILES: usize = 600;
 const MAX_WORKSPACE_PREVIEW_BYTES: u64 = 1_000_000;
+const TREE_CHANGED_EVENT: &str = "codeModeTreeChanged";
+const WATCH_DEBOUNCE_MS: u64 = 300;
+const DEFAULT_TREE_SKIP: &[&str] = &[".git", "node_modules", "target", "dist"];
 
 #[derive(Default)]
 pub struct CodeModeState {
     workspace_root: Mutex<Option<PathBuf>>,
+    edit_policy: Mutex<EditPolicy>,
     pending_diffs: Mutex<BTreeMap<String, PendingDiff>>,
+    applied_diffs: Mutex<Vec<AppliedDiff>>,
+    chunked_write_buffers: Mutex<BTreeMap<String, String>>,
+    // The active filesystem watcher, and the root it is currently watching.
+    // Re-armed only when the watched root changes so a repeated
+    // `workspace_tree` call from the same root never spawns a second watcher.
+    watcher: Mutex<Option<notify_debouncer_mini::Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>>>,
+    watched_root: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum EditPolicy {
+    Ledger,
+    Staging,
+}
+
+impl Default for EditPolicy {
+    fn default() -> Self {
+        Self::Ledger
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,6 +64,8 @@ pub struct WorkspaceFileEntry {
     added: u32,
     removed: u32,
     pending: bool,
+    untracked: bool,
+    modified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +76,8 @@ pub struct WorkspaceTree {
     files: Vec<WorkspaceFileEntry>,
     aggregate_added: u32,
     aggregate_removed: u32,
+    truncated: bool,
+    limit: usize,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -62,12 +90,29 @@ pub struct RegisterPendingDiffInput {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingDiff {
-    path: String,
-    old_content: String,
-    new_content: String,
-    added: u32,
-    removed: u32,
-    registered_at: String,
+    pub path: String,
+    pub old_content: String,
+    pub new_content: String,
+    pub added: u32,
+    pub removed: u32,
+    pub registered_at: String,
+    // Provenance: the assistant/host message id of the turn that created this
+    // staged edit. Preserved so that accepting it later still correlates the
+    // resulting AppliedDiff to the originating turn (turn-restore correctness).
+    #[serde(default)]
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedDiff {
+    pub path: String,
+    pub snapshot_path: String,
+    pub added: u32,
+    pub removed: u32,
+    pub turn_id: Option<String>,
+    pub applied_at: String,
+    pub existed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +125,17 @@ pub struct WorkspaceFileContent {
     size_bytes: u64,
     limit_bytes: u64,
     message: Option<String>,
+}
+
+/// Bounded unified-diff preview reconstructed from an applied edit's snapshot
+/// (old bytes) and the current on-disk file (new bytes). Never carries full
+/// file contents in one payload — the diff string is capped.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedDiffPreview {
+    path: String,
+    diff: String,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,6 +195,7 @@ pub struct WorkspaceGitBranches {
 
 #[tauri::command]
 pub fn set_workspace_root(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
     path: String,
@@ -146,11 +203,51 @@ pub fn set_workspace_root(
     let root = canonical_existing_dir(&path)?;
     write_workspace_config(&paths, &root)?;
     *state.workspace_root.lock().unwrap() = Some(root.clone());
+    ensure_watcher(&app, &state, &root);
     Ok(WorkspaceRootState {
         root: Some(root.to_string_lossy().to_string()),
         persisted: true,
         dialog_available: false,
     })
+}
+
+/// (Re)arms the workspace filesystem watcher for `root`. A no-op when a
+/// watcher is already running for the same root; restarts (drops the old
+/// debouncer, which stops its watch thread) when the root differs. Debounced
+/// ~300ms so a burst of writes collapses into one `codeModeTreeChanged`.
+fn ensure_watcher(app: &AppHandle, state: &CodeModeState, root: &Path) {
+    {
+        let watched = state.watched_root.lock().unwrap();
+        if watched.as_deref() == Some(root) {
+            return;
+        }
+    }
+    use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
+    let app_for_watcher = app.clone();
+    let result = new_debouncer(
+        std::time::Duration::from_millis(WATCH_DEBOUNCE_MS),
+        move |events: notify_debouncer_mini::DebounceEventResult| {
+            if events.is_ok() {
+                let _ = app_for_watcher.emit(
+                    TREE_CHANGED_EVENT,
+                    json!({ "timestamp": Local::now().to_rfc3339() }),
+                );
+            }
+        },
+    );
+    let mut debouncer = match result {
+        Ok(debouncer) => debouncer,
+        Err(_) => return,
+    };
+    if debouncer
+        .watcher()
+        .watch(root, RecursiveMode::Recursive)
+        .is_err()
+    {
+        return;
+    }
+    *state.watcher.lock().unwrap() = Some(debouncer);
+    *state.watched_root.lock().unwrap() = Some(root.to_path_buf());
 }
 
 #[tauri::command]
@@ -168,11 +265,77 @@ pub fn get_workspace_root(
 
 #[tauri::command]
 pub fn workspace_tree(
+    app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
 ) -> CommandResult<WorkspaceTree> {
     let root = require_root(&paths, &state)?;
+    ensure_watcher(&app, &state, &root);
     build_tree(&root, &state.pending_diffs.lock().unwrap())
+}
+
+/// Absolute, workspace-contained path for a root-relative path. Used by the
+/// frontend "Copy path" tree action.
+#[tauri::command]
+pub fn workspace_absolute_path(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    path: String,
+) -> CommandResult<String> {
+    let root = require_root(&paths, &state)?;
+    let target = path_inside_root(&root, &path)?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Opens the platform file manager with `path` selected. Validates the
+/// target resolves inside the workspace root before shelling out.
+#[tauri::command]
+pub fn reveal_workspace_path(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    path: String,
+) -> CommandResult<()> {
+    let root = require_root(&paths, &state)?;
+    let target = path_inside_root(&root, &path)?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg("/select,")
+            .arg(&target)
+            .spawn()
+            .map_err(|error| CommandError::ToolFailed(format!("reveal in explorer: {error}")))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .spawn()
+            .map_err(|error| CommandError::ToolFailed(format!("reveal in finder: {error}")))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(&target);
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|error| CommandError::ToolFailed(format!("reveal in file manager: {error}")))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_edit_policy(state: State<'_, CodeModeState>) -> CommandResult<EditPolicy> {
+    Ok(*state.edit_policy.lock().unwrap())
+}
+
+#[tauri::command]
+pub fn set_edit_policy(
+    state: State<'_, CodeModeState>,
+    policy: EditPolicy,
+) -> CommandResult<EditPolicy> {
+    *state.edit_policy.lock().unwrap() = policy;
+    Ok(policy)
 }
 
 #[tauri::command]
@@ -187,6 +350,14 @@ pub fn pending_diffs(
         .values()
         .cloned()
         .collect())
+}
+
+#[tauri::command]
+pub fn applied_diffs(
+    _paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+) -> CommandResult<Vec<AppliedDiff>> {
+    Ok(state.applied_diffs.lock().unwrap().clone())
 }
 
 #[tauri::command]
@@ -234,16 +405,34 @@ pub fn register_pending_diff(
 ) -> CommandResult<PendingDiff> {
     let root = require_root(&paths, &state)?;
     let target = path_inside_root(&root, &input.path)?;
+    // Manual (frontend-driven) registration carries no assistant turn context.
+    register_pending_diff_for_target(&app, &paths, &state, &root, &target, input.new_content, None)
+}
+
+pub(crate) fn current_edit_policy(state: &CodeModeState) -> EditPolicy {
+    *state.edit_policy.lock().unwrap()
+}
+
+pub(crate) fn register_pending_diff_for_target(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    new_content: String,
+    turn_id: Option<String>,
+) -> CommandResult<PendingDiff> {
     let old_content = fs::read_to_string(&target).unwrap_or_default();
-    let (added, removed) = diff_counts(&old_content, &input.new_content);
-    let relative = normalize_relative(&root, &target);
+    let (added, removed) = diff_counts(&old_content, &new_content);
+    let relative = normalize_relative(root, target);
     let diff = PendingDiff {
         path: relative.clone(),
         old_content,
-        new_content: input.new_content,
+        new_content,
         added,
         removed,
         registered_at: Local::now().to_rfc3339(),
+        turn_id: turn_id.clone(),
     };
     state
         .pending_diffs
@@ -254,9 +443,59 @@ pub fn register_pending_diff(
         &app,
         &paths,
         "codeModePendingDiff",
-        json!({ "path": relative, "added": added, "removed": removed }),
+        json!({
+            "path": relative,
+            "added": added,
+            "removed": removed,
+            "turnId": turn_id,
+            "hostMessageId": turn_id,
+        }),
     )?;
     Ok(diff)
+}
+
+pub(crate) fn assemble_staged_chunk(
+    state: &CodeModeState,
+    path: &str,
+    old_content: &str,
+    mode: &str,
+    chunk: &str,
+) -> CommandResult<String> {
+    let mut buffers = state.chunked_write_buffers.lock().unwrap();
+    match mode {
+        "start" => {
+            buffers.insert(path.to_string(), chunk.to_string());
+            Ok(chunk.to_string())
+        }
+        "append" | "finish" => {
+            let buffer = buffers
+                .entry(path.to_string())
+                .or_insert_with(|| old_content.to_string());
+            buffer.push_str(chunk);
+            let assembled = buffer.clone();
+            if mode == "finish" {
+                buffers.remove(path);
+            }
+            Ok(assembled)
+        }
+        other => Err(CommandError::ToolFailed(format!(
+            "write_file_chunked: unsupported mode {other}"
+        ))),
+    }
+}
+
+pub(crate) fn pending_diff_for_target(
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+) -> Option<PendingDiff> {
+    let relative = normalize_relative(root, target);
+    state
+        .pending_diffs
+        .lock()
+        .unwrap()
+        .get(&relative)
+        .cloned()
 }
 
 #[tauri::command]
@@ -271,9 +510,12 @@ pub fn accept_diff(
         .pending_diffs
         .lock()
         .unwrap()
-        .remove(&path)
+        .get(&path)
+        .cloned()
         .ok_or_else(|| CommandError::ToolFailed(format!("pending diff not found: {path}")))?;
-    apply_diff(&app, &paths, &state, &root, diff)
+    let result = apply_diff(&app, &paths, &state, &root, diff)?;
+    state.pending_diffs.lock().unwrap().remove(&path);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -284,14 +526,19 @@ pub fn accept_all_diffs(
 ) -> CommandResult<AcceptAllDiffsResult> {
     let root = require_root(&paths, &state)?;
     let diffs = {
-        let mut pending = state.pending_diffs.lock().unwrap();
-        let diffs = pending.values().cloned().collect::<Vec<_>>();
-        pending.clear();
-        diffs
+        state
+            .pending_diffs
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
     };
     let mut applied = Vec::new();
     for diff in diffs {
+        let path = diff.path.clone();
         applied.push(apply_diff(&app, &paths, &state, &root, diff)?);
+        state.pending_diffs.lock().unwrap().remove(&path);
     }
     let tree = build_tree(&root, &state.pending_diffs.lock().unwrap())?;
     Ok(AcceptAllDiffsResult { applied, tree })
@@ -305,13 +552,93 @@ pub fn reject_diff(
     path: String,
 ) -> CommandResult<WorkspaceTree> {
     let root = require_root(&paths, &state)?;
-    state.pending_diffs.lock().unwrap().remove(&path);
+    let removed = state.pending_diffs.lock().unwrap().remove(&path);
+    let turn_id = removed.and_then(|diff| diff.turn_id);
     emit_code_mode_event(
         &app,
         &paths,
         "codeModeDiffRejected",
-        json!({ "path": path }),
+        json!({ "path": path, "turnId": turn_id, "hostMessageId": turn_id }),
     )?;
+    build_tree(&root, &state.pending_diffs.lock().unwrap())
+}
+
+const MAX_APPLIED_PREVIEW_CHARS: usize = 40_000;
+
+#[tauri::command]
+pub fn applied_diff_preview(
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    path: String,
+) -> CommandResult<AppliedDiffPreview> {
+    let root = require_root(&paths, &state)?;
+    let applied = state
+        .applied_diffs
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|diff| diff.path == path)
+        .cloned()
+        .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
+    let target = path_inside_root(&root, &applied.path)?;
+    let raw = git_no_index_diff(Path::new(&applied.snapshot_path), &target);
+    let truncated = raw.chars().count() > MAX_APPLIED_PREVIEW_CHARS;
+    let diff = if truncated {
+        raw.chars().take(MAX_APPLIED_PREVIEW_CHARS).collect::<String>()
+    } else {
+        raw
+    };
+    Ok(AppliedDiffPreview {
+        path: applied.path,
+        diff,
+        truncated,
+    })
+}
+
+/// `git diff --no-index` between two files. It exits non-zero when the files
+/// differ (the normal case), so the status is intentionally ignored and only
+/// stdout is captured.
+fn git_no_index_diff(old: &Path, new: &Path) -> String {
+    Command::new("git")
+        .args(["diff", "--no-index", "--"])
+        .arg(old)
+        .arg(new)
+        .output()
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn undo_applied_diff(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+    path: String,
+) -> CommandResult<WorkspaceTree> {
+    let root = require_root(&paths, &state)?;
+    undo_applied_diff_inner(&app, &paths, &state, &root, &path)?;
+    build_tree(&root, &state.pending_diffs.lock().unwrap())
+}
+
+#[tauri::command]
+pub fn undo_all_applied_diffs(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, CodeModeState>,
+) -> CommandResult<WorkspaceTree> {
+    let root = require_root(&paths, &state)?;
+    let paths_to_undo = state
+        .applied_diffs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|diff| diff.path.clone())
+        .collect::<Vec<_>>();
+    for path in paths_to_undo.into_iter().rev() {
+        undo_applied_diff_inner(&app, &paths, &state, &root, &path)?;
+    }
     build_tree(&root, &state.pending_diffs.lock().unwrap())
 }
 
@@ -396,10 +723,16 @@ fn canonical_existing_dir(path: &str) -> CommandResult<PathBuf> {
     Ok(canonical)
 }
 
-fn path_inside_root(root: &Path, relative: &str) -> CommandResult<PathBuf> {
+pub(crate) fn path_inside_root(root: &Path, relative: &str) -> CommandResult<PathBuf> {
     let candidate = root.join(relative);
-    let parent = candidate.parent().unwrap_or(root);
-    let canonical_parent = parent
+    let mut existing = candidate.parent().unwrap_or(root);
+    while !existing.exists() {
+        existing = existing.parent().unwrap_or(root);
+        if existing == root {
+            break;
+        }
+    }
+    let canonical_parent = existing
         .canonicalize()
         .map_err(|error| CommandError::ToolFailed(format!("resolve parent: {error}")))?;
     // Containment comparison is owned by the shared path-safety primitive
@@ -455,9 +788,8 @@ fn build_tree(
     pending: &BTreeMap<String, PendingDiff>,
 ) -> CommandResult<WorkspaceTree> {
     let git_stats = git_diff_stats(root);
-    let mut files = Vec::new();
-    collect_files(root, root, pending, &git_stats, &mut files)?;
-    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let untracked = git_untracked_paths(root);
+    let (files, truncated) = collect_files(root, pending, &git_stats, &untracked);
     let branch = git_branch(root);
     let (aggregate_added, aggregate_removed) = aggregate_diff_counts(&git_stats, pending);
     Ok(WorkspaceTree {
@@ -466,6 +798,8 @@ fn build_tree(
         files,
         aggregate_added,
         aggregate_removed,
+        truncated,
+        limit: MAX_TREE_FILES,
     })
 }
 
@@ -488,46 +822,79 @@ fn aggregate_diff_counts(
     (git_added + pending_added, git_removed + pending_removed)
 }
 
+/// `.gitignore`-aware tree walk (via the `ignore` crate's `WalkBuilder`,
+/// same walker `ripgrep` uses). Directories that are never useful in a code
+/// viewport (`.git`, `node_modules`, `target`, `dist`) are always skipped,
+/// even outside a `.gitignore` rule; everything else defers to gitignore
+/// rules. Stops (and reports `truncated`) at `MAX_TREE_FILES` visible files.
 fn collect_files(
     root: &Path,
-    dir: &Path,
     pending: &BTreeMap<String, PendingDiff>,
     git_stats: &BTreeMap<String, (u32, u32)>,
-    files: &mut Vec<WorkspaceFileEntry>,
-) -> CommandResult<()> {
-    if files.len() >= MAX_TREE_FILES {
-        return Ok(());
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|error| CommandError::ToolFailed(format!("read workspace tree: {error}")))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| CommandError::ToolFailed(error.to_string()))?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if entry
-            .file_type()
-            .map_err(|error| CommandError::ToolFailed(error.to_string()))?
-            .is_dir()
-        {
-            if ![".git", "node_modules", "target", "dist"].contains(&name.as_str()) {
-                collect_files(root, &path, pending, git_stats, files)?;
-            }
+    untracked: &std::collections::HashSet<String>,
+) -> (Vec<WorkspaceFileEntry>, bool) {
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            entry.file_type().is_some_and(|ft| !ft.is_dir())
+                || !DEFAULT_TREE_SKIP.contains(&entry.file_name().to_string_lossy().as_ref())
+        })
+        .build();
+    for entry in walker {
+        let Ok(entry) = entry else { continue };
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
             continue;
         }
-        let relative = normalize_relative(root, &path);
+        let path = entry.path();
+        let relative = normalize_relative(root, path);
+        if relative.is_empty() {
+            continue;
+        }
+        if files.len() >= MAX_TREE_FILES {
+            truncated = true;
+            break;
+        }
         let pending_diff = pending.get(&relative);
         let git_diff = git_stats.get(&relative).copied().unwrap_or((0, 0));
+        let is_untracked = untracked.contains(&relative);
         files.push(WorkspaceFileEntry {
             path: relative,
             added: git_diff.0 + pending_diff.map(|diff| diff.added).unwrap_or(0),
             removed: git_diff.1 + pending_diff.map(|diff| diff.removed).unwrap_or(0),
             pending: pending_diff.is_some(),
+            untracked: is_untracked,
+            modified: !is_untracked && (git_diff.0 > 0 || git_diff.1 > 0),
         });
-        if files.len() >= MAX_TREE_FILES {
-            break;
-        }
     }
-    Ok(())
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    (files, truncated)
+}
+
+/// Untracked file paths (root-relative, `/`-separated) via
+/// `git status --porcelain`. Never fabricates line counts for these — the
+/// tree only surfaces the boolean `untracked` marker.
+fn git_untracked_paths(root: &Path) -> std::collections::HashSet<String> {
+    let Some(stdout) = run_git(root, &["status", "--porcelain", "--untracked-files=all"]) else {
+        return std::collections::HashSet::new();
+    };
+    stdout
+        .lines()
+        .filter_map(|line| {
+            if !line.starts_with("??") {
+                return None;
+            }
+            let path = line.get(3..)?.trim();
+            Some(path.replace('\\', "/"))
+        })
+        .collect()
 }
 
 fn git_branch(root: &Path) -> String {
@@ -577,38 +944,147 @@ fn apply_diff(
     diff: PendingDiff,
 ) -> CommandResult<ApplyDiffResult> {
     let target = path_inside_root(root, &diff.path)?;
-    let snapshot_path = write_accept_snapshot(paths, &diff)?;
-    fs::write(&target, &diff.new_content)
-        .map_err(|error| CommandError::ToolFailed(format!("write accepted diff: {error}")))?;
+    // Preserve the stored provenance from when the diff was staged, so a staged
+    // edit accepted later still restores with its originating turn.
+    let turn_id = diff.turn_id.clone();
+    let applied = apply_workspace_edit(app, paths, state, root, &target, diff.new_content, turn_id)?;
     emit_code_mode_event(
         app,
         paths,
         "codeModeDiffAccepted",
-        json!({ "path": diff.path, "snapshotPath": snapshot_path }),
+        json!({ "path": applied.path, "snapshotPath": applied.snapshot_path }),
     )?;
     Ok(ApplyDiffResult {
-        path: diff.path,
+        path: applied.path,
         applied: true,
-        snapshot_path: Some(snapshot_path.to_string_lossy().to_string()),
+        snapshot_path: Some(applied.snapshot_path),
         tree: build_tree(root, &state.pending_diffs.lock().unwrap())?,
     })
 }
 
-fn write_accept_snapshot(paths: &CodeDwellerPaths, diff: &PendingDiff) -> CommandResult<PathBuf> {
-    let dir = paths.snapshots.join("code-mode");
-    fs::create_dir_all(&dir)
-        .map_err(|error| CommandError::ToolFailed(format!("create code snapshot: {error}")))?;
-    let target = dir.join(format!(
-        "{}-{}.json",
+pub(crate) fn apply_workspace_edit(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    target: &Path,
+    new_content: String,
+    turn_id: Option<String>,
+) -> CommandResult<AppliedDiff> {
+    let relative = normalize_relative(root, target);
+    let existed = target.exists();
+    let old_bytes = fs::read(target).unwrap_or_default();
+    let old_content = String::from_utf8_lossy(&old_bytes);
+    let (added, removed) = diff_counts(&old_content, &new_content);
+    let snapshot_path = write_content_snapshot(paths, &relative, &old_bytes)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| CommandError::ToolFailed(format!("create parent: {error}")))?;
+    }
+    fs::write(target, new_content.as_bytes())
+        .map_err(|error| CommandError::ToolFailed(format!("write workspace edit: {error}")))?;
+    let applied = AppliedDiff {
+        path: relative.clone(),
+        snapshot_path: snapshot_path.to_string_lossy().to_string(),
+        added,
+        removed,
+        turn_id,
+        applied_at: Local::now().to_rfc3339(),
+        existed,
+    };
+    state
+        .applied_diffs
+        .lock()
+        .unwrap()
+        .push(applied.clone());
+    emit_code_mode_event(
+        app,
+        paths,
+        "codeModeDiffApplied",
+        json!({
+            "path": relative,
+            "snapshotPath": applied.snapshot_path,
+            "added": added,
+            "removed": removed,
+            "turnId": applied.turn_id,
+            "hostMessageId": applied.turn_id,
+            "appliedAt": applied.applied_at,
+            "existed": applied.existed,
+        }),
+    )?;
+    Ok(applied)
+}
+
+fn undo_applied_diff_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &CodeModeState,
+    root: &Path,
+    path: &str,
+) -> CommandResult<AppliedDiff> {
+    let applied = {
+        let mut applied = state.applied_diffs.lock().unwrap();
+        let index = applied
+            .iter()
+            .rposition(|diff| diff.path == path)
+            .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
+        applied.remove(index)
+    };
+    let target = path_inside_root(root, &applied.path)?;
+    let snapshot_bytes = fs::read(&applied.snapshot_path)
+        .map_err(|error| CommandError::ToolFailed(format!("read applied snapshot: {error}")))?;
+    if applied.existed {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| CommandError::ToolFailed(format!("create parent: {error}")))?;
+        }
+        fs::write(&target, snapshot_bytes)
+            .map_err(|error| CommandError::ToolFailed(format!("restore applied snapshot: {error}")))?;
+    } else if target.exists() {
+        fs::remove_file(&target)
+            .map_err(|error| CommandError::ToolFailed(format!("remove new file on undo: {error}")))?;
+    }
+    emit_code_mode_event(
+        app,
+        paths,
+        "codeModeDiffUndone",
+        json!({
+            "path": applied.path,
+            "snapshotPath": applied.snapshot_path,
+            "existed": applied.existed,
+            "turnId": applied.turn_id,
+            "hostMessageId": applied.turn_id,
+            "undoneAt": Local::now().to_rfc3339(),
+        }),
+    )?;
+    Ok(applied)
+}
+
+fn write_content_snapshot(
+    paths: &CodeDwellerPaths,
+    relative: &str,
+    old_bytes: &[u8],
+) -> CommandResult<PathBuf> {
+    let dir = paths.snapshots.join("code-mode").join(format!(
+        "{}-{}",
         Local::now().format("%Y%m%d%H%M%S%3f"),
         uuid::Uuid::new_v4()
     ));
+    fs::create_dir_all(&dir)
+        .map_err(|error| CommandError::ToolFailed(format!("create code snapshot: {error}")))?;
+    let target = dir.join("before");
+    fs::write(&target, old_bytes)
+        .map_err(|error| CommandError::ToolFailed(format!("write code snapshot: {error}")))?;
     fs::write(
-        &target,
-        serde_json::to_vec_pretty(diff)
+        dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&json!({
+            "path": relative,
+            "contentPath": target.to_string_lossy(),
+            "createdAt": Local::now().to_rfc3339(),
+        }))
             .map_err(|error| CommandError::ToolFailed(format!("serialize snapshot: {error}")))?,
     )
-    .map_err(|error| CommandError::ToolFailed(format!("write code snapshot: {error}")))?;
+    .map_err(|error| CommandError::ToolFailed(format!("write code snapshot metadata: {error}")))?;
     Ok(target)
 }
 

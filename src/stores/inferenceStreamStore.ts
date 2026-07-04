@@ -12,6 +12,7 @@ import {
   type InferenceErrorPayload,
   type InferenceTokenPayload } from "../ipc/inference";
 import type { UnlistenFn } from "@tauri-apps/api/event";
+import type { InteractionMode } from "./chatHistoryStore";
 
 type StreamStatus = "idle" | "streaming" | "done" | "cancelled" | "error";
 
@@ -43,6 +44,7 @@ interface StreamOptions {
   // an exactly-approved Tier-3 plaintext grant for this request; when absent,
   // secrets are always vaulted before the model sees them.
   sessionId?: string;
+  interactionMode?: InteractionMode;
 }
 
 interface InferenceStreamStore {
@@ -167,6 +169,7 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
         requestId,
         options.hostMessageId,
         options.sessionId,
+        options.interactionMode,
       );
       if (!run.done) {
         run.done = done;

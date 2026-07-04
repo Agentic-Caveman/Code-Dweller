@@ -33,3 +33,8 @@ src-tauri/binaries/**
 !src-tauri/binaries/README.md
 src-tauri/target/
 target/
+
+# design-sync machine state
+.ds-sync/
+.design-sync/
+ds-bundle/

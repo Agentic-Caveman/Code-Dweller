@@ -111,42 +111,41 @@ describe("Project Root branch picker contracts", () => {
 });
 
 
-describe("Code Viewport detached parity contracts", () => {
-  test("detached route mounts the Code Viewport identity", () => {
+describe("unified viewport detached parity contracts", () => {
+  test("detached route mounts the unified viewport identity", () => {
     const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 
-    expect(source).toContain('{panelId === "codeViewport" && <AgentViewportPanel panelId="codeViewport" mode="detached" PanelChrome={PanelChrome} />}');
+    expect(source).toContain('{panelId === "viewport" && <AgentViewportPanel panelId="viewport" mode="detached" PanelChrome={PanelChrome} />}');
   });
 
-  test("Code Viewport hydrates code mode state from the persisted backend root", () => {
+  test("the viewport hydrates code mode state from the persisted backend root", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 
     expect(source).toContain("function useCodeViewportWorkspaceHydration(enabled: boolean)");
     expect(source).toContain("const rootState = await codeModeGetWorkspaceRoot();");
     expect(source).toContain("await loadWorkspace(resolvedRoot);");
-    expect(source).toContain("useCodeViewportWorkspaceHydration(isCodeViewport);");
+    expect(source).toContain("useCodeViewportWorkspaceHydration(true);");
     expect(source).toContain("codeViewportHydrationInFlightRoot === resolvedRoot");
   });
 
   test("Live Diff waits for a hydrated workspace root before loading git diff", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 
-    expect(source).toContain("if (!isCodeViewport || !codeWorkspaceRoot) return;");
+    expect(source).toContain("if (!codeWorkspaceRoot) return;");
     expect(source).toContain("void loadGitDiff(diffScope);");
-    expect(source).toContain("[codeWorkspaceRoot, diffScope, isCodeViewport, loadGitDiff]");
+    expect(source).toContain("[codeWorkspaceRoot, diffScope, loadGitDiff]");
   });
 
-  test("Code Viewport tab list intentionally excludes Status", () => {
+  test("the unified viewport tab list includes both task-centric and code-centric tabs", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
-    const codeTabs = source.match(/const CODE_TABS = \[[\s\S]*?\] as const/)?.[0] ?? "";
+    const tabs = source.match(/const UNIFIED_TABS = \[[\s\S]*?\] as const/)?.[0] ?? "";
 
-    expect(codeTabs).toContain('id: "live_diff"');
-    expect(codeTabs).toContain('id: "code"');
-    expect(codeTabs).toContain('id: "terminal"');
-    expect(codeTabs).toContain('id: "browser"');
-    expect(codeTabs).toContain('id: "reasoning"');
-    expect(codeTabs).not.toContain('id: "status"');
-    expect(source).toContain('if (isCodeViewport && activeTab === "status")');
-    expect(source).toContain('setActiveTabState("live_diff")');
+    expect(tabs).toContain('id: "status"');
+    expect(tabs).toContain('id: "live_diff"');
+    expect(tabs).toContain('id: "code"');
+    expect(tabs).toContain('id: "terminal"');
+    expect(tabs).toContain('id: "browser"');
+    expect(tabs).toContain('id: "reasoning"');
+    expect(source).toContain('interactionMode === "code" ? "live_diff" : "status"');
   });
 });

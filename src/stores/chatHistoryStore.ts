@@ -55,6 +55,7 @@ import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils
 import { createGenerationMetricsTracker } from "../lib/chatGenerationMetrics";
 import { normalizeToolTimeline, type ToolTimeline } from "../lib/toolTimeline";
 import { flushTimelineRun, submitOrdered } from "../lib/timelineSequencer";
+import type { EditPolicy } from "../ipc/codeMode";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
@@ -207,7 +208,32 @@ export interface SmartPasteAttachment {
   rag?: SmartPasteRagState;
   retrievedChunkCount?: number;
   retrievedChunks?: SmartPasteRetrievedChunk[];
+  /** "document" (default smart-paste), "painting" (Cave Paintings), or
+   *  "image" (pasted screenshot / image file — a plain image attachment). */
+  kind?: "document" | "painting" | "image";
+  /** Image base64 (no data-url prefix) carried for vision-capable models. */
+  imageBase64?: string;
+  /** Metadata captured before send — feeds accounting and rendering. */
+  imageMeta?: ImageAttachmentMeta;
+  /** Whether the painting resolved to real app entities (code lines, diff
+   *  hunks…). Without these, a text-only model gets nothing useful. */
+  hasUsefulAnchors?: boolean;
+  /** Human label shown on the composer chip for non-document attachments. */
+  displayLabel?: string;
 }
+
+export interface ImageAttachmentMeta {
+  width: number;
+  height: number;
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
+  byteLength: number;
+  source: "painting" | "pastedScreenshot" | "fileImage";
+}
+
+/** OpenAI-style multimodal content part (Electron parity). */
+export type ModelContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
 
 export interface ChatTimelineMessage {
   id: string;
@@ -240,7 +266,7 @@ export interface SmartPasteModalState {
 
 
 export interface ChatSendResult {
-  kind: "streamed" | "noModel" | "error";
+  kind: "streamed" | "noModel" | "error" | "visionWarning";
   requestId: string | null;
   assistantMessageId: string;
   payloadMessages: ChatMessage[];
@@ -260,6 +286,8 @@ interface ChatSendOptions {
   assistantPreviousResponse?: string;
   attachments?: SmartPasteAttachment[];
   persist?: boolean;
+  /** User pressed "Send Anyway" on the vision warning — skip re-asking. */
+  acceptVisionWarning?: boolean;
 }
 
 interface ChatHistoryStore {
@@ -272,6 +300,7 @@ interface ChatHistoryStore {
   sessionListRefreshToken: number;
   interactionMode: InteractionMode;
   workspaceRoot: string | null;
+  editPolicy: EditPolicy;
   modeEventSequence: number;
   messages: ChatTimelineMessage[];
   activeRequestId: string | null;
@@ -293,6 +322,8 @@ interface ChatHistoryStore {
   smartPasteAttachments: SmartPasteAttachment[];
   smartPasteError: string | null;
   smartPasteSinkHits: number;
+  /** Pending "image attached but model can't see it" confirmation. */
+  visionWarning: { content: string; options: ChatSendOptions } | null;
   lastCopiedMessageId: string | null;
   lastCopiedText: string;
   generationParams: GenerateParams;
@@ -306,6 +337,7 @@ interface ChatHistoryStore {
   sendMessage: (content: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   setInteractionMode: (mode: InteractionMode, options?: { persist?: boolean; record?: boolean }) => Promise<InteractionMode>;
   setWorkspaceRootForSession: (root: string | null, options?: { persist?: boolean }) => Promise<void>;
+  setEditPolicyForSession: (policy: EditPolicy, options?: { persist?: boolean }) => Promise<void>;
   createNewSession: () => Promise<SessionData>;
   ensureSession: () => Promise<string>;
   saveCurrentSession: () => Promise<SessionData | null>;
@@ -323,12 +355,27 @@ interface ChatHistoryStore {
   regenerateAssistantMessage: (messageId: string, options?: ChatSendOptions) => Promise<ChatSendResult>;
   receiveSmartPaste: (text: string, source: SmartPasteSource) => boolean;
   addSmartPasteAttachment: (text: string, filename?: string) => Promise<SmartPasteAttachment>;
+  addPaintingAttachment: (input: {
+    manifest: string;
+    imageBase64: string | null;
+    title: string;
+    objectCount: number;
+    imageMeta?: ImageAttachmentMeta;
+    hasUsefulAnchors?: boolean;
+  }) => Promise<SmartPasteAttachment>;
+  addImageAttachment: (input: {
+    imageBase64: string;
+    meta: ImageAttachmentMeta;
+    filename?: string;
+  }) => SmartPasteAttachment;
   closeSmartPaste: () => void;
   acceptSmartPaste: () => string | null;
   attachSmartPasteAsContext: () => Promise<SmartPasteAttachment | null>;
   summarizeSmartPaste: () => Promise<SmartPasteAttachment | null>;
   dismissSmartPasteAttachment: (attachmentId: string) => boolean;
   clearSmartPasteAttachments: () => void;
+  confirmVisionWarningSend: () => Promise<ChatSendResult | null>;
+  cancelVisionWarning: () => void;
   clearPendingAnchor: () => void;
   runCompact: (trigger?: "manual" | "auto", directive?: string, forceValidationFailures?: number) => Promise<CompactRunResult>;
   appendCompactContinuation: (assistantMessageId: string, continuation: string) => string;
@@ -466,7 +513,7 @@ function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
     .join("\n\n");
 }
 
-export function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
+export function toModelHistory(messages: ChatTimelineMessage[], visionCapable = false): ChatMessage[] {
   return messages
     .filter((message) => {
       if (message.noModel || message.status === "error" || message.status === "notice") return false;
@@ -475,26 +522,86 @@ export function toModelHistory(messages: ChatTimelineMessage[]): ChatMessage[] {
     })
     .map((message) => ({
       role: message.role,
-      content: modelContentForMessage(message) }));
+      content: modelContentForMessage(message, visionCapable) }));
 }
 
-function modelContentForMessage(message: ChatTimelineMessage): string {
+function modelContentForMessage(
+  message: ChatTimelineMessage,
+  visionCapable = false,
+): string | ModelContentPart[] {
   const attachments = message.attachments ?? [];
   if (message.role !== "user" || attachments.length === 0) return message.content;
-  return buildSmartPasteModelContent(message.content, attachments);
+  const text = buildSmartPasteModelContent(message.content, attachments, visionCapable);
+  // Only emit multimodal array content when the active model can actually
+  // consume images; otherwise the manifest text carries the meaning and the
+  // payload stays a plain string (text-only models reject image parts).
+  const images = visionCapable
+    ? attachments.filter((attachment): attachment is SmartPasteAttachment & { imageBase64: string } =>
+        Boolean(attachment.imageBase64),
+      )
+    : [];
+  if (images.length === 0) return text;
+  return [
+    { type: "text", text },
+    ...images.map(
+      (attachment): ModelContentPart => ({
+        type: "image_url",
+        image_url: { url: `data:${attachment.imageMeta?.mimeType ?? "image/png"};base64,${attachment.imageBase64}` },
+      }),
+    ),
+  ];
+}
+
+export const PAINTING_NEEDS_VISION_MESSAGE =
+  "The current model's vision capability is absent or can't be determined, so it will only receive a text description of this image. Text descriptions may not be enough to properly convey what the image shows — consider a vision-capable model or a frontier route for sending images.";
+
+/**
+ * A painting send is blocked only when the active route is text-only AND the
+ * painting carries an image but resolved to no real app entities — the model
+ * would receive neither pixels nor useful references. Paintings with anchors
+ * still travel as pure text context.
+ */
+export function paintingBlockedForTextOnlyRoute(
+  attachments: SmartPasteAttachment[],
+  supportsVision: boolean,
+): boolean {
+  if (supportsVision) return false;
+  return attachments.some(
+    (attachment) =>
+      attachment.kind === "painting" && Boolean(attachment.imageBase64) && attachment.hasUsefulAnchors === false,
+  );
 }
 
 export function buildSmartPasteModelContent(
   content: string,
   attachments: SmartPasteAttachment[],
+  visionCapable = false,
 ): string {
   const context = attachments
-    .map((attachment, index) => attachmentModelContext(attachment, index))
+    .map((attachment, index) => attachmentModelContext(attachment, index, visionCapable))
     .join("\n\n---\n\n");
-  return [content.trim(), "Attached document context:", context].filter(Boolean).join("\n\n");
+  return [content.trim(), "Attached context:", context].filter(Boolean).join("\n\n");
 }
 
-export function attachmentModelContext(attachment: SmartPasteAttachment, index: number): string {
+export function attachmentModelContext(
+  attachment: SmartPasteAttachment,
+  index: number,
+  visionCapable = false,
+): string {
+  if (attachment.kind === "painting") {
+    const caveat =
+      attachment.imageBase64 && visionCapable
+        ? "The annotated screenshot is attached as an image alongside this manifest."
+        : "Note: the raster image is not included in your context; rely on the labels, notes, and references below.";
+    return [attachment.text.trim(), caveat].filter(Boolean).join("\n\n");
+  }
+  if (attachment.kind === "image") {
+    const meta = attachment.imageMeta;
+    const description = `Image attachment: ${attachment.filename}${meta ? ` (${meta.width}×${meta.height} ${meta.mimeType})` : ""}`;
+    return visionCapable
+      ? `${description} — attached as an image.`
+      : `${description} — this model cannot see images, so the picture is not included.`;
+  }
   const summary = attachment.summary?.trim();
   const retrievedChunks = attachment.retrievedChunks ?? [];
   if (attachment.rag?.status === "ready" && retrievedChunks.length > 0) {
@@ -523,7 +630,10 @@ export function attachmentModelContext(attachment: SmartPasteAttachment, index: 
 }
 
 /** Append context to the LAST user payload message (a new system-like turn
- *  between user turns breaks strict chat templates — Electron parity). */
+ *  between user turns breaks strict chat templates — Electron parity).
+ *  Multimodal array content gets the context appended to its first text part
+ *  (or a new text part); image parts pass through untouched — never
+ *  stringified into "[object Object]". */
 export function appendToLastUserPayloadMessage(payload: ChatMessage[], context: string): ChatMessage[] {
   let lastUserIndex = -1;
   for (let index = payload.length - 1; index >= 0; index -= 1) {
@@ -533,13 +643,31 @@ export function appendToLastUserPayloadMessage(payload: ChatMessage[], context: 
     }
   }
   if (lastUserIndex < 0) return payload;
-  return payload.map((message, index) =>
-    index === lastUserIndex ? { ...message, content: `${message.content}\n\n${context}` } : message,
-  );
+  return payload.map((message, index) => {
+    if (index !== lastUserIndex) return message;
+    if (Array.isArray(message.content)) {
+      const parts = message.content as ModelContentPart[];
+      const firstTextIndex = parts.findIndex((part) => part.type === "text");
+      const nextParts =
+        firstTextIndex >= 0
+          ? parts.map((part, partIndex) =>
+              partIndex === firstTextIndex && part.type === "text"
+                ? { ...part, text: `${part.text}\n\n${context}` }
+                : part,
+            )
+          : [...parts, { type: "text", text: context } satisfies ModelContentPart];
+      return { ...message, content: nextParts };
+    }
+    return { ...message, content: `${String(message.content ?? "")}\n\n${context}` };
+  });
 }
 
-export function buildPayloadMessages(systemPrompt: string, messages: ChatTimelineMessage[]): ChatMessage[] {
-  const payload = toModelHistory(messages);
+export function buildPayloadMessages(
+  systemPrompt: string,
+  messages: ChatTimelineMessage[],
+  visionCapable = false,
+): ChatMessage[] {
+  const payload = toModelHistory(messages, visionCapable);
   const trimmedPrompt = systemPrompt.trim();
   return trimmedPrompt ? [{ role: "system", content: trimmedPrompt }, ...payload] : payload;
 }
@@ -731,6 +859,10 @@ function normalizeInteractionMode(mode: string | null | undefined): InteractionM
   return mode === "agentic" || mode === "code" ? mode : "caveman";
 }
 
+function normalizeEditPolicy(policy: string | null | undefined): EditPolicy {
+  return policy === "staging" ? "staging" : "ledger";
+}
+
 function sessionTitleForSave(state: Pick<ChatHistoryStore, "sessionTitle" | "messages">): string {
   if (state.sessionTitle.trim()) return state.sessionTitle.trim();
   const firstUser = state.messages.find((message) => message.role === "user" && message.content.trim());
@@ -753,6 +885,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   sessionListRefreshToken: 0,
   interactionMode: "caveman",
   workspaceRoot: null,
+  editPolicy: "ledger",
   modeEventSequence: 0,
   messages: [],
   activeRequestId: null,
@@ -770,6 +903,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   smartPasteAttachments: [],
   smartPasteError: null,
   smartPasteSinkHits: 0,
+  visionWarning: null,
   lastCopiedMessageId: null,
   lastCopiedText: "",
   generationParams: DEFAULT_CHAT_PARAMS,
@@ -827,6 +961,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: 0,
       interactionMode: normalizeInteractionMode(session.interactionMode),
       workspaceRoot: session.workspaceRoot ?? null,
+      editPolicy: normalizeEditPolicy(session.editPolicy),
       modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
@@ -858,6 +993,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       contextSize: session.contextSize,
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
       workspaceRoot: state.workspaceRoot ?? session.workspaceRoot ?? null,
+      editPolicy: state.editPolicy ?? normalizeEditPolicy(session.editPolicy),
       sessionListRefreshToken: state.sessionListRefreshToken + 1 }));
     return session.sessionId;
   },
@@ -876,7 +1012,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: freshState.compactBoundaryMessageCount,
       title: sessionTitleForSave(freshState),
       interactionMode: freshState.interactionMode,
-      workspaceRoot: freshState.workspaceRoot });
+      workspaceRoot: freshState.workspaceRoot,
+      editPolicy: freshState.editPolicy });
     set((current) => ({
       sessionId: saved.sessionId,
       sessionCreatedAt: saved.createdAt,
@@ -886,6 +1023,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: saved.compactBoundaryMessageCount,
       sessionTitle: displaySessionTitle(saved.title),
       workspaceRoot: saved.workspaceRoot ?? null,
+      editPolicy: normalizeEditPolicy(saved.editPolicy),
       sessionListRefreshToken: current.sessionListRefreshToken + 1 }));
     return saved;
   },
@@ -902,6 +1040,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: session.compactBoundaryMessageCount,
       interactionMode: normalizeInteractionMode(session.interactionMode),
       workspaceRoot: session.workspaceRoot ?? null,
+      editPolicy: normalizeEditPolicy(session.editPolicy),
       messages: session.messages.map(restoreSessionMessage).filter((message) => !isModeSwitchNotice(message)),
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -962,6 +1101,17 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     }
   },
 
+  setEditPolicyForSession: async (editPolicy, options = {}) => {
+    set({ editPolicy });
+    if (options.persist !== false) {
+      await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface (backend emits SESSION_WRITE_FAILED) rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
+    }
+  },
+
   listSessions: () => listSessionsCommand(),
 
   deleteSessionById: async (sessionId) => {
@@ -979,6 +1129,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         compactBoundaryMessageCount: 0,
         interactionMode: "caveman",
         workspaceRoot: null,
+        editPolicy: "ledger",
         modeEventSequence: 0,
         messages: [],
         activeRequestId: null,
@@ -1013,6 +1164,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: 0,
       interactionMode: "caveman",
       workspaceRoot: null,
+      editPolicy: "ledger",
       modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
@@ -1186,6 +1338,27 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         noModelMessage: NO_MODEL_MESSAGE };
     }
 
+    // An image is attached but the active model can't (or can't provably)
+    // see it. Never silently downgrade to the text manifest as if the model
+    // saw the pixels — surface a warning and require an explicit Send Anyway.
+    const imageNeedsVision = attachments.some(
+      (attachment) => attachment.kind === "painting" && Boolean(attachment.imageBase64),
+    );
+    if (imageNeedsVision && status.supportsVision !== true && !options.acceptVisionWarning) {
+      set({ visionWarning: { content, options } });
+      return {
+        kind: "visionWarning",
+        requestId: null,
+        assistantMessageId: "",
+        payloadMessages: [],
+        cavemanPrompt: null,
+        run: null,
+        stopped: false,
+        contentLength: 0,
+        reasoningLength: 0,
+        noModelMessage: PAINTING_NEEDS_VISION_MESSAGE };
+    }
+
     const cavemanPrompt = await readCavemanPrompt(mode);
     const requestId = createInferenceRequestId("chat");
     await confirmPlaintextSecretIfRequested({
@@ -1213,7 +1386,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       answerStarted: false,
       createdAt: Date.now() };
     const nextMessages = [...baseMessages, userMessage, assistantMessage];
-    let payloadMessages = buildPayloadMessages(buildSystemPrompt(cavemanPrompt.content, get().incognito), nextMessages);
+    let payloadMessages = buildPayloadMessages(
+      buildSystemPrompt(cavemanPrompt.content, get().incognito),
+      nextMessages,
+      status.supportsVision === true,
+    );
     if ((mode === "agentic" || mode === "code") && looksLikeTaskStateFollowUp(userContent)) {
       // Status/follow-up questions get current Task Board context appended to
       // the model payload only (never the visible bubble), so CAVEMAN can
@@ -1392,7 +1569,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           // carry a non-null hostMessageId.
           hostMessageId: assistantMessage.id,
           // F3: bind any approved Tier-3 plaintext grant to this session+request.
-          sessionId: get().sessionId ?? undefined });
+          sessionId: get().sessionId ?? undefined,
+          interactionMode: mode });
       flushTimelineRun(requestId);
       const stopped = run.done?.finishReason === "abort";
       const generationMetrics = generationMetricsTracker.complete(Date.now());
@@ -1510,6 +1688,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       compactBoundaryMessageCount: 0,
       interactionMode: "caveman",
       workspaceRoot: null,
+      editPolicy: "ledger",
       modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
@@ -1627,6 +1806,53 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     return nextAttachment;
   },
 
+  addPaintingAttachment: async ({ manifest, imageBase64, title, objectCount, imageMeta, hasUsefulAnchors }) => {
+    // Cave Painting attachments carry the manifest as text plus the annotated
+    // raster (delivered only to vision-capable models). No RAG chunking — the
+    // manifest is already concise, structured context.
+    const attachment: SmartPasteAttachment = {
+      id: createChatMessageId("cave-painting"),
+      filename: "cave-painting.md",
+      text: manifest,
+      characterCount: manifest.length,
+      mode: "context",
+      createdAt: Date.now(),
+      kind: "painting",
+      imageBase64: imageBase64 ?? undefined,
+      imageMeta,
+      hasUsefulAnchors,
+      displayLabel: `Cave Painting · ${objectCount} mark${objectCount === 1 ? "" : "s"}${imageBase64 ? " · image" : ""} — ${title}`,
+    };
+    set((state) => ({
+      smartPasteError: null,
+      smartPasteAttachments: [...state.smartPasteAttachments, attachment],
+    }));
+    return attachment;
+  },
+
+  addImageAttachment: ({ imageBase64, meta, filename }) => {
+    // Pasted screenshots and image files are plain image attachments — not
+    // Cave Paintings. No text body, no RAG; the pixels are the content.
+    const name = filename ?? `pasted-image-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.${meta.mimeType.split("/")[1]}`;
+    const attachment: SmartPasteAttachment = {
+      id: createChatMessageId("image-attachment"),
+      filename: name,
+      text: "",
+      characterCount: 0,
+      mode: "context",
+      createdAt: Date.now(),
+      kind: "image",
+      imageBase64,
+      imageMeta: meta,
+      displayLabel: `Image · ${meta.width}×${meta.height} — ${name}`,
+    };
+    set((state) => ({
+      smartPasteError: null,
+      smartPasteAttachments: [...state.smartPasteAttachments, attachment],
+    }));
+    return attachment;
+  },
+
   closeSmartPaste: () => {
     set({ smartPasteModal: null, smartPasteError: null });
   },
@@ -1701,6 +1927,15 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
   clearSmartPasteAttachments: () => {
     set({ smartPasteAttachments: [], smartPasteError: null });
+  },
+  confirmVisionWarningSend: async () => {
+    const warning = get().visionWarning;
+    if (!warning) return null;
+    set({ visionWarning: null });
+    return get().sendMessage(warning.content, { ...warning.options, acceptVisionWarning: true });
+  },
+  cancelVisionWarning: () => {
+    set({ visionWarning: null });
   },
   clearPendingAnchor: () => {
     set({ pendingAnchorUserMessageId: null });

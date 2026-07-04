@@ -1,5 +1,6 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { InteractionMode } from "../stores/chatHistoryStore";
 
 export const INFERENCE_EVENTS = {
   token: "inference-token",
@@ -60,6 +61,9 @@ export interface InferenceStatus {
   /** Set when a separate sub-agent route is active (different from the caveman route). */
   subagentModelId?: string | null;
   subagentRoute?: string | null;
+  /** True when the active route can deliver images to the model (local mmproj,
+   *  or a frontier provider whose request path preserves image parts). */
+  supportsVision?: boolean;
 }
 
 export interface TokenCountPayload {
@@ -102,6 +106,15 @@ export interface InferenceErrorPayload {
 
 
 
+export interface ImageTokenSourceBreakdown {
+  /** Accounting-rule label, e.g. "anthropic-formula" or "fallback-unparseable". */
+  source: string;
+  /** How many image parts this rule charged. */
+  images: number;
+  /** Summed image tokens attributed to this rule. */
+  tokens: number;
+}
+
 export interface ContextGuardResult {
   allowed: boolean;
   reason: string;
@@ -110,6 +123,8 @@ export interface ContextGuardResult {
   payloadTokens: number;
   percent: number;
   autoCompactRecommended: boolean;
+  /** Per-rule attribution of the image tokens inside payloadTokens; empty when no images. */
+  imageTokenSources: ImageTokenSourceBreakdown[];
 }
 
 
@@ -131,6 +146,7 @@ export async function inferenceGenerate(
   requestId: string,
   hostMessageId?: string,
   sessionId?: string,
+  interactionMode?: InteractionMode,
 ): Promise<InferenceDonePayload> {
   // hostMessageId is the backend-owned correlation for the assistant chat
   // bubble this run's tool timeline renders inside; forwarded so every
@@ -143,6 +159,7 @@ export async function inferenceGenerate(
     requestId,
     hostMessageId,
     sessionId,
+    interactionMode,
   });
 }
 

@@ -835,6 +835,13 @@ function LocalModelPanel() {
                     dataKey="embedding-model-select"
                   />
                 </div>
+                <SelectRow
+                  label="Vision capability"
+                  value={profile.vision === true ? "yes" : profile.vision === false ? "no" : ""}
+                  options={["", "yes", "no"]}
+                  labels={["Unknown", "Vision-capable (native multimodal)", "Text-only"]}
+                  onChange={(value) => updateProfile({ vision: value === "" ? null : value === "yes" })}
+                />
                 <div className="my-1 h-px bg-[rgba(77,184,200,0.08)]" />
                 {splitError && (
                   <p data-tensor-split-error className="mono m-0 text-[10px] font-semibold text-[var(--status-red)]">

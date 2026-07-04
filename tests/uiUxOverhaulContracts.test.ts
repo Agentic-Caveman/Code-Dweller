@@ -170,7 +170,7 @@ describe("Phase 3 UI primitives", () => {
       ["PanelHeader.tsx", "export function PanelHeader"],
       ["Menu.tsx", "export function Menu"],
       ["SessionCard.tsx", "export function SessionCard"],
-      ["CodeBlock.tsx", "export function CodeBlock"],
+      ["CodeBlock.tsx", "export const CodeBlock = memo("],
       ["tones.ts", "export const toneVar"],
     ] as const;
 
@@ -241,15 +241,14 @@ describe("Phase 5 surface redesigns", () => {
     expect(appSource).toContain("Current context usage");
   });
 
-  test("agent and code viewports have designed idle and code credibility states", () => {
-    expect(agentViewportSource).toContain("AgentViewportIdleState");
-    expect(agentViewportSource).toContain("IDLE");
-    expect(agentViewportSource).toContain("Show raw status");
-    expect(agentViewportSource).toContain("Persona");
-    expect(agentViewportSource).toContain("Knowledge graph");
-    expect(agentViewportSource).toContain("Live feed");
-    expect(agentViewportSource).toContain("from \"./ui/CodeBlock\"");
-    expect(agentViewportSource).toContain("<CodeBlock");
+  test("the unified viewport status tab is a live dashboard with a raw disclosure and code credibility states", () => {
+    expect(agentViewportSource).toContain("data-viewport-status-tab");
+    expect(agentViewportSource).toContain("data-status-state-pill");
+    expect(agentViewportSource).toContain("Raw status");
+    expect(agentViewportSource).toContain("data-status-activity-feed");
+    expect(agentViewportSource).toContain("data-status-meters-rail");
+    expect(agentViewportSource).toContain("from \"./ui/VirtualizedLineSurface\"");
+    expect(agentViewportSource).toContain("<VirtualizedCode");
     expect(agentViewportSource).toContain("READ ONLY");
   });
 

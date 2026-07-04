@@ -156,6 +156,7 @@ fn normalize_profile(profile: ModelProfile) -> ModelProfile {
         ctx_size: Some(profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)),
         threads: profile.threads,
         mmproj: non_empty(profile.mmproj),
+        vision: profile.vision,
         embedding_model_id: non_empty(profile.embedding_model_id),
         embedding_mode: Some(profile.embedding_mode.unwrap_or(false)),
         flash_attention: Some(profile.flash_attention.unwrap_or(DEFAULT_FLASH_ATTENTION)),

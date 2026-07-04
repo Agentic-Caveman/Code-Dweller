@@ -4,18 +4,28 @@ export const CODE_MODE_COMMANDS = {
   setWorkspaceRoot: "set_workspace_root",
   getWorkspaceRoot: "get_workspace_root",
   workspaceTree: "workspace_tree",
+  getEditPolicy: "get_edit_policy",
+  setEditPolicy: "set_edit_policy",
   pendingDiffs: "pending_diffs",
+  appliedDiffs: "applied_diffs",
   readWorkspaceFile: "read_workspace_file",
   registerPendingDiff: "register_pending_diff",
   acceptDiff: "accept_diff",
   acceptAllDiffs: "accept_all_diffs",
   rejectDiff: "reject_diff",
+  appliedDiffPreview: "applied_diff_preview",
+  undoAppliedDiff: "undo_applied_diff",
+  undoAllAppliedDiffs: "undo_all_applied_diffs",
   workspaceGitDiff: "workspace_git_diff",
   workspaceGitStatus: "workspace_git_status",
   workspaceGitBranches: "workspace_git_branches",
   workspaceGitCheckoutBranch: "workspace_git_checkout_branch",
   workspaceGitCreateAndCheckoutBranch: "workspace_git_create_and_checkout_branch",
+  workspaceAbsolutePath: "workspace_absolute_path",
+  revealWorkspacePath: "reveal_workspace_path",
 } as const;
+
+export type EditPolicy = "ledger" | "staging";
 
 export interface WorkspaceRootState {
   root?: string | null;
@@ -28,6 +38,8 @@ export interface WorkspaceFileEntry {
   added: number;
   removed: number;
   pending: boolean;
+  untracked: boolean;
+  modified: boolean;
 }
 
 export interface WorkspaceTree {
@@ -36,6 +48,8 @@ export interface WorkspaceTree {
   files: WorkspaceFileEntry[];
   aggregateAdded: number;
   aggregateRemoved: number;
+  truncated: boolean;
+  limit: number;
 }
 
 export interface PendingDiff {
@@ -46,6 +60,15 @@ export interface PendingDiff {
   removed: number;
   registeredAt: string;
   previewRows?: PendingDiffPreviewRow[];
+  // Assistant/host message id of the turn that created this staged edit, kept so
+  // acceptance preserves turn correlation for workspace restore.
+  turnId?: string | null;
+}
+
+export interface AppliedDiffPreview {
+  path: string;
+  diff: string;
+  truncated: boolean;
 }
 
 export interface PendingDiffPreviewRow {
@@ -62,6 +85,16 @@ export interface WorkspaceFileContent {
   sizeBytes: number;
   limitBytes: number;
   message?: string | null;
+}
+
+export interface AppliedDiff {
+  path: string;
+  snapshotPath: string;
+  added: number;
+  removed: number;
+  turnId?: string | null;
+  appliedAt: string;
+  existed: boolean;
 }
 
 export interface ApplyDiffResult {
@@ -119,8 +152,20 @@ export async function codeModeWorkspaceTree(): Promise<WorkspaceTree> {
   return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.workspaceTree);
 }
 
+export async function codeModeGetEditPolicy(): Promise<EditPolicy> {
+  return invoke<EditPolicy>(CODE_MODE_COMMANDS.getEditPolicy);
+}
+
+export async function codeModeSetEditPolicy(policy: EditPolicy): Promise<EditPolicy> {
+  return invoke<EditPolicy>(CODE_MODE_COMMANDS.setEditPolicy, { policy });
+}
+
 export async function codeModePendingDiffs(): Promise<PendingDiff[]> {
   return invoke<PendingDiff[]>(CODE_MODE_COMMANDS.pendingDiffs);
+}
+
+export async function codeModeAppliedDiffs(): Promise<AppliedDiff[]> {
+  return invoke<AppliedDiff[]>(CODE_MODE_COMMANDS.appliedDiffs);
 }
 
 export async function codeModeReadWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
@@ -143,8 +188,28 @@ export async function codeModeRejectDiff(path: string): Promise<WorkspaceTree> {
   return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.rejectDiff, { path });
 }
 
+export async function codeModeAppliedDiffPreview(path: string): Promise<AppliedDiffPreview> {
+  return invoke<AppliedDiffPreview>(CODE_MODE_COMMANDS.appliedDiffPreview, { path });
+}
+
+export async function codeModeUndoAppliedDiff(path: string): Promise<WorkspaceTree> {
+  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.undoAppliedDiff, { path });
+}
+
+export async function codeModeUndoAllAppliedDiffs(): Promise<WorkspaceTree> {
+  return invoke<WorkspaceTree>(CODE_MODE_COMMANDS.undoAllAppliedDiffs);
+}
+
 export async function codeModeWorkspaceGitDiff(scope: GitDiffScopeInput): Promise<WorkspaceGitDiff> {
   return invoke<WorkspaceGitDiff>(CODE_MODE_COMMANDS.workspaceGitDiff, { scope });
+}
+
+export async function codeModeWorkspaceAbsolutePath(path: string): Promise<string> {
+  return invoke<string>(CODE_MODE_COMMANDS.workspaceAbsolutePath, { path });
+}
+
+export async function codeModeRevealWorkspacePath(path: string): Promise<void> {
+  return invoke<void>(CODE_MODE_COMMANDS.revealWorkspacePath, { path });
 }
 
 export async function codeModeWorkspaceGitStatus(): Promise<WorkspaceGitStatus> {

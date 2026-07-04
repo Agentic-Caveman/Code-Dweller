@@ -1,50 +1,69 @@
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Circle,
   Clock,
   Code2,
   Diff,
   Eye,
   FileText,
+  Maximize2,
   Radio,
+  RotateCcw,
   Sparkles,
   Terminal,
   UserRound,
+  X,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStream";
 import type { TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "../stores/taskBoardStore";
+import { useCenterStageStore } from "../stores/centerStageStore";
 import { BrowserViewportPanel } from "./BrowserViewportPanel";
 import { useCodeModeStore, type ObservedFileRead } from "../stores/codeModeStore";
-import { diffScopeLabel, type DiffScope } from "../lib/workspaceTreeModel";
-import { codeModeGetWorkspaceRoot, type PendingDiff, type WorkspaceFileContent, type WorkspaceGitDiff } from "../ipc/codeMode";
+import { useChatHistoryStore } from "../stores/chatHistoryStore";
+import { useViewportSessionEventStore, type SessionViewportEvent } from "../stores/viewportSessionEventStore";
+import { diffScopeLabel, pathsInScope, type DiffScope } from "../lib/workspaceTreeModel";
+import { codeModeAppliedDiffPreview, codeModeGetWorkspaceRoot, type AppliedDiff, type PendingDiff, type WorkspaceFileContent, type WorkspaceGitDiff } from "../ipc/codeMode";
 import { buildLiveDiffRenderState } from "../lib/liveDiffModel";
+import { buildDiffRows } from "../lib/diffRowsModel";
 import type { GitDiffLine, GitDiffLineType } from "../lib/gitDiffModel";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
-import { CodeBlock } from "./ui/CodeBlock";
+import { VirtualizedCode } from "./ui/VirtualizedLineSurface";
+import { eventTab, observationTab, isRecord, obsType, type ViewportTabId, type ObservationRecord } from "../lib/viewportEventRouting";
 
-type ViewportTabId = "live_diff" | "status" | "code" | "terminal" | "browser" | "reasoning";
-type ObservationRecord = Record<string, unknown>;
+export type { ViewportTabId, ObservationRecord };
 
-const BASE_TABS = [
-  { id: "status", label: "STATUS", icon: Activity },
-  { id: "code", label: "CODE", icon: Code2 },
-  { id: "terminal", label: "TERMINAL", icon: Terminal },
-  { id: "browser", label: "BROWSER", icon: Eye },
-  { id: "reasoning", label: "REASONING", icon: Sparkles },
-] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
+const SESSION_BINDING = "session" as const;
+type TaskBinding = string;
+type ViewportBinding = typeof SESSION_BINDING | TaskBinding;
 
-const CODE_TABS = [
+const UNIFIED_TABS = [
+  { id: "status", label: "Status", icon: Activity },
   { id: "live_diff", label: "Live Diff", icon: Diff },
   { id: "code", label: "Code", icon: Code2 },
   { id: "terminal", label: "Terminal", icon: Terminal },
   { id: "browser", label: "Browser", icon: Eye },
   { id: "reasoning", label: "Reasoning", icon: Sparkles },
 ] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
+
+function sessionEventToObservation(entry: SessionViewportEvent): ObservationRecord {
+  const event = entry.event as Record<string, unknown>;
+  return {
+    ...event,
+    type: event.type ?? entry.type,
+    // Surface the correlation ids the ring buffer already extracted so the
+    // Reasoning tab can coalesce contiguous streamed chunks by segment.
+    requestId: event.requestId ?? event.request_id ?? entry.requestId ?? undefined,
+    hostMessageId: event.hostMessageId ?? event.host_message_id ?? entry.hostMessageId ?? undefined,
+  };
+}
 
 const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {
   live_diff: false,
@@ -119,16 +138,8 @@ function taskKey(task: TaskBoardTask) {
   return task.taskId || task.id;
 }
 
-function isRecord(value: unknown): value is ObservationRecord {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
 function asRecords(values: unknown[] | undefined): ObservationRecord[] {
   return (values ?? []).filter(isRecord);
-}
-
-function obsType(observation: ObservationRecord): string {
-  return String(observation.type ?? observation.eventType ?? "");
 }
 
 function obsString(observation: ObservationRecord, key: string): string {
@@ -158,25 +169,6 @@ function nestedArray(observation: ObservationRecord, key: string): string[] {
 function observationBelongsToTask(event: ExecutionEvent, taskId: string) {
   const eventTaskId = String(event.taskId ?? event.task_id ?? event.id ?? "");
   return !eventTaskId || eventTaskId === taskId;
-}
-
-function eventTab(event: ExecutionEvent): ViewportTabId {
-  const type = String(event.type ?? "").toLowerCase();
-  if (type.includes("browser") || type.includes("debug")) return "browser";
-  if (type.includes("command") || type.includes("terminal") || type.includes("tool")) return "terminal";
-  if (type.includes("reason")) return "reasoning";
-  if (type.includes("diff")) return "live_diff";
-  if (type.includes("code") || type.includes("file")) return "code";
-  return "status";
-}
-
-function observationTab(observation: ObservationRecord): ViewportTabId {
-  const type = obsType(observation);
-  if (type === "browserAction") return "browser";
-  if (type === "commandRan" || type === "toolExecuted") return "terminal";
-  if (type === "reasoningStep") return "reasoning";
-  if (type === "codeActivity") return "code";
-  return "status";
 }
 
 function isLiveTask(task: TaskBoardTask | null): boolean {
@@ -211,21 +203,17 @@ function languageFromPath(path: string | null): string {
   return map[ext] ?? "text";
 }
 
-function countByType(observations: ObservationRecord[], type: string) {
-  return observations.filter((observation) => obsType(observation) === type).length;
-}
-
 export function AgentViewportPanel({
   panelId,
   mode,
   rightOffset,
   PanelChrome,
 }: {
-  panelId: "agentViewport" | "codeViewport";
+  panelId: "viewport";
   mode: "docked" | "detached";
   rightOffset?: number;
   PanelChrome: (props: {
-    panelId: "agentViewport" | "codeViewport";
+    panelId: "viewport";
     mode: "docked" | "detached";
     rightOffset?: number;
     children: ReactNode;
@@ -233,12 +221,12 @@ export function AgentViewportPanel({
 }) {
   useTransitionLifecycle("AgentViewportPanel", { mode });
   const initialTaskId = useMemo(() => new URLSearchParams(window.location.search).get("taskId") ?? "", []);
-  // Viewport identity is fixed by panel id, not by interaction mode: the Code
-  // Viewport always renders the live-diff/code experience and the Agentic
-  // Viewport always renders the task-centric experience.
-  const isCodeViewport = panelId === "codeViewport";
-  const [selectedTaskId, setSelectedTaskId] = useState(initialTaskId);
-  const [activeTab, setActiveTabState] = useState<ViewportTabId>(() => (isCodeViewport ? "live_diff" : "status"));
+  const interactionMode = useChatHistoryStore((state) => state.interactionMode);
+  const [selectedBinding, setSelectedBinding] = useState<ViewportBinding>(initialTaskId || SESSION_BINDING);
+  const isSessionBinding = selectedBinding === SESSION_BINDING;
+  const [activeTab, setActiveTabState] = useState<ViewportTabId>(() =>
+    interactionMode === "code" ? "live_diff" : "status",
+  );
   const [activityByTab, setActivityByTab] = useState<Record<ViewportTabId, boolean>>(EMPTY_ACTIVITY);
   const activitySeedRef = useRef("");
   const liveRef = useRef({ activeTab: "status" as ViewportTabId, selectedTaskId: "", live: false });
@@ -246,12 +234,22 @@ export function AgentViewportPanel({
   const observationsByTask = useTaskBoardStore((state) => state.observationsByTask);
   const loadSnapshot = useTaskBoardStore((state) => state.loadSnapshot);
   const loadObservations = useTaskBoardStore((state) => state.loadObservations);
+  const sessionEvents = useViewportSessionEventStore((state) => state.events);
+  const ensureSessionSubscribed = useViewportSessionEventStore((state) => state.ensureSubscribed);
   const codePendingDiffs = useCodeModeStore((state) => state.pendingDiffs);
   const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
   const codeActiveFileContent = useCodeModeStore((state) => state.activeFileContent);
   const codeActiveFilePreview = useCodeModeStore((state) => state.activeFilePreview);
   const codeActiveFileObservation = useCodeModeStore((state) => state.activeFileObservation);
   const acceptAllCodeDiffs = useCodeModeStore((state) => state.acceptAllDiffs);
+  const codeAppliedDiffs = useCodeModeStore((state) => state.appliedDiffs);
+  const acceptCodeDiff = useCodeModeStore((state) => state.acceptDiff);
+  const rejectCodeDiff = useCodeModeStore((state) => state.rejectDiff);
+  const rejectAllCodeDiffs = useCodeModeStore((state) => state.rejectAllDiffs);
+  const undoCodeDiff = useCodeModeStore((state) => state.undoAppliedDiff);
+  const undoAllCodeDiffs = useCodeModeStore((state) => state.undoAllAppliedDiffs);
+  const liveDiffFocusNonce = useCodeModeStore((state) => state.liveDiffFocusNonce);
+  const codeTabFocusNonce = useCodeModeStore((state) => state.codeTabFocusNonce);
   const diffScope = useCodeModeStore((state) => state.diffScope);
   const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
   const gitDiff = useCodeModeStore((state) => state.gitDiff);
@@ -259,33 +257,34 @@ export function AgentViewportPanel({
   const gitDiffError = useCodeModeStore((state) => state.gitDiffError);
   const loadGitDiff = useCodeModeStore((state) => state.loadGitDiff);
   const codeWorkspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
-  const tabs = isCodeViewport ? CODE_TABS : BASE_TABS;
 
-  useCodeViewportWorkspaceHydration(isCodeViewport);
+  useCodeViewportWorkspaceHydration(true);
+
+  useEffect(() => {
+    ensureSessionSubscribed();
+  }, [ensureSessionSubscribed]);
 
   const selectedTask = useMemo(
-    () => tasks.find((task) => taskKey(task) === selectedTaskId) ?? null,
-    [selectedTaskId, tasks],
+    () => (isSessionBinding ? null : tasks.find((task) => taskKey(task) === selectedBinding) ?? null),
+    [isSessionBinding, selectedBinding, tasks],
   );
-  const selectedTaskKey = selectedTask ? taskKey(selectedTask) : selectedTaskId;
-  const observations = useMemo(
+  const selectedTaskKey = selectedTask ? taskKey(selectedTask) : isSessionBinding ? "" : selectedBinding;
+  const taskObservations = useMemo(
     () => asRecords(observationsByTask[selectedTaskKey]),
     [observationsByTask, selectedTaskKey],
   );
-  const live = isLiveTask(selectedTask);
-  const historical = Boolean(selectedTask && !live);
+  const sessionObservations = useMemo(
+    () => sessionEvents.map(sessionEventToObservation),
+    [sessionEvents],
+  );
+  const observations = isSessionBinding ? sessionObservations : taskObservations;
+  const live = isSessionBinding ? true : isLiveTask(selectedTask);
+  const historical = Boolean(!isSessionBinding && selectedTask && !live);
 
   useEffect(() => {
     ensureTaskBoardSubscription();
     void loadSnapshot().catch(() => undefined);
   }, [loadSnapshot]);
-
-  useEffect(() => {
-    if (tasks.length === 0) return;
-    if (selectedTask) return;
-    const preferred = tasks.find((task) => task.status === "active") ?? tasks[0];
-    setSelectedTaskId(taskKey(preferred));
-  }, [selectedTask, tasks]);
 
   useEffect(() => {
     if (!selectedTaskKey) return;
@@ -297,18 +296,27 @@ export function AgentViewportPanel({
   }, [activeTab, live, selectedTaskKey]);
 
   useEffect(() => {
-    if (isCodeViewport && activeTab === "status") {
-      setActiveTabState("live_diff");
-    }
-    if (!isCodeViewport && activeTab === "live_diff") {
-      setActiveTabState("status");
-    }
-  }, [activeTab, codePendingDiffs.length, isCodeViewport]);
-
-  useEffect(() => {
-    if (!isCodeViewport || !codeWorkspaceRoot) return;
+    if (!codeWorkspaceRoot) return;
     void loadGitDiff(diffScope);
-  }, [codeWorkspaceRoot, diffScope, isCodeViewport, loadGitDiff]);
+  }, [codeWorkspaceRoot, diffScope, loadGitDiff]);
+
+  // Review navigation: a bump of the focus nonce (from the composer diff chip)
+  // pulls the viewport onto its Live Diff tab. The initial mount value is
+  // skipped so opening the panel doesn't fight the default tab.
+  const lastFocusNonceRef = useRef(liveDiffFocusNonce);
+  useEffect(() => {
+    if (liveDiffFocusNonce === lastFocusNonceRef.current) return;
+    lastFocusNonceRef.current = liveDiffFocusNonce;
+    setActiveTabState("live_diff");
+  }, [liveDiffFocusNonce]);
+
+  // File select (Project Root tree) pulls the viewport onto its Code tab.
+  const lastCodeFocusNonceRef = useRef(codeTabFocusNonce);
+  useEffect(() => {
+    if (codeTabFocusNonce === lastCodeFocusNonceRef.current) return;
+    lastCodeFocusNonceRef.current = codeTabFocusNonce;
+    setActiveTabState("code");
+  }, [codeTabFocusNonce]);
 
   useEffect(() => {
     let disposed = false;
@@ -346,7 +354,7 @@ export function AgentViewportPanel({
       { ...EMPTY_ACTIVITY },
     );
     setActivityByTab(seeded);
-  }, [activeTab, observations, selectedTaskKey]);
+  }, [activeTab, observations, selectedTaskKey, isSessionBinding]);
 
   function setActiveTab(tab: ViewportTabId) {
     setActiveTabState(tab);
@@ -360,7 +368,7 @@ export function AgentViewportPanel({
   const reasoningObservations = observations.filter((observation) => obsType(observation) === "reasoningStep");
   const selectorLabels = new Set(tasks.map((task) => STATUS_META[task.status]?.label).filter(Boolean));
   const activeFileDiff = codePendingDiffs.find((diff) => diff.path === codeActiveFilePath) ?? null;
-  const agentIdle = !isCodeViewport && !selectedTask;
+  const tabs = UNIFIED_TABS;
 
   return (
     <PanelChrome panelId={panelId} mode={mode} rightOffset={rightOffset}>
@@ -372,7 +380,7 @@ export function AgentViewportPanel({
         data-all-tabs-listen="true"
         data-live-source="execution-event"
         data-historical-source="task-observations"
-        data-code-dweller-tabs={isCodeViewport}
+        data-viewport-binding={selectedBinding}
         data-code-active-file={codeActiveFilePath ?? ""}
         data-code-pending-count={codePendingDiffs.length}
         data-selected-task={selectedTaskKey}
@@ -380,7 +388,7 @@ export function AgentViewportPanel({
         data-observation-count={observations.length}
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
       >
-        <div className={`flex h-11 shrink-0 items-center border-b border-[var(--glass-border)] px-3 ${isCodeViewport ? "gap-0.5" : "gap-1"}`}>
+        <div className="flex h-11 shrink-0 items-center gap-0.5 border-b border-[var(--glass-border)] px-3">
           {tabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -390,11 +398,7 @@ export function AgentViewportPanel({
               data-tab-has-activity={activityByTab[id]}
               onClick={() => setActiveTab(id)}
               title={label}
-              className={`relative flex h-8 min-w-0 shrink-0 items-center gap-1.5 border-b-2 transition ${
-                isCodeViewport
-                  ? "gap-1 px-1.5 text-[10.5px] font-semibold tracking-normal"
-                  : "mono px-2 text-[9.5px] font-semibold uppercase tracking-[0.7px]"
-              } ${
+              className={`relative flex h-8 min-w-0 shrink-0 items-center gap-1.5 border-b-2 transition gap-1 px-1.5 text-[10.5px] font-semibold tracking-normal ${
                 activeTab === id
                   ? "border-[var(--accent-cyan)] text-[var(--accent-cyan)]"
                   : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -415,7 +419,7 @@ export function AgentViewportPanel({
               )}
             </button>
           ))}
-          {isCodeViewport && activeTab === "live_diff" && (
+          {activeTab === "live_diff" && (
             <button
               type="button"
               data-code-mode-accept-all="true"
@@ -431,34 +435,32 @@ export function AgentViewportPanel({
           {activeTab === "live_diff" && (
             <LiveDiffTab
               pendingDiffs={codePendingDiffs}
+              appliedDiffs={codeAppliedDiffs}
               scope={diffScope}
               gitDiff={gitDiff}
               gitDiffLoading={gitDiffLoading}
               gitDiffError={gitDiffError}
               onClearScope={() => setDiffScope(null)}
+              onAcceptDiff={(path) => void acceptCodeDiff(path)}
+              onRejectDiff={(path) => void rejectCodeDiff(path)}
+              onRejectAll={() => void rejectAllCodeDiffs()}
+              onUndoDiff={(path) => void undoCodeDiff(path)}
+              onUndoAll={() => void undoAllCodeDiffs()}
             />
           )}
-          {agentIdle ? (
-            <AgentViewportIdleState>
-              <StatusTab
-                task={selectedTask}
-                observations={observations}
-                statusObservation={statusObservation}
-                live={live}
-                historical={historical}
-              />
-            </AgentViewportIdleState>
-          ) : activeTab === "status" && (
+          {activeTab === "status" && (
             <StatusTab
+              bindingLabel={isSessionBinding ? "This session" : selectedTask?.description ?? "No task selected"}
               task={selectedTask}
               observations={observations}
               statusObservation={statusObservation}
               live={live}
               historical={historical}
+              onNavigateTab={setActiveTab}
             />
           )}
           {activeTab === "code" &&
-            (isCodeViewport ? (
+            (isSessionBinding ? (
               <WorkspaceCodeTab
                 path={codeActiveFilePath}
                 content={codeActiveFileContent}
@@ -477,77 +479,124 @@ export function AgentViewportPanel({
             <ReasoningTab observations={reasoningObservations} live={live} historical={historical} />
           )}
         </div>
-        {!isCodeViewport && (
-          <div
-            data-viewport-task-selector="true"
-            data-selector-secondary-labels={selectorLabels.size > 0}
-            className="shrink-0 border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2"
-          >
-            <div className="mono mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
-              <span>Task selector</span>
-              <span data-task-selector-count={tasks.length}>{tasks.length} tasks</span>
-            </div>
-            <div className="flex max-h-[116px] flex-col gap-1 overflow-auto">
-              {tasks.length === 0 ? (
-                <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.38)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
-                  No task observations loaded
-                </div>
-              ) : (
-                tasks.map((task) => {
-                  const key = taskKey(task);
-                  const meta = STATUS_META[task.status];
-                  const Icon = meta.icon;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      data-viewport-task-option={key}
-                      data-task-status={task.status}
-                      data-task-secondary-label={meta.label}
-                      data-task-active={key === selectedTaskKey}
-                      onClick={() => setSelectedTaskId(key)}
-                      className={`grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
-                        key === selectedTaskKey
-                          ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
-                          : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
-                      }`}
-                    >
-                      <Icon size={12} style={{ color: meta.color }} />
-                      <span className="min-w-0">
-                        <span className="block truncate text-[11px] font-semibold text-[var(--text-primary)]">
-                          {task.description}
-                        </span>
-                        <span className="mono block truncate text-[9px] uppercase tracking-[0.7px]" style={{ color: meta.color }}>
-                          {meta.label}
-                        </span>
-                      </span>
-                      <span className="mono max-w-[96px] truncate text-[9px] text-[var(--text-muted)]">{task.assignedAgent ?? "unassigned"}</span>
-                    </button>
-                  );
-                })
-              )}
-            </div>
+        <div
+          data-viewport-task-selector="true"
+          data-selector-secondary-labels={selectorLabels.size > 0}
+          className="shrink-0 border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2"
+        >
+          <div className="mono mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
+            <span>Binding</span>
+            <span data-task-selector-count={tasks.length}>{tasks.length} tasks</span>
           </div>
-        )}
+          <div className="flex max-h-[132px] flex-col gap-1 overflow-auto">
+            <button
+              type="button"
+              data-viewport-task-option="session"
+              data-task-active={isSessionBinding}
+              onClick={() => setSelectedBinding(SESSION_BINDING)}
+              className={`grid grid-cols-[14px_minmax(0,1fr)] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
+                isSessionBinding
+                  ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
+                  : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
+              }`}
+            >
+              <Radio size={12} className="text-[var(--accent-cyan)]" />
+              <span className="block truncate text-[11px] font-semibold text-[var(--text-primary)]">This session</span>
+            </button>
+            {tasks.map((task) => {
+              const key = taskKey(task);
+              const meta = STATUS_META[task.status];
+              const Icon = meta.icon;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  data-viewport-task-option={key}
+                  data-task-status={task.status}
+                  data-task-secondary-label={meta.label}
+                  data-task-active={key === selectedBinding}
+                  onClick={() => setSelectedBinding(key)}
+                  className={`grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
+                    key === selectedBinding
+                      ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
+                      : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
+                  }`}
+                >
+                  <Icon size={12} style={{ color: meta.color }} />
+                  <span className="min-w-0">
+                    <span className="block truncate text-[11px] font-semibold text-[var(--text-primary)]">
+                      {task.description}
+                    </span>
+                    <span className="mono block truncate text-[9px] uppercase tracking-[0.7px]" style={{ color: meta.color }}>
+                      {meta.label}
+                    </span>
+                  </span>
+                  <span className="mono max-w-[96px] truncate text-[9px] text-[var(--text-muted)]">{task.assignedAgent ?? "unassigned"}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </section>
     </PanelChrome>
   );
 }
 
+function LiveDiffActionButton({
+  label,
+  tone,
+  icon: Icon,
+  onClick,
+}: {
+  label: string;
+  tone: "accept" | "reject" | "undo";
+  icon: LucideIcon;
+  onClick: () => void;
+}) {
+  const toneClass =
+    tone === "accept"
+      ? "border-[rgba(78,201,139,0.34)] bg-[rgba(78,201,139,0.08)] text-[var(--status-green)] hover:border-[rgba(78,201,139,0.6)]"
+      : tone === "reject"
+        ? "border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.08)] text-[var(--status-red)] hover:border-[rgba(217,85,85,0.6)]"
+        : "border-[rgba(224,130,48,0.38)] bg-[rgba(224,130,48,0.1)] text-[var(--status-amber)] hover:border-[rgba(224,130,48,0.6)]";
+  return (
+    <button
+      type="button"
+      data-live-diff-action={tone}
+      onClick={onClick}
+      className={`mono inline-flex shrink-0 items-center gap-1 rounded-[6px] border px-1.5 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.3px] transition ${toneClass}`}
+    >
+      <Icon size={9} /> {label}
+    </button>
+  );
+}
+
 function LiveDiffTab({
   pendingDiffs,
+  appliedDiffs,
   scope,
   gitDiff,
   gitDiffLoading,
   gitDiffError,
   onClearScope,
+  onAcceptDiff,
+  onRejectDiff,
+  onRejectAll,
+  onUndoDiff,
+  onUndoAll,
 }: {
   pendingDiffs: PendingDiff[];
+  appliedDiffs: AppliedDiff[];
   scope: DiffScope;
   gitDiff: WorkspaceGitDiff | null;
   gitDiffLoading: boolean;
   gitDiffError: string | null;
   onClearScope: () => void;
+  onAcceptDiff: (path: string) => void;
+  onRejectDiff: (path: string) => void;
+  onRejectAll: () => void;
+  onUndoDiff: (path: string) => void;
+  onUndoAll: () => void;
 }) {
   // Scope follows the Project Root tree selection: a file shows only its own
   // diff, a folder shows the combined diffs of changed files beneath it.
@@ -558,62 +607,244 @@ function LiveDiffTab({
     gitDiffLoading,
     gitDiffError,
   });
+  const appliedInScope = pathsInScope(appliedDiffs, scope);
+  // "Keep" acknowledges an applied edit without touching disk (Undo is the real
+  // backend action); acknowledged paths drop out of the Applied section.
+  const [keptPaths, setKeptPaths] = useState<ReadonlySet<string>>(new Set());
+  const visibleApplied = appliedInScope.filter((diff) => !keptPaths.has(diff.path));
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
   const pendingCount = renderState.kind === "pending" ? renderState.scopedDiffs.length : 0;
   const gitLineCount = renderState.kind === "git" ? renderState.lines.length : 0;
+  const fileAnchorCount =
+    (renderState.kind === "pending" ? renderState.scopedDiffs.length : 0) + visibleApplied.length;
+
+  function stepChange(direction: 1 | -1) {
+    const container = scrollRef.current;
+    if (!container) return;
+    const anchors = Array.from(container.querySelectorAll<HTMLElement>("[data-live-diff-file]"));
+    if (anchors.length === 0) return;
+    const top = container.getBoundingClientRect().top;
+    // Index of the first anchor at/below the fold, then step from there.
+    const currentIndex = anchors.findIndex((anchor) => anchor.getBoundingClientRect().top - top > 1);
+    const base = currentIndex < 0 ? anchors.length - 1 : currentIndex;
+    const nextIndex = Math.min(Math.max(base + direction, 0), anchors.length - 1);
+    anchors[nextIndex]?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
   return (
     <div
+      ref={scrollRef}
       data-viewport-live-diff-tab="true"
       data-pending-count={pendingCount}
+      data-applied-count={visibleApplied.length}
       data-git-diff-state={renderState.kind}
       data-git-diff-lines={gitLineCount}
       data-diff-scope={scope ? scope.path : ""}
       data-diff-scope-kind={scope ? scope.kind : "all"}
       className="mono h-full overflow-auto py-1.5 text-[10.5px] leading-[1.65]"
     >
-      {scope && (
+      {(scope || fileAnchorCount > 1) && (
         <div className="flex items-center gap-2 px-3 pb-1.5 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
-          <span className="min-w-0 flex-1 truncate">Showing changes in {diffScopeLabel(scope)}</span>
-          <button
-            type="button"
-            data-diff-scope-clear="true"
-            onClick={onClearScope}
-            className="shrink-0 rounded-[5px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
-          >
-            Show all
-          </button>
+          <span className="min-w-0 flex-1 truncate">
+            {scope ? `Showing changes in ${diffScopeLabel(scope)}` : "All changes"}
+          </span>
+          {fileAnchorCount > 1 && (
+            <div data-live-diff-stepper="true" className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                data-live-diff-step="prev"
+                title="Previous change"
+                onClick={() => stepChange(-1)}
+                className="rounded-[5px] border border-[var(--glass-border)] p-0.5 text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+              >
+                <ChevronLeft size={11} />
+              </button>
+              <button
+                type="button"
+                data-live-diff-step="next"
+                title="Next change"
+                onClick={() => stepChange(1)}
+                className="rounded-[5px] border border-[var(--glass-border)] p-0.5 text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+              >
+                <ChevronRight size={11} />
+              </button>
+            </div>
+          )}
+          {scope && (
+            <button
+              type="button"
+              data-diff-scope-clear="true"
+              onClick={onClearScope}
+              className="shrink-0 rounded-[5px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+            >
+              Show all
+            </button>
+          )}
         </div>
       )}
-      {renderState.kind === "pending" ? (
-        renderState.scopedDiffs.map((diff, index) => (
-          <div
-            key={diff.path}
-            data-live-diff-pending-file={diff.path}
-            className={index > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : undefined}
-          >
-            <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
-              <Diff size={10} className="text-[var(--accent-gold)]" />
+
+      {renderState.kind === "pending" && (
+        <section data-live-diff-section="pending">
+          <div className="flex items-center gap-2 px-3 py-1 text-[9px] font-semibold uppercase tracking-[0.9px] text-[var(--text-muted)]">
+            <span className="min-w-0 flex-1 truncate">Pending · {renderState.scopedDiffs.length}</span>
+            <LiveDiffActionButton
+              label="Reject all"
+              tone="reject"
+              icon={X}
+              onClick={onRejectAll}
+            />
+          </div>
+          {renderState.scopedDiffs.map((diff, index) => (
+            <div
+              key={diff.path}
+              data-live-diff-file={diff.path}
+              data-cd-entity="pendingDiff"
+              data-cd-entity-id={`diff:${diff.path}`}
+              data-live-diff-pending-file={diff.path}
+              tabIndex={0}
+              role="group"
+              aria-label={`Pending diff for ${diff.path} — A accept, R reject`}
+              aria-keyshortcuts="A R"
+              onKeyDown={(event) => {
+                const key = event.key.toLowerCase();
+                if (key === "a") {
+                  event.preventDefault();
+                  onAcceptDiff(diff.path);
+                } else if (key === "r") {
+                  event.preventDefault();
+                  onRejectDiff(diff.path);
+                }
+              }}
+              className={`outline-none focus-visible:bg-[rgba(77,184,200,0.06)] ${index > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : ""}`}
+            >
+              <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
+                <Diff size={10} className="text-[var(--accent-gold)]" />
+                <span className="min-w-0 flex-1 truncate">{diff.path}</span>
+                <span className="text-[var(--status-green)]">+{diff.added}</span>
+                <span className="text-[var(--status-red)]">-{diff.removed}</span>
+                <button
+                  type="button"
+                  data-center-stage-expand="diff"
+                  title="Expand"
+                  onClick={() =>
+                    useCenterStageStore.getState().openCenterStage({
+                      kind: "diff",
+                      path: diff.path,
+                      diff: buildDiffRows(diff)
+                        .map((row) => `${row.prefix}${row.code}`)
+                        .join("\n"),
+                    })
+                  }
+                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+                >
+                  <Maximize2 size={9} />
+                </button>
+                <LiveDiffActionButton label="Accept" tone="accept" icon={Check} onClick={() => onAcceptDiff(diff.path)} />
+                <LiveDiffActionButton label="Reject" tone="reject" icon={X} onClick={() => onRejectDiff(diff.path)} />
+              </div>
+              <DiffPreview diff={diff} />
+            </div>
+          ))}
+        </section>
+      )}
+
+      {visibleApplied.length > 0 && (
+        <section data-live-diff-section="applied" className={renderState.kind === "pending" ? "border-t border-[var(--glass-border)] pt-1.5" : undefined}>
+          <div className="flex items-center gap-2 px-3 py-1 text-[9px] font-semibold uppercase tracking-[0.9px] text-[var(--text-muted)]">
+            <span className="min-w-0 flex-1 truncate">Applied this session · {visibleApplied.length}</span>
+            <LiveDiffActionButton label="Undo all" tone="undo" icon={RotateCcw} onClick={onUndoAll} />
+          </div>
+          {visibleApplied.map((diff) => (
+            <div
+              key={`${diff.path}-${diff.appliedAt}`}
+              data-live-diff-file={diff.path}
+              data-live-diff-applied-file={diff.path}
+              data-cd-entity="appliedDiff"
+              data-cd-entity-id={`diff:${diff.path}`}
+              tabIndex={0}
+              role="group"
+              aria-label={`Applied diff for ${diff.path} — K keep, U undo`}
+              aria-keyshortcuts="K U"
+              onKeyDown={(event) => {
+                const key = event.key.toLowerCase();
+                if (key === "k") {
+                  event.preventDefault();
+                  setKeptPaths((prev) => new Set(prev).add(diff.path));
+                } else if (key === "u") {
+                  event.preventDefault();
+                  onUndoDiff(diff.path);
+                }
+              }}
+              className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)] outline-none focus-visible:bg-[rgba(77,184,200,0.06)]"
+            >
+              <Diff size={10} className="text-[var(--status-green)]" />
               <span className="min-w-0 flex-1 truncate">{diff.path}</span>
               <span className="text-[var(--status-green)]">+{diff.added}</span>
               <span className="text-[var(--status-red)]">-{diff.removed}</span>
+              <button
+                type="button"
+                data-center-stage-expand="applied-diff"
+                title="Expand"
+                onClick={() => void openAppliedDiffCenterStage(diff.path)}
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+              >
+                <Maximize2 size={9} />
+              </button>
+              <LiveDiffActionButton
+                label="Keep"
+                tone="accept"
+                icon={Check}
+                onClick={() => setKeptPaths((prev) => new Set(prev).add(diff.path))}
+              />
+              <LiveDiffActionButton label="Undo" tone="undo" icon={RotateCcw} onClick={() => onUndoDiff(diff.path)} />
             </div>
-            <DiffPreview diff={diff} />
-          </div>
-        ))
-      ) : renderState.kind === "git" ? (
-        <div data-live-diff-git-body="true">
+          ))}
+        </section>
+      )}
+
+      {renderState.kind === "git" && (
+        <div data-live-diff-git-body="true" className={visibleApplied.length > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : undefined}>
           <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
             <Diff size={10} className="text-[var(--accent-cyan)]" />
             <span className="min-w-0 flex-1 truncate">Git working tree · {renderState.scopeLabel}</span>
+            <button
+              type="button"
+              data-center-stage-expand="git-diff"
+              title="Expand"
+              onClick={() =>
+                useCenterStageStore.getState().openCenterStage({
+                  kind: "diff",
+                  path: renderState.scopeLabel,
+                  diff: renderState.lines.map((line) => line.text).join("\n"),
+                })
+              }
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+            >
+              <Maximize2 size={9} />
+            </button>
           </div>
           <GitDiffPreview lines={renderState.lines} />
         </div>
-      ) : (
+      )}
+
+      {renderState.kind !== "pending" && renderState.kind !== "git" && visibleApplied.length === 0 && (
         <div className="px-3 py-2">
           <EmptyLine>{renderState.message}</EmptyLine>
         </div>
       )}
     </div>
   );
+}
+
+async function openAppliedDiffCenterStage(path: string) {
+  try {
+    const preview = await codeModeAppliedDiffPreview(path);
+    const diff = preview.truncated ? `${preview.diff}\n… diff truncated for preview` : preview.diff;
+    useCenterStageStore.getState().openCenterStage({ kind: "diff", path, diff });
+  } catch (error) {
+    useCodeModeStore.setState({ lastError: error instanceof Error ? error.message : String(error) });
+  }
 }
 
 function GitDiffPreview({ lines }: { lines: GitDiffLine[] }) {
@@ -666,6 +897,8 @@ function WorkspaceCodeTab({
     <div
       data-viewport-code-tab="true"
       data-code-mode-file={path ?? ""}
+      data-cd-entity={path ? "file" : undefined}
+      data-cd-entity-id={path ? `file:${path}` : undefined}
       data-read-only="true"
       aria-readonly="true"
       className="flex h-full flex-col overflow-hidden bg-[rgba(3,7,13,0.7)]"
@@ -688,8 +921,26 @@ function WorkspaceCodeTab({
           </span>
         )}
         <span className="rounded-[var(--r-sm)] border border-[var(--glass-border)] px-1.5 py-px text-[var(--font-label)] uppercase text-[var(--text-muted)]">READ ONLY</span>
+        {path && !previewTooLarge && (
+          <button
+            type="button"
+            data-center-stage-expand="code"
+            title="Expand"
+            onClick={() =>
+              useCenterStageStore.getState().openCenterStage({
+                kind: "code",
+                path,
+                content: content || "",
+                language: languageFromPath(path),
+              })
+            }
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+          >
+            <Maximize2 size={10} />
+          </button>
+        )}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto p-3">
+      <div className={`min-h-0 flex-1 ${previewTooLarge ? "overflow-auto p-3" : "py-1.5"}`}>
         {previewTooLarge ? (
           <div
             data-code-preview-too-large="true"
@@ -703,7 +954,7 @@ function WorkspaceCodeTab({
             </div>
           </div>
         ) : (
-          <CodeBlock code={content || "No source loaded"} language={languageFromPath(path)} showLineNumbers />
+          <VirtualizedCode code={content || "No source loaded"} language={languageFromPath(path)} showLineNumbers />
         )}
       </div>
     </div>
@@ -747,186 +998,222 @@ function DiffPreview({ diff }: { diff: PendingDiff }) {
   );
 }
 
-function AgentViewportIdleState({ children }: { children: ReactNode }) {
-  return (
-    <div data-agent-viewport-idle="true" className="flex h-full min-h-0 flex-col items-center justify-center gap-3 p-4">
-      <div className="flex flex-col items-center gap-2 text-center">
-        <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent-blue)] shadow-[0_0_16px_rgba(58,123,213,0.5)]" />
-        <div className="mono text-[var(--font-label)] font-semibold uppercase tracking-[1.2px] text-[var(--accent-blue)]">
-          IDLE — no bound task
-        </div>
-        <div className="max-w-[300px] text-[var(--font-ui)] leading-[1.5] text-[var(--text-secondary)]">
-          Start or select a task to bind the Agentic Viewport to live execution state.
-        </div>
-      </div>
-      <details className="w-full max-w-[420px] rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)] p-2">
-        <summary className="mono cursor-pointer text-[var(--font-label)] font-semibold uppercase tracking-[0.8px] text-[var(--text-muted)]">
-          Show raw status
-        </summary>
-        <div className="mt-2 h-[240px] overflow-hidden rounded-[var(--r-sm)] border border-[var(--glass-border)]">
-          {children}
-        </div>
-      </details>
-    </div>
-  );
+function observationTimestampMs(observation: ObservationRecord): number | null {
+  const raw = observation.timestamp;
+  if (typeof raw !== "string") return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
 }
 
-type DiffRow = {
+function nowLineForObservation(observation: ObservationRecord): string {
+  const type = obsType(observation);
+  const path = obsString(observation, "path");
+  const command = obsString(observation, "command");
+  const message = obsString(observation, "message");
+  if (type === "codeActivity") {
+    const mode = obsString(observation, "mode");
+    if (mode === "write" || mode === "diff") return `Applied edit to ${path || "file"}`;
+    if (mode === "undo") return `Undid edit to ${path || "file"}`;
+    return `Reading ${path || "file"}`;
+  }
+  if (type === "commandRan" || type === "toolExecuted" || type === "tool_executed") {
+    const ok = observation.ok !== false && observation.status !== "failed";
+    if (command) return ok ? `Ran ${command}` : `Command failed: ${command}`;
+    const toolName = obsString(observation, "toolName");
+    return ok ? `Ran ${toolName || "tool"}` : `Tool failed: ${toolName || "tool"}`;
+  }
+  if (type === "browserAction") return message || "Browser activity";
+  if (type === "reasoningStep") return "Reasoning...";
+  if (type === "statusUpdate") return message || "Status updated";
+  return message || contentText(observation) || "Waiting for activity";
+}
+
+interface ReasoningBlock {
   key: string;
-  type: "ctx" | "rem" | "add";
-  lineNumber: number;
-  prefix: " " | "-" | "+";
-  code: string;
-};
-
-function splitDiffContent(content: string) {
-  const lines = content.split(/\r?\n/);
-  return lines.filter((line, index) => line || index < lines.length - 1);
+  content: string;
+  timestamp: string;
+  chunks: number;
 }
 
-function buildDiffRows(diff: PendingDiff): DiffRow[] {
-  if (diff.previewRows?.length) {
-    return diff.previewRows.map((row, index) => ({
-      key: `preview-${index}`,
-      type: row.type,
-      lineNumber: row.n,
-      prefix: row.type === "add" ? "+" : row.type === "rem" ? "-" : " ",
-      code: row.code,
-    }));
-  }
-
-  const oldLines = splitDiffContent(diff.oldContent);
-  const newLines = splitDiffContent(diff.newContent);
-  const matrix = Array.from({ length: oldLines.length + 1 }, () => Array<number>(newLines.length + 1).fill(0));
-
-  for (let oldIndex = oldLines.length - 1; oldIndex >= 0; oldIndex -= 1) {
-    for (let newIndex = newLines.length - 1; newIndex >= 0; newIndex -= 1) {
-      matrix[oldIndex][newIndex] =
-        oldLines[oldIndex] === newLines[newIndex]
-          ? matrix[oldIndex + 1][newIndex + 1] + 1
-          : Math.max(matrix[oldIndex + 1][newIndex], matrix[oldIndex][newIndex + 1]);
+// Streamed reasoning arrives as many tiny per-token/per-checkpoint observations
+// sharing a requestId/hostMessageId. Coalesce contiguous chunks of the same
+// segment into a single block, appending content in arrival order. A new block
+// starts only when the correlation key changes (a genuinely new reasoning
+// segment), never per token.
+function coalesceReasoning(observations: ObservationRecord[]): ReasoningBlock[] {
+  const blocks: ReasoningBlock[] = [];
+  for (const observation of observations) {
+    const key = obsString(observation, "requestId") || obsString(observation, "hostMessageId");
+    const text = contentText(observation);
+    const last = blocks[blocks.length - 1];
+    if (last && last.key === key) {
+      last.content += text;
+      last.chunks += 1;
+      if (!last.timestamp) last.timestamp = obsString(observation, "timestamp");
+    } else {
+      blocks.push({ key, content: text, timestamp: obsString(observation, "timestamp"), chunks: 1 });
     }
   }
+  return blocks;
+}
 
-  const rows: DiffRow[] = [];
-  let oldIndex = 0;
-  let newIndex = 0;
-  let oldLineNumber = 1;
-  let newLineNumber = 1;
+const STATUS_NOISE_TYPES = new Set(["tokencount", "tooltransportdiagnostic"]);
 
-  while (oldIndex < oldLines.length || newIndex < newLines.length) {
-    if (oldIndex < oldLines.length && newIndex < newLines.length && oldLines[oldIndex] === newLines[newIndex]) {
-      rows.push({
-        key: `ctx-${oldIndex}-${newIndex}`,
-        type: "ctx",
-        lineNumber: newLineNumber,
-        prefix: " ",
-        code: oldLines[oldIndex],
-      });
-      oldIndex += 1;
-      newIndex += 1;
-      oldLineNumber += 1;
-      newLineNumber += 1;
-    } else if (
-      newIndex < newLines.length &&
-      (oldIndex === oldLines.length || matrix[oldIndex][newIndex + 1] >= matrix[oldIndex + 1][newIndex])
-    ) {
-      rows.push({
-        key: `add-${newIndex}-${rows.length}`,
-        type: "add",
-        lineNumber: newLineNumber,
-        prefix: "+",
-        code: newLines[newIndex],
-      });
-      newIndex += 1;
-      newLineNumber += 1;
-    } else if (oldIndex < oldLines.length) {
-      rows.push({
-        key: `rem-${oldIndex}-${rows.length}`,
-        type: "rem",
-        lineNumber: oldLineNumber,
-        prefix: "-",
-        code: oldLines[oldIndex],
-      });
-      oldIndex += 1;
-      oldLineNumber += 1;
-    }
-  }
-
-  return rows;
+// The session ring buffer mixes user-facing lifecycle milestones with raw
+// diagnostics (token counts, transport probes) and empty placeholder events.
+// Keep only observations that render a meaningful status line; raw events stay
+// available inside the collapsed Raw status disclosure.
+function isMeaningfulStatusObservation(observation: ObservationRecord): boolean {
+  const type = obsType(observation).toLowerCase();
+  if (!type || STATUS_NOISE_TYPES.has(type)) return false;
+  const line = nowLineForObservation(observation).trim();
+  if (!line || line === "Waiting for activity") return false;
+  return true;
 }
 
 function StatusTab({
+  bindingLabel,
   task,
   observations,
   statusObservation,
   live,
   historical,
+  onNavigateTab,
 }: {
+  bindingLabel: string;
   task: TaskBoardTask | null;
   observations: ObservationRecord[];
   statusObservation: ObservationRecord;
   live: boolean;
   historical: boolean;
+  onNavigateTab: (tab: ViewportTabId) => void;
 }) {
   const tokens = nestedRecord(statusObservation, "tokens");
-  const memory = nestedRecord(statusObservation, "memory");
-  const toolHistory = observations.filter((observation) =>
-    ["commandRan", "toolExecuted", "browserAction"].includes(obsType(observation)),
-  );
+  // Milestones drive the hero + feed; the full ring buffer is retained only for
+  // the Raw status disclosure.
+  const milestones = useMemo(() => observations.filter(isMeaningfulStatusObservation), [observations]);
+  const timestamps = observations.map(observationTimestampMs).filter((ms): ms is number => ms !== null);
+  const oldestMs = timestamps.length > 0 ? Math.min(...timestamps) : null;
+  const newestMs = timestamps.length > 0 ? Math.max(...timestamps) : null;
+  const elapsedLabel = oldestMs !== null && newestMs !== null && newestMs > oldestMs
+    ? `${Math.max(1, Math.round((newestMs - oldestMs) / 1000))}s`
+    : "live";
+  const isDone = Boolean(task && ["completed", "failed", "cancelled"].includes(task.status));
+  const statePill: "LIVE" | "FROZEN" | "DONE" = isDone ? "DONE" : live ? "LIVE" : "FROZEN";
+  const stateColor =
+    statePill === "LIVE" ? "var(--accent-cyan)" : statePill === "DONE" ? "var(--status-green)" : "var(--text-muted)";
+  const newestMilestone = milestones.length > 0 ? milestones[milestones.length - 1] : null;
+  const nowLine = newestMilestone ? nowLineForObservation(newestMilestone) : "Waiting for activity";
+  const agentLabel = task?.assignedAgent ?? (obsString(statusObservation, "agentName") || null);
+  const soulLabel = obsString(statusObservation, "soul") || null;
+  const tokensUsed = typeof tokens.used === "number" ? tokens.used : null;
+  const tokensMax = typeof tokens.max === "number" ? tokens.max : null;
+
   return (
     <div
       data-viewport-status-tab="true"
       data-status-live={live && observations.length > 0}
       data-status-historical={historical && observations.length > 0}
-      className="grid h-full grid-rows-[auto_1fr] overflow-hidden"
+      data-status-state={statePill}
+      className="flex h-full min-h-0 flex-col overflow-hidden"
     >
-      <div className="grid grid-cols-2 gap-2 border-b border-[var(--glass-border)] p-3">
-        <DataPanel title="Identity">
-          <DataRow label="Agent" value={task?.assignedAgent ?? obsString(statusObservation, "agentName") ?? "unassigned"} />
-          <DataRow label="Persona" value={obsString(statusObservation, "soul") || "none"} />
-          <DataRow label="Mode" value={obsString(statusObservation, "mode") || task?.taskType || "task"} />
-        </DataPanel>
-        <DataPanel title="Bound task">
-          <DataRow label="Task" value={task?.description ?? "No task selected"} />
-          <DataRow label="Status" value={task ? STATUS_META[task.status].label : "unknown"} />
-          <DataRow label="Source" value={task?.source ?? "none"} />
-        </DataPanel>
+      {/* Hero strip */}
+      <div className="shrink-0 border-b border-[var(--glass-border)] p-3">
+        <div className="flex items-center gap-2">
+          <span
+            data-status-state-pill={statePill}
+            className="mono rounded-[5px] px-1.5 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.6px]"
+            style={{ color: stateColor, border: `1px solid ${stateColor}`, background: "rgba(0,0,0,0.15)" }}
+          >
+            {statePill}
+          </span>
+          <span className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{bindingLabel}</span>
+          <span className="mono ml-auto shrink-0 text-[10px] text-[var(--text-muted)]">{elapsedLabel}</span>
+        </div>
+        {(agentLabel || soulLabel) && (
+          <div className="mono mt-1 flex gap-2 text-[9.5px] text-[var(--text-secondary)]">
+            {agentLabel && <span>agent: {agentLabel}</span>}
+            {soulLabel && <span>soul: {soulLabel}</span>}
+          </div>
+        )}
+        <div data-status-now-line="true" className="mt-1.5 truncate text-[11px] text-[var(--text-secondary)]">
+          {nowLine}
+        </div>
       </div>
-      <div className="grid min-h-0 grid-cols-2 gap-2 overflow-auto p-3">
-        <DataPanel title="Tool history">
-          <div data-status-tool-history="true" className="flex flex-col gap-1.5">
-            {toolHistory.length === 0 ? (
-              <EmptyLine>No tool observations</EmptyLine>
-            ) : (
-              toolHistory.map((observation, index) => (
-                <div key={`${obsType(observation)}-${index}`} className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2 py-1.5">
-                  <div className="mono text-[9px] font-semibold uppercase tracking-[0.8px] text-[var(--accent-cyan)]">
-                    {obsType(observation)}
-                  </div>
-                  <div className="truncate text-[11px] text-[var(--text-secondary)]">{contentText(observation) || "recorded"}</div>
-                </div>
-              ))
+
+      <div className="grid min-h-0 flex-1 grid-cols-[1fr_auto] overflow-hidden">
+        {/* Activity feed */}
+        <div data-status-activity-feed="true" data-status-milestone-count={milestones.length} className="min-h-0 overflow-auto p-2">
+          {milestones.length === 0 ? (
+            <EmptyLine>No activity yet</EmptyLine>
+          ) : (
+            <div className="flex flex-col gap-1">
+              {[...milestones].reverse().map((observation, index) => {
+                const tab = observationTab(observation);
+                return (
+                  <button
+                    key={`${obsType(observation)}-${index}`}
+                    type="button"
+                    data-activity-row-type={obsType(observation)}
+                    onClick={() => onNavigateTab(tab)}
+                    className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2 py-1.5 text-left transition hover:border-[var(--glass-border-hi)]"
+                  >
+                    <div className="mono text-[8.5px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-cyan)]">
+                      {obsType(observation)}
+                    </div>
+                    <div className="truncate text-[10.5px] text-[var(--text-secondary)]">
+                      {nowLineForObservation(observation)}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Meters rail */}
+        {tokensUsed !== null && tokensUsed > 0 && (
+          <div data-status-meters-rail="true" className="w-[86px] shrink-0 border-l border-[var(--glass-border)] p-2">
+            <div className="mono mb-1 text-[8px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">Tokens</div>
+            <div className="mono text-[11px] font-semibold text-[var(--text-primary)]">{tokensUsed.toLocaleString()}</div>
+            {tokensMax !== null && tokensMax > 0 && (
+              <div className="mt-1 h-1 overflow-hidden rounded-full bg-[rgba(255,255,255,0.08)]">
+                <div
+                  className="h-full bg-[var(--accent-cyan)]"
+                  style={{ width: `${Math.min(100, Math.round((tokensUsed / tokensMax) * 100))}%` }}
+                />
+              </div>
             )}
           </div>
-        </DataPanel>
-        <DataPanel title="Token usage">
-          <DataRow label="Used" value={String(tokens.used ?? "0")} />
-          <DataRow label="Remaining" value={String(tokens.remaining ?? "0")} />
-          <DataRow label="Frontier" value={String(tokens.frontierCost ?? "$0.00")} />
-        </DataPanel>
-        <DataPanel title="Memory">
-          <DataRow label="Knowledge graph read" value={String(memory.lastKgRead ?? "none")} />
-          <DataRow label="Knowledge graph write" value={String(memory.lastKgWrite ?? "none")} />
-          <DataRow label="Skill" value={String(memory.lastSkillAccess ?? "none")} />
-          <DataRow label="Nodes" value={String(memory.nodeCount ?? countByType(observations, "memoryActivity"))} />
-        </DataPanel>
-        <DataPanel title="Observation record">
-          <DataRow label="Live feed" value={live ? "subscribed" : "paused"} />
-          <DataRow label="Historical" value={historical ? "loaded" : "available"} />
-          <DataRow label="Count" value={String(observations.length)} />
-        </DataPanel>
+        )}
       </div>
+
+      {/* Raw status disclosure — every event (including diagnostics filtered out
+          of the feed above) is preserved here, never removed from view. */}
+      <details data-status-raw-disclosure="true" className="shrink-0 border-t border-[var(--glass-border)] px-3 py-1.5">
+        <summary className="mono cursor-pointer text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
+          Raw status ({observations.length})
+        </summary>
+        <div className="mono mt-1.5 max-h-[220px] overflow-auto rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] p-2 text-[9.5px] text-[var(--text-secondary)]">
+          <div className="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">Latest status</div>
+          <pre className="whitespace-pre-wrap break-all">{JSON.stringify(statusObservation, null, 2)}</pre>
+          {observations.length > 0 && (
+            <div data-status-raw-events="true">
+              <div className="mb-1 mt-2 text-[8.5px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
+                All events ({observations.length})
+              </div>
+              <div className="flex flex-col gap-0.5">
+                {[...observations].reverse().map((observation, index) => (
+                  <div key={`raw-${index}`} data-status-raw-event-type={obsType(observation)} className="flex gap-2 border-b border-[rgba(255,255,255,0.04)] py-0.5">
+                    <span className="shrink-0 text-[var(--accent-cyan)] opacity-70">{obsType(observation) || "—"}</span>
+                    <span className="min-w-0 flex-1 truncate">{nowLineForObservation(observation)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </details>
     </div>
   );
 }
@@ -1130,47 +1417,49 @@ function ReasoningTab({
   live: boolean;
   historical: boolean;
 }) {
+  // Contiguous streamed chunks of the same request collapse into one live block
+  // rather than a card per token.
+  const blocks = useMemo(() => coalesceReasoning(observations), [observations]);
   return (
     <div
       data-viewport-reasoning-tab="true"
-      data-reasoning-live={live && observations.length > 0}
-      data-reasoning-historical={historical && observations.length > 0}
+      data-reasoning-live={live && blocks.length > 0}
+      data-reasoning-historical={historical && blocks.length > 0}
+      data-reasoning-block-count={blocks.length}
       data-authoritative-context="false"
       data-excluded-from-context="T-08"
       className="h-full overflow-auto p-3"
     >
-      {observations.length === 0 ? (
+      {blocks.length === 0 ? (
         <EmptyLine>No reasoning observations</EmptyLine>
       ) : (
         <div className="flex flex-col gap-2">
-          {observations.map((observation, index) => (
-            <div key={`${obsString(observation, "timestamp")}-${index}`} className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] px-3 py-2">
-              <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-gold)]">
-                Reasoning step
+          {blocks.map((block, index) => {
+            const isLive = live && index === blocks.length - 1;
+            return (
+              <div
+                key={block.key || `reasoning-${index}`}
+                data-reasoning-block={block.key || index}
+                data-reasoning-block-chunks={block.chunks}
+                data-reasoning-block-live={isLive}
+                className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] px-3 py-2"
+              >
+                <div className="mono mb-1 flex items-center gap-2 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-gold)]">
+                  <span>Reasoning</span>
+                  {isLive && (
+                    <span className="rounded-[4px] border border-[var(--accent-cyan)] px-1 py-px text-[7.5px] tracking-[0.4px] text-[var(--accent-cyan)]">
+                      Live
+                    </span>
+                  )}
+                </div>
+                <p className="m-0 whitespace-pre-wrap text-[12px] leading-[1.55] text-[var(--text-secondary)]">
+                  {block.content || "…"}
+                </p>
               </div>
-              <p className="m-0 text-[12px] leading-[1.55] text-[var(--text-secondary)]">{contentText(observation)}</p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
-    </div>
-  );
-}
-
-function DataPanel({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="min-w-0 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] p-3">
-      <div className="mono mb-2 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">{title}</div>
-      <div className="flex min-w-0 flex-col gap-1.5">{children}</div>
-    </section>
-  );
-}
-
-function DataRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="grid min-w-0 grid-cols-[68px_minmax(0,1fr)] gap-2 text-[11px]">
-      <span className="mono truncate text-[var(--text-muted)]">{label}</span>
-      <span className="truncate text-[var(--text-secondary)]" title={value}>{value}</span>
     </div>
   );
 }

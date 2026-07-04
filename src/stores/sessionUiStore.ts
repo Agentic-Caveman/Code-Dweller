@@ -31,6 +31,7 @@ import {
   type ConsolePreferences,
   type ConsoleShell,
   type ConsoleStateSnapshot } from "../ipc/console";
+import { consoleCdCommand, exitMarkerCommand } from "../lib/consoleCommands";
 import { maxDockedPanelWidth, PANEL_CONFIG, type PanelBounds, type PanelId, type PanelMode, type PanelRuntimeState } from "../panels/types";
 
 interface ConsoleOutputEvent {
@@ -56,6 +57,7 @@ function isConsoleExecutionEvent(event: ExecutionEvent) {
 let consoleOutputUnlisten: UnlistenFn | null = null;
 let consoleExecutionUnlisten: UnlistenFn | null = null;
 let consoleSubscribing = false;
+let consoleWorkspaceUnsubscribe: (() => void) | null = null;
 
 async function ensureConsoleSubscriptions(load: () => Promise<ConsoleStateSnapshot>, bumpOutputVersion: () => void) {
   if (!hasTauriRuntime() || consoleSubscribing || (consoleOutputUnlisten && consoleExecutionUnlisten)) return;
@@ -78,6 +80,46 @@ async function ensureConsoleSubscriptions(load: () => Promise<ConsoleStateSnapsh
   } finally {
     consoleSubscribing = false;
   }
+}
+
+async function currentCodeWorkspaceRoot(): Promise<string | undefined> {
+  const { useCodeModeStore } = await import("./codeModeStore");
+  return useCodeModeStore.getState().workspaceRoot ?? undefined;
+}
+
+function updateConsoleSnapshotCwd(cwd: string) {
+  useSessionUiStore.setState((state) => {
+    if (!state.consoleSnapshot) return state;
+    return {
+      consoleSnapshot: {
+        ...state.consoleSnapshot,
+        cwd,
+      },
+    };
+  });
+}
+
+async function softCdConsoleToWorkspaceRoot(root: string) {
+  const snapshot = useSessionUiStore.getState().consoleSnapshot;
+  if (!snapshot?.running || !root || snapshot.cwd === root) return;
+  const shell = snapshot.shell;
+  const command = consoleCdCommand(shell, root);
+  await useSessionUiStore.getState().submitConsole(command);
+  await consoleWrite({ data: `${command}\n${exitMarkerCommand(shell)}` });
+  updateConsoleSnapshotCwd(root);
+}
+
+function ensureConsoleWorkspaceSubscription() {
+  if (consoleWorkspaceUnsubscribe) return;
+  void import("./codeModeStore").then(({ useCodeModeStore }) => {
+    if (consoleWorkspaceUnsubscribe) return;
+    consoleWorkspaceUnsubscribe = useCodeModeStore.subscribe((state, previous) => {
+      if (state.workspaceRoot === previous.workspaceRoot || !state.workspaceRoot) return;
+      void softCdConsoleToWorkspaceRoot(state.workspaceRoot).catch((error: unknown) => {
+        useSessionUiStore.setState({ consoleError: errorText(error) });
+      });
+    });
+  });
 }
 
 export type { HintId, HintRecord, HintStateSnapshot };
@@ -160,15 +202,9 @@ function errorText(error: unknown) {
   return String(error);
 }
 
-function clampPanelWidth(panelId: PanelId, width: number): number {
+export function clampPanelWidth(panelId: PanelId, width: number): number {
   const minWidth = PANEL_CONFIG[panelId].minWidth;
   return Math.min(maxDockedPanelWidth(panelId), Math.max(minWidth, Math.round(width)));
-}
-
-function peerViewportPanel(panelId: PanelId): PanelId | null {
-  if (panelId === "agentViewport") return "codeViewport";
-  if (panelId === "codeViewport") return "agentViewport";
-  return null;
 }
 
 function percentFromEvent(event: ExecutionEvent): number {
@@ -188,14 +224,9 @@ function hintForExecutionEvent(event: ExecutionEvent): HintId | null {
 
 
 const createInitialPanels = (): Record<PanelId, PanelRuntimeState> => ({
-  agentViewport: {
+  viewport: {
     mode: "closed",
-    bounds: PANEL_CONFIG.agentViewport.defaultBounds,
-    alwaysOnTop: false,
-    persisted: false },
-  codeViewport: {
-    mode: "closed",
-    bounds: PANEL_CONFIG.codeViewport.defaultBounds,
+    bounds: PANEL_CONFIG.viewport.defaultBounds,
     alwaysOnTop: false,
     persisted: false },
   taskBoard: {
@@ -293,24 +324,17 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   incognito: false,
   setPanelMode: (panelId, mode) =>
     instrumentedSet((state) => {
-      const peerPanelId = mode === "docked" ? peerViewportPanel(panelId) : null;
       const panels = {
         ...state.panels,
         [panelId]: {
           ...state.panels[panelId],
           mode,
           alwaysOnTop: mode === "detached" ? state.panels[panelId].alwaysOnTop : false } };
-      if (peerPanelId) {
-        panels[peerPanelId] = {
-          ...state.panels[peerPanelId],
-          mode: "closed",
-          alwaysOnTop: false };
-      }
       const dockOrder =
         mode === "docked"
           ? state.dockOrder.includes(panelId)
-            ? state.dockOrder.filter((id) => id !== peerPanelId)
-            : [...state.dockOrder.filter((id) => id !== peerPanelId), panelId]
+            ? state.dockOrder
+            : [...state.dockOrder, panelId]
           : state.dockOrder.filter((id) => id !== panelId);
       return { panels, dockOrder };
     }),
@@ -331,7 +355,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   },
   panelDockWidth: (panelId) => {
     const panel = get().panels[panelId];
-    if (panelId === "codeViewport" || panelId === "agentViewport") {
+    if (panelId === "viewport") {
       return panel.persisted ? clampPanelWidth(panelId, panel.bounds.width) : PANEL_CONFIG[panelId].width;
     }
     if (panelId === "taskBoard" && panel.persisted) {
@@ -385,6 +409,7 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
       const [snapshot, preferences] = await Promise.all([consoleStateSnapshot(), consoleGetPreferences()]);
       instrumentedSet({ consoleSnapshot: snapshot, consolePreferences: preferences, consoleLoaded: true, consoleLoading: false, consoleError: null });
       await ensureConsoleSubscriptions(get().loadConsole, () => undefined);
+      ensureConsoleWorkspaceSubscription();
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : "console unavailable";
@@ -395,9 +420,11 @@ export const useSessionUiStore = instrumentSessionUiStoreSetState(create<Session
   startConsole: async (shell) => {
     instrumentedSet({ consoleLoading: true, consoleError: null });
     try {
-      const snapshot = await consoleStart({ shell, cols: 100, rows: 28 });
+      const cwd = await currentCodeWorkspaceRoot();
+      const snapshot = await consoleStart({ shell, cwd, cols: 100, rows: 28 });
       instrumentedSet({ consoleSnapshot: snapshot, consoleLoaded: true, consoleLoading: false, consoleError: null });
       await ensureConsoleSubscriptions(get().loadConsole, () => undefined);
+      ensureConsoleWorkspaceSubscription();
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : "console start failed";

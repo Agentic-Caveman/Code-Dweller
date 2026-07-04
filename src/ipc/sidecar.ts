@@ -14,6 +14,8 @@ export interface ModelProfile {
   ctxSize?: number;
   threads?: number;
   mmproj?: string | null;
+  /** Explicit model vision capability (native multimodal); null/undefined = unknown. */
+  vision?: boolean | null;
   embeddingModelId?: string | null;
   embeddingMode?: boolean;
   flashAttention?: boolean;
@@ -45,6 +47,10 @@ export interface SidecarStatus {
   runtimeLane: string;
   runtimeBinary: string;
   recommendedParallel: number;
+  chatTemplate?: string | null;
+  chatTemplateCaps?: unknown;
+  /** Explicit vision capability from the loaded profile; null/undefined = unknown. */
+  vision?: boolean | null;
 }
 
 export interface UnloadResult {

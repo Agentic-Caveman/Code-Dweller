@@ -105,6 +105,8 @@ struct SidecarInner {
     last_recommended_parallel: u32,
     last_chat_template: Option<String>,
     last_chat_template_caps: Option<Value>,
+    // Explicit vision capability from the profile the model was loaded with.
+    last_vision: Option<bool>,
     last_placement: Option<MeasuredPlacement>,
     pending_devices: Vec<PlacementDevice>,
     // Ring buffer of recent llama-server error/failure stderr lines, used to
@@ -124,6 +126,11 @@ pub struct ModelProfile {
     pub ctx_size: Option<u32>,
     pub threads: Option<u32>,
     pub mmproj: Option<String>,
+    /// Explicit vision capability of the model itself (native multimodal
+    /// weights, e.g. embedded projector). `None` = unknown. This is the
+    /// authoritative signal — vision support is never inferred from
+    /// `--mmproj` alone.
+    pub vision: Option<bool>,
     #[serde(alias = "embeddingModel", alias = "embedding_model")]
     pub embedding_model_id: Option<String>,
     #[serde(alias = "embedding_mode")]
@@ -188,6 +195,8 @@ pub struct SidecarStatus {
     pub recommended_parallel: u32,
     pub chat_template: Option<String>,
     pub chat_template_caps: Option<Value>,
+    /// Explicit vision capability from the loaded profile; `None` = unknown.
+    pub vision: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -666,6 +675,7 @@ async fn load_model_inner(
         inner.last_recommended_parallel = resolved.recommended_parallel;
         inner.last_chat_template = None;
         inner.last_chat_template_caps = None;
+        inner.last_vision = profile.vision;
         inner.pending_devices = Vec::new();
         inner.recent_error_lines = Vec::new();
     }
@@ -2110,6 +2120,7 @@ fn sidecar_status(sidecar: &LlamaSidecarState) -> SidecarStatus {
         recommended_parallel: inner.last_recommended_parallel,
         chat_template: inner.last_chat_template.clone(),
         chat_template_caps: inner.last_chat_template_caps.clone(),
+        vision: inner.last_vision,
     }
 }
 

@@ -86,6 +86,8 @@ pub struct SessionData {
     interaction_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_root: Option<String>,
+    #[serde(default = "default_edit_policy")]
+    edit_policy: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +108,8 @@ pub struct SessionSaveInput {
     interaction_mode: String,
     #[serde(default)]
     workspace_root: Option<String>,
+    #[serde(default = "default_edit_policy")]
+    edit_policy: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +124,8 @@ pub struct SessionMetadata {
     interaction_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_root: Option<String>,
+    #[serde(default = "default_edit_policy")]
+    edit_policy: String,
     token_count: u32,
     context_size: u32,
 }
@@ -139,6 +145,8 @@ pub struct TrashSessionMetadata {
     interaction_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_root: Option<String>,
+    #[serde(default = "default_edit_policy")]
+    edit_policy: String,
     token_count: u32,
     context_size: u32,
     size_bytes: u64,
@@ -219,6 +227,7 @@ pub fn create_session(
         title: default_session_title(),
         interaction_mode: default_interaction_mode(),
         workspace_root: None,
+        edit_policy: default_edit_policy(),
     };
     write_session_atomic(&paths, &session)?;
     // A freshly created session starts untainted and becomes the active session
@@ -264,6 +273,7 @@ pub fn save_session(
         title: non_empty_title(&session.title),
         interaction_mode: normalize_interaction_mode(&session.interaction_mode),
         workspace_root: normalize_workspace_root(session.workspace_root),
+        edit_policy: normalize_edit_policy(&session.edit_policy),
     };
     if let Err(error) = write_session_atomic(&paths, &data) {
         // Session save carries the user's conversation: a write failure must not
@@ -471,10 +481,21 @@ fn default_interaction_mode() -> String {
     "caveman".to_string()
 }
 
+fn default_edit_policy() -> String {
+    "ledger".to_string()
+}
+
 fn normalize_interaction_mode(mode: &str) -> String {
     match mode {
         "agentic" | "code" => mode.to_string(),
         _ => default_interaction_mode(),
+    }
+}
+
+fn normalize_edit_policy(policy: &str) -> String {
+    match policy {
+        "staging" => "staging".to_string(),
+        _ => default_edit_policy(),
     }
 }
 
@@ -667,6 +688,7 @@ fn metadata_for(session: &SessionData) -> SessionMetadata {
         title: non_empty_title(&session.title),
         interaction_mode: normalize_interaction_mode(&session.interaction_mode),
         workspace_root: normalize_workspace_root(session.workspace_root.clone()),
+        edit_policy: normalize_edit_policy(&session.edit_policy),
         token_count: session.token_count,
         context_size: session.context_size,
     }
@@ -719,6 +741,7 @@ fn list_trashed_session_metadata(
             title: non_empty_title(&session.title),
             interaction_mode: normalize_interaction_mode(&session.interaction_mode),
             workspace_root: normalize_workspace_root(session.workspace_root.clone()),
+            edit_policy: normalize_edit_policy(&session.edit_policy),
             token_count: session.token_count,
             context_size: session.context_size,
             size_bytes,
