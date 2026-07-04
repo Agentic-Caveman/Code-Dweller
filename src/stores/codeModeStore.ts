@@ -4,18 +4,25 @@ import type { DiffScope } from "../lib/workspaceTreeModel";
 import {
   codeModeAcceptAllDiffs,
   codeModeAcceptDiff,
+  codeModeAppliedDiffs,
+  codeModeGetEditPolicy,
   codeModeGetWorkspaceRoot,
   codeModePendingDiffs,
   codeModeReadWorkspaceFile,
   codeModeRegisterPendingDiff,
   codeModeRejectDiff,
+  codeModeSetEditPolicy,
   codeModeSetWorkspaceRoot,
+  codeModeUndoAllAppliedDiffs,
+  codeModeUndoAppliedDiff,
   codeModeWorkspaceGitBranches,
   codeModeWorkspaceGitCheckoutBranch,
   codeModeWorkspaceGitCreateAndCheckoutBranch,
   codeModeWorkspaceGitDiff,
   codeModeWorkspaceGitStatus,
   codeModeWorkspaceTree,
+  type AppliedDiff,
+  type EditPolicy,
   type PendingDiff,
   type WorkspaceGitBranches,
   type WorkspaceGitDiff,
@@ -27,6 +34,30 @@ import type { ExecutionEvent } from "../ipc/executionStream";
 import { gitDiffScopeForSelection } from "../lib/gitDiffModel";
 import { performBranchAction } from "../lib/gitBranchModel";
 import { useChatHistoryStore } from "./chatHistoryStore";
+import { listen } from "@tauri-apps/api/event";
+
+const TREE_CHANGED_EVENT = "codeModeTreeChanged";
+const TREE_CHANGED_REFRESH_DEBOUNCE_MS = 200;
+let treeChangedSubscribed = false;
+let treeChangedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+// External writes (agent tools, editors outside the app) fire the backend
+// filesystem watcher, which debounces ~300ms and emits one burst of
+// `codeModeTreeChanged`. Coalesce that burst here too so a flurry of events
+// only triggers a single tree/git-status/Live-Diff refresh.
+function ensureTreeChangedSubscription() {
+  if (treeChangedSubscribed) return;
+  treeChangedSubscribed = true;
+  void listen(TREE_CHANGED_EVENT, () => {
+    if (treeChangedRefreshTimer) clearTimeout(treeChangedRefreshTimer);
+    treeChangedRefreshTimer = setTimeout(() => {
+      treeChangedRefreshTimer = null;
+      void useCodeModeStore.getState().refresh().catch(() => undefined);
+    }, TREE_CHANGED_REFRESH_DEBOUNCE_MS);
+  }).catch(() => {
+    treeChangedSubscribed = false;
+  });
+}
 
 export interface ObservedFileRead {
   path: string;
@@ -46,6 +77,8 @@ interface CodeModeStore {
   dialogAvailable: boolean;
   tree: WorkspaceTree | null;
   pendingDiffs: PendingDiff[];
+  appliedDiffs: AppliedDiff[];
+  editPolicy: EditPolicy;
   activeFilePath: string | null;
   activeFileContent: string;
   activeFilePreview: WorkspaceFileContent | null;
@@ -61,6 +94,12 @@ interface CodeModeStore {
   gitBranchLoading: boolean;
   loading: boolean;
   lastError: string | null;
+  // Bumped to ask the Code Viewport to focus its Live Diff tab (review nav).
+  liveDiffFocusNonce: number;
+  requestLiveDiffFocus: () => void;
+  // Bumped to ask the unified viewport to focus its Code tab (file select nav).
+  codeTabFocusNonce: number;
+  requestCodeTabFocus: () => void;
   setDiffScope: (scope: DiffScope) => void;
   loadGitDiff: (scope?: DiffScope) => Promise<void>;
   refreshGitStatus: () => Promise<void>;
@@ -70,6 +109,7 @@ interface CodeModeStore {
   loadWorkspace: (preferredRoot?: string | null) => Promise<void>;
   pickWorkspaceRoot: () => Promise<string | null>;
   setWorkspaceRoot: (path: string, options?: { persistSession?: boolean }) => Promise<void>;
+  setEditPolicy: (policy: EditPolicy, options?: { persistSession?: boolean }) => Promise<void>;
   refresh: () => Promise<void>;
   selectFile: (path: string) => Promise<void>;
   recordObservedRead: (event: ExecutionEvent) => void;
@@ -77,6 +117,13 @@ interface CodeModeStore {
   acceptDiff: (path: string) => Promise<void>;
   acceptAllDiffs: () => Promise<void>;
   rejectDiff: (path: string) => Promise<void>;
+  rejectAllDiffs: () => Promise<void>;
+  undoAppliedDiff: (path: string) => Promise<void>;
+  undoAllAppliedDiffs: () => Promise<void>;
+  // Restore the workspace to before an assistant turn by undoing every applied
+  // (ledger) diff correlated to that turn id, in reverse application order.
+  // Composes the Phase 1 per-file undo — it is not a separate snapshot system.
+  restoreTurn: (turnId: string) => Promise<void>;
 }
 
 function errorText(error: unknown): string {
@@ -213,6 +260,8 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   dialogAvailable: false,
   tree: null,
   pendingDiffs: [],
+  appliedDiffs: [],
+  editPolicy: "ledger",
   activeFilePath: null,
   activeFileContent: "",
   activeFilePreview: null,
@@ -228,6 +277,11 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   gitBranchLoading: false,
   loading: false,
   lastError: null,
+  liveDiffFocusNonce: 0,
+  codeTabFocusNonce: 0,
+
+  requestLiveDiffFocus: () => set((state) => ({ liveDiffFocusNonce: state.liveDiffFocusNonce + 1 })),
+  requestCodeTabFocus: () => set((state) => ({ codeTabFocusNonce: state.codeTabFocusNonce + 1 })),
 
   setDiffScope: (scope) => {
     set({ diffScope: scope });
@@ -328,13 +382,19 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     try {
       if (preferredRoot && hasTauriRuntime()) {
         await get().setWorkspaceRoot(preferredRoot, { persistSession: false });
+        await get().setEditPolicy(useChatHistoryStore.getState().editPolicy, { persistSession: false });
         set({ loading: false, lastError: null });
         return;
       }
       const rootState = await codeModeGetWorkspaceRoot();
+      const sessionEditPolicy = useChatHistoryStore.getState().editPolicy;
+      const editPolicy = await codeModeSetEditPolicy(sessionEditPolicy).catch(() =>
+        codeModeGetEditPolicy().catch(() => sessionEditPolicy),
+      );
       const workspaceRoot = rootState.root ?? null;
       set({
         workspaceRoot,
+        editPolicy,
         dialogAvailable: rootState.dialogAvailable });
       if (!workspaceRoot) {
         // No root selected is a normal empty state, not an error: the panel
@@ -342,6 +402,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         set({
           tree: null,
           pendingDiffs: [],
+          appliedDiffs: [],
           activeFilePath: null,
           activeFileContent: "",
           activeFilePreview: null,
@@ -360,6 +421,7 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         });
         return;
       }
+      ensureTreeChangedSubscription();
       await get().refresh();
       set({ loading: false, lastError: null });
     } catch (error) {
@@ -398,10 +460,12 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
         activeFileContent: "",
         activeFilePreview: null,
         activeFileObservation: null,
-        observedReads: {} });
+        observedReads: {},
+        appliedDiffs: [] });
       if (options.persistSession !== false) {
         await useChatHistoryStore.getState().setWorkspaceRootForSession(workspaceRoot, { persist: true });
       }
+      ensureTreeChangedSubscription();
       await get().refresh();
       set({ loading: false, lastError: null });
     } catch (error) {
@@ -410,14 +474,24 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
     }
   },
 
+  setEditPolicy: async (policy, options = {}) => {
+    const editPolicy = await codeModeSetEditPolicy(policy);
+    set({ editPolicy });
+    if (options.persistSession !== false) {
+      await useChatHistoryStore.getState().setEditPolicyForSession(editPolicy, { persist: true });
+    }
+  },
+
   refresh: async () => {
     const tree = await codeModeWorkspaceTree();
     const pendingDiffs = await codeModePendingDiffs();
+    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
     const activeFilePath = activeFileOrFirst(tree, pendingDiffs, get().activeFilePath);
     const activeFileStillPresent = activeFilePath === get().activeFilePath;
     set({
       tree,
       pendingDiffs,
+      appliedDiffs,
       activeFilePath: activeFileStillPresent ? activeFilePath : null,
       activeFileContent: activeFileStillPresent ? get().activeFileContent : "",
       activeFilePreview: activeFileStillPresent ? get().activeFilePreview : null,
@@ -485,7 +559,8 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   acceptDiff: async (path) => {
     const result = await codeModeAcceptDiff(path);
     const pendingDiffs = await codeModePendingDiffs();
-    set({ tree: result.tree, pendingDiffs, activeFilePath: path, lastError: null });
+    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
+    set({ tree: result.tree, pendingDiffs, appliedDiffs, activeFilePath: path, lastError: null });
     await get().selectFile(path);
     await get().loadGitDiff();
   },
@@ -493,8 +568,9 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   acceptAllDiffs: async () => {
     const result = await codeModeAcceptAllDiffs();
     const pendingDiffs = await codeModePendingDiffs();
+    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
     const activeFilePath = firstFile(result.tree, pendingDiffs);
-    set({ tree: result.tree, pendingDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
+    set({ tree: result.tree, pendingDiffs, appliedDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
     await get().loadGitDiff();
   },
@@ -502,9 +578,51 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   rejectDiff: async (path) => {
     const tree = await codeModeRejectDiff(path);
     const pendingDiffs = await codeModePendingDiffs();
+    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
     const activeFilePath = firstFile(tree, pendingDiffs);
-    set({ tree, pendingDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
+    set({ tree, pendingDiffs, appliedDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
     if (activeFilePath) await get().selectFile(activeFilePath);
     await get().loadGitDiff();
+  },
+
+  rejectAllDiffs: async () => {
+    // Compose the per-file reject over every currently pending diff. Snapshot
+    // the paths first so mutating the pending set as we go can't skip entries.
+    const paths = get().pendingDiffs.map((diff) => diff.path);
+    for (const path of paths) {
+      await get().rejectDiff(path);
+    }
+  },
+
+  undoAppliedDiff: async (path) => {
+    const tree = await codeModeUndoAppliedDiff(path);
+    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
+    const pendingDiffs = await codeModePendingDiffs();
+    set({ tree, pendingDiffs, appliedDiffs, activeFilePath: path, activeFilePreview: null, activeFileObservation: null, lastError: null });
+    await get().selectFile(path);
+    await get().loadGitDiff();
+  },
+
+  undoAllAppliedDiffs: async () => {
+    const tree = await codeModeUndoAllAppliedDiffs();
+    const appliedDiffs = await codeModeAppliedDiffs().catch(() => []);
+    const pendingDiffs = await codeModePendingDiffs();
+    const activeFilePath = firstFile(tree, pendingDiffs);
+    set({ tree, pendingDiffs, appliedDiffs, activeFilePath, activeFilePreview: null, activeFileObservation: null, lastError: null });
+    if (activeFilePath) await get().selectFile(activeFilePath);
+    await get().loadGitDiff();
+  },
+
+  restoreTurn: async (turnId) => {
+    // Undo one applied diff per correlated entry, most-recent first. Each undo
+    // targets the last-applied entry for that path (backend rposition), so
+    // iterating the turn's entries in reverse composes a correct rollback even
+    // when the same file was edited more than once in the turn.
+    const turnPaths = get()
+      .appliedDiffs.filter((diff) => diff.turnId === turnId)
+      .map((diff) => diff.path);
+    for (const path of turnPaths.reverse()) {
+      await get().undoAppliedDiff(path);
+    }
   },
 }));

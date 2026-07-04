@@ -1321,7 +1321,25 @@ fn expected_deliverables_for_task(
         } else {
             named.to_path_buf()
         };
-        let full_path = Path::new(root).join(&relative);
+        // Path-shaping guard: when the resolved output root already *names* this
+        // deliverable file (e.g. output.path = "design_research.md" and
+        // deliverables = ["design_research.md"]), the root is the file itself, not
+        // a directory to nest under. Joining the name again would materialize
+        // `<the_cave>\design_research.md\design_research.md`. If the root basename
+        // equals the deliverable basename and the root looks file-like (has an
+        // extension), the expected deliverable is the root path itself. A true
+        // directory root (output.path = "design_research") keeps nesting.
+        let root_path = Path::new(root);
+        let root_is_file_like = root_path
+            .file_name()
+            .zip(relative.file_name())
+            .is_some_and(|(root_name, rel_name)| root_name == rel_name)
+            && root_path.extension().is_some();
+        let full_path = if root_is_file_like {
+            root_path.to_path_buf()
+        } else {
+            root_path.join(&relative)
+        };
         let full_string = full_path.to_string_lossy().to_string();
         let file_name = full_path
             .file_name()
@@ -2236,6 +2254,65 @@ mod intake_tests {
             }],
             ..Default::default()
         }
+    }
+
+    // Path-shaping regression: output.path names the same file as
+    // output.deliverables[0]. The resolved output root is then the file itself,
+    // so the expected deliverable must be that path, not the file nested under
+    // itself (`design_research.md\design_research.md`).
+    #[test]
+    fn deliverable_not_nested_when_output_path_names_the_file() {
+        let mut plan = task("Research design trends", "RESEARCH");
+        plan.output = Some(OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("design_research.md".to_string()),
+            deliverables: vec!["design_research.md".to_string()],
+            reason: None,
+        });
+        // WS4 resolves output.path against the_cave, yielding the file itself.
+        let root = ResolvedOutputRoot {
+            path: "C:\\Users\\test\\the_cave\\design_research.md".to_string(),
+            parent_exists: true,
+            approved_root: true,
+            creatable: true,
+        };
+        let deliverables = expected_deliverables_for_task(&plan, &root);
+        assert_eq!(deliverables.len(), 1);
+        let path = deliverables[0].path.replace('/', "\\");
+        assert!(
+            path.ends_with("the_cave\\design_research.md"),
+            "unexpected path: {path}"
+        );
+        assert!(
+            !path.ends_with("design_research.md\\design_research.md"),
+            "deliverable nested under itself: {path}"
+        );
+    }
+
+    // Preserve directory-root nesting: output.path = "design_research" is a
+    // directory, so the deliverable lands inside it.
+    #[test]
+    fn deliverable_nested_when_output_path_is_a_directory() {
+        let mut plan = task("Research design trends", "RESEARCH");
+        plan.output = Some(OutputSpec {
+            kind: OutputKind::TheCave,
+            path: Some("design_research".to_string()),
+            deliverables: vec!["design_research.md".to_string()],
+            reason: None,
+        });
+        let root = ResolvedOutputRoot {
+            path: "C:\\Users\\test\\the_cave\\design_research".to_string(),
+            parent_exists: true,
+            approved_root: true,
+            creatable: true,
+        };
+        let deliverables = expected_deliverables_for_task(&plan, &root);
+        assert_eq!(deliverables.len(), 1);
+        let path = deliverables[0].path.replace('/', "\\");
+        assert!(
+            path.ends_with("the_cave\\design_research\\design_research.md"),
+            "directory root should nest deliverable: {path}"
+        );
     }
 
     #[test]

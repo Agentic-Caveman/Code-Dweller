@@ -7,6 +7,8 @@ export interface WorkspaceTreeFileNode {
   added: number;
   removed: number;
   pending: boolean;
+  untracked: boolean;
+  modified: boolean;
 }
 
 export interface WorkspaceTreeFolderNode {
@@ -84,6 +86,8 @@ export function buildWorkspaceTreeNodes(files: WorkspaceFileEntry[]): WorkspaceT
       added: file.added,
       removed: file.removed,
       pending: file.pending,
+      untracked: file.untracked,
+      modified: file.modified,
     });
   }
   return finalizeFolder(root).children;
@@ -104,6 +108,15 @@ export function diffsInScope(diffs: PendingDiff[], scope: DiffScope): PendingDif
   if (scope.kind === "file") return diffs.filter((diff) => diff.path === scope.path);
   const prefix = `${scope.path}/`;
   return diffs.filter((diff) => diff.path.startsWith(prefix));
+}
+
+/** Resolves which path-keyed records (e.g. applied diffs) fall in the current
+ *  viewport scope — the same file/folder rules as {@link diffsInScope}. */
+export function pathsInScope<T extends { path: string }>(records: T[], scope: DiffScope): T[] {
+  if (!scope) return records;
+  if (scope.kind === "file") return records.filter((record) => record.path === scope.path);
+  const prefix = `${scope.path}/`;
+  return records.filter((record) => record.path.startsWith(prefix));
 }
 
 /** User-facing label for the active diff scope. */
@@ -131,4 +144,37 @@ export function toggleFolderExpansion(
   if (next.has(path)) next.delete(path);
   else next.add(path);
   return next;
+}
+
+/**
+ * Client-side tree search: keeps only folders that contain a matching file
+ * (by case-insensitive substring on the file's full path) and returns the
+ * set of folder paths that must be force-expanded to reveal every match.
+ * An empty query returns the tree unfiltered with no forced expansion.
+ */
+export function filterWorkspaceTreeNodes(
+  nodes: WorkspaceTreeNode[],
+  query: string,
+): { nodes: WorkspaceTreeNode[]; matchedFolders: ReadonlySet<string> } {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return { nodes, matchedFolders: new Set() };
+  const matchedFolders = new Set<string>();
+
+  function filterLevel(level: WorkspaceTreeNode[]): WorkspaceTreeNode[] {
+    const result: WorkspaceTreeNode[] = [];
+    for (const node of level) {
+      if (node.kind === "file") {
+        if (node.path.toLowerCase().includes(trimmed)) result.push(node);
+        continue;
+      }
+      const children = filterLevel(node.children);
+      if (children.length > 0) {
+        matchedFolders.add(node.path);
+        result.push({ ...node, children });
+      }
+    }
+    return result;
+  }
+
+  return { nodes: filterLevel(nodes), matchedFolders };
 }

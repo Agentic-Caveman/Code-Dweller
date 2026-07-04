@@ -19,8 +19,10 @@ import type {
   ToolOutputView,
   ToolTargetView,
   ToolTimeline,
+  ToolTimelineItem,
   ToolWorkspaceCheckpoint,
 } from "../../lib/toolTimeline";
+import { DiffTimelineCard } from "./DiffTimelineCard";
 
 type DetailEntry = {
   label: string;
@@ -479,6 +481,12 @@ export function ToolTimelineBlock({
     });
   }, [answerStarted, streaming]);
   const TaskChevron = taskOpen ? ChevronDown : ChevronRight;
+  // Diff cards are review surfaces — they stay visible below the fold so accept/
+  // reject/keep/undo remain reachable even after the answer auto-collapses the
+  // task-work group.
+  const diffCards = timeline.items.filter(
+    (item): item is Extract<ToolTimelineItem, { kind: "diffCard" }> => item.kind === "diffCard",
+  );
 
   return (
     <div data-tool-timeline-block="true" className="mb-3 flex min-w-0 flex-col gap-2">
@@ -511,8 +519,18 @@ export function ToolTimelineBlock({
           return <CheckpointRow key={item.id} checkpoint={item.checkpoint} />;
         }
 
+        // Diff cards render below the fold (always visible), not here.
+        if (item.kind === "diffCard") return null;
+
         return <ToolGroup key={item.id} item={item} streaming={streaming} />;
       })}
+        </div>
+      )}
+      {diffCards.length > 0 && (
+        <div data-tool-timeline-diff-cards="true" className="flex min-w-0 flex-col gap-2">
+          {diffCards.map((item) => (
+            <DiffTimelineCard key={item.id} item={item} />
+          ))}
         </div>
       )}
     </div>

@@ -419,6 +419,8 @@ pub struct ToolExecutionMetadata {
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default)]
     pub require_active_binding: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_mode: Option<String>,
 }
 
 impl Default for ToolExecutionMetadata {
@@ -437,6 +439,7 @@ impl Default for ToolExecutionMetadata {
             binding_id: None,
             allowed_tools: None,
             require_active_binding: false,
+            interaction_mode: None,
         }
     }
 }
@@ -1138,6 +1141,24 @@ pub(crate) async fn execute_call(
             &timestamp,
         );
         let _ = crate::task_board::append_observation(paths, task_id, &obs);
+
+        if let Some(code_activity) = build_code_activity_observation(
+            &tool_name,
+            &tool_call_id,
+            &call.arguments,
+            parts.ok,
+            &timestamp,
+        ) {
+            let _ = crate::task_board::append_observation(paths, task_id, &code_activity);
+        }
+
+        let status_update = build_status_update_observation(
+            &tool_name,
+            parts.ok,
+            parts.error.as_deref(),
+            &timestamp,
+        );
+        let _ = crate::task_board::append_observation(paths, task_id, &status_update);
     }
 
     let mut repair_group_id = None;
@@ -3339,6 +3360,11 @@ async fn run_tool(
     } else {
         args
     };
+    if matches!(tool_name, "write_file" | "write_file_chunked" | "edit_file") {
+        if let Some(result) = code_mode_file_tool_override(app, paths, tool_name, args, metadata)? {
+            return Ok(result);
+        }
+    }
     match tool_name {
         "cave_tools_search" => cave_tools_search(args),
         "git_status" => git_status(app, paths),
@@ -3408,6 +3434,132 @@ fn code_mode_root(app: &AppHandle, paths: &CodeDwellerPaths) -> Result<PathBuf, 
             )
         })?
         .ok_or_else(|| "workspace root not selected".to_string())
+}
+
+fn code_mode_file_tool_override(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Option<Value>, String> {
+    if metadata.interaction_mode.as_deref() != Some("code") {
+        return Ok(None);
+    }
+    let state = app.state::<crate::code_mode::CodeModeState>();
+    let Some(root) = crate::code_mode::current_root(paths, &state)
+        .map_err(|error| command_error_message(error))?
+    else {
+        return Ok(None);
+    };
+    let raw_path = string_arg(args, "path")?;
+    let target = match crate::code_mode::path_inside_root(&root, &raw_path) {
+        Ok(target) => target,
+        Err(_) => return Ok(None),
+    };
+    let old_content = fs::read_to_string(&target).unwrap_or_default();
+    let policy = crate::code_mode::current_edit_policy(&state);
+    let proposed = proposed_workspace_content(tool_name, args, &target, &old_content, &state)?;
+    match policy {
+        crate::code_mode::EditPolicy::Staging => {
+            let diff = crate::code_mode::register_pending_diff_for_target(
+                app,
+                paths,
+                &state,
+                &root,
+                &target,
+                proposed,
+                metadata
+                    .host_message_id
+                    .clone()
+                    .or_else(|| metadata.request_id.clone()),
+            )
+            .map_err(command_error_message)?;
+            Ok(Some(json!({
+                "staged": true,
+                "path": diff.path,
+                "added": diff.added,
+                "removed": diff.removed,
+                "note": "Edit staged. It applies only after user acceptance."
+            })))
+        }
+        crate::code_mode::EditPolicy::Ledger => {
+            let applied = crate::code_mode::apply_workspace_edit(
+                app,
+                paths,
+                &state,
+                &root,
+                &target,
+                proposed,
+                metadata
+                    .host_message_id
+                    .clone()
+                    .or_else(|| metadata.request_id.clone()),
+            )
+            .map_err(command_error_message)?;
+            Ok(Some(json!({
+                "path": applied.path,
+                "bytesWritten": fs::metadata(&target).map(|metadata| metadata.len()).unwrap_or(0),
+                "applied": true,
+                "snapshotPath": applied.snapshot_path,
+                "added": applied.added,
+                "removed": applied.removed,
+                "existed": applied.existed,
+                "note": "Edit applied with undo tracking."
+            })))
+        }
+    }
+}
+
+fn proposed_workspace_content(
+    tool_name: &str,
+    args: &BTreeMap<String, Value>,
+    target: &Path,
+    old_content: &str,
+    state: &crate::code_mode::CodeModeState,
+) -> Result<String, String> {
+    match tool_name {
+        "write_file" => string_arg(args, "content"),
+        "write_file_chunked" => {
+            let chunk = string_arg(args, "content")?;
+            let mode = string_arg(args, "mode")?;
+            if crate::code_mode::current_edit_policy(state) == crate::code_mode::EditPolicy::Staging {
+                let key = target.to_string_lossy().to_string();
+                return crate::code_mode::assemble_staged_chunk(
+                    state,
+                    &key,
+                    old_content,
+                    &mode,
+                    &chunk,
+                )
+                .map_err(command_error_message);
+            }
+            match mode.as_str() {
+                "start" => Ok(chunk),
+                "append" | "finish" => Ok(format!("{old_content}{chunk}")),
+                other => Err(format!("write_file_chunked: unsupported mode {other}")),
+            }
+        }
+        "edit_file" => {
+            let old_string = string_arg(args, "old_string")?;
+            let new_string = string_arg(args, "new_string")?;
+            let count = old_content.matches(old_string.as_str()).count();
+            if count == 0 {
+                return Err(format!(
+                    "edit_file: old_string not found in {}",
+                    target.display()
+                ));
+            }
+            if count > 1 {
+                return Err(format!(
+                    "edit_file: old_string matches {count} times in {} - make it unique",
+                    target.display()
+                ));
+            }
+            Ok(old_content.replacen(old_string.as_str(), new_string.as_str(), 1))
+        }
+        _ => Ok(old_content.to_string()),
+    }
 }
 
 fn command_error_message(error: CommandError) -> String {
@@ -4705,6 +4857,60 @@ fn build_tool_observation(
     })
 }
 
+const CODE_ACTIVITY_TOOLS: &[(&str, &str)] = &[
+    ("read_file", "read"),
+    ("write_file", "write"),
+    ("write_file_chunked", "write"),
+    ("edit_file", "diff"),
+];
+
+fn build_code_activity_observation(
+    tool_name: &str,
+    tool_call_id: &str,
+    arguments: &BTreeMap<String, Value>,
+    ok: bool,
+    timestamp: &str,
+) -> Option<Value> {
+    let mode = CODE_ACTIVITY_TOOLS
+        .iter()
+        .find(|(name, _)| *name == tool_name)
+        .map(|(_, mode)| *mode)?;
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("file_path").and_then(Value::as_str))
+        .unwrap_or_default();
+    Some(json!({
+        "type": "codeActivity",
+        "mode": mode,
+        "path": path,
+        "toolName": tool_name,
+        "toolCallId": tool_call_id,
+        "timestamp": timestamp,
+        "status": if ok { "ok" } else { "failed" },
+    }))
+}
+
+fn build_status_update_observation(
+    tool_name: &str,
+    ok: bool,
+    error: Option<&str>,
+    timestamp: &str,
+) -> Value {
+    let message = if ok {
+        format!("{tool_name} completed")
+    } else {
+        format!("{tool_name} failed: {}", error.unwrap_or("unknown error"))
+    };
+    json!({
+        "type": "statusUpdate",
+        "message": message,
+        "toolName": tool_name,
+        "ok": ok,
+        "timestamp": timestamp,
+    })
+}
+
 fn build_command_observation(
     arguments: &BTreeMap<String, Value>,
     output: Option<&Value>,
@@ -4907,11 +5113,59 @@ fn read_file<R: tauri::Runtime>(
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
-    let result = read_file_result(paths, args, metadata)?;
+    let mut result = read_file_result(paths, args, metadata)?;
+    append_staged_diff_note(app, paths, metadata, &mut result);
     if let Some(coverage) = result_coverage(&result) {
         emit_incomplete_coverage(app, paths, metadata, "read_file", &coverage, false);
     }
     Ok(result)
+}
+
+fn append_staged_diff_note<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+    result: &mut Value,
+) {
+    if metadata.interaction_mode.as_deref() != Some("code") {
+        return;
+    }
+    let Some(state) = app.try_state::<crate::code_mode::CodeModeState>() else {
+        return;
+    };
+    if crate::code_mode::current_edit_policy(&state) != crate::code_mode::EditPolicy::Staging {
+        return;
+    }
+    let Some(path_text) = result.get("path").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(Some(root)) = crate::code_mode::current_root(paths, &state) else {
+        return;
+    };
+    let Ok(target) = crate::code_mode::path_inside_root(&root, path_text) else {
+        return;
+    };
+    let Some(diff) = crate::code_mode::pending_diff_for_target(&state, &root, &target) else {
+        return;
+    };
+    let note = format!(
+        "\n\n[Code Dweller note: A staged newer version exists for {} (+{} -{}). Disk content above is older until the staged edit is accepted or rejected.]",
+        diff.path, diff.added, diff.removed
+    );
+    if let Some(content) = result
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let next = format!("{content}{note}");
+        result["content"] = Value::String(next);
+    }
+    result["stagedNewerVersion"] = json!({
+        "path": diff.path,
+        "added": diff.added,
+        "removed": diff.removed,
+        "note": "A staged newer version exists. Disk is older until the diff is accepted or rejected."
+    });
 }
 
 fn read_file_range_result(
@@ -5040,7 +5294,14 @@ fn write_file(
 ) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let content = string_arg(args, "content")?;
-    if chunked && string_arg(args, "mode")? == "append" {
+    let mode = if chunked { Some(string_arg(args, "mode")?) } else { None };
+    if chunked && !matches!(mode.as_deref(), Some("start" | "append" | "finish")) {
+        return Err(format!(
+            "write_file_chunked: unsupported mode {}",
+            mode.unwrap_or_default()
+        ));
+    }
+    if chunked && matches!(mode.as_deref(), Some("append" | "finish")) {
         fs::OpenOptions::new()
             .create(true)
             .append(true)

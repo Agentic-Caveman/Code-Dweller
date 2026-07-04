@@ -1,6 +1,6 @@
-import { Code2, Diff, Eye, Folder, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
+import { Code2, Eye, Folder, Grid2X2, Terminal, type LucideIcon } from "lucide-react";
 
-export const PANEL_IDS = ["agentViewport", "codeViewport", "taskBoard", "taskDetails", "console", "projectRoot"] as const;
+export const PANEL_IDS = ["viewport", "taskBoard", "taskDetails", "console", "projectRoot"] as const;
 export const MAX_DOCKED_PANEL_WIDTH = 640;
 export const DEFAULT_VIEWPORT_DOCKED_WIDTH = 488;
 
@@ -40,29 +40,17 @@ export interface PanelRuntimeState {
 }
 
 export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
-  agentViewport: {
-    id: "agentViewport",
-    label: "panel-agent-viewport",
-    route: "agentViewport",
-    title: "Agentic Viewport - Code Dweller",
-    chromeTitle: "Agentic Viewport",
+  viewport: {
+    id: "viewport",
+    label: "panel-viewport",
+    route: "viewport",
+    title: "Viewport - Code Dweller",
+    chromeTitle: "Viewport",
     width: DEFAULT_VIEWPORT_DOCKED_WIDTH,
     minWidth: 320,
     minHeight: 220,
     icon: Eye,
     tone: "cyan",
-    defaultBounds: { x: 980, y: 120, width: 760, height: 560 } },
-  codeViewport: {
-    id: "codeViewport",
-    label: "panel-code-viewport",
-    route: "codeViewport",
-    title: "Code Viewport - Code Dweller",
-    chromeTitle: "Code Viewport",
-    width: DEFAULT_VIEWPORT_DOCKED_WIDTH,
-    minWidth: 320,
-    minHeight: 220,
-    icon: Diff,
-    tone: "gold",
     defaultBounds: { x: 980, y: 120, width: 760, height: 560 } },
   taskBoard: {
     id: "taskBoard",

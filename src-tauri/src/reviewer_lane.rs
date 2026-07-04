@@ -2070,6 +2070,7 @@ pub(crate) async fn run_reviewer_for_task_from_app(
             binding_id: None,
             allowed_tools: Some(allowed_tools.clone()),
             require_active_binding: false,
+            interaction_mode: None,
         }),
         allowed_tools,
     };

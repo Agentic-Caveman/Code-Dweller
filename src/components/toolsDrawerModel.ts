@@ -1,10 +1,10 @@
 export type ToolsDrawerAction =
   | "taskBoard"
-  | "agentViewport"
-  | "codeViewport"
+  | "viewport"
   | "projectRoot"
   | "console"
-  | "sessions";
+  | "sessions"
+  | "cavePainting";
 export type ToolsDrawerTone = "gold" | "blue" | "cyan" | "muted";
 
 export interface ToolsDrawerItem {
@@ -25,18 +25,11 @@ export function buildToolsDrawerItems(shortcutsWired: boolean): ToolsDrawerItem[
       tone: "blue",
     },
     {
-      action: "agentViewport",
-      title: "Agentic Viewport",
-      meta: "task status · tools · reasoning",
+      action: "viewport",
+      title: "Viewport",
+      meta: "status · diff · code · terminal · browser · reasoning",
       keyHint: shortcutsWired ? "Ctrl+\\" : null,
       tone: "cyan",
-    },
-    {
-      action: "codeViewport",
-      title: "Code Viewport",
-      meta: "live diff · preview · logs",
-      keyHint: null,
-      tone: "gold",
     },
     {
       action: "projectRoot",
@@ -51,6 +44,13 @@ export function buildToolsDrawerItems(shortcutsWired: boolean): ToolsDrawerItem[
       meta: "shell · project workspace",
       keyHint: shortcutsWired ? "Ctrl+`" : null,
       tone: "cyan",
+    },
+    {
+      action: "cavePainting",
+      title: "Cave Painting",
+      meta: "draw over the current screen · send or save",
+      keyHint: "Ctrl+Alt+P",
+      tone: "gold",
     },
     {
       action: "sessions",

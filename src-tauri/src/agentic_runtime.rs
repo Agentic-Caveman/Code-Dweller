@@ -1089,6 +1089,7 @@ fn worker_tool_metadata(
         binding_id,
         allowed_tools,
         require_active_binding,
+        interaction_mode: None,
     }
 }
 

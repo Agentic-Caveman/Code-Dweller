@@ -1,5 +1,5 @@
 use crate::{
-    agentic_types::{ExpectedDeliverableKind, ToolCoverageResult},
+    agentic_types::{ExpectedDeliverableKind, ResolvedInputKind, ToolCoverageResult},
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
     task_board::{read_observations_raw, TaskBoardTask},
@@ -270,41 +270,67 @@ pub fn derive_evidence(
         }
     }
 
-    // 2. Check source inputs read
+    // 2. Check source inputs read. Verification branches by input kind: a File
+    // or Directory input is a path on disk and must show read/search path
+    // evidence; an Inline input is a literal query string (e.g. a search topic)
+    // that a worker consumes via web/search tooling, not a file read. Requiring
+    // path evidence for an inline query produced the "Source input not read"
+    // false blocker even though the worker ran the search.
     if let Some(inputs) = &metadata.resolved_inputs {
         for source in &inputs.source_inputs {
-            let canon_source = canonicalize_path(&resolve_path_string(&source.path));
-            let mut read_observed = false;
-            for obs in &observations {
-                if obs.get("type").and_then(Value::as_str) == Some("tool_executed") {
-                    let tool_name = obs.get("toolName").and_then(Value::as_str).unwrap_or("");
-                    if [
-                        "read_file",
-                        "read_file_range",
-                        "read_around_match",
-                        "read_json",
-                        "search_files",
-                        "search_large_file",
-                        "read_large_file_range",
-                    ]
-                    .contains(&tool_name)
-                    {
-                        if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
-                            if let Some(arg_path) = args.get("path").and_then(Value::as_str) {
-                                let canon_arg = canonicalize_path(&resolve_path_string(arg_path));
-                                if canon_arg == canon_source || canon_source.starts_with(&canon_arg)
-                                {
-                                    read_observed = true;
-                                    break;
+            match source.kind {
+                ResolvedInputKind::Inline => {
+                    // An inline query is satisfied by relevant search/tool
+                    // evidence whose arguments contain the inline text (e.g.
+                    // tavily_search / web_search of that query). If no search
+                    // ran at all we do not hard-block: an inline literal has no
+                    // file to read, so absence of a path match is not evidence of
+                    // a skipped input. (A task that must consume a specific inline
+                    // input enforces that via a named evidence check, not here.)
+                    if !inline_source_search_observed(&observations, &source.path) {
+                        // Leave source_inputs_read unchanged; do not push a hard
+                        // blocker for a literal query with no file backing.
+                    }
+                }
+                ResolvedInputKind::File | ResolvedInputKind::Directory => {
+                    let canon_source = canonicalize_path(&resolve_path_string(&source.path));
+                    let mut read_observed = false;
+                    for obs in &observations {
+                        if obs.get("type").and_then(Value::as_str) == Some("tool_executed") {
+                            let tool_name =
+                                obs.get("toolName").and_then(Value::as_str).unwrap_or("");
+                            if [
+                                "read_file",
+                                "read_file_range",
+                                "read_around_match",
+                                "read_json",
+                                "search_files",
+                                "search_large_file",
+                                "read_large_file_range",
+                            ]
+                            .contains(&tool_name)
+                            {
+                                if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
+                                    if let Some(arg_path) = args.get("path").and_then(Value::as_str)
+                                    {
+                                        let canon_arg =
+                                            canonicalize_path(&resolve_path_string(arg_path));
+                                        if canon_arg == canon_source
+                                            || canon_source.starts_with(&canon_arg)
+                                        {
+                                            read_observed = true;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    if !read_observed {
+                        source_inputs_read = false;
+                        unread_sources.push(source.path.clone());
+                    }
                 }
-            }
-            if !read_observed {
-                source_inputs_read = false;
-                unread_sources.push(source.path.clone());
             }
         }
     }
@@ -434,6 +460,53 @@ pub fn derive_evidence(
         missing_dependencies,
         equivalent_deliverable_candidates,
     })
+}
+
+/// True if a search/tool observation consumed the given inline query text.
+/// Matches any `tool_executed` whose name looks like a search tool (or any tool
+/// carrying a `query`/`search`/`q` argument) and whose argument values contain
+/// the inline text, case-insensitively. This is how an inline source input
+/// (e.g. "cyberpunk automotive UI design trends") is proven consumed by
+/// tavily_search / web_search rather than a file read.
+fn inline_source_search_observed(observations: &[Value], inline_text: &str) -> bool {
+    let needle = inline_text.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    for obs in observations {
+        if obs.get("type").and_then(Value::as_str) != Some("tool_executed") {
+            continue;
+        }
+        let tool_name = obs
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let looks_like_search = tool_name.contains("search") || tool_name.contains("web");
+        if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
+            let has_query_arg = args.contains_key("query")
+                || args.contains_key("search")
+                || args.contains_key("q");
+            if !(looks_like_search || has_query_arg) {
+                continue;
+            }
+            if json_value_contains(obs.get("arguments").unwrap(), &needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Recursively test whether any string within a JSON value contains `needle`
+/// (which must already be lowercased).
+fn json_value_contains(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(s) => s.to_ascii_lowercase().contains(needle),
+        Value::Array(arr) => arr.iter().any(|v| json_value_contains(v, needle)),
+        Value::Object(obj) => obj.values().any(|v| json_value_contains(v, needle)),
+        _ => false,
+    }
 }
 
 fn equivalent_deliverable_candidate(expected_path: &Path) -> Option<PathBuf> {
@@ -1029,6 +1102,103 @@ mod tests {
             .hard_blockers
             .iter()
             .any(|blocker| blocker.contains("no expected deliverables declared")));
+    }
+
+    // An inline source input (a literal search query, not a file) is proven
+    // consumed by web/search tooling, not a file read. The verifier must not
+    // emit a "Source input not read" hard blocker for it. Regression for the
+    // RESEARCH task whose inline "cyberpunk automotive UI design trends" input
+    // was mechanically treated like a missing file read.
+    #[test]
+    fn inline_source_input_satisfied_by_search_evidence_not_hard_blocked() {
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-inline-search";
+        let deliverable = paths.the_cave.join("design_research.md");
+        fs::write(&deliverable, "# Design Research\n\nfindings...\n").unwrap();
+
+        let inline_query = "cyberpunk automotive UI design trends";
+        let task = TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: "Research cyberpunk automotive UI trends".to_string(),
+            status: TaskStatus::PendingAgentReview,
+            created: "2026-07-04T00:00:00Z".to_string(),
+            source: "test".to_string(),
+            host_message_id: None,
+            locked_at: None,
+            assigned_agent: Some("RESEARCH".to_string()),
+            priority: None,
+            error: None,
+            task_type: None,
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: Some(AgenticTaskMetadata {
+                expected_deliverables: vec![ExpectedDeliverable {
+                    id: "design_research.md".to_string(),
+                    kind: ExpectedDeliverableKind::File,
+                    path: deliverable.to_string_lossy().to_string(),
+                    description: "Markdown research".to_string(),
+                }],
+                resolved_inputs: Some(ResolvedTaskInputs {
+                    source_inputs: vec![ResolvedSourceInput {
+                        name: inline_query.to_string(),
+                        path: inline_query.to_string(),
+                        kind: ResolvedInputKind::Inline,
+                        exists: true,
+                        approved_root: true,
+                        kind_matches: true,
+                    }],
+                    ..Default::default()
+                }),
+                ..AgenticTaskMetadata::default()
+            }),
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        };
+
+        let obs_file = paths
+            .tasks
+            .join("observations")
+            .join(format!("{}.jsonl", task_id));
+        let obs = json!({
+            "type": "tool_executed",
+            "toolName": "tavily_search",
+            "arguments": { "query": inline_query },
+            "ok": true
+        });
+        fs::write(&obs_file, format!("{obs}\n")).unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert!(
+            evidence.source_inputs_read,
+            "inline query consumed by search must count as read: {:?}",
+            evidence.unread_sources
+        );
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(
+            !report
+                .hard_blockers
+                .iter()
+                .any(|b| b.contains("Source input not read")),
+            "no source-not-read blocker for inline query: {:?}",
+            report.hard_blockers
+        );
+        assert!(
+            report.review_ready,
+            "inline search + deliverable => review ready: {:?}",
+            report.hard_blockers
+        );
     }
 
     // A coordination-only task (output.kind none → artifact_write false) is

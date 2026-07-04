@@ -22,9 +22,12 @@ export interface ConsolePreferences {
 
 export interface ConsoleStartInput {
   shell?: ConsoleShell | null;
+  preferredShell?: ConsoleShell | null;
   cwd?: string | null;
   cols?: number;
   rows?: number;
+  wslEnabled?: boolean;
+  wslOptIn?: boolean;
 }
 
 export interface ConsoleWriteInput {
@@ -57,6 +60,7 @@ export interface ConsoleStateSnapshot {
   shell: ConsoleShell;
   requestedShell: ConsoleShell;
   wslEnabled: boolean;
+  wslAvailable: boolean;
   fallbackReason: string | null;
   cwd: string;
   output: string;
@@ -81,7 +85,7 @@ export async function consoleGetPreferences(): Promise<ConsolePreferences> {
 }
 
 export async function consoleSetPreferences(preferences: ConsolePreferences): Promise<ConsolePreferences> {
-  if (hasTauriRuntime()) return invoke<ConsolePreferences>(CONSOLE_COMMANDS.setPreferences, { preferences });
+  if (hasTauriRuntime()) return invoke<ConsolePreferences>(CONSOLE_COMMANDS.setPreferences, { patch: preferences });
   const response = await fetch("/__codedweller/console-preferences", {
     method: "POST",
     headers: { "content-type": "application/json" },

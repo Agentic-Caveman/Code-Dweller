@@ -52,7 +52,6 @@ pub const INFERENCE_DONE_EVENT: &str = "inference-done";
 pub const INFERENCE_ERROR_EVENT: &str = "inference-error";
 pub const TOKEN_COUNT_EVENT: &str = "tokenCount";
 const AUTO_COMPACT_THRESHOLD_PERCENT: u32 = 75;
-const IMAGE_TOKEN_ESTIMATE: u32 = 768;
 const SUBSCRIPTION_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const TOOL_LOOP_NO_PROGRESS_LIMIT: u32 = 4;
@@ -67,6 +66,72 @@ const TOOL_WORKSPACE_TARGET_RATIO_OF_AVAILABLE: f64 = 0.20;
 // B4/B5 tool-loop success criterion (Electron parity, inferenceModule.ts:613-618).
 const TOOL_CRITERION_DECLARATION_MAX_TOKENS: u32 = 320;
 const TOOL_CRITERION_SELF_CHECK_MAX_TOKENS: u32 = 360;
+// Reasoning-observation persistence: cap the chunk written per observation and
+// only checkpoint every N accumulated chars so a chatty reasoning stream does
+// not flood the task's JSONL observation log with one line per token delta.
+const REASONING_OBSERVATION_CHUNK_CAP: usize = 800;
+const REASONING_OBSERVATION_CHECKPOINT_CHARS: usize = 300;
+
+/// Task-bound provenance for persisting reasoning deltas into task
+/// observations. `None` fields mean "not task-bound" / "unknown" — the
+/// checkpoint is skipped rather than fabricated.
+#[derive(Clone, Copy, Default)]
+struct ReasoningTaskCtx<'a> {
+    task_id: Option<&'a str>,
+    host_message_id: Option<&'a str>,
+}
+
+impl<'a> ReasoningTaskCtx<'a> {
+    fn from_metadata(metadata: Option<&'a ToolExecutionMetadata>) -> Self {
+        match metadata {
+            Some(metadata) => ReasoningTaskCtx {
+                task_id: metadata.task_id.as_deref(),
+                host_message_id: metadata.host_message_id.as_deref(),
+            },
+            None => ReasoningTaskCtx::default(),
+        }
+    }
+}
+
+/// Persists a bounded `reasoningStep` observation when the accumulated
+/// reasoning text for this pass has crossed a checkpoint boundary since the
+/// last delta. `prev_len`/`new_len` are the accumulated-reasoning lengths
+/// before/after appending `delta`, reusing state the caller already tracks so
+/// no extra throttle state needs to be threaded through the stream parsers.
+fn maybe_persist_reasoning_observation(
+    paths: &CodeDwellerPaths,
+    ctx: ReasoningTaskCtx<'_>,
+    request_id: &str,
+    delta: &str,
+    prev_len: usize,
+    new_len: usize,
+) {
+    let Some(task_id) = ctx.task_id else { return };
+    if delta.is_empty() {
+        return;
+    }
+    if prev_len / REASONING_OBSERVATION_CHECKPOINT_CHARS
+        == new_len / REASONING_OBSERVATION_CHECKPOINT_CHARS
+    {
+        return;
+    }
+    let mut content = delta.to_string();
+    if content.len() > REASONING_OBSERVATION_CHUNK_CAP {
+        let mut cut = REASONING_OBSERVATION_CHUNK_CAP;
+        while !content.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        content.truncate(cut);
+    }
+    let observation = json!({
+        "type": "reasoningStep",
+        "content": content,
+        "timestamp": chrono::Local::now().to_rfc3339(),
+        "requestId": request_id,
+        "hostMessageId": ctx.host_message_id,
+    });
+    let _ = crate::task_board::append_observation(paths, task_id, &observation);
+}
 const TOOL_CRITERION_FINAL_ANSWER_MAX_TOKENS: u32 = 1_200;
 const TOOL_CRITERION_OBJECTIVE_CHARS: usize = 1_200;
 const TOOL_CRITERION_RAW_EVIDENCE_CHARS: usize = 9_000;
@@ -573,6 +638,11 @@ pub struct InferenceStatus {
     /// Route name for sub-agents ("local" | "frontier" | "subscription"),
     /// if different from the caveman route.
     pub subagent_route: Option<String>,
+    /// True when the active caveman route can receive images (local model
+    /// loaded with an mmproj, or a frontier provider whose request path
+    /// preserves image parts). Drives whether Cave Paintings sends the raster
+    /// or leans on the text manifest.
+    pub supports_vision: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,6 +691,22 @@ pub struct ContextGuardResult {
     pub payload_tokens: u32,
     pub percent: u32,
     pub auto_compact_recommended: bool,
+    /// Per-accounting-rule breakdown of the image tokens folded into
+    /// `payload_tokens`, so the diagnostic can attribute image cost to the
+    /// provider formula (or fallback) that charged it rather than showing an
+    /// opaque lump. Empty when the payload has no image parts.
+    pub image_token_sources: Vec<ImageTokenSourceBreakdown>,
+}
+
+/// One row of image-token accounting provenance: the formula/fallback label
+/// reported by [`crate::image_tokens::ImageTokenOutcome::source`], how many
+/// image parts it charged, and their summed token cost.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageTokenSourceBreakdown {
+    pub source: String,
+    pub images: u32,
+    pub tokens: u32,
 }
 
 #[tauri::command]
@@ -642,6 +728,7 @@ pub async fn inference_generate(
     // internal/agentic calls) no Tier-3 plaintext grant can apply and secrets are
     // always vaulted before the model sees them.
     session_id: Option<String>,
+    interaction_mode: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
     let _guard = sidecar::acquire_lifecycle_lock(sidecar.inner()).await;
     generate_inner(
@@ -656,6 +743,7 @@ pub async fn inference_generate(
         request_id,
         host_message_id,
         session_id,
+        interaction_mode,
     )
     .await
 }
@@ -1024,6 +1112,7 @@ async fn generate_inner(
     request_id: String,
     host_message_id: Option<String>,
     session_id: Option<String>,
+    interaction_mode: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
     let mut tool_config = normal_chat_tool_config();
     if let Some(enable_tools) = params.enable_tools {
@@ -1032,12 +1121,13 @@ async fn generate_inner(
     if !params.allowed_tools.is_empty() {
         tool_config.allowed_tools = params.allowed_tools.clone();
     }
-    if host_message_id.is_some() || session_id.is_some() {
+    if host_message_id.is_some() || session_id.is_some() || interaction_mode.is_some() {
         let mut metadata = tool_config.metadata.take().unwrap_or_default();
         metadata.host_message_id = host_message_id;
         // SEC: carry the chat session id so "allow for session" permission grants
         // are scoped to this conversation and never leak into another chat.
         metadata.session_id = session_id.clone();
+        metadata.interaction_mode = interaction_mode.clone();
         tool_config.metadata = Some(metadata);
     }
     Ok(generate_inner_with_options(
@@ -1482,15 +1572,16 @@ async fn generate_inner_with_options(
     // Anthropic/Google expose authoritative count endpoints; use them for the
     // pre-generation context meter, falling back to the estimate on any failure.
     // OpenAI/OpenRouter/local have no count endpoint, so the estimate stands.
+    let image_spec = image_token_spec_for_route(&route);
     let payload_tokens = match route.frontier_provider() {
         Some(provider @ ("anthropic" | "google")) => {
             count_frontier_input_tokens(provider, route.model_id(), &messages)
                 .await
-                .unwrap_or_else(|| estimate_payload_tokens(&messages))
+                .unwrap_or_else(|| estimate_payload_tokens_for(&messages, &image_spec))
         }
-        _ => estimate_payload_tokens(&messages),
+        _ => estimate_payload_tokens_for(&messages, &image_spec),
     };
-    let guard = build_context_guard_result(&messages, 0, route.context_max());
+    let guard = build_context_guard_result_for(&messages, 0, route.context_max(), &image_spec);
     if !guard.allowed {
         return Err(CommandError::InferenceFailed(guard.reason));
     }
@@ -2123,6 +2214,7 @@ async fn stream_chat_completion(
             prepared.native_tools_enabled,
             prepared.buffer_visible_content,
             tool_config.allowed_tools.clone(),
+            ReasoningTaskCtx::from_metadata(tool_config.metadata.as_ref()),
         )
         .await?;
         accumulated_tool_call_length =
@@ -3428,6 +3520,7 @@ async fn stream_chat_completion_once(
     native_tools_enabled: bool,
     buffer_visible_content: bool,
     allowed_tools: Vec<String>,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<ChatCompletionPassResult> {
     let client = crate::http_client::shared_client();
     let body = chat_completion_request_body(
@@ -3575,6 +3668,7 @@ async fn stream_chat_completion_once(
                 &mut finish_reason,
                 &mut usage,
                 !buffer_visible_content,
+                reasoning_task_ctx,
             )? {
                 completed = true;
                 break;
@@ -3603,6 +3697,7 @@ async fn stream_chat_completion_once(
         &mut normalized_events,
         finish.events,
         !buffer_visible_content,
+        reasoning_task_ctx,
     )?;
     emit_runtime_status(app, paths, &request_id, "finalizing_assistant", None)?;
     let block_reason = if finish.unterminated_reasoning {
@@ -3817,10 +3912,57 @@ fn split_system_messages(messages: &[Value]) -> (String, Vec<Value>) {
                 Some("assistant") => "assistant",
                 _ => "user",
             };
-            json!({ "role": role, "content": message_text_content(m) })
+            json!({ "role": role, "content": anthropic_message_content(m.get("content")) })
         })
         .collect::<Vec<_>>();
     (system, rest)
+}
+
+/// Map OpenAI-style message content to Anthropic content. Plain strings pass
+/// through; arrays become Anthropic content blocks, converting `image_url`
+/// data URLs into base64 image blocks so the picture actually reaches Claude
+/// instead of being flattened to text.
+fn anthropic_message_content(content: Option<&Value>) -> Value {
+    match content {
+        Some(Value::Array(parts)) => {
+            let blocks: Vec<Value> = parts
+                .iter()
+                .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                    Some("text") => part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(|text| json!({ "type": "text", "text": text })),
+                    Some("image_url") | Some("image") | Some("input_image") => {
+                        let url = part
+                            .get("image_url")
+                            .and_then(|v| v.get("url"))
+                            .and_then(Value::as_str)
+                            .or_else(|| part.get("url").and_then(Value::as_str))?;
+                        anthropic_image_block(url)
+                    }
+                    _ => Some(json!({ "type": "text", "text": part.to_string() })),
+                })
+                .collect();
+            if blocks.is_empty() {
+                Value::String(String::new())
+            } else {
+                Value::Array(blocks)
+            }
+        }
+        Some(Value::String(text)) => Value::String(text.clone()),
+        Some(other) => Value::String(other.to_string()),
+        None => Value::String(String::new()),
+    }
+}
+
+/// Parse a `data:<media_type>;base64,<data>` URL into an Anthropic image block.
+fn anthropic_image_block(url: &str) -> Option<Value> {
+    let rest = url.strip_prefix("data:")?;
+    let (media_type, data) = rest.split_once(";base64,")?;
+    Some(json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": media_type, "data": data },
+    }))
 }
 
 fn anthropic_request_body(
@@ -3973,6 +4115,7 @@ async fn stream_subscription_responses(
             request_id.clone(),
             cancel.clone(),
             &tool_config.allowed_tools,
+            ReasoningTaskCtx::from_metadata(tool_config.metadata.as_ref()),
         )
         .await?;
         accumulated_tool_call_length =
@@ -4152,6 +4295,7 @@ async fn stream_subscription_responses_once(
     request_id: String,
     cancel: Arc<ActiveRequest>,
     allowed_tools: &[String],
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<SubscriptionPassResult> {
     let client = crate::http_client::shared_client();
     let reasoning_effort = crate::boot::subscription_reasoning_effort(paths);
@@ -4258,6 +4402,7 @@ async fn stream_subscription_responses_once(
                 &mut generated_tool_calls,
                 &mut function_calls,
                 &mut finish_reason,
+                reasoning_task_ctx,
             )? {
                 completed = true;
                 break;
@@ -4367,6 +4512,7 @@ fn process_subscription_sse_data(
     generated_tool_calls: &mut String,
     function_calls: &mut HashMap<String, SubscriptionFunctionCall>,
     finish_reason: &mut Option<String>,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<bool> {
     let parsed: Value = match serde_json::from_str(data) {
         Ok(value) => value,
@@ -4404,7 +4550,9 @@ fn process_subscription_sse_data(
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             if let Some(delta) = parsed.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
+                    let prev_len = generated_reasoning.len();
                     generated_reasoning.push_str(delta);
+                    let new_len = generated_reasoning.len();
                     apply_stream_token_accounting(
                         app,
                         paths,
@@ -4433,6 +4581,14 @@ fn process_subscription_sse_data(
                             }),
                         },
                     )?;
+                    maybe_persist_reasoning_observation(
+                        paths,
+                        reasoning_task_ctx,
+                        request_id,
+                        delta,
+                        prev_len,
+                        new_len,
+                    );
                 }
             }
         }
@@ -5555,7 +5711,7 @@ fn subscription_response_tools(allowed_tools: &[String]) -> Vec<Value> {
 }
 
 fn message_text_content(message: &Value) -> String {
-    serialize_message_content(message.get("content")).0
+    serialize_message_content(message.get("content"), &crate::image_tokens::ImageTokenSpec::generic()).0
 }
 
 fn runtime_provenance(
@@ -5883,6 +6039,7 @@ fn emit_normalized_stream_events(
     normalized_events: &mut Vec<RuntimeEvent>,
     events: Vec<RuntimeEvent>,
     emit_content_immediately: bool,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<()> {
     for event in events {
         emit_runtime_event(app, paths, &event)?;
@@ -5916,7 +6073,9 @@ fn emit_normalized_stream_events(
                 let payload: ReasoningPayload = serde_json::from_value(event.payload.clone())
                     .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
                 if !payload.text.is_empty() {
+                    let prev_len = generated_reasoning.len();
                     generated_reasoning.push_str(&payload.text);
+                    let new_len = generated_reasoning.len();
                     apply_stream_token_accounting(
                         app,
                         paths,
@@ -5945,6 +6104,14 @@ fn emit_normalized_stream_events(
                             }),
                         },
                     )?;
+                    maybe_persist_reasoning_observation(
+                        paths,
+                        reasoning_task_ctx,
+                        request_id,
+                        &payload.text,
+                        prev_len,
+                        new_len,
+                    );
                 }
             }
             _ => {}
@@ -5981,6 +6148,7 @@ fn process_sse_line(
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<bool> {
     if line.is_empty() || !line.starts_with("data: ") {
         return Ok(false);
@@ -6012,6 +6180,7 @@ fn process_sse_line(
             finish_reason,
             usage,
             emit_content_immediately,
+            reasoning_task_ctx,
         ),
         Some("google") => process_google_sse(
             app,
@@ -6031,6 +6200,7 @@ fn process_sse_line(
             finish_reason,
             usage,
             emit_content_immediately,
+            reasoning_task_ctx,
         ),
         _ => process_openai_sse(
             app,
@@ -6050,12 +6220,14 @@ fn process_sse_line(
             finish_reason,
             usage,
             emit_content_immediately,
+            reasoning_task_ctx,
         ),
     }
 }
 
 // Shared: stream a visible content delta through the production normalizer, account tokens, emit,
 // and stop on live context overflow. Returns Ok(true) when the pass must stop.
+#[allow(clippy::too_many_arguments)]
 fn emit_content_chunk(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -6069,6 +6241,7 @@ fn emit_content_chunk(
     normalized_events: &mut Vec<RuntimeEvent>,
     token: &str,
     emit_content_immediately: bool,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<bool> {
     if token.is_empty() {
         return Ok(false);
@@ -6086,9 +6259,12 @@ fn emit_content_chunk(
         normalized_events,
         events,
         emit_content_immediately,
+        reasoning_task_ctx,
     )?;
     if !parsed.reasoning.is_empty() {
+        let prev_len = generated_reasoning.len();
         generated_reasoning.push_str(&parsed.reasoning);
+        let new_len = generated_reasoning.len();
         apply_stream_token_accounting(
             app,
             paths,
@@ -6117,6 +6293,14 @@ fn emit_content_chunk(
                 }),
             },
         )?;
+        maybe_persist_reasoning_observation(
+            paths,
+            reasoning_task_ctx,
+            request_id,
+            &parsed.reasoning,
+            prev_len,
+            new_len,
+        );
     }
     if route.context_max() > 0
         && inference.inner.lock().unwrap().authoritative_context_used >= route.context_max()
@@ -6180,6 +6364,7 @@ fn process_openai_sse(
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<bool> {
     if let Some(u) = parsed.get("usage") {
         if let Some(v) = u.get("prompt_tokens").and_then(Value::as_u64) {
@@ -6228,6 +6413,7 @@ fn process_openai_sse(
             normalized_events,
             events,
             true,
+            reasoning_task_ctx,
         )?;
     }
     if let Some(token) = delta.get("content").and_then(Value::as_str) {
@@ -6244,6 +6430,7 @@ fn process_openai_sse(
             normalized_events,
             token,
             emit_content_immediately,
+            reasoning_task_ctx,
         )? {
             *finish_reason = Some("live_context_overflow".to_string());
             cancel.cancel();
@@ -6272,6 +6459,7 @@ fn process_anthropic_sse(
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<bool> {
     let event_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
     match event_type {
@@ -6334,6 +6522,7 @@ fn process_anthropic_sse(
                             normalized_events,
                             text,
                             emit_content_immediately,
+                            reasoning_task_ctx,
                         )? {
                             *finish_reason = Some("live_context_overflow".to_string());
                             cancel.cancel();
@@ -6407,6 +6596,7 @@ fn process_google_sse(
     finish_reason: &mut Option<String>,
     usage: &mut FrontierUsage,
     emit_content_immediately: bool,
+    reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<bool> {
     if let Some(meta) = parsed.get("usageMetadata") {
         if let Some(v) = meta.get("promptTokenCount").and_then(Value::as_u64) {
@@ -6446,6 +6636,7 @@ fn process_google_sse(
                     normalized_events,
                     text,
                     emit_content_immediately,
+                    reasoning_task_ctx,
                 )? {
                     *finish_reason = Some("live_context_overflow".to_string());
                     cancel.cancel();
@@ -6605,6 +6796,7 @@ fn inference_status_with_context_max(
             no_think: NoThinkMechanism::None,
             subagent_model_id,
             subagent_route: subagent_route_name,
+            supports_vision: route_supports_vision(caveman.route_name(), caveman.provider_id(), &[], None),
         };
     }
     // No caveman override — report local sidecar, but subagent may still have a
@@ -6622,6 +6814,38 @@ fn inference_status_with_context_max(
         no_think: no_think_mechanism_for_template(sidecar_status.chat_template.as_deref()),
         subagent_model_id,
         subagent_route: subagent_route_name,
+        supports_vision: route_supports_vision(
+            "local",
+            None,
+            &sidecar_status.args,
+            sidecar_status.vision,
+        ),
+    }
+}
+
+/// Whether the active route can actually deliver an image to the model.
+/// - local: the profile's explicit `vision` capability decides when set
+///   (native multimodal models included); with no explicit metadata, an
+///   `--mmproj` launch is the only remaining positive signal. `--mmproj`
+///   never overrides an explicit `vision: false`.
+/// - openai/openrouter: the OpenAI-compatible body forwards `image_url` parts
+///   verbatim to a vision model.
+/// - anthropic: the request builder maps `image_url` parts to image blocks.
+/// - google/subscription: those request paths currently flatten content to
+///   text, so images would be silently dropped — reported as unsupported so
+///   Cave Paintings leans on the text manifest instead of lying.
+fn route_supports_vision(
+    route_name: &str,
+    provider_id: Option<&str>,
+    local_args: &[String],
+    local_vision: Option<bool>,
+) -> bool {
+    match route_name {
+        "local" => {
+            local_vision.unwrap_or_else(|| local_args.iter().any(|arg| arg == "--mmproj"))
+        }
+        "frontier" => matches!(provider_id, Some("openai") | Some("openrouter") | Some("anthropic")),
+        _ => false,
     }
 }
 
@@ -7457,6 +7681,7 @@ async fn generate_criterion_satisfied_final_answer(
         false,
         false,
         Vec::new(),
+        ReasoningTaskCtx::default(),
     )
     .await?;
     Ok(InternalInferenceOutcome {
@@ -8371,7 +8596,22 @@ fn build_context_guard_result(
     context_used: u32,
     context_max: u32,
 ) -> ContextGuardResult {
-    let payload_tokens = estimate_payload_tokens(messages);
+    build_context_guard_result_for(
+        messages,
+        context_used,
+        context_max,
+        &crate::image_tokens::ImageTokenSpec::generic(),
+    )
+}
+
+fn build_context_guard_result_for(
+    messages: &[Value],
+    context_used: u32,
+    context_max: u32,
+    image_spec: &crate::image_tokens::ImageTokenSpec,
+) -> ContextGuardResult {
+    let payload_tokens = estimate_payload_tokens_for(messages, image_spec);
+    let image_token_sources = image_token_provenance(messages, image_spec);
     let pressure_tokens = context_pressure_tokens(context_used, payload_tokens);
     let percent = if context_max > 0 {
         ((pressure_tokens as f64 / context_max as f64) * 100.0).round() as u32
@@ -8390,6 +8630,7 @@ fn build_context_guard_result(
             payload_tokens,
             percent,
             auto_compact_recommended,
+            image_token_sources: image_token_sources.clone(),
         };
     }
 
@@ -8402,6 +8643,7 @@ fn build_context_guard_result(
             payload_tokens,
             percent,
             auto_compact_recommended,
+            image_token_sources: image_token_sources.clone(),
         };
     }
 
@@ -8413,6 +8655,7 @@ fn build_context_guard_result(
         payload_tokens,
         percent,
         auto_compact_recommended,
+        image_token_sources,
     }
 }
 
@@ -8423,11 +8666,36 @@ fn context_pressure_tokens(
     committed_context_tokens.max(current_prompt_payload_tokens)
 }
 
+/// Route-agnostic estimate: image parts are charged by their sniffed pixel
+/// dimensions through the generic formula. Call sites that know the active
+/// route use `estimate_payload_tokens_for` so image accounting matches the
+/// provider's documented math.
 fn estimate_payload_tokens(messages: &[Value]) -> u32 {
+    estimate_payload_tokens_for(messages, &crate::image_tokens::ImageTokenSpec::generic())
+}
+
+fn estimate_payload_tokens_for(messages: &[Value], spec: &crate::image_tokens::ImageTokenSpec) -> u32 {
     messages
         .iter()
-        .map(estimate_message_tokens)
+        .map(|message| estimate_message_tokens_for(message, spec))
         .fold(0_u32, u32::saturating_add)
+}
+
+/// Which image-token rule applies to the active generation route. Preflight
+/// only — Anthropic/Google count endpoints and provider/server usage override
+/// these estimates wherever available.
+fn image_token_spec_for_route(route: &GenerationRoute) -> crate::image_tokens::ImageTokenSpec {
+    use crate::image_tokens::ImageTokenSpec;
+    match route {
+        GenerationRoute::Local { .. } => ImageTokenSpec::LocalGeneric,
+        GenerationRoute::Frontier { provider_id, model_id, .. } => {
+            ImageTokenSpec::for_route("frontier", Some(provider_id), model_id)
+        }
+        // The subscription route fronts Anthropic models.
+        GenerationRoute::Subscription { model_id, .. } => {
+            ImageTokenSpec::for_route("frontier", Some("anthropic"), model_id)
+        }
+    }
 }
 
 fn estimate_completed_generation_tokens(
@@ -8444,12 +8712,12 @@ fn estimate_completed_generation_tokens(
     Some(estimate_payload_tokens(&completed_payload))
 }
 
-fn estimate_message_tokens(message: &Value) -> u32 {
+fn estimate_message_tokens_for(message: &Value, spec: &crate::image_tokens::ImageTokenSpec) -> u32 {
     let role = message
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let (content, image_tokens) = serialize_message_content(message.get("content"));
+    let (content, image_tokens) = serialize_message_content(message.get("content"), spec);
     let mut serialized = format!("{role}:\n{content}");
     if let Some(tool_calls) = message.get("tool_calls") {
         serialized.push_str("\ntool_calls:\n");
@@ -8462,7 +8730,12 @@ fn estimate_message_tokens(message: &Value) -> u32 {
     estimate_text_tokens(&serialized).saturating_add(image_tokens)
 }
 
-fn serialize_message_content(content: Option<&Value>) -> (String, u32) {
+/// Image parts are charged through the route's accounting rule — never by
+/// their base64 length, which is transport encoding, not text.
+fn serialize_message_content(
+    content: Option<&Value>,
+    spec: &crate::image_tokens::ImageTokenSpec,
+) -> (String, u32) {
     match content {
         Some(Value::String(text)) => (text.clone(), 0),
         Some(Value::Array(parts)) => {
@@ -8476,7 +8749,8 @@ fn serialize_message_content(content: Option<&Value>) -> (String, u32) {
                         }
                     }
                     Some("image_url") | Some("input_image") | Some("image") => {
-                        image_tokens = image_tokens.saturating_add(IMAGE_TOKEN_ESTIMATE);
+                        image_tokens = image_tokens
+                            .saturating_add(crate::image_tokens::tokens_for_image_part(part, spec).tokens);
                     }
                     _ => text_parts.push(part.to_string()),
                 }
@@ -8486,6 +8760,43 @@ fn serialize_message_content(content: Option<&Value>) -> (String, u32) {
         Some(other) => (other.to_string(), 0),
         None => (String::new(), 0),
     }
+}
+
+/// Aggregate image-token accounting provenance across every image part in the
+/// payload, keyed by the outcome's `source` label. This reads
+/// [`crate::image_tokens::ImageTokenOutcome::source`] so the context-guard
+/// diagnostic can attribute image cost to the formula (or fallback) that
+/// charged it. Insertion order is preserved so the first-seen rule stays first.
+fn image_token_provenance(
+    messages: &[Value],
+    spec: &crate::image_tokens::ImageTokenSpec,
+) -> Vec<ImageTokenSourceBreakdown> {
+    let mut rows: Vec<ImageTokenSourceBreakdown> = Vec::new();
+    for message in messages {
+        let Some(Value::Array(parts)) = message.get("content") else {
+            continue;
+        };
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("image_url") | Some("input_image") | Some("image") => {
+                    let outcome = crate::image_tokens::tokens_for_image_part(part, spec);
+                    match rows.iter_mut().find(|row| row.source == outcome.source) {
+                        Some(row) => {
+                            row.images = row.images.saturating_add(1);
+                            row.tokens = row.tokens.saturating_add(outcome.tokens);
+                        }
+                        None => rows.push(ImageTokenSourceBreakdown {
+                            source: outcome.source.to_string(),
+                            images: 1,
+                            tokens: outcome.tokens,
+                        }),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    rows
 }
 
 fn estimate_text_tokens(content: &str) -> u32 {
@@ -11166,6 +11477,7 @@ mod tests {
             recommended_parallel: 1,
             chat_template: Some("{% for message in messages %}{{ message.role }} system {{ message.content }}{% endfor %}".to_string()),
             chat_template_caps: Some(json!({ "supports_system_role": true })),
+            vision: None,
         };
 
         let route = local_generation_route_from_status(status)
@@ -11251,6 +11563,104 @@ mod tests {
 
         assert!(guard.auto_compact_recommended);
         assert!(guard.context_used >= auto_compact_threshold(256));
+    }
+
+    /// A tiny real PNG data URL with declared dimensions (only the header is
+    /// read by the sniffer).
+    fn test_png_data_url(width: u32, height: u32) -> String {
+        use base64::Engine;
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    #[test]
+    fn payload_estimate_charges_images_by_dimensions_not_base64_length() {
+        let text_only = vec![json!({ "role": "user", "content": "look at this" })];
+        let with_image = vec![json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "look at this" },
+                { "type": "image_url", "image_url": { "url": test_png_data_url(1000, 1000) } },
+            ],
+        })];
+        let spec = crate::image_tokens::ImageTokenSpec::Anthropic;
+        let base = estimate_payload_tokens_for(&text_only, &spec);
+        let with_tokens = estimate_payload_tokens_for(&with_image, &spec);
+        // Anthropic formula: ceil(1000/28)^2 = 1296 image tokens on top of text.
+        assert_eq!(with_tokens - base, 1296);
+
+        // The guard sees the same image charge.
+        let guard = build_context_guard_result_for(
+            &with_image,
+            0,
+            200_000,
+            &crate::image_tokens::ImageTokenSpec::Anthropic,
+        );
+        assert_eq!(guard.payload_tokens, with_tokens);
+    }
+
+    #[test]
+    fn guard_surfaces_image_token_accounting_provenance() {
+        let messages = vec![json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "compare these" },
+                { "type": "image_url", "image_url": { "url": test_png_data_url(1000, 1000) } },
+                { "type": "image_url", "image_url": { "url": test_png_data_url(640, 480) } },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,notreal" } },
+            ],
+        })];
+        let guard = build_context_guard_result_for(
+            &messages,
+            0,
+            200_000,
+            &crate::image_tokens::ImageTokenSpec::Anthropic,
+        );
+        // The two sniffable images collapse into one anthropic-formula row; the
+        // corrupt payload is attributed to the unparseable fallback separately.
+        let formula = guard
+            .image_token_sources
+            .iter()
+            .find(|row| row.source == "anthropic-formula")
+            .expect("anthropic-formula provenance row");
+        assert_eq!(formula.images, 2);
+        let fallback = guard
+            .image_token_sources
+            .iter()
+            .find(|row| row.source == "fallback-unparseable")
+            .expect("fallback provenance row");
+        assert_eq!(fallback.images, 1);
+        // Provenance token totals reconcile with the folded image charge.
+        let text_only = vec![json!({ "role": "user", "content": "compare these" })];
+        let image_charge = guard.payload_tokens
+            - estimate_payload_tokens_for(&text_only, &crate::image_tokens::ImageTokenSpec::Anthropic);
+        let provenance_total: u32 = guard.image_token_sources.iter().map(|row| row.tokens).sum();
+        assert_eq!(provenance_total, image_charge);
+    }
+
+    #[test]
+    fn image_tokens_differ_by_route_for_the_same_payload() {
+        let messages = vec![json!({
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": test_png_data_url(1024, 1024) } },
+            ],
+        })];
+        let anthropic = estimate_payload_tokens_for(&messages, &crate::image_tokens::ImageTokenSpec::Anthropic);
+        let gemini = estimate_payload_tokens_for(&messages, &crate::image_tokens::ImageTokenSpec::Gemini);
+        let openai =
+            estimate_payload_tokens_for(&messages, &crate::image_tokens::ImageTokenSpec::OpenAiTile { detail_high: true });
+        assert_ne!(anthropic, gemini);
+        assert_ne!(anthropic, openai);
+        assert_ne!(gemini, openai);
     }
 
     #[test]

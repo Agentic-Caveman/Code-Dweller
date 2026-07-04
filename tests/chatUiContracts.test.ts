@@ -24,32 +24,28 @@ describe("contextRingMetrics", () => {
 });
 
 describe("buildToolsDrawerItems", () => {
-  test("lists both explicit viewports in the required Tools menu order", () => {
+  test("lists the unified viewport in the required Tools menu order", () => {
     const items = buildToolsDrawerItems(false);
 
     expect(items.map((item) => item.title)).toEqual([
       "Task Board",
-      "Agentic Viewport",
-      "Code Viewport",
+      "Viewport",
       "Project Root",
       "Terminal",
       "Sessions",
     ]);
     expect(items.find((item) => item.title === "Terminal")?.meta).toBe("shell · project workspace");
     expect(items.find((item) => item.title === "Project Root")?.action).toBe("projectRoot");
-    expect(items.find((item) => item.title === "Agentic Viewport")?.action).toBe("agentViewport");
-    expect(items.find((item) => item.title === "Code Viewport")?.action).toBe("codeViewport");
-    expect(items.find((item) => item.title === "Agentic Viewport")?.meta).toBe("task status · tools · reasoning");
-    expect(items.find((item) => item.title === "Code Viewport")?.meta).toBe("live diff · preview · logs");
+    expect(items.find((item) => item.title === "Viewport")?.action).toBe("viewport");
+    expect(items.find((item) => item.title === "Viewport")?.meta).toBe("status · diff · code · terminal · browser · reasoning");
     expect(items.every((item) => item.keyHint === null)).toBe(true);
   });
 
-  test("there is no single ambiguous Viewport action", () => {
+  test("there is a single unified viewport action, not two identities", () => {
     const actions = buildToolsDrawerItems(false).map((item) => item.action);
-    expect(actions).not.toContain("viewport");
-    expect(actions).toContain("agentViewport");
-    expect(actions).toContain("codeViewport");
-    expect(buildToolsDrawerItems(false).some((item) => item.title === "Viewport")).toBe(false);
+    expect(actions).toContain("viewport");
+    expect(actions).not.toContain("agentViewport");
+    expect(actions).not.toContain("codeViewport");
   });
 
   test("keeps readable shortcut labels only when shortcuts are wired", () => {
@@ -58,7 +54,6 @@ describe("buildToolsDrawerItems", () => {
     expect(items.map((item) => item.keyHint)).toEqual([
       "Ctrl+B",
       "Ctrl+\\",
-      null,
       null,
       "Ctrl+`",
       "Ctrl+Shift+S",
@@ -70,8 +65,11 @@ describe("chat composer clipboard interactions", () => {
   test("does not wire a context menu clipboard probe on the composer", () => {
     const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
     const pasteHandlerMatch = appSource.match(/const handlePaste = \(event: ClipboardEvent<HTMLTextAreaElement>\) => \{[\s\S]*?\n  \};/);
+    // Scoped to the composer textarea itself — the Project Root tree legitimately
+    // wires its own file/folder context menu elsewhere in this file.
+    const composerTextarea = appSource.match(/<textarea\s+ref=\{composerRef\}[\s\S]*?\/>/)?.[0] ?? "";
 
-    expect(appSource).not.toContain("onContextMenu={");
+    expect(composerTextarea).not.toContain("onContextMenu={");
     expect(appSource).not.toContain("handleContextMenu");
     expect(pasteHandlerMatch?.[0]).toContain('event.clipboardData.getData("text/plain")');
   });
@@ -102,8 +100,7 @@ describe("chat transcript mode invariants", () => {
     expect(appSource.match(/<ChatBubble\s/g)).toHaveLength(1);
     expect(appSource).toContain("const messages = useChatHistoryStore((state) => state.messages);");
     expect(appSource).toContain("isEmptySession={messages.length === 0}");
-    expect(appSource).toContain('void openPanelDocked("agentViewport");');
-    expect(appSource).toContain('void openPanelDocked("codeViewport");');
+    expect(appSource).toContain('void openPanelDocked("viewport");');
     expect(appSource).toContain('void openPanelDocked("projectRoot");');
     expect(appSource).toContain('void openPanelDocked("taskBoard");');
     expect(appSource).not.toContain("openSoloDockedPanel");

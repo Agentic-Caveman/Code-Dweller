@@ -48,7 +48,9 @@ impl ConsoleShell {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsolePreferences {
+    #[serde(rename = "shell", alias = "preferredShell")]
     pub preferred_shell: ConsoleShell,
+    #[serde(rename = "wslEnabled", alias = "wslOptIn")]
     pub wsl_opt_in: bool,
 }
 
@@ -64,14 +66,18 @@ impl Default for ConsolePreferences {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsolePreferencePatch {
+    #[serde(alias = "shell")]
     pub preferred_shell: Option<ConsoleShell>,
+    #[serde(alias = "wslEnabled")]
     pub wsl_opt_in: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleStartInput {
+    #[serde(alias = "shell")]
     pub preferred_shell: Option<ConsoleShell>,
+    #[serde(alias = "wslEnabled")]
     pub wsl_opt_in: Option<bool>,
     pub cwd: Option<String>,
     pub cols: Option<u16>,
@@ -127,10 +133,12 @@ pub struct ConsoleStateSnapshot {
     pub shell: ConsoleShell,
     pub requested_shell: ConsoleShell,
     pub cwd: String,
+    #[serde(rename = "wslEnabled")]
     pub wsl_opt_in: bool,
+    #[serde(rename = "wslAvailable")]
     pub wsl_available: bool,
     pub fallback_reason: Option<String>,
-    pub output: Vec<ConsoleOutputChunk>,
+    pub output: String,
     pub commands: Vec<ConsoleCommandRecord>,
 }
 
@@ -299,7 +307,9 @@ impl ConsoleState {
             .output
             .lock()
             .map_err(|_| CommandError::ConsoleFailed("console output lock poisoned".to_string()))?
-            .clone();
+            .iter()
+            .map(|chunk| chunk.chunk.as_str())
+            .collect::<String>();
         let commands = self
             .commands
             .lock()

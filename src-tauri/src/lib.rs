@@ -25,6 +25,7 @@ mod gguf;
 mod hints;
 mod host_persistence;
 mod http_client;
+mod image_tokens;
 mod logs_index;
 mod reasoning_template;
 
@@ -34,6 +35,8 @@ mod knowledge;
 mod messaging;
 mod model_control;
 mod model_profiles;
+mod paintings;
+mod paintings_capture;
 mod parser_profiles;
 mod path_resolution;
 mod path_safety;
@@ -102,6 +105,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::panel_get_runtime_paths,
+            paintings_capture::capture_app_frame,
+            paintings_capture::save_capture_spike,
+            paintings_capture::reveal_capture_spike,
+            paintings::painting_save,
+            paintings::painting_open,
+            paintings::painting_list,
+            paintings::painting_delete,
+            paintings::painting_save_asset,
+            paintings::painting_read_asset,
             boot::boot_get_context,
             boot::preferences_get,
             boot::preferences_set,
@@ -294,17 +306,25 @@ pub fn run() {
             code_mode::set_workspace_root,
             code_mode::get_workspace_root,
             code_mode::workspace_tree,
+            code_mode::get_edit_policy,
+            code_mode::set_edit_policy,
             code_mode::pending_diffs,
+            code_mode::applied_diffs,
             code_mode::read_workspace_file,
             code_mode::register_pending_diff,
             code_mode::accept_diff,
             code_mode::accept_all_diffs,
             code_mode::reject_diff,
+            code_mode::applied_diff_preview,
+            code_mode::undo_applied_diff,
+            code_mode::undo_all_applied_diffs,
             code_mode::workspace_git_diff,
             code_mode::workspace_git_status,
             code_mode::workspace_git_branches,
             code_mode::workspace_git_checkout_branch,
             code_mode::workspace_git_create_and_checkout_branch,
+            code_mode::workspace_absolute_path,
+            code_mode::reveal_workspace_path,
             sub_agents::sub_agent_snapshot,
         ])
         .setup(|app| {

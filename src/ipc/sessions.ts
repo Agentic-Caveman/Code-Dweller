@@ -1,4 +1,5 @@
 import { invoke } from "../diagnostics/transitionInstrumentation";
+import type { EditPolicy } from "./codeMode";
 import type { ChatTimelineMessage } from "../stores/chatHistoryStore";
 import type { InteractionMode } from "../stores/chatHistoryStore";
 
@@ -28,6 +29,7 @@ export interface SessionData {
   title: string;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  editPolicy?: EditPolicy | null;
 }
 
 export interface SessionSaveInput {
@@ -39,6 +41,7 @@ export interface SessionSaveInput {
   title: string;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  editPolicy?: EditPolicy | null;
 }
 
 export interface SessionMetadata {
@@ -52,6 +55,7 @@ export interface SessionMetadata {
   contextSize: number;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  editPolicy?: EditPolicy | null;
 }
 
 export interface DeleteSessionResult {
@@ -79,6 +83,7 @@ export interface TrashSessionMetadata {
   contextSize: number;
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
+  editPolicy?: EditPolicy | null;
   sizeBytes: number;
   approximateSize: string;
   trashPath: string;

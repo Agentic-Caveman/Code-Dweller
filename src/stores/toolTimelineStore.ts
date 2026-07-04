@@ -19,12 +19,15 @@ import { useChatHistoryStore } from "./chatHistoryStore";
 import { subscribeReasoningProgress, useStreamingMessageStore } from "./streamingMessageStore";
 import { submitOrdered } from "../lib/timelineSequencer";
 import {
+  applyDiffCardEvent,
   applyToolEvent,
   ensureTimeline,
   findToolCall,
   flushProgress,
   eventSequence,
+  normalizeDiffCardEvent,
   normalizeExecutionEvent,
+  type DiffCardEvent,
   type NormalizedToolEvent,
   type ToolTimelineHost,
   type ToolTimelineSource,
@@ -136,6 +139,29 @@ function applyEvent(event: NormalizedToolEvent): void {
   });
 }
 
+// Inline diff cards are correlated to the assistant turn that produced the
+// edit. The backend now threads the originating turn id onto the diff events
+// (hostMessageId); the active assistant message is only a fallback for events
+// with no provenance (e.g. manual/frontend-registered diffs). This keeps a card
+// attached to its turn even if it arrives after streaming state has moved on.
+function applyDiffCard(event: DiffCardEvent): void {
+  const hostMessageId = event.hostMessageId ?? useChatHistoryStore.getState().activeAssistantMessageId;
+  if (!hostMessageId) return;
+  useChatHistoryStore.setState((state) => {
+    const index = state.messages.findIndex((message) => message.id === hostMessageId);
+    if (index < 0) return {};
+    const message = state.messages[index];
+    const base = ensureTimeline(message.toolTimeline, {
+      messageId: hostMessageId,
+      source: state.interactionMode === "code" ? "code" : "chat",
+      requestId: state.activeRequestId ?? undefined,
+    });
+    const messages = state.messages.slice();
+    messages[index] = { ...message, toolTimeline: applyDiffCardEvent(base, event) };
+    return { messages };
+  });
+}
+
 function applyReasoningProgress(hostMessageId: string, snippets: string[]): void {
   if (snippets.length === 0) return;
   useChatHistoryStore.setState((state) => {
@@ -163,6 +189,8 @@ function ensureReasoningProgressSubscription(): void {
  *  the live subscription and exercised directly by tests. */
 export function ingestExecutionEvent(event: ExecutionEvent): void {
   useCodeModeStore.getState().recordObservedRead(event);
+  const diffCardEvent = normalizeDiffCardEvent(event);
+  if (diffCardEvent) applyDiffCard(diffCardEvent);
   if (markAnswerStarted(event)) return;
   const normalized = normalizeExecutionEvent(event);
   if (normalized) applyEvent(normalized);

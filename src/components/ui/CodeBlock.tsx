@@ -1,7 +1,11 @@
+import { memo } from "react";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 
-export function CodeBlock({
+// Memoized because Prism tokenizes the entire string synchronously on the main
+// thread; without memo, any parent re-render (panel resize, tab focus, store
+// updates) re-tokenizes large files and blocks the UI.
+export const CodeBlock = memo(function CodeBlock({
   code,
   language = "text",
   showLineNumbers = true,
@@ -30,4 +34,4 @@ export function CodeBlock({
       {code}
     </SyntaxHighlighter>
   );
-}
+});

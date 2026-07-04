@@ -12,6 +12,7 @@ import {
   type ChangeEvent,
   type CSSProperties,
   type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
@@ -54,6 +55,7 @@ import {
   Pencil,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -67,7 +69,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useSessionUiStore } from "./stores/sessionUiStore";
+import { clampPanelWidth, useSessionUiStore } from "./stores/sessionUiStore";
 import { useFavoritesStore } from "./stores/favoritesStore";
 import { useZoomStore } from "./stores/zoomStore";
 
@@ -85,6 +87,9 @@ import { AutonomousPreApprovalPanel } from "./components/AutonomousPreApprovalPa
 import { ProtectedBoundaryPolicyPanel } from "./components/ProtectedBoundaryPolicyPanel";
 import { AccessibilityRuntime } from "./components/AccessibilityRuntime";
 import { AgentViewportPanel } from "./components/AgentViewportPanel";
+import { CenterStageCard } from "./components/CenterStageCard";
+import { PaintOverlay } from "./components/paintings/PaintOverlay";
+import { CaveWallView } from "./components/paintings/CaveWallView";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { PermissionPrompt } from "./components/PermissionPrompt";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
@@ -108,7 +113,7 @@ import { PopMotion } from "./components/ui/PopMotion";
 import { SessionCard } from "./components/ui/SessionCard";
 import { toneAlpha, toneVar, type Tone } from "./components/ui/tones";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
-import { buildWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
+import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
 import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
@@ -132,6 +137,13 @@ import {
 import { usePermissionStore } from "./stores/permissionStore";
 import { usePreferencesStore } from "./stores/preferencesStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
+import {
+  codeModeReadWorkspaceFile,
+  codeModeRevealWorkspacePath,
+  codeModeWorkspaceAbsolutePath,
+  type WorkspaceFileEntry,
+} from "./ipc/codeMode";
+import { consoleCdCommand } from "./lib/consoleCommands";
 import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
 
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
@@ -145,6 +157,7 @@ import {
 
 
 import {
+  PAINTING_NEEDS_VISION_MESSAGE,
   SMART_PASTE_NO_MODEL_SUMMARY_ERROR,
   SMART_PASTE_THRESHOLD,
   useChatHistoryStore,
@@ -232,6 +245,9 @@ function App() {
       <PermissionPrompt />
       <HintEngine />
       <HelpTooltipLayer />
+      <CenterStageCard />
+      <PaintOverlay />
+      <VisionWarningDialog />
       <FirstRunFlow setActiveView={setActiveView} />
       {activeView === "chat" ? (
         <ChatSurface setActiveView={setActiveView} />
@@ -555,7 +571,7 @@ function ViewContent({
       )}
       {view === "sessions" && <SessionsView setActiveView={setActiveView} />}
       {view === "workshop" && <WorkshopView />}
-      {view === "paintings" && <DrawingsView />}
+      {view === "paintings" && <CaveWallView onOpenChat={() => setActiveView("chat")} />}
       {view === "settings" && <SettingsView />}
     </>
   );
@@ -601,29 +617,6 @@ function SectionLabel({ children, tone = "muted" }: { children: ReactNode; tone?
   );
 }
 
-function IconButton({
-  icon: Icon,
-  title,
-  className,
-}: {
-  icon: LucideIcon;
-  title: string;
-  className?: string;
-}) {
-  return (
-    <button
-      title={title}
-      className={cn(
-        "flex h-7 w-7 items-center justify-center rounded-lg border border-transparent bg-transparent text-[var(--text-muted)] transition hover:border-[var(--glass-border)] hover:bg-[rgba(255,255,255,0.03)]",
-        className,
-      )}
-    >
-      <Icon size={14} strokeWidth={1.7} />
-    </button>
-  );
-}
-
-
 function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void }) {
   useTransitionLifecycle("ChatSurface");
   const [showContextDetails, setShowContextDetails] = useState(false);
@@ -647,17 +640,20 @@ function ChatSurface({ setActiveView }: { setActiveView: (view: ViewId) => void 
     void setInteractionMode(mode).catch(() => undefined);
   };
 
-  // Mode changes open the panels that mode needs. The viewport slot is
-  // exclusive: opening Agentic Viewport closes Code Viewport, and opening Code
-  // Viewport closes Agentic Viewport.
+  // Mode changes open the panels that mode needs. There is a single unified
+  // viewport panel; only the side panel (task board vs project root) differs.
   useEffect(() => {
     if (interactionMode === "agentic") {
-      if (agentViewportOpenByDefault) void openPanelDocked("agentViewport");
+      // Task board opens first so the viewport (the wider panel) takes the
+      // rightmost slot and the board sits to its left.
       void openPanelDocked("taskBoard");
+      if (agentViewportOpenByDefault) void openPanelDocked("viewport");
     }
     if (interactionMode === "code") {
-      if (agentViewportOpenByDefault) void openPanelDocked("codeViewport");
+      if (agentViewportOpenByDefault) void openPanelDocked("viewport");
       void openPanelDocked("projectRoot");
+      // The built-in console stays opt-in via the tools rail; code mode no
+      // longer auto-opens or auto-starts it.
     }
   }, [agentViewportOpenByDefault, interactionMode]);
 
@@ -751,8 +747,7 @@ function useChatReflowStyle(): CSSProperties {
 }
 
 function DockedPanel({ panelId, rightOffset }: { panelId: PanelId; rightOffset: number }) {
-  if (panelId === "agentViewport") return <AgentViewportPanel panelId="agentViewport" mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
-  if (panelId === "codeViewport") return <AgentViewportPanel panelId="codeViewport" mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
+  if (panelId === "viewport") return <AgentViewportPanel panelId="viewport" mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
   if (panelId === "taskBoard") return <TaskBoardDrawer mode="docked" rightOffset={rightOffset} />;
   if (panelId === "console") return <BuiltInConsolePanel mode="docked" rightOffset={rightOffset} PanelChrome={PanelChrome} />;
   return <TaskDetailsPanel mode="docked" rightOffset={rightOffset} />;
@@ -766,8 +761,7 @@ function DetachedPanelShell({ panelId }: { panelId: PanelId }) {
     >
       <AccessibilityRuntime />
       <Ambient />
-      {panelId === "agentViewport" && <AgentViewportPanel panelId="agentViewport" mode="detached" PanelChrome={PanelChrome} />}
-      {panelId === "codeViewport" && <AgentViewportPanel panelId="codeViewport" mode="detached" PanelChrome={PanelChrome} />}
+      {panelId === "viewport" && <AgentViewportPanel panelId="viewport" mode="detached" PanelChrome={PanelChrome} />}
       {panelId === "taskBoard" && <TaskBoardDrawer mode="detached" />}
       {panelId === "taskDetails" && <TaskDetailsPanel mode="detached" />}
       {panelId === "console" && <BuiltInConsolePanel mode="detached" PanelChrome={PanelChrome} />}
@@ -788,13 +782,14 @@ function PanelChrome({
 }) {
   const config = PANEL_CONFIG[panelId];
   const Icon = config.icon;
+  const panelRef = useRef<HTMLElement | null>(null);
   const codeActiveFilePath = useCodeModeStore((state) => state.activeFilePath);
   const panelWidth = useSessionUiStore((state) => state.panelDockWidth(panelId));
   const setPanelWidth = useSessionUiStore((state) => state.setPanelWidth);
-  const showViewportCodePath = panelId === "codeViewport" && Boolean(codeActiveFilePath);
+  const showViewportCodePath = panelId === "viewport" && Boolean(codeActiveFilePath);
   const panelStyle = mode === "docked" ? { right: 24 + rightOffset, width: panelWidth } : undefined;
   const dockedInset =
-    panelId === "taskBoard" || panelId === "agentViewport" || panelId === "codeViewport" || panelId === "console"
+    panelId === "taskBoard" || panelId === "viewport" || panelId === "console"
       ? "absolute bottom-4 top-4 rounded-[18px]"
       : "absolute bottom-6 top-[60px] rounded-[18px]";
   const startPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -804,19 +799,37 @@ function PanelChrome({
 
     const startX = event.clientX;
     const startWidth = panelWidth;
+    const aside = panelRef.current;
+    // Drag writes styles directly and commits to the store once on release;
+    // routing every pointermove through Zustand re-renders the panel subtree
+    // at pointer-event rate and stutters under heavy tab content.
+    const myRight = 24 + rightOffset;
+    const leftSiblings: Array<{ el: HTMLElement; right: number }> = [];
+    document.querySelectorAll<HTMLElement>('aside[data-panel-mode="docked"]').forEach((el) => {
+      if (el === aside) return;
+      const right = Number.parseFloat(el.style.right);
+      if (Number.isFinite(right) && right > myRight) leftSiblings.push({ el, right });
+    });
     const previousUserSelect = document.body.style.userSelect;
     const previousCursor = document.body.style.cursor;
     document.body.style.userSelect = "none";
     document.body.style.cursor = "ew-resize";
 
+    let latestWidth = startWidth;
     const onPointerMove = (moveEvent: PointerEvent) => {
-      setPanelWidth(panelId, startWidth + (startX - moveEvent.clientX));
+      latestWidth = clampPanelWidth(panelId, startWidth + (startX - moveEvent.clientX));
+      if (aside) aside.style.width = `${latestWidth}px`;
+      const delta = latestWidth - startWidth;
+      for (const sibling of leftSiblings) {
+        sibling.el.style.right = `${sibling.right + delta}px`;
+      }
     };
     const onPointerUp = () => {
       document.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("pointerup", onPointerUp);
       document.body.style.userSelect = previousUserSelect;
       document.body.style.cursor = previousCursor;
+      setPanelWidth(panelId, latestWidth);
     };
 
     document.addEventListener("pointermove", onPointerMove);
@@ -825,6 +838,7 @@ function PanelChrome({
 
   return (
     <motion.aside
+      ref={panelRef}
       data-panel-id={panelId}
       data-panel-mode={mode}
       data-anchored-flex-column={mode === "docked" ? "true" : "false"}
@@ -838,7 +852,7 @@ function PanelChrome({
         mode === "docked" ? dockedInset : "absolute inset-0 rounded-none border-l-0",
       )}
     >
-      {mode === "docked" && (panelId === "codeViewport" || panelId === "agentViewport" || panelId === "taskBoard") && (
+      {mode === "docked" && (panelId === "viewport" || panelId === "taskBoard") && (
         <div
           aria-hidden
           data-panel-resize-edge="left"
@@ -901,6 +915,8 @@ function CodeFilesDrawer() {
   const selectFile = useCodeModeStore((state) => state.selectFile);
   const setDiffScope = useCodeModeStore((state) => state.setDiffScope);
   const pickWorkspaceRoot = useCodeModeStore((state) => state.pickWorkspaceRoot);
+  const editPolicy = useCodeModeStore((state) => state.editPolicy);
+  const setEditPolicy = useCodeModeStore((state) => state.setEditPolicy);
   const gitStatus = useCodeModeStore((state) => state.gitStatus);
   const gitBranches = useCodeModeStore((state) => state.gitBranches);
   const gitBranchError = useCodeModeStore((state) => state.gitBranchError);
@@ -917,6 +933,16 @@ function CodeFilesDrawer() {
   // tree refresh can never re-expand anything the user didn't open themselves.
   const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(new Set());
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
+  const [treeSearch, setTreeSearch] = useState("");
+  const { nodes: searchedNodes, matchedFolders } = useMemo(
+    () => filterWorkspaceTreeNodes(nodes, treeSearch),
+    [nodes, treeSearch],
+  );
+  const visibleNodes = treeSearch.trim() ? searchedNodes : nodes;
+  const effectiveExpandedFolders = treeSearch.trim()
+    ? new Set([...expandedFolders, ...matchedFolders])
+    : expandedFolders;
+  const [treeContextMenu, setTreeContextMenu] = useState<TreeContextMenuState | null>(null);
 
   useEffect(() => {
     void loadWorkspace(sessionWorkspaceRoot);
@@ -941,9 +967,13 @@ function CodeFilesDrawer() {
     setDiffScope({ path, kind: "folder" });
   };
 
+  const requestCodeTabFocus = useCodeModeStore((state) => state.requestCodeTabFocus);
+
   const handleFileClick = (path: string) => {
     setDiffScope({ path, kind: "file" });
     void selectFile(path);
+    void openPanelDocked("viewport").catch(() => undefined);
+    requestCodeTabFocus();
   };
 
   return (
@@ -983,6 +1013,50 @@ function CodeFilesDrawer() {
           <span className="min-w-0 flex-1 truncate font-semibold">{rootLabel(workspaceRoot)}</span>
         </div>
       )}
+      {workspaceRoot && (
+        <div
+          data-edit-policy-control="true"
+          data-edit-policy={editPolicy}
+          className="mono flex items-center gap-1 border-b border-[var(--glass-border)] px-4 py-2"
+        >
+          {(["ledger", "staging"] as const).map((policy) => (
+            <button
+              key={policy}
+              type="button"
+              data-edit-policy-option={policy}
+              data-active={editPolicy === policy}
+              title={policy === "ledger" ? "Apply edits with undo tracking." : "Stage edits for review before writing."}
+              onClick={() => void setEditPolicy(policy).catch(() => undefined)}
+              className={`h-6 flex-1 rounded-[7px] border px-2 text-[9px] font-semibold uppercase tracking-[0.5px] transition ${
+                editPolicy === policy
+                  ? "border-[rgba(77,184,200,0.38)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
+                  : "border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)]"
+              }`}
+            >
+              {policy}
+            </button>
+          ))}
+        </div>
+      )}
+      {workspaceRoot && nodes.length > 0 && (
+        <div className="border-b border-[var(--glass-border)] px-3 py-2">
+          <div className="relative">
+            <Search size={11} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+            <input
+              data-project-root-search="true"
+              value={treeSearch}
+              onChange={(event) => setTreeSearch(event.currentTarget.value)}
+              placeholder="Search files"
+              className="mono h-7 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.4)] pl-7 pr-2 text-[10px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+          </div>
+        </div>
+      )}
+      {tree?.truncated && (
+        <div data-project-root-truncated="true" className="mono border-b border-[rgba(201,168,76,0.24)] bg-[rgba(201,168,76,0.06)] px-3 py-1.5 text-[9.5px] text-[var(--accent-gold)]">
+          Showing first {tree.limit} files
+        </div>
+      )}
       <div className="flex-1 overflow-auto px-3 py-3">
         {lastError && (
           <div className="mb-2 rounded-[7px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-2 py-1.5 text-[10px] font-semibold text-[var(--status-red)]">
@@ -1007,17 +1081,36 @@ function CodeFilesDrawer() {
           <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
             This folder has no files to show.
           </div>
+        ) : visibleNodes.length === 0 ? (
+          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+            No files match "{treeSearch}".
+          </div>
         ) : (
           <WorkspaceTreeRows
-            nodes={nodes}
+            nodes={visibleNodes}
             depth={0}
-            expandedFolders={expandedFolders}
+            expandedFolders={effectiveExpandedFolders}
             activeFilePath={activeFilePath}
             onFolderClick={handleFolderClick}
             onFileClick={handleFileClick}
+            onContextMenu={(event, node) => {
+              event.preventDefault();
+              setTreeContextMenu({ x: event.clientX, y: event.clientY, node });
+            }}
           />
         )}
       </div>
+      {treeContextMenu && workspaceRoot && (
+        <TreeRowContextMenu
+          state={treeContextMenu}
+          onClose={() => setTreeContextMenu(null)}
+          onScopeLiveDiff={(node) => {
+            setDiffScope({ path: node.path, kind: node.kind === "folder" ? "folder" : "file" });
+            void openPanelDocked("viewport").catch(() => undefined);
+            useCodeModeStore.getState().requestLiveDiffFocus();
+          }}
+        />
+      )}
       {branchPickerOpen && workspaceRoot && (
         <BranchPicker
           branches={gitBranches}
@@ -1054,6 +1147,12 @@ function CodeFilesDrawer() {
   );
 }
 
+interface TreeContextMenuState {
+  x: number;
+  y: number;
+  node: WorkspaceTreeNode;
+}
+
 function WorkspaceTreeRows({
   nodes,
   depth,
@@ -1061,6 +1160,7 @@ function WorkspaceTreeRows({
   activeFilePath,
   onFolderClick,
   onFileClick,
+  onContextMenu,
 }: {
   nodes: WorkspaceTreeNode[];
   depth: number;
@@ -1068,6 +1168,7 @@ function WorkspaceTreeRows({
   activeFilePath: string | null;
   onFolderClick: (path: string) => void;
   onFileClick: (path: string) => void;
+  onContextMenu: (event: MouseEvent<HTMLElement>, node: WorkspaceTreeNode) => void;
 }) {
   return (
     <>
@@ -1079,6 +1180,7 @@ function WorkspaceTreeRows({
               data-code-mode-folder={node.path}
               data-folder-collapsed={!isFolderExpanded(expandedFolders, node.path)}
               onClick={() => onFolderClick(node.path)}
+              onContextMenu={(event) => onContextMenu(event, node)}
               className="mono flex h-7 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               style={{ paddingLeft: 8 + depth * 14 }}
             >
@@ -1103,6 +1205,7 @@ function WorkspaceTreeRows({
                 activeFilePath={activeFilePath}
                 onFolderClick={onFolderClick}
                 onFileClick={onFileClick}
+                onContextMenu={onContextMenu}
               />
             )}
           </div>
@@ -1113,6 +1216,7 @@ function WorkspaceTreeRows({
             depth={depth}
             active={activeFilePath === node.path}
             onSelect={() => onFileClick(node.path)}
+            onContextMenu={(event) => onContextMenu(event, node)}
           />
         ),
       )}
@@ -1125,32 +1229,155 @@ function FileRow({
   depth,
   active = false,
   onSelect,
+  onContextMenu,
 }: {
   node: WorkspaceTreeFileNode;
   depth: number;
   active?: boolean;
   onSelect?: () => void;
+  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
 }) {
-  const tone: Tone = node.pending ? "gold" : node.added > 0 || node.removed > 0 ? "green" : "muted";
+  const tone: Tone = node.pending ? "gold" : node.untracked ? "cyan" : node.added > 0 || node.removed > 0 ? "green" : "muted";
   const delta = node.added || node.removed ? `+${node.added} -${node.removed}` : "";
   return (
     <button
       type="button"
       data-code-mode-file={node.path}
+      data-cd-entity="treeFile"
+      data-cd-entity-id={`file:${node.path}`}
       data-pending={node.pending}
       data-added={node.added}
       data-removed={node.removed}
+      data-untracked={node.untracked}
+      data-modified={node.modified}
+      draggable
+      onDragStart={(event) => {
+        event.dataTransfer.setData("application/x-code-dweller-workspace-file", node.path);
+        event.dataTransfer.effectAllowed = "copy";
+      }}
       className={cn(
         "mono flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[11px] font-semibold",
         active ? "bg-[rgba(77,184,200,0.08)] text-[var(--text-primary)]" : "text-[var(--text-secondary)]",
       )}
       style={{ paddingLeft: 8 + (depth + 1) * 14 }}
       onClick={onSelect}
+      onContextMenu={onContextMenu}
     >
       <FileText size={10} style={{ color: toneVar[tone] }} />
       <span className="min-w-0 flex-1 truncate">{node.name}</span>
+      {node.untracked && !delta && <span className="text-[9px] uppercase tracking-[0.4px]" style={{ color: toneVar.cyan }}>U</span>}
       {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
     </button>
+  );
+}
+
+function TreeRowContextMenu({
+  state,
+  onClose,
+  onScopeLiveDiff,
+}: {
+  state: TreeContextMenuState;
+  onClose: () => void;
+  onScopeLiveDiff: (node: WorkspaceTreeNode) => void;
+}) {
+  const { node } = state;
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    const dismiss = () => onClose();
+    window.addEventListener("click", dismiss);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      window.removeEventListener("click", dismiss);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [onClose]);
+
+  async function openInTerminal() {
+    setBusyAction("terminal");
+    try {
+      const targetDir = node.kind === "folder" ? node.path : node.path.split("/").slice(0, -1).join("/");
+      const absolute = await codeModeWorkspaceAbsolutePath(targetDir || ".");
+      const uiState = useSessionUiStore.getState();
+      await openPanelDocked("console").catch(() => undefined);
+      if (!uiState.consoleSnapshot?.running) {
+        await uiState.startConsole().catch(() => undefined);
+      }
+      const shell = useSessionUiStore.getState().consoleSnapshot?.shell ?? "wslBash";
+      await uiState.submitConsole(consoleCdCommand(shell, absolute)).catch(() => undefined);
+    } finally {
+      setBusyAction(null);
+      onClose();
+    }
+  }
+
+  async function copyPath() {
+    setBusyAction("copy-path");
+    try {
+      const absolute = await codeModeWorkspaceAbsolutePath(node.path);
+      await navigator.clipboard.writeText(absolute).catch(() => undefined);
+    } finally {
+      setBusyAction(null);
+      onClose();
+    }
+  }
+
+  async function copyAsMention() {
+    if (node.kind !== "file") {
+      onClose();
+      return;
+    }
+    setBusyAction("mention");
+    try {
+      await navigator.clipboard.writeText(`@${node.path}`).catch(() => undefined);
+      const file = await codeModeReadWorkspaceFile(node.path);
+      await useChatHistoryStore.getState().addSmartPasteAttachment(file.content, node.name);
+    } finally {
+      setBusyAction(null);
+      onClose();
+    }
+  }
+
+  async function revealInExplorer() {
+    setBusyAction("reveal");
+    try {
+      await codeModeRevealWorkspacePath(node.path);
+    } finally {
+      setBusyAction(null);
+      onClose();
+    }
+  }
+
+  const items: Array<{ key: string; label: string; icon: LucideIcon; run: () => void }> = [
+    { key: "terminal", label: "Open in Terminal", icon: Terminal, run: () => void openInTerminal() },
+    { key: "copy-path", label: "Copy path", icon: Copy, run: () => void copyPath() },
+    ...(node.kind === "file" ? [{ key: "mention", label: "Copy as @-mention", icon: FileText, run: () => void copyAsMention() }] : []),
+    { key: "scope-diff", label: "Scope Live Diff here", icon: Diff, run: () => { onScopeLiveDiff(node); onClose(); } },
+    { key: "reveal", label: "Reveal in Explorer", icon: ExternalLink, run: () => void revealInExplorer() },
+  ];
+
+  return createPortal(
+    <div
+      data-tree-context-menu="true"
+      onClick={(event) => event.stopPropagation()}
+      style={{ position: "fixed", left: Math.min(state.x, window.innerWidth - 220), top: Math.min(state.y, window.innerHeight - 200), zIndex: 300 }}
+      className="flex w-[210px] flex-col gap-0.5 rounded-[10px] border border-[var(--glass-border-hi)] bg-[rgba(16,28,44,0.96)] p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
+    >
+      {items.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          data-tree-context-menu-item={item.key}
+          disabled={busyAction !== null}
+          onClick={item.run}
+          className="mono flex h-7 items-center gap-2 rounded-[6px] px-2 text-left text-[10.5px] font-semibold text-[var(--text-secondary)] transition hover:bg-[rgba(77,184,200,0.1)] hover:text-[var(--text-primary)] disabled:opacity-50"
+        >
+          <item.icon size={11} />
+          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+        </button>
+      ))}
+    </div>,
+    document.body,
   );
 }
 
@@ -1410,28 +1637,70 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
   );
 }
 
+/**
+ * Blocking confirmation shown when a message carries an image but the active
+ * model's vision capability is absent or unknown. Send Anyway ships the text
+ * manifest only; Cancel returns to the composer with the attachment intact.
+ */
+function VisionWarningDialog() {
+  const warning = useChatHistoryStore((state) => state.visionWarning);
+  const confirmSend = useChatHistoryStore((state) => state.confirmVisionWarningSend);
+  const cancel = useChatHistoryStore((state) => state.cancelVisionWarning);
+  if (!warning) return null;
+  return (
+    <div className="fixed inset-0 z-[420] flex items-center justify-center bg-[rgba(4,8,14,0.7)]">
+      <div data-vision-warning className="max-w-[460px] rounded-[14px] border border-[rgba(217,144,58,0.4)] bg-[rgba(13,27,46,0.97)] p-5">
+        <div className="mono mb-2 text-[11px] font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
+          Model may not see this image
+        </div>
+        <p className="mb-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">{PAINTING_NEEDS_VISION_MESSAGE}</p>
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={cancel}
+            className="mono rounded-[8px] border border-[var(--glass-border)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => void confirmSend()}
+            className="mono rounded-[8px] border border-[rgba(217,144,58,0.5)] bg-[rgba(217,144,58,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--status-amber)]"
+          >
+            Send Anyway
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiveView: (view: ViewId) => void }) {
   const tools = buildToolsDrawerItems(false).map((tool) => ({
     ...tool,
     icon:
-      tool.action === "agentViewport"
+      tool.action === "viewport"
         ? Eye
-        : tool.action === "codeViewport"
-          ? Diff
-          : tool.action === "taskBoard"
-            ? Grid2X2
-            : tool.action === "console"
-              ? Terminal
-              : tool.action === "projectRoot"
-                ? Folder
+        : tool.action === "taskBoard"
+          ? Grid2X2
+          : tool.action === "console"
+            ? Terminal
+            : tool.action === "projectRoot"
+              ? Folder
+              : tool.action === "cavePainting"
+                ? PenLine
                 : History,
   }));
-  // Tools toggle their target panel; the viewport tools share one exclusive
-  // slot, so opening one viewport replaces the other.
+  // Every action closes the drawer first — selecting a tool never leaves the
+  // drawer hanging over it.
   const handleToolAction = (action: ToolsDrawerAction) => {
     onClose();
     if (action === "sessions") {
       setActiveView("sessions");
+      return;
+    }
+    if (action === "cavePainting") {
+      window.dispatchEvent(new CustomEvent("cave-paintings:open"));
       return;
     }
     void togglePanelDocked(action).catch(() => undefined);
@@ -3192,6 +3461,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
       )}
       {!editing && !isUser && (
         <div className="mt-2 flex items-center gap-1">
+          <TurnRestoreButton turnId={message.id} />
           <button
             type="button"
             title="Copy"
@@ -3245,12 +3515,66 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   );
 }
 
+/** Convert a clipboard image file into a plain image attachment (base64 +
+ *  dimensions + byte metadata for route-aware token accounting). */
+async function attachClipboardImage(file: File): Promise<void> {
+  const mimeType = file.type as "image/png" | "image/jpeg" | "image/webp";
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let index = 0; index < bytes.length; index += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK));
+  }
+  const bitmap = await createImageBitmap(file);
+  try {
+    useChatHistoryStore.getState().addImageAttachment({
+      imageBase64: btoa(binary),
+      meta: {
+        width: bitmap.width,
+        height: bitmap.height,
+        mimeType,
+        byteLength: bytes.byteLength,
+        source: "pastedScreenshot",
+      },
+    });
+  } finally {
+    bitmap.close();
+  }
+}
+
 function SmartPasteTimelineCards({ attachments }: { attachments: SmartPasteAttachment[] }) {
+  const [preview, setPreview] = useState<SmartPasteAttachment | null>(null);
+  // Image-bearing attachments (paintings, pasted screenshots) show the image
+  // as their face — the manifest/context stays hidden model plumbing. Text
+  // attachments keep the expandable document card.
   return (
     <div data-smart-paste-timeline-card-list className="mt-3 flex flex-col gap-2">
-      {attachments.map((attachment) => (
-        <SmartPasteTimelineCard key={attachment.id} attachment={attachment} />
-      ))}
+      {attachments.map((attachment) =>
+        attachment.imageBase64 ? (
+          <button
+            key={attachment.id}
+            type="button"
+            data-smart-paste-timeline-image={attachment.id}
+            data-smart-paste-kind={attachment.kind ?? "document"}
+            title={attachment.displayLabel ?? attachment.filename}
+            onClick={() => setPreview(attachment)}
+            className="group w-fit overflow-hidden rounded-[10px] border border-[rgba(77,184,200,0.24)] bg-[rgba(8,14,24,0.32)] text-left transition hover:border-[rgba(77,184,200,0.5)]"
+          >
+            <img
+              src={`data:${attachment.imageMeta?.mimeType ?? "image/png"};base64,${attachment.imageBase64}`}
+              alt={attachment.displayLabel ?? attachment.filename}
+              className="max-h-[220px] max-w-[min(420px,70vw)] object-contain"
+              draggable={false}
+            />
+            <div className="mono truncate px-2.5 py-1.5 text-[9.5px] text-[var(--text-secondary)]">
+              {attachment.displayLabel ?? attachment.filename}
+            </div>
+          </button>
+        ) : (
+          <SmartPasteTimelineCard key={attachment.id} attachment={attachment} />
+        ),
+      )}
+      {preview && <AttachmentPreview attachment={preview} onClose={() => setPreview(null)} />}
     </div>
   );
 }
@@ -3482,6 +3806,47 @@ function SlashCommandPopup({
   );
 }
 
+function AtMentionPopup({
+  files,
+  selectedIndex,
+  onSelect,
+}: {
+  files: WorkspaceFileEntry[];
+  selectedIndex: number;
+  onSelect: (path: string) => void;
+}) {
+  return (
+    <div
+      data-at-mention-popup
+      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      role="listbox"
+      aria-label="Attach workspace file"
+    >
+      {files.map((file, index) => (
+        <button
+          key={file.path}
+          type="button"
+          data-at-mention-option={file.path}
+          data-selected={index === selectedIndex}
+          role="option"
+          aria-selected={index === selectedIndex}
+          onMouseDown={(event) => {
+            event.preventDefault();
+            onSelect(file.path);
+          }}
+          className={cn(
+            "mono flex w-full items-center gap-2 rounded-[8px] px-3 py-2 text-left text-[12px] font-semibold transition",
+            index === selectedIndex ? "bg-[rgba(77,184,200,0.13)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[rgba(77,184,200,0.07)]",
+          )}
+        >
+          <FileText size={11} className="shrink-0 text-[var(--accent-cyan)]" />
+          <span className="min-w-0 flex-1 truncate">{file.path}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function ChatBubble({
   mode = "caveman",
   isEmptySession = false,
@@ -3542,10 +3907,43 @@ function ChatBubble({
   const slashPrefix = draft.startsWith("/") && !draft.includes("\n") ? draft.slice(1).split(/\s+/)[0] : "";
   const slashMatches = draft.startsWith("/") && !draft.includes("\n") ? filterSlashCommands(slashPrefix) : [];
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+  const workspaceTree = useCodeModeStore((state) => state.tree);
+  const addSmartPasteAttachmentAction = useChatHistoryStore((state) => state.addSmartPasteAttachment);
+  // Trailing "@query" at the caret opens the workspace-file picker. Only the
+  // tail of the draft is matched (no mid-string cursor tracking) — a
+  // deliberate simplification that still covers the common "type @ then
+  // pick" flow the composer supports.
+  const atMentionMatch = /(^|\s)@([^\s@]*)$/.exec(draft);
+  const atQuery = atMentionMatch?.[2] ?? "";
+  const atMatches = atMentionMatch
+    ? (workspaceTree?.files ?? [])
+        .filter((file) => file.path.toLowerCase().includes(atQuery.toLowerCase()))
+        .slice(0, 8)
+    : [];
+  const [atSelectedIndex, setAtSelectedIndex] = useState(0);
 
   useEffect(() => {
     setSlashSelectedIndex(0);
   }, [slashPrefix]);
+
+  useEffect(() => {
+    setAtSelectedIndex(0);
+  }, [atQuery]);
+
+  const attachWorkspaceFile = async (path: string) => {
+    const file = await codeModeReadWorkspaceFile(path);
+    await addSmartPasteAttachmentAction(file.content, path.split("/").pop() || path);
+  };
+
+  const selectAtMention = (path: string) => {
+    if (atMentionMatch) {
+      const matchStart = atMentionMatch.index + atMentionMatch[1].length;
+      setDraft(draft.slice(0, matchStart) + draft.slice(matchStart + atMentionMatch[0].length - atMentionMatch[1].length));
+    }
+    void attachWorkspaceFile(path).catch((error: unknown) =>
+      setSendError(error instanceof Error ? error.message : String(error)),
+    );
+  };
 
   const slashContext = {
     startNewSession: async () => {
@@ -3584,6 +3982,29 @@ function ChatBubble({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (atMatches.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setAtSelectedIndex((index) => (index + 1) % atMatches.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setAtSelectedIndex((index) => (index - 1 + atMatches.length) % atMatches.length);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setAtSelectedIndex(0);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const file = atMatches[atSelectedIndex] ?? atMatches[0];
+        selectAtMention(file.path);
+        return;
+      }
+    }
     if (slashMatches.length > 0) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -3632,8 +4053,31 @@ function ChatBubble({
   };
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    // Clipboard images become plain image attachments (thumbnail in the
+    // composer, thumbnail after send, bytes only to vision-capable routes).
+    const imageItem = Array.from(event.clipboardData.items).find((item) =>
+      item.type === "image/png" || item.type === "image/jpeg" || item.type === "image/webp");
+    const imageFile = imageItem?.getAsFile();
+    if (imageFile) {
+      event.preventDefault();
+      void attachClipboardImage(imageFile).catch((error: unknown) =>
+        setSendError(error instanceof Error ? error.message : String(error)),
+      );
+      return;
+    }
     const text = event.clipboardData.getData("text/plain");
     if (receiveSmartPaste(text, "native")) event.preventDefault();
+  };
+
+  // Dragging a Project Root tree row onto the composer attaches it the same
+  // way an @-mention pick does — never as raw pasted text.
+  const handleComposerDrop = (event: DragEvent<HTMLTextAreaElement>) => {
+    const path = event.dataTransfer.getData("application/x-code-dweller-workspace-file");
+    if (!path) return;
+    event.preventDefault();
+    void attachWorkspaceFile(path).catch((error: unknown) =>
+      setSendError(error instanceof Error ? error.message : String(error)),
+    );
   };
 
   const handleIncognitoToggle = () => {
@@ -3703,6 +4147,13 @@ function ChatBubble({
           </PopMotion>
         )}
       </AnimatePresence>
+      <AnimatePresence>
+        {atMatches.length > 0 && (
+          <PopMotion className="w-full max-w-[760px]">
+            <AtMentionPopup files={atMatches} selectedIndex={atSelectedIndex} onSelect={(path) => selectAtMention(path)} />
+          </PopMotion>
+        )}
+      </AnimatePresence>
       {smartPasteAttachments.length > 0 && (
         <ComposerSmartPasteCards
           attachments={smartPasteAttachments}
@@ -3734,6 +4185,10 @@ function ChatBubble({
           onChange={(event) => setDraft(event.currentTarget.value)}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
+          onDrop={handleComposerDrop}
+          onDragOver={(event) => {
+            if (event.dataTransfer.types.includes("application/x-code-dweller-workspace-file")) event.preventDefault();
+          }}
           placeholder={isEmptySession ? "what are we breaking today" : ""}
           className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[var(--font-body)] font-normal leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
@@ -3789,6 +4244,7 @@ function ChatBubble({
         <div className="flex min-w-0 items-center gap-1">
           <PermissionsChip />
           <WorkspaceRootChip root={workspaceRoot} />
+          <DiffReviewChip />
         </div>
         <div className="flex items-center justify-end gap-1">
           <ModelPicker />
@@ -3847,76 +4303,171 @@ function ComposerSmartPasteCards({
   onDismiss: (attachmentId: string) => boolean;
   onPreview: (attachment: SmartPasteAttachment) => void;
 }) {
+  // Claude-desktop-style attachment cards: images render as real thumbnails,
+  // text context renders as a mini-preview card with a badge. Click opens the
+  // full preview (lightbox for images, content modal for text).
   return (
-    <div data-smart-paste-input-card-list className="w-full max-w-[760px] self-center">
-      {attachments.map((attachment) => (
-        <div
-          key={attachment.id}
-          data-smart-paste-input-card
-          data-smart-paste-filename={attachment.filename}
-          data-smart-paste-character-count={attachment.characterCount}
-          data-smart-paste-mode={attachment.mode}
-          data-smart-paste-rag={attachment.rag?.status === "ready"}
-          data-smart-paste-rag-chunks={attachment.rag?.chunkCount ?? 0}
-          className="mb-1.5 flex min-w-0 max-w-full items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 py-1.5"
-        >
-          <FileText size={13} className="shrink-0 text-[var(--accent-cyan)]" />
+    <div data-smart-paste-input-card-list className="flex w-full max-w-[760px] flex-wrap gap-2 self-center pb-1.5">
+      {attachments.map((attachment) => {
+        const badge =
+          attachment.kind === "painting" ? "PAINTING" : attachment.mode === "summary" ? "SUMMARY" : "PASTED";
+        const dismiss = (
           <button
             type="button"
-            title="Preview attached context"
-            onClick={() => onPreview(attachment)}
-            className="min-w-0 flex-1 truncate text-left text-[11.5px] font-semibold text-[var(--text-primary)] hover:text-[var(--accent-cyan)]"
-          >
-            {attachment.filename}
-          </button>
-          <span className="mono shrink-0 text-[9.5px] font-semibold text-[var(--text-secondary)]">
-            {attachment.characterCount.toLocaleString()}
-          </span>
-          {attachment.rag?.status === "ready" && (
-            <span className="mono shrink-0 rounded-[5px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-1.5 py-0.5 text-[8.5px] font-semibold text-[var(--accent-gold)]">
-              {attachment.rag.chunkCount} chunks
-            </span>
-          )}
-          <button
-            type="button"
-            title="Remove attached context"
+            title="Remove attachment"
             data-smart-paste-dismiss-card={attachment.id}
-            onClick={() => onDismiss(attachment.id)}
-            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-secondary)] transition hover:bg-[rgba(255,255,255,0.08)] hover:text-[var(--status-red)]"
+            onClick={(event) => {
+              event.stopPropagation();
+              onDismiss(attachment.id);
+            }}
+            className="absolute right-1 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[rgba(8,14,24,0.85)] text-[var(--text-secondary)] opacity-0 transition group-hover:opacity-100 hover:text-[var(--status-red)]"
           >
-            <X size={11} />
+            <X size={10} />
           </button>
-        </div>
-      ))}
+        );
+        if (attachment.imageBase64) {
+          return (
+            <div
+              key={attachment.id}
+              data-smart-paste-input-card
+              data-smart-paste-filename={attachment.filename}
+              data-smart-paste-kind={attachment.kind ?? "document"}
+              className="group relative"
+            >
+              {dismiss}
+              <button
+                type="button"
+                title={attachment.displayLabel ?? attachment.filename}
+                onClick={() => onPreview(attachment)}
+                className="block h-[92px] w-[128px] overflow-hidden rounded-[10px] border border-[var(--glass-border)] transition hover:border-[rgba(77,184,200,0.5)]"
+              >
+                <img
+                  src={`data:image/png;base64,${attachment.imageBase64}`}
+                  alt={attachment.displayLabel ?? attachment.filename}
+                  className="h-full w-full object-cover object-top"
+                  draggable={false}
+                />
+              </button>
+              <span className="mono pointer-events-none absolute bottom-1 left-1 rounded-[4px] bg-[rgba(8,14,24,0.85)] px-1.5 py-0.5 text-[7.5px] font-semibold uppercase tracking-[0.8px] text-[var(--accent-cyan)]">
+                {badge}
+              </span>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={attachment.id}
+            data-smart-paste-input-card
+            data-smart-paste-filename={attachment.filename}
+            data-smart-paste-character-count={attachment.characterCount}
+            data-smart-paste-mode={attachment.mode}
+            data-smart-paste-rag={attachment.rag?.status === "ready"}
+            data-smart-paste-rag-chunks={attachment.rag?.chunkCount ?? 0}
+            className="group relative"
+          >
+            {dismiss}
+            <button
+              type="button"
+              title={attachment.displayLabel ?? attachment.filename}
+              onClick={() => onPreview(attachment)}
+              className="flex h-[104px] w-[150px] flex-col overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.6)] p-2 text-left transition hover:border-[rgba(77,184,200,0.5)]"
+            >
+              <div className="min-h-0 flex-1 overflow-hidden break-words text-[8.5px] leading-[1.4] text-[var(--text-secondary)]">
+                {attachment.text.slice(0, 320)}
+              </div>
+              <div className="mt-1.5 flex shrink-0 items-center gap-1.5">
+                <span className="mono rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[7.5px] font-semibold uppercase tracking-[0.8px] text-[var(--text-secondary)]">
+                  {badge}
+                </span>
+                {attachment.rag?.status === "ready" && (
+                  <span className="mono text-[7.5px] font-semibold uppercase text-[var(--accent-gold)]">
+                    {attachment.rag.chunkCount} chunks
+                  </span>
+                )}
+              </div>
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }
 
 function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAttachment; onClose: () => void }) {
-  return (
-    <div className="fixed inset-0 z-[75] flex items-end justify-center bg-[rgba(4,8,14,0.34)] px-5 pb-[152px] backdrop-blur-[5px]">
-      <section
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  // Image attachments (paintings, screenshots) open in a lightbox; text
+  // context opens the full pasted-content modal with size/line metadata.
+  if (attachment.imageBase64) {
+    return (
+      <div
         data-attachment-preview
-        className="w-full max-w-[620px] rounded-[14px] border border-[rgba(77,184,200,0.3)] bg-[rgba(8,14,24,0.96)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
+        data-attachment-preview-kind="image"
+        className="fixed inset-0 z-[75] flex flex-col items-center justify-center gap-3 bg-[rgba(4,8,14,0.82)] p-8 backdrop-blur-[6px]"
+        onClick={onClose}
       >
-        <div className="mb-3 flex min-w-0 items-center gap-3">
-          <FileText size={15} className="shrink-0 text-[var(--accent-cyan)]" />
+        <button
+          type="button"
+          title="Close (Esc)"
+          onClick={onClose}
+          className="absolute right-5 top-5 flex h-8 w-8 items-center justify-center rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.7)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+        >
+          <X size={15} />
+        </button>
+        <img
+          src={`data:image/png;base64,${attachment.imageBase64}`}
+          alt={attachment.displayLabel ?? attachment.filename}
+          onClick={(event) => event.stopPropagation()}
+          className="max-h-[80vh] max-w-[88vw] rounded-[10px] border border-[var(--glass-border)] object-contain shadow-[0_28px_72px_rgba(0,0,0,0.6)]"
+          draggable={false}
+        />
+        <div className="mono max-w-[70vw] truncate text-[12px] text-[var(--text-secondary)]">
+          {attachment.displayLabel ?? attachment.filename}
+        </div>
+      </div>
+    );
+  }
+
+  const lineCount = attachment.text.split("\n").length;
+  const sizeKb = new Blob([attachment.text]).size / 1024;
+  return (
+    <div
+      data-attachment-preview
+      data-attachment-preview-kind="text"
+      className="fixed inset-0 z-[75] flex items-center justify-center bg-[rgba(4,8,14,0.6)] p-6 backdrop-blur-[6px]"
+      onClick={onClose}
+    >
+      <section
+        onClick={(event) => event.stopPropagation()}
+        className="flex max-h-[82vh] w-full max-w-[760px] flex-col rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.97)] p-5 shadow-[0_24px_64px_rgba(0,0,0,0.55)]"
+      >
+        <div className="mb-1 flex items-start gap-3">
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">{attachment.filename}</div>
-            <div className="mono mt-0.5 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-secondary)]">
-              {attachment.characterCount.toLocaleString()} chars
+            <div className="truncate text-[17px] font-semibold text-[var(--text-primary)]">
+              {attachment.kind === "painting" ? "Cave Painting context" : "Pasted content"}
+            </div>
+            <div className="mono mt-1 text-[10.5px] text-[var(--text-muted)]">
+              {sizeKb >= 1 ? `${sizeKb.toFixed(2)} KB` : `${attachment.characterCount.toLocaleString()} chars`} ·{" "}
+              {lineCount.toLocaleString()} line{lineCount === 1 ? "" : "s"}
+              {attachment.rag?.status === "ready" ? ` · ${attachment.rag.chunkCount} RAG chunks` : ""}
             </div>
           </div>
           <button
             type="button"
-            title="Close preview"
+            title="Close (Esc)"
             onClick={onClose}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             <X size={13} />
           </button>
         </div>
-        <pre className="max-h-[340px] overflow-auto whitespace-pre-wrap rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] p-3 text-[12px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
+        <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] p-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
           {attachment.text}
         </pre>
       </section>
@@ -4100,6 +4651,70 @@ function WorkspaceRootChip({ root }: { root: string | null }) {
     >
       <Folder size={11} style={{ color: toneVar.gold }} />
       <span className="truncate" style={{ maxWidth: 112 }}>{label}</span>
+    </button>
+  );
+}
+
+// "Restore workspace to before this turn" — composes the Phase 1 per-file undo
+// over every applied (ledger) diff correlated to this assistant turn. Only
+// ledger-mode edits carry a turn id (accept_diff threads none), so the button
+// appears only when this turn actually has undoable applied diffs.
+function TurnRestoreButton({ turnId }: { turnId: string }) {
+  const matchingCount = useCodeModeStore(
+    (state) => state.appliedDiffs.filter((diff) => diff.turnId === turnId).length,
+  );
+  const restoreTurn = useCodeModeStore((state) => state.restoreTurn);
+  const [busy, setBusy] = useState(false);
+  if (matchingCount === 0) return null;
+  const handleClick = async () => {
+    setBusy(true);
+    try {
+      await restoreTurn(turnId);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      data-turn-restore-button="true"
+      data-turn-id={turnId}
+      disabled={busy}
+      title={`Restore workspace to before this turn (${matchingCount} ${matchingCount === 1 ? "edit" : "edits"})`}
+      onClick={() => void handleClick()}
+      className="mono flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[10px] text-[var(--text-secondary)] transition hover:text-[var(--status-amber)] disabled:cursor-not-allowed disabled:opacity-45"
+    >
+      <RotateCcw size={12} />
+      <span>Restore ({matchingCount})</span>
+    </button>
+  );
+}
+
+function DiffReviewChip() {
+  const pendingCount = useCodeModeStore((state) => state.pendingDiffs.length);
+  const appliedCount = useCodeModeStore((state) => state.appliedDiffs.length);
+  const requestLiveDiffFocus = useCodeModeStore((state) => state.requestLiveDiffFocus);
+  if (pendingCount === 0 && appliedCount === 0) return null;
+  const handleClick = async () => {
+    // Surface the review surface: open the viewport and pull it onto Live
+    // Diff (the panel honors the focus nonce even if it was already open).
+    await openPanelDocked("viewport").catch(() => undefined);
+    requestLiveDiffFocus();
+  };
+  return (
+    <button
+      type="button"
+      data-diff-review-chip="true"
+      data-pending-count={pendingCount}
+      data-applied-count={appliedCount}
+      title="Review pending and applied changes in Live Diff"
+      onClick={() => void handleClick()}
+      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-transparent bg-transparent px-1.5 py-1 text-[10.5px] text-[var(--accent-cyan)] transition hover:bg-[rgba(77,184,200,0.09)] hover:shadow-[0_0_14px_rgba(77,184,200,0.12)]"
+    >
+      <Diff size={11} className="text-[var(--accent-cyan)]" />
+      {pendingCount > 0 && <span className="text-[var(--accent-gold)]">{pendingCount} pending</span>}
+      {pendingCount > 0 && appliedCount > 0 && <span className="text-[var(--text-muted)]">·</span>}
+      {appliedCount > 0 && <span className="text-[var(--status-green)]">{appliedCount} applied</span>}
     </button>
   );
 }
@@ -5815,14 +6430,6 @@ ${skill.desc}
 - Current: ${skill.conf.toFixed(2)}
 - Decays 0.04/week without invocation.
 - Built-in: ${skill.builtin ? "yes" : "no"}`;
-}
-
-function DrawingsView() {
-  return (
-    <>
-      <TopStrip title="Cave Paintings" subtitle="· sketches · artifacts · visual memory" right={<IconButton icon={Plus} title="New painting" />} />
-    </>
-  );
 }
 
 function SettingsView() {

@@ -148,10 +148,32 @@ export interface ToolWorkspaceCheckpoint {
   internal?: boolean;
 }
 
+// Lifecycle of an inline diff card, driven by the backend code-mode events
+// (codeModePendingDiff / codeModeDiffApplied / codeModeDiffUndone /
+// codeModeDiffRejected). The card component derives its live actions from the
+// Code Mode store; this lifecycle is the terminal-state fallback shown once the
+// store no longer holds the path (after undo/reject).
+export type DiffCardLifecycle = "pending" | "applied" | "undone" | "rejected";
+
+const DIFF_CARD_LIFECYCLES: ReadonlySet<DiffCardLifecycle> = new Set([
+  "pending",
+  "applied",
+  "undone",
+  "rejected",
+]);
+
 export type ToolTimelineItem =
   | { kind: "progress"; id: string; content: string }
   | { kind: "toolGroup"; id: string; title: string; tools: ToolCall[] }
-  | { kind: "checkpoint"; id: string; checkpoint: ToolWorkspaceCheckpoint };
+  | { kind: "checkpoint"; id: string; checkpoint: ToolWorkspaceCheckpoint }
+  | {
+      kind: "diffCard";
+      id: string;
+      path: string;
+      added: number;
+      removed: number;
+      lifecycle: DiffCardLifecycle;
+    };
 
 export interface ToolTimeline {
   schemaVersion: number;
@@ -169,6 +191,12 @@ export function normalizeToolTimeline(timeline: unknown): ToolTimeline | undefin
     const entry = item as ToolTimelineItem;
     if (entry.kind === "progress" || entry.kind === "checkpoint") {
       items.push(entry);
+      continue;
+    }
+    if (entry.kind === "diffCard") {
+      if (typeof entry.path === "string" && entry.path && DIFF_CARD_LIFECYCLES.has(entry.lifecycle)) {
+        items.push(entry);
+      }
       continue;
     }
     if (entry.kind !== "toolGroup" || !Array.isArray(entry.tools)) continue;
@@ -684,6 +712,93 @@ export function countToolRows(timeline: ToolTimeline, toolCallId: string): numbe
     count += item.tools.filter((tool) => tool.toolCallId === toolCallId).length;
   }
   return count;
+}
+
+// ---------------------------------------------------------------------------
+// Inline diff cards — fed by the backend code-mode diff lifecycle events. These
+// arrive as `codeWritten` execution events (never part of the tool lifecycle),
+// so they have a dedicated decoder + reducer keyed by file path.
+// ---------------------------------------------------------------------------
+
+export interface DiffCardEvent {
+  path: string;
+  lifecycle: DiffCardLifecycle;
+  added?: number;
+  removed?: number;
+  // Backend-owned correlation to the assistant turn that produced the edit.
+  // Present once the backend threads turn provenance; the store prefers it over
+  // the active-message fallback.
+  hostMessageId?: string;
+}
+
+const CODE_MODE_DIFF_LIFECYCLE: Record<string, DiffCardLifecycle> = {
+  codeModePendingDiff: "pending",
+  codeModeDiffApplied: "applied",
+  codeModeDiffUndone: "undone",
+  codeModeDiffRejected: "rejected",
+};
+
+function num(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Decode a raw execution event into a diff-card event, or null if it is not a
+ *  code-mode diff lifecycle event. `codeModeDiffAccepted` is intentionally
+ *  ignored — the authoritative `codeModeDiffApplied` fires alongside it. */
+export function normalizeDiffCardEvent(event: ExecutionEvent): DiffCardEvent | null {
+  const type = str(event.type);
+  if (type !== "codeWritten") return null;
+  const codeModeEvent = str(event.codeModeEvent);
+  if (!codeModeEvent) return null;
+  const lifecycle = CODE_MODE_DIFF_LIFECYCLE[codeModeEvent];
+  if (!lifecycle) return null;
+  const payload =
+    event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)
+      ? (event.payload as Record<string, unknown>)
+      : {};
+  const path = str(payload.path);
+  if (!path) return null;
+  return {
+    path,
+    lifecycle,
+    added: num(payload.added),
+    removed: num(payload.removed),
+    hostMessageId: str(payload.hostMessageId) ?? str(payload.turnId),
+  };
+}
+
+/** Upsert a diff card keyed by file path: a repeated event for the same path
+ *  mutates the existing card in place (never appends a duplicate). */
+export function applyDiffCardEvent(timeline: ToolTimeline, event: DiffCardEvent): ToolTimeline {
+  const index = timeline.items.findIndex(
+    (item) => item.kind === "diffCard" && item.path === event.path,
+  );
+  if (index >= 0) {
+    const existing = timeline.items[index];
+    if (existing.kind !== "diffCard") return timeline;
+    const items = timeline.items.slice();
+    items[index] = {
+      ...existing,
+      lifecycle: event.lifecycle,
+      added: event.added ?? existing.added,
+      removed: event.removed ?? existing.removed,
+    };
+    return { ...timeline, items };
+  }
+  return {
+    ...timeline,
+    items: [
+      ...timeline.items,
+      {
+        kind: "diffCard",
+        id: makeId("diff-card"),
+        path: event.path,
+        added: event.added ?? 0,
+        removed: event.removed ?? 0,
+        lifecycle: event.lifecycle,
+      },
+    ],
+  };
 }
 
 export function progressItems(timeline: ToolTimeline): Array<{ id: string; content: string }> {
