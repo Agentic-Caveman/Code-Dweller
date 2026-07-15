@@ -3,6 +3,7 @@ import clsx, { type ClassValue } from "clsx";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -42,6 +43,7 @@ import {
   FileText,
   Folder,
   GitBranch,
+  GitFork,
   Ghost,
   Grid2X2,
   History,
@@ -50,7 +52,9 @@ import {
   ListTree,
   Mic,
   Minus,
+  Pause,
   PenLine,
+  Play,
   Plus,
   Pencil,
   QrCode,
@@ -66,20 +70,35 @@ import {
   Terminal,
   Trash2,
   Upload,
+  Volume2,
+  VolumeX,
   X,
   type LucideIcon,
 } from "lucide-react";
 import { clampPanelWidth, useSessionUiStore } from "./stores/sessionUiStore";
+import { useWorkshopStore } from "./stores/workshopStore";
+import { ensurePulseSubscription, usePulseStore } from "./stores/pulseStore";
+import type { SoulView } from "./ipc/souls";
+import { skillsList, skillsRead, type SkillSummary } from "./ipc/skills";
+import type { Pulse as PulseRecord, PulseBehaviorDescriptor, PulseCreateInput, PulseUpdateInput } from "./ipc/pulse";
 import { useFavoritesStore } from "./stores/favoritesStore";
 import { useZoomStore } from "./stores/zoomStore";
 
 import type { SessionMetadata, TrashSessionMetadata } from "./ipc/sessions";
 import { useTts } from "./hooks/useTts";
+import { useTtsPlaybackStore, initTtsPlaybackFinishedListener } from "./stores/ttsPlaybackStore";
+import { getSpokenText } from "./lib/speechRewrite";
+import { startMicCapture, type MicCapture } from "./lib/micCapture";
+import { initBridgeChatRouter } from "./lib/bridgeChatRouter";
+import { describeError } from "./lib/describeError";
+import { SttWaveIndicator } from "./components/chat/SttWaveIndicator";
 import { useSessionTrash } from "./hooks/useSessionTrash";
 import { useDataPortability } from "./hooks/useDataPortability";
 
 import { twMerge } from "tailwind-merge";
 import { ErrorNotification } from "./components/ErrorNotification";
+import { PlanTasksPanel } from "./components/PlanTasksPanel";
+
 import { FirstRunFlow } from "./components/FirstRunFlow";
 import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
 import { HintEngine } from "./components/HintEngine";
@@ -92,6 +111,8 @@ import { PaintOverlay } from "./components/paintings/PaintOverlay";
 import { CaveWallView } from "./components/paintings/CaveWallView";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { PermissionPrompt } from "./components/PermissionPrompt";
+import agentWorkingGif from "./assets/agent-working.webp";
+import agentIdleFrame from "./assets/agent-idle.png";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SessionSecurityBanner } from "./components/SessionSecurityBanner";
@@ -105,13 +126,21 @@ import { TokenCounter } from "./components/chat/TokenCounter";
 import { Button } from "./components/ui/Button";
 import { Card } from "./components/ui/Card";
 import { Chip } from "./components/ui/Chip";
+import { Dropdown } from "./components/ui/Dropdown";
 import { CodeBlock } from "./components/ui/CodeBlock";
 import { Menu } from "./components/ui/Menu";
 import { PanelHeader } from "./components/ui/PanelHeader";
-import { PlaceholderBadge } from "./components/ui/Placeholder";
+import { WhatsappQrCanvas } from "./components/messaging/WhatsappQrCanvas";
 import { PopMotion } from "./components/ui/PopMotion";
 import { SessionCard } from "./components/ui/SessionCard";
 import { toneAlpha, toneVar, type Tone } from "./components/ui/tones";
+import type { AppAccentColor } from "./ipc/boot";
+import {
+  displayReasoningEffort,
+  REASONING_EFFORT_LABELS,
+  reasoningEffortsForRoute,
+  type ReasoningEffort,
+} from "./lib/reasoningEfforts";
 import { buildToolsDrawerItems, type ToolsDrawerAction } from "./components/toolsDrawerModel";
 import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, toggleFolderExpansion, type WorkspaceTreeFileNode, type WorkspaceTreeNode } from "./lib/workspaceTreeModel";
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
@@ -131,11 +160,18 @@ import { PANEL_CONFIG, PANEL_IDS, isPanelId, type PanelId } from "./panels/types
 import {
   dispatchSlashCommand,
   filterSlashCommands,
+  skillSlashCommandDefinitions,
+  type SlashCommandContext,
   type SlashCommandDefinition,
+  type SlashLoopEntry,
+  type SlashSkillEntry,
 } from "./lib/slashCommands";
+import { slashRecordRuntimeEvent } from "./ipc/slash";
+import { fafoWarningText } from "./lib/fafoWarning";
 
 import { usePermissionStore } from "./stores/permissionStore";
 import { usePreferencesStore } from "./stores/preferencesStore";
+import { usePlanArtifactStore } from "./stores/planArtifactStore";
 import { useCodeModeStore } from "./stores/codeModeStore";
 import {
   codeModeReadWorkspaceFile,
@@ -144,7 +180,7 @@ import {
   type WorkspaceFileEntry,
 } from "./ipc/codeMode";
 import { consoleCdCommand } from "./lib/consoleCommands";
-import { measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
+import { invoke, measureSetActiveView, useTransitionLifecycle } from "./diagnostics/transitionInstrumentation";
 
 import { ensureTaskBoardSubscription, useTaskBoardStore } from "./stores/taskBoardStore";
 import { useMessagingStore } from "./stores/messagingStore";
@@ -167,8 +203,10 @@ import {
 } from "./stores/chatHistoryStore";
 import type { MessagingBridgeId } from "./ipc/messaging";
 
-import type { TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
+import type { EvidenceKind, TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
+import { EVIDENCE_KIND_OPTIONS } from "./ipc/taskBoard";
 import {
+  isStalledTask,
   repairReplacedStaleCard,
   taskCardControls,
   taskReviewDetails,
@@ -176,6 +214,7 @@ import {
   taskStatusOrder,
 } from "./components/taskBoardModel";
 import { inferenceGetStatus, listenTokenCount, type TokenCountPayload } from "./ipc/inference";
+import { listenExecutionEvents } from "./ipc/executionStream";
 import { useAutonomousModeStore, deriveMode, type PermissionMode } from "./stores/autonomousModeStore";
 import { useModelControlStore } from "./stores/modelControlStore";
 import { useActiveModelStore, useActiveModelPoller } from "./stores/activeModelStore";
@@ -197,6 +236,7 @@ type ViewId =
 type ChatMode = InteractionMode;
 
 const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
+const EMPTY_SUBSCRIPTION_MODELS: [] = [];
 
 const modeIcons: Record<ChatMode, LucideIcon> = {
   caveman: MessageCircle,
@@ -218,19 +258,96 @@ const navItems = [
 ];
 
 
+function AppearanceSync() {
+  const preferences = usePreferencesStore((store) => store.preferences);
+  const loadPreferences = usePreferencesStore((store) => store.loadPreferences);
+
+  useEffect(() => {
+    if (!preferences) void loadPreferences().catch(() => undefined);
+  }, [preferences, loadPreferences]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    // Light mode is hidden until the app is light-mode ready; force dark even if
+    // a saved preference says light.
+    root.setAttribute("data-theme", "dark");
+    root.setAttribute("data-accent", preferences?.accentColor ?? "orange");
+    root.setAttribute("data-density", preferences?.density ?? "balanced");
+  }, [preferences?.theme, preferences?.accentColor, preferences?.density]);
+
+  return null;
+}
+
 function App() {
   const [activeView, setActiveView] = useStoredView();
   const panelRoute = getDetachedPanelRoute();
+  // Messaging bridges: route accepted inbound messages through the live chat
+  // session and reply on the originating channel. Idempotent; main window only.
+  useEffect(() => {
+    if (!panelRoute) void initBridgeChatRouter();
+  }, [panelRoute]);
+  // Subscribe to the backend's real "audio finished" signal so the Read Aloud /
+  // stop controls clear when the speaker actually goes silent (main window only).
+  useEffect(() => {
+    if (!panelRoute) initTtsPlaybackFinishedListener();
+  }, [panelRoute]);
+  useEffect(() => {
+    if (panelRoute) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listenExecutionEvents((event) => {
+      const isPlanSurface = event.type === "planSurface" && event.kind === "agentic_plan_ready";
+      const isParentReview = event.type === "parentPendingUserReview";
+      if (!isPlanSurface && !isParentReview) return;
+      const taskId = typeof event.taskId === "string" ? event.taskId : "";
+      const hostMessageId = typeof event.hostMessageId === "string" ? event.hostMessageId : null;
+      const message = typeof event.message === "string"
+        ? event.message
+        : typeof event.summary === "string"
+          ? event.summary
+          : "";
+      void useChatHistoryStore
+        .getState()
+        .appendAgenticCompletion(taskId, hostMessageId, message);
+    }).then((nextUnlisten) => {
+      if (!active) {
+        nextUnlisten();
+        return;
+      }
+      unlisten = nextUnlisten;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [panelRoute]);
   useConsoleShortcut(panelRoute);
   useZoomShortcuts();
   useNewSessionShortcut(panelRoute);
+  // Tool panels are only meaningful inside chat, where each mode restores the
+  // panels it needs on entry. Leaving chat for any other section auto-closes
+  // every open panel so they don't overlay the section being viewed; switching
+  // between non-chat sections keeps them closed. They can be re-opened from the
+  // Tools rail, and re-entering chat restores that mode's default panels.
+  useEffect(() => {
+    if (panelRoute) return;
+    if (activeView === "chat") return;
+    for (const panelId of PANEL_IDS) {
+      void closePanel(panelId).catch(() => undefined);
+    }
+  }, [activeView, panelRoute]);
   // Publish the chat reflow insets at the app root so global overlays (e.g. the
   // permission prompt) share the exact horizontal coordinate system as the
   // composer — keeping the modal centered on the composer through panel reflow.
   const reflowStyle = useChatReflowStyle();
 
   if (panelRoute) {
-    return <DetachedPanelShell panelId={panelRoute} />;
+    return (
+      <>
+        <AppearanceSync />
+        <DetachedPanelShell panelId={panelRoute} />
+      </>
+    );
   }
 
   return (
@@ -238,11 +355,14 @@ function App() {
       className="relative h-full w-full overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]"
       style={reflowStyle}
     >
+      <AppearanceSync />
       <AccessibilityRuntime />
       <ErrorNotification />
       <SecurityTamperBanner />
       <SessionSecurityBanner />
       <PermissionPrompt />
+      <PlanTasksPanel />
+
       <HintEngine />
       <HelpTooltipLayer />
       <CenterStageCard />
@@ -383,7 +503,7 @@ function Ambient() {
       className="pointer-events-none absolute inset-0 transition-[background] duration-[250ms] ease-in-out"
       style={{
         background:
-          "radial-gradient(90% 60% at 50% 110%, rgba(var(--mode-accent-rgb), 0.07), transparent 60%), radial-gradient(50% 40% at 50% -10%, rgba(58,123,213,0.043), transparent 60%)",
+          "radial-gradient(90% 60% at 50% 110%, rgba(var(--mode-accent-rgb), 0.07), transparent 60%), radial-gradient(50% 40% at 50% -10%, rgba(79,157,217,0.043), transparent 60%)",
       }}
     />
   );
@@ -407,16 +527,17 @@ function LeftRail({
   return (
     <>
       <aside
+        data-left-rail
         className={cn(
-          "absolute bottom-0 left-0 top-0 z-20 flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
+          "absolute bottom-0 left-0 top-0 z-20 flex w-[60px] flex-col items-center border-r border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)] pb-3 pt-3 backdrop-blur-[20px]",
           chatChrome && "z-30",
         )}
       >
-        <div className="flex h-12 w-full items-end justify-center">
+        <div className="flex h-12 w-full items-center justify-center">
           <img
-            src="/code-dweller-logo.png"
+            src="/code-dweller-wordmark.png"
             alt=""
-            className="h-14 w-14 object-contain object-bottom brightness-110 drop-shadow-[0_0_14px_rgba(77,184,200,0.55)]"
+            className="h-auto w-[52px] object-contain brightness-110 drop-shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.35)]"
           />
         </div>
         <div className="h-3.5" />
@@ -457,16 +578,16 @@ function LeftRail({
                 }}
                 className={cn(
                   "relative flex h-10 w-10 items-center justify-center rounded-[11px] border border-transparent bg-transparent text-[var(--text-muted)] transition",
-                  "hover:bg-[rgba(77,184,200,0.08)] hover:text-[var(--accent-cyan)]",
+                  "hover:bg-[rgba(231,229,224,0.09)] hover:text-[var(--mode-accent)]",
                   isActive &&
-                    "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.27)]",
+                    "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--mode-accent)] shadow-[inset_0_0_0_1px_rgba(var(--mode-accent-rgb),0.27)]",
                 )}
               >
                 <Icon size={16} strokeWidth={1.7} />
                 {isActive && (
                   <motion.span
                     layoutId="rail-active"
-                    className="absolute bottom-2 left-[-1px] top-2 w-0.5 rounded-sm bg-[var(--accent-cyan)] shadow-[0_0_8px_var(--accent-cyan)]"
+                    className="absolute bottom-2 left-[-1px] top-2 w-0.5 rounded-sm bg-[var(--mode-accent)] shadow-[0_0_8px_var(--mode-accent)]"
                   />
                 )}
               </button>
@@ -482,7 +603,7 @@ function LeftRail({
           aria-pressed={helpMode}
           onClick={toggleHelpMode}
           className={cn(
-            "relative mb-1 flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
+            "relative mb-1 flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
             helpMode && "bg-[rgba(201,168,76,0.13)] text-[var(--accent-gold)] shadow-[inset_0_0_0_1px_rgba(201,168,76,0.26)]",
           )}
         >
@@ -498,8 +619,8 @@ function LeftRail({
           title="Settings"
           onClick={() => setActiveView("settings")}
           className={cn(
-            "flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(77,184,200,0.08)]",
-            activeView === "settings" && "bg-[rgba(77,184,200,0.13)] text-[var(--accent-cyan)]",
+            "flex h-10 w-10 items-center justify-center rounded-[11px] bg-transparent text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.09)]",
+            activeView === "settings" && "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--mode-accent)]",
           )}
         >
           <Settings size={16} strokeWidth={1.7} />
@@ -533,7 +654,7 @@ function TopStrip({
   showActiveModel?: boolean;
 }) {
   return (
-    <header className="absolute left-[60px] right-0 top-0 z-10 flex h-12 items-center justify-between bg-[rgba(8,14,24,0.35)] px-6 backdrop-blur-[20px]">
+    <header className="absolute left-[60px] right-0 top-0 z-10 flex h-12 items-center justify-between bg-[rgba(16,16,18,0.35)] px-6 backdrop-blur-[20px]">
       <div className="flex items-center gap-3">
         <span data-session-title={title} className="text-[var(--font-body)] font-semibold text-[var(--text-primary)]">
           {title}
@@ -598,7 +719,7 @@ function IncognitoBadge() {
   return (
     <div
       data-chat-incognito-badge
-      className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]"
+      className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]"
     >
       <Ghost size={12} />
       private
@@ -848,7 +969,7 @@ function PanelChrome({
       transition={{ duration: 0.18, ease: "easeOut" }}
       style={panelStyle}
       className={cn(
-        "relative z-20 flex flex-col overflow-hidden border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[32px]",
+        "relative z-20 flex flex-col overflow-hidden border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.58)] shadow-[0_16px_48px_rgba(0,0,0,0.5),0_0_0_1px_rgba(231,229,224,0.05)] backdrop-blur-[32px]",
         mode === "docked" ? dockedInset : "absolute inset-0 rounded-none border-l-0",
       )}
     >
@@ -877,7 +998,7 @@ function PanelChrome({
             data-panel-popout={panelId}
             title={`Pop out ${config.chromeTitle}`}
             onClick={() => void detachPanel(panelId)}
-            className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+            className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
           >
             <ExternalLink size={11} />
           </button>
@@ -886,7 +1007,7 @@ function PanelChrome({
             data-panel-dock={panelId}
             title={`Dock ${config.chromeTitle}`}
             onClick={() => void requestDockFromDetached(panelId)}
-            className="mono rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--accent-cyan)]"
+            className="mono rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--mode-accent)]"
           >
             Dock
           </button>
@@ -907,6 +1028,7 @@ function PanelChrome({
 
 function CodeFilesDrawer() {
   useTransitionLifecycle("CodeFilesDrawer");
+  const interactionMode = useChatHistoryStore((state) => state.interactionMode);
   const sessionWorkspaceRoot = useChatHistoryStore((state) => state.workspaceRoot);
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const tree = useCodeModeStore((state) => state.tree);
@@ -927,7 +1049,10 @@ function CodeFilesDrawer() {
   const createAndCheckoutBranch = useCodeModeStore((state) => state.createAndCheckoutBranch);
   const lastError = useCodeModeStore((state) => state.lastError);
   const files = tree?.files ?? [];
-  const nodes = useMemo(() => buildWorkspaceTreeNodes(files), [files]);
+  const nodes = useMemo(
+    () => buildWorkspaceTreeNodes(files, tree?.directoryStats),
+    [files, tree?.directoryStats],
+  );
   const branchLabel = gitStatus?.currentBranch || gitBranches?.current || tree?.branch || "no-root";
   // Folders start collapsed: the set holds only folders the user opened, so a
   // tree refresh can never re-expand anything the user didn't open themselves.
@@ -987,10 +1112,10 @@ function CodeFilesDrawer() {
       data-branch={tree?.branch ?? ""}
       data-aggregate-added={tree?.aggregateAdded ?? 0}
       data-aggregate-removed={tree?.aggregateRemoved ?? 0}
-      className="absolute bottom-4 left-[60px] top-10 z-20 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
+      className="absolute bottom-4 left-[60px] top-10 z-20 flex w-[288px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.66)] shadow-[0_22px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(201,168,76,0.04)] backdrop-blur-[34px]"
     >
       <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-4 py-3">
-        <Folder size={12} className="text-[var(--accent-cyan)]" />
+        <Folder size={12} className="text-[var(--mode-accent)]" />
         <span className="mono min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">
           Project Root
         </span>
@@ -1003,7 +1128,7 @@ function CodeFilesDrawer() {
           <X size={11} />
         </button>
       </div>
-      {workspaceRoot && (
+      {workspaceRoot && interactionMode === "code" && (
         <div
           data-project-root-path={workspaceRoot}
           title={workspaceRoot}
@@ -1029,8 +1154,8 @@ function CodeFilesDrawer() {
               onClick={() => void setEditPolicy(policy).catch(() => undefined)}
               className={`h-6 flex-1 rounded-[7px] border px-2 text-[9px] font-semibold uppercase tracking-[0.5px] transition ${
                 editPolicy === policy
-                  ? "border-[rgba(77,184,200,0.38)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
-                  : "border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)]"
+                  ? "border-[rgba(var(--mode-accent-rgb),0.38)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
+                  : "border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)]"
               }`}
             >
               {policy}
@@ -1047,14 +1172,14 @@ function CodeFilesDrawer() {
               value={treeSearch}
               onChange={(event) => setTreeSearch(event.currentTarget.value)}
               placeholder="Search files"
-              className="mono h-7 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.4)] pl-7 pr-2 text-[10px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              className="mono h-7 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.4)] pl-7 pr-2 text-[10px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
           </div>
         </div>
       )}
       {tree?.truncated && (
         <div data-project-root-truncated="true" className="mono border-b border-[rgba(201,168,76,0.24)] bg-[rgba(201,168,76,0.06)] px-3 py-1.5 text-[9.5px] text-[var(--accent-gold)]">
-          Showing first {tree.limit} files
+          Showing {tree.files.length} of {tree.totalFiles} files
         </div>
       )}
       <div className="flex-1 overflow-auto px-3 py-3">
@@ -1064,7 +1189,7 @@ function CodeFilesDrawer() {
           </div>
         )}
         {!workspaceRoot ? (
-          <div data-project-root-empty-state="true" className="flex flex-col gap-2.5 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-3 py-3">
+          <div data-project-root-empty-state="true" className="flex flex-col gap-2.5 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-3 py-3">
             <span className="text-[11.5px] font-semibold leading-[1.5] text-[var(--text-secondary)]">
               Select a project root folder to begin.
             </span>
@@ -1078,11 +1203,11 @@ function CodeFilesDrawer() {
             </button>
           </div>
         ) : nodes.length === 0 ? (
-          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
             This folder has no files to show.
           </div>
         ) : visibleNodes.length === 0 ? (
-          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
+          <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-2 text-[10px] text-[var(--text-muted)]">
             No files match "{treeSearch}".
           </div>
         ) : (
@@ -1135,7 +1260,7 @@ function CodeFilesDrawer() {
           data-branch-picker-open={branchPickerOpen}
           disabled={!workspaceRoot}
           onClick={() => setBranchPickerOpen((open) => !open)}
-          className="min-w-0 flex-1 truncate rounded-[5px] text-left font-semibold text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-default disabled:hover:text-[var(--text-secondary)]"
+          className="min-w-0 flex-1 truncate rounded-[5px] text-left font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-default disabled:hover:text-[var(--text-secondary)]"
           title={branchLabel}
         >
           {branchLabel}
@@ -1188,7 +1313,7 @@ function WorkspaceTreeRows({
                 size={9}
                 className={cn("shrink-0 text-[var(--text-muted)] transition-transform", !isFolderExpanded(expandedFolders, node.path) && "-rotate-90")}
               />
-              <Folder size={11} className="shrink-0 text-[var(--accent-cyan)]" />
+              <Folder size={11} className="shrink-0 text-[var(--mode-accent)]" />
               <span className="min-w-0 flex-1 truncate">{node.name}</span>
               {(node.added > 0 || node.removed > 0) && !isFolderExpanded(expandedFolders, node.path) && (
                 <span className="shrink-0 text-[10px]">
@@ -1237,7 +1362,7 @@ function FileRow({
   onSelect?: () => void;
   onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
 }) {
-  const tone: Tone = node.pending ? "gold" : node.untracked ? "cyan" : node.added > 0 || node.removed > 0 ? "green" : "muted";
+  const tone: Tone = node.pending ? "gold" : node.untracked ? "accent" : node.added > 0 || node.removed > 0 ? "green" : "muted";
   const delta = node.added || node.removed ? `+${node.added} -${node.removed}` : "";
   return (
     <button
@@ -1257,7 +1382,7 @@ function FileRow({
       }}
       className={cn(
         "mono flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[11px] font-semibold",
-        active ? "bg-[rgba(77,184,200,0.08)] text-[var(--text-primary)]" : "text-[var(--text-secondary)]",
+        active ? "bg-[rgba(231,229,224,0.09)] text-[var(--text-primary)]" : "text-[var(--text-secondary)]",
       )}
       style={{ paddingLeft: 8 + (depth + 1) * 14 }}
       onClick={onSelect}
@@ -1265,7 +1390,7 @@ function FileRow({
     >
       <FileText size={10} style={{ color: toneVar[tone] }} />
       <span className="min-w-0 flex-1 truncate">{node.name}</span>
-      {node.untracked && !delta && <span className="text-[9px] uppercase tracking-[0.4px]" style={{ color: toneVar.cyan }}>U</span>}
+      {node.untracked && !delta && <span className="text-[9px] uppercase tracking-[0.4px]" style={{ color: toneVar.accent }}>U</span>}
       {delta && <span style={{ color: toneVar[tone] }}>{delta}</span>}
     </button>
   );
@@ -1361,7 +1486,7 @@ function TreeRowContextMenu({
       data-tree-context-menu="true"
       onClick={(event) => event.stopPropagation()}
       style={{ position: "fixed", left: Math.min(state.x, window.innerWidth - 220), top: Math.min(state.y, window.innerHeight - 200), zIndex: 300 }}
-      className="flex w-[210px] flex-col gap-0.5 rounded-[10px] border border-[var(--glass-border-hi)] bg-[rgba(16,28,44,0.96)] p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
+      className="flex w-[210px] flex-col gap-0.5 rounded-[10px] border border-[var(--glass-border-hi)] bg-[rgba(24,24,27,0.96)] p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.5)] backdrop-blur-[24px]"
     >
       {items.map((item) => (
         <button
@@ -1370,7 +1495,7 @@ function TreeRowContextMenu({
           data-tree-context-menu-item={item.key}
           disabled={busyAction !== null}
           onClick={item.run}
-          className="mono flex h-7 items-center gap-2 rounded-[6px] px-2 text-left text-[10.5px] font-semibold text-[var(--text-secondary)] transition hover:bg-[rgba(77,184,200,0.1)] hover:text-[var(--text-primary)] disabled:opacity-50"
+          className="mono flex h-7 items-center gap-2 rounded-[6px] px-2 text-left text-[10.5px] font-semibold text-[var(--text-secondary)] transition hover:bg-[rgba(231,229,224,0.11)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           <item.icon size={11} />
           <span className="min-w-0 flex-1 truncate">{item.label}</span>
@@ -1415,7 +1540,7 @@ function BranchPicker({
   return (
     <div
       data-branch-picker="true"
-      className="border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] px-3 py-3"
+      className="border-t border-[var(--glass-border)] bg-[rgba(16,16,18,0.58)] px-3 py-3"
     >
       <div className="mb-2 flex items-center gap-2">
         <div className="relative min-w-0 flex-1">
@@ -1425,7 +1550,7 @@ function BranchPicker({
             value={query}
             onChange={(event) => setQuery(event.currentTarget.value)}
             placeholder="Search branches"
-            className="mono h-8 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.56)] pl-8 pr-2 text-[10.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            className="mono h-8 w-full rounded-[7px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.56)] pl-8 pr-2 text-[10.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
         </div>
         <button
@@ -1455,8 +1580,8 @@ function BranchPicker({
             className={cn(
               "grid h-8 grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 text-left text-[10.5px] transition",
               entry.isCurrent
-                ? "border-[rgba(77,184,200,0.36)] bg-[rgba(77,184,200,0.1)] text-[var(--accent-cyan)]"
-                : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                ? "border-[rgba(var(--mode-accent-rgb),0.36)] bg-[rgba(231,229,224,0.11)] text-[var(--mode-accent)]"
+                : "border-[var(--glass-border)] bg-[rgba(28,28,32,0.36)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
               loading && "opacity-60",
             )}
           >
@@ -1468,7 +1593,7 @@ function BranchPicker({
           </button>
         ))}
         {filtered.length === 0 && !offerCreate && (
-          <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] px-2 py-2 text-[10px] text-[var(--text-muted)]">
+          <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.32)] px-2 py-2 text-[10px] text-[var(--text-muted)]">
             No matching branches.
           </div>
         )}
@@ -1571,12 +1696,12 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
-      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
-        <MessageCircle size={15} className="text-[var(--accent-cyan)]" />
+        <MessageCircle size={15} className="text-[var(--mode-accent)]" />
         <span className="text-[var(--font-label)] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">Chat Sessions</span>
-        <button title="Close chat sessions" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+        <button title="Close chat sessions" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
           <X size={18} />
         </button>
       </div>
@@ -1593,7 +1718,7 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
           <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">Ctrl+N</span>
         </button>
         <SectionLabel>Recent</SectionLabel>
-        <div className="mt-3 mb-3 flex items-center rounded-[11px] border border-[rgba(148,176,212,0.35)] bg-[rgba(8,14,24,0.28)] px-4 py-2.5">
+        <div className="mt-3 mb-3 flex items-center rounded-[11px] border border-[rgba(168,166,158,0.35)] bg-[rgba(16,16,18,0.28)] px-4 py-2.5">
           <Search size={15} className="text-[var(--text-secondary)]" />
           <input
             value={query}
@@ -1628,7 +1753,7 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
           type="button"
           data-open-chat-library
           onClick={onOpenLibrary}
-          className="mono ml-auto text-[13px] tracking-[1.4px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+          className="mono ml-auto text-[13px] tracking-[1.4px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)]"
         >
           library -&gt;
         </button>
@@ -1648,8 +1773,8 @@ function VisionWarningDialog() {
   const cancel = useChatHistoryStore((state) => state.cancelVisionWarning);
   if (!warning) return null;
   return (
-    <div className="fixed inset-0 z-[420] flex items-center justify-center bg-[rgba(4,8,14,0.7)]">
-      <div data-vision-warning className="max-w-[460px] rounded-[14px] border border-[rgba(217,144,58,0.4)] bg-[rgba(13,27,46,0.97)] p-5">
+    <div className="fixed inset-0 z-[420] flex items-center justify-center bg-[rgba(11,11,13,0.7)]">
+      <div data-vision-warning className="max-w-[460px] rounded-[14px] border border-[rgba(217,144,58,0.4)] bg-[rgba(22,22,25,0.97)] p-5">
         <div className="mono mb-2 text-[11px] font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
           Model may not see this image
         </div>
@@ -1676,6 +1801,29 @@ function VisionWarningDialog() {
 }
 
 function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiveView: (view: ViewId) => void }) {
+  const drawerRef = useRef<HTMLElement | null>(null);
+  // Click-outside to collapse. Clicks on the left rail are ignored so the rail's
+  // own Tools toggle keeps working; content clicks pass through (capture phase,
+  // no stopPropagation) so a single click both closes the drawer and hits its
+  // target. Escape also closes.
+  useEffect(() => {
+    const handlePointer = (event: globalThis.PointerEvent) => {
+      const target = event.target as Element | null;
+      if (!target) return;
+      if (drawerRef.current?.contains(target)) return;
+      if (target.closest?.("[data-left-rail]")) return;
+      onClose();
+    };
+    const handleKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("pointerdown", handlePointer, true);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointer, true);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [onClose]);
   const tools = buildToolsDrawerItems(false).map((tool) => ({
     ...tool,
     icon:
@@ -1708,15 +1856,16 @@ function ToolsDrawer({ onClose, setActiveView }: { onClose: () => void; setActiv
 
   return (
     <motion.aside
+      ref={drawerRef}
       initial={false}
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
-      className="absolute left-[60px] top-4 z-40 flex w-[390px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[36px]"
+      className="absolute left-[60px] top-4 z-40 flex w-[390px] flex-col overflow-hidden rounded-[18px] border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.82)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
     >
       <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-4 py-4">
-        <Box size={15} className="text-[var(--accent-cyan)]" />
+        <Box size={15} className="text-[var(--mode-accent)]" />
         <span className="mono text-[12px] font-semibold uppercase tracking-[4px] text-[var(--text-secondary)]">Tools</span>
-        <button title="Close tools" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+        <button title="Close tools" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
           <X size={18} />
         </button>
       </div>
@@ -1876,9 +2025,33 @@ function TaskBoardDrawer({
     const order = taskStatusOrder(left.status) - taskStatusOrder(right.status);
     return order === 0 ? left.created.localeCompare(right.created) : order;
   });
-  const sections: Array<{ id: string; label: string; statuses: TaskStatus[]; empty: string }> = [
+  const sections: Array<{
+    id: string;
+    label: string;
+    statuses: TaskStatus[];
+    empty: string;
+    filter?: (task: TaskBoardTask) => boolean;
+    hideWhenEmpty?: boolean;
+  }> = [
     { id: "active", label: "Active", statuses: ["active"], empty: "No active task." },
-    { id: "queued", label: "Queued", statuses: ["queued"], empty: "Queue empty." },
+    {
+      // Derived projection: queued tasks whose blocker outlived the stall
+      // threshold. Surfaced above QUEUED so a stalled pipeline reads as
+      // stalled, not patient.
+      id: "stalled",
+      label: "Stalled",
+      statuses: ["queued"],
+      filter: (task) => isStalledTask(task),
+      empty: "",
+      hideWhenEmpty: true,
+    },
+    {
+      id: "queued",
+      label: "Queued",
+      statuses: ["queued"],
+      filter: (task) => !isStalledTask(task),
+      empty: "Queue empty.",
+    },
     { id: "delegated", label: "Delegated", statuses: ["delegated"], empty: "No delegated tasks." },
     {
       id: "needs_planning_review",
@@ -1894,13 +2067,19 @@ function TaskBoardDrawer({
     },
     {
       id: "failed_pending_review",
-      label: "Failure Review",
+      label: "Failure Triage",
       statuses: ["failed_pending_review"],
-      empty: "No failed tasks awaiting review.",
+      empty: "Nothing in automated failure triage.",
+    },
+    {
+      id: "awaiting_user_review",
+      label: "Incomplete · Pending User Review",
+      statuses: ["awaiting_user_review"],
+      empty: "No incomplete tasks awaiting your decision.",
     },
     {
       id: "pending_user_review",
-      label: "Pending User Review",
+      label: "Completed · Pending User Review",
       statuses: ["pending_user_review"],
       empty: "No tasks awaiting your review.",
     },
@@ -1948,7 +2127,7 @@ function TaskBoardDrawer({
         >
           {Object.values(bindings.byAgent).filter(Boolean).length} bound
         </span>
-        <button aria-label="Add task" data-help="Add task" onClick={() => void handleCreate()} className="text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+        <button aria-label="Add task" data-help="Add task" onClick={() => void handleCreate()} className="text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
           <Plus size={13} />
         </button>
       </div>
@@ -1965,7 +2144,7 @@ function TaskBoardDrawer({
           value={newTaskText}
           onChange={(event) => setNewTaskText(event.currentTarget.value)}
           placeholder="Add task"
-          className="min-w-0 flex-1 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+          className="min-w-0 flex-1 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
         />
         <button
           type="submit"
@@ -1985,7 +2164,7 @@ function TaskBoardDrawer({
           <div className="flex min-h-[210px] flex-col justify-center gap-3 rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] px-3 py-4">
             <article
               data-placeholder="true"
-              className="opacity-40 rounded-[var(--r-md)] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.44)] px-3 py-3"
+              className="opacity-40 rounded-[var(--r-md)] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.44)] px-3 py-3"
             >
               <div className="mono mb-2 text-[var(--font-label)] font-semibold uppercase tracking-[1px] text-[var(--status-amber)]">
                 PLACEHOLDER — example task
@@ -1999,7 +2178,10 @@ function TaskBoardDrawer({
           </div>
         ) : (
           sections.map((section) => {
-            const sectionTasks = sortedTasks.filter((task) => section.statuses.includes(task.status));
+            const sectionTasks = sortedTasks.filter(
+              (task) => section.statuses.includes(task.status) && (section.filter?.(task) ?? true),
+            );
+            if (section.hideWhenEmpty && sectionTasks.length === 0) return null;
             return (
               <section key={section.id} data-task-section={section.id} className="flex flex-col gap-1.5">
                 <div className="mono flex items-center justify-between px-1 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">
@@ -2007,7 +2189,7 @@ function TaskBoardDrawer({
                   <span>{sectionTasks.length}</span>
                 </div>
                 {sectionTasks.length === 0 ? (
-                  <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.24)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                  <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] px-3 py-2 text-[10.5px] font-semibold text-[var(--text-secondary)]">
                     {section.empty}
                   </div>
                 ) : (
@@ -2028,7 +2210,7 @@ function TaskBoardDrawer({
           <span data-task-board-live="true" className="text-[var(--status-green)]">live</span>
         </div>
         <div className="h-1 overflow-hidden rounded-sm bg-[rgba(255,255,255,0.06)]">
-          <div className="h-full rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(58,123,213,0.45)]" style={{ width: `${Math.min(100, tasks.length * 10)}%` }} />
+          <div className="h-full rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(79,157,217,0.45)]" style={{ width: `${Math.min(100, tasks.length * 10)}%` }} />
         </div>
       </div>
     </PanelChrome>
@@ -2042,11 +2224,12 @@ function taskStateStripeClass(status: TaskStatus): string {
     case "active":
       return "bg-[var(--accent-blue)]";
     case "delegated":
-      return "bg-[var(--accent-cyan)]";
+      return "bg-[var(--mode-accent)]";
     case "needs_planning_review":
     case "pending_agent_review":
       return "bg-[var(--accent-gold)]";
     case "failed_pending_review":
+    case "awaiting_user_review":
     case "failed":
       return "bg-[var(--status-red)]";
     case "pending_user_review":
@@ -2065,13 +2248,14 @@ function taskStateStripeClass(status: TaskStatus): string {
 function taskStateActionClass(status: TaskStatus): string {
   switch (status) {
     case "active":
-      return "border-[rgba(58,123,213,0.38)] text-[var(--accent-blue)] hover:bg-[rgba(58,123,213,0.1)]";
+      return "border-[rgba(79,157,217,0.38)] text-[var(--accent-blue)] hover:bg-[rgba(79,157,217,0.1)]";
     case "delegated":
-      return "border-[rgba(77,184,200,0.36)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.1)]";
+      return "border-[rgba(var(--mode-accent-rgb),0.36)] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.11)]";
     case "needs_planning_review":
     case "pending_agent_review":
       return "border-[rgba(201,168,76,0.34)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.1)]";
     case "failed_pending_review":
+    case "awaiting_user_review":
     case "failed":
       return "border-[rgba(217,85,85,0.36)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.1)]";
     case "pending_user_review":
@@ -2095,9 +2279,19 @@ function compactTaskCardDetail(value: string | null | undefined, limit = 118): s
 
 function taskCardInlineDetail(task: TaskBoardTask): { label: string; value: string; tone: "normal" | "warning" | "danger" } | null {
   const review = taskReviewDetails(task);
-  if (task.status === "failed" || task.status === "failed_pending_review") {
+  if (
+    task.status === "failed" ||
+    task.status === "failed_pending_review" ||
+    task.status === "awaiting_user_review"
+  ) {
     const value = compactTaskCardDetail(review.error || review.blockedReason || review.reviewerNotes || review.reviewVerdict);
-    return value ? { label: task.status === "failed_pending_review" ? "Review" : "Error", value, tone: "danger" } : null;
+    const label =
+      task.status === "failed_pending_review"
+        ? "Triage"
+        : task.status === "awaiting_user_review"
+          ? "Needs decision"
+          : "Error";
+    return value ? { label, value, tone: "danger" } : null;
   }
   if (task.status === "pending_agent_review") {
     const value = compactTaskCardDetail(review.agentSummary || review.reviewVerdict || "Awaiting reviewer judgment.");
@@ -2123,7 +2317,10 @@ function taskCardNextStep(task: TaskBoardTask): string | null {
     return "Next: open details to inspect why planning stopped, then re-run the request with a clearer instruction.";
   }
   if (task.status === "failed_pending_review") {
-    return "Next: choose retry, accept partial, abandon, or insert a prerequisite.";
+    return "Automated failure triage is deciding; no action needed unless you want to override.";
+  }
+  if (task.status === "awaiting_user_review") {
+    return "Next: automated options are exhausted — choose Retry, Accept partial, Abandon, or Add prerequisite.";
   }
   if (task.status === "pending_user_review") {
     return "Next: open details, then verify or reject with notes.";
@@ -2183,6 +2380,9 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const [failureReason, setFailureReason] = useState("");
   const [prerequisiteTitle, setPrerequisiteTitle] = useState("");
   const [prerequisiteCriteria, setPrerequisiteCriteria] = useState("");
+  const [prerequisiteKinds, setPrerequisiteKinds] = useState<EvidenceKind[]>([]);
+  const [remainderTitle, setRemainderTitle] = useState("");
+  const [remainderKinds, setRemainderKinds] = useState<EvidenceKind[]>([]);
   const [repairingPlan, setRepairingPlan] = useState(false);
   const removeTask = useTaskBoardStore((state) => state.removeTask);
   const verifyTask = useTaskBoardStore((state) => state.verifyTask);
@@ -2191,6 +2391,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const grantExternalRead = useTaskBoardStore((state) => state.grantExternalRead);
   const denyExternalRead = useTaskBoardStore((state) => state.denyExternalRead);
   const externalReadGrantHistory = useTaskBoardStore((state) => state.externalReadGrantHistory);
+  const startTask = useTaskBoardStore((state) => state.startTask);
   const setStatus = useTaskBoardStore((state) => state.setStatus);
   const meta = taskStatusMeta[task.status];
   const controls = taskCardControls(task);
@@ -2222,6 +2423,19 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           requiredEvidence: [criteria],
           prerequisiteTitle: title,
           successCriteria: [criteria],
+          // The prerequisite's worker + tools derive from these (spec D3/I3).
+          evidenceKinds: prerequisiteKinds,
+        },
+      });
+    } else if (failureMode === "accept_partial" && remainderTitle.trim()) {
+      // D4: the unmet portion becomes a visible queued task, never prose.
+      void failureDecision(task.taskId, {
+        decision: failureMode,
+        reason,
+        remainder: {
+          title: remainderTitle.trim(),
+          successCriteria: [],
+          evidenceKinds: remainderKinds,
         },
       });
     } else {
@@ -2231,6 +2445,16 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
     setFailureReason("");
     setPrerequisiteTitle("");
     setPrerequisiteCriteria("");
+    setPrerequisiteKinds([]);
+    setRemainderTitle("");
+    setRemainderKinds([]);
+  };
+  const toggleKind = (
+    kind: EvidenceKind,
+    kinds: EvidenceKind[],
+    setKinds: (next: EvidenceKind[]) => void,
+  ) => {
+    setKinds(kinds.includes(kind) ? kinds.filter((k) => k !== kind) : [...kinds, kind]);
   };
   const submitPlanningRepair = async () => {
     const context = task.agentic?.planningRepairContext;
@@ -2288,7 +2512,13 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
       data-task-card
       data-task-id={task.taskId}
       data-task-status={task.status}
-      className={cn("relative overflow-hidden rounded-[8px] border py-3 pl-4 pr-3", meta.cardClass)}
+      data-task-stalled={isStalledTask(task) || undefined}
+      className={cn(
+        "relative overflow-hidden rounded-[8px] border py-3 pl-4 pr-3",
+        meta.cardClass,
+        isStalledTask(task) &&
+          "border-[rgba(217,85,85,0.4)] shadow-[inset_3px_0_0_0_var(--status-red)]",
+      )}
     >
       <span
         data-task-state-stripe={task.status}
@@ -2301,7 +2531,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         {task.status === "active" && (
           <span
             data-active-task-dot="true"
-            className="h-2 w-2 rounded-full bg-[var(--accent-cyan)] shadow-[0_0_10px_rgba(77,184,200,0.75)]"
+            className="h-2 w-2 rounded-full bg-[var(--mode-accent)] shadow-[0_0_10px_rgba(var(--mode-accent-rgb),0.75)]"
           />
         )}
         <span className="mono min-w-0 flex-1 truncate text-[9.5px] font-semibold tracking-[0.5px] text-[var(--text-muted)]">{task.taskId}</span>
@@ -2310,6 +2540,14 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         </span>
       </div>
       <div data-task-title className="line-clamp-2 text-[13px] font-bold leading-[1.3] text-[var(--text-primary)]">{task.description}</div>
+      {task.agentic?.derivedFromTaskId && (
+        <div
+          data-task-follow-up-chip
+          className="mono mt-1.5 inline-flex rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)]"
+        >
+          follow-up of {task.agentic.derivedFromTaskId}
+        </div>
+      )}
       {inlineDetail && (
         <div
           data-task-inline-detail
@@ -2348,7 +2586,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
       {taskExternalReadHistory.length > 0 && (
         <div
           data-task-external-read-grant-history
-          className="mono mt-2 space-y-1 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-2 py-1.5 text-[9px] leading-[1.35] text-[var(--text-secondary)]"
+          className="mono mt-2 space-y-1 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] px-2 py-1.5 text-[9px] leading-[1.35] text-[var(--text-secondary)]"
         >
           {taskExternalReadHistory.map((record) => (
             <div key={`${record.taskId}-${record.root}-${record.at}`} className="flex min-w-0 items-center gap-1.5">
@@ -2388,6 +2626,18 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             />
           )}
         </button>
+        {controls.start && (
+          <button
+            type="button"
+            aria-label="Start task"
+            data-help="Start task"
+            data-task-start-button
+            onClick={() => void startTask(task.taskId)}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
+          >
+            <Play size={12} />
+          </button>
+        )}
         {controls.cancel && (
           <button
             type="button"
@@ -2428,48 +2678,52 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           <button
             type="button"
             aria-label="Retry failed task"
-            data-help="Retry failed task"
+            data-help="Re-run this task with the reviewer's correction packet"
             data-task-failure-retry-button
             onClick={() => setFailureMode("retry")}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(77,184,200,0.32)] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)]"
+            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(var(--mode-accent-rgb),0.32)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.09)]"
           >
-            <RefreshCw size={12} />
+            <RefreshCw size={11} />
+            <span>Retry</span>
           </button>
         )}
         {controls.acceptPartialFailure && (
           <button
             type="button"
             aria-label="Accept partial result"
-            data-help="Accept partial result"
+            data-help="Mark the finished portion complete; anything you name as remaining becomes a new queued task"
             data-task-failure-accept-partial-button
             onClick={() => setFailureMode("accept_partial")}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(61,186,110,0.3)] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
+            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(61,186,110,0.3)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--status-green)] hover:bg-[rgba(61,186,110,0.08)]"
           >
-            <Check size={12} />
+            <Check size={11} />
+            <span>Accept partial</span>
           </button>
         )}
         {controls.abandonFailure && (
           <button
             type="button"
             aria-label="Abandon failed task"
-            data-help="Abandon failed task"
+            data-help="Give up on this task permanently"
             data-task-failure-abandon-button
             onClick={() => setFailureMode("abandon")}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
+            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(217,85,85,0.28)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
           >
-            <X size={12} />
+            <X size={11} />
+            <span>Abandon</span>
           </button>
         )}
         {controls.insertPrerequisite && (
           <button
             type="button"
             aria-label="Insert prerequisite task"
-            data-help="Insert prerequisite task"
+            data-help="Park this task behind a new prerequisite that acquires what it was missing"
             data-task-failure-insert-prerequisite-button
             onClick={() => setFailureMode("insert_prerequisite")}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(201,168,76,0.32)] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
+            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(201,168,76,0.32)] px-1.5 text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--accent-gold)] hover:bg-[rgba(201,168,76,0.08)]"
           >
-            <Plus size={12} />
+            <Plus size={11} />
+            <span>Prerequisite</span>
           </button>
         )}
         {controls.repairPlan && (
@@ -2480,7 +2734,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             data-task-planning-repair-button
             disabled={repairingPlan}
             onClick={() => void submitPlanningRepair()}
-            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(77,184,200,0.32)] px-2 text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="mono inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[rgba(var(--mode-accent-rgb),0.32)] px-2 text-[9px] font-semibold uppercase tracking-[0.7px] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.09)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RefreshCw size={12} />
             <span>Repair</span>
@@ -2538,7 +2792,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             value={rejectReason}
             onChange={(event) => setRejectReason(event.currentTarget.value)}
             placeholder="Rejection notes"
-            className="min-w-0 flex-1 rounded-[6px] border border-[rgba(217,85,85,0.28)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            className="min-w-0 flex-1 rounded-[6px] border border-[rgba(217,85,85,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
           <button
             type="submit"
@@ -2564,7 +2818,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             value={failureReason}
             onChange={(event) => setFailureReason(event.currentTarget.value)}
             placeholder="Failure decision notes"
-            className="min-w-0 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            className="min-w-0 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
           {failureMode === "insert_prerequisite" && (
             <>
@@ -2573,15 +2827,66 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
                 value={prerequisiteTitle}
                 onChange={(event) => setPrerequisiteTitle(event.currentTarget.value)}
                 placeholder="Prerequisite task"
-                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
               />
               <input
                 data-task-prerequisite-criteria-input
                 value={prerequisiteCriteria}
                 onChange={(event) => setPrerequisiteCriteria(event.currentTarget.value)}
                 placeholder="Success criteria"
-                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(8,14,24,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                className="min-w-0 rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
               />
+              <div data-task-prerequisite-kinds className="flex flex-wrap gap-1">
+                {EVIDENCE_KIND_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    data-task-evidence-kind={option.value}
+                    data-help={`Evidence the prerequisite must produce — its worker is derived from these: ${option.label}`}
+                    onClick={() => toggleKind(option.value, prerequisiteKinds, setPrerequisiteKinds)}
+                    className={cn(
+                      "mono rounded-[6px] border px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.4px]",
+                      prerequisiteKinds.includes(option.value)
+                        ? "border-[rgba(201,168,76,0.55)] bg-[rgba(201,168,76,0.14)] text-[var(--accent-gold)]"
+                        : "border-[var(--glass-border)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]",
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          {failureMode === "accept_partial" && (
+            <>
+              <input
+                data-task-remainder-title-input
+                value={remainderTitle}
+                onChange={(event) => setRemainderTitle(event.currentTarget.value)}
+                placeholder="What remains undone (kept as a new queued task; leave empty to drop it)"
+                className="min-w-0 rounded-[6px] border border-[rgba(61,186,110,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              />
+              {remainderTitle.trim() && (
+                <div data-task-remainder-kinds className="flex flex-wrap gap-1">
+                  {EVIDENCE_KIND_OPTIONS.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      data-task-evidence-kind={option.value}
+                      data-help={`Evidence the remainder task must produce: ${option.label}`}
+                      onClick={() => toggleKind(option.value, remainderKinds, setRemainderKinds)}
+                      className={cn(
+                        "mono rounded-[6px] border px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.4px]",
+                        remainderKinds.includes(option.value)
+                          ? "border-[rgba(61,186,110,0.5)] bg-[rgba(61,186,110,0.12)] text-[var(--status-green)]"
+                          : "border-[var(--glass-border)] text-[var(--text-muted)] hover:text-[var(--text-secondary)]",
+                      )}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </>
           )}
           <div className="flex items-center justify-end gap-1.5">
@@ -2599,7 +2904,7 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
                 failureMode === "insert_prerequisite" &&
                 (!prerequisiteTitle.trim() || !prerequisiteCriteria.trim())
               }
-              className="mono rounded-[6px] border border-[rgba(77,184,200,0.32)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.08)] disabled:cursor-not-allowed disabled:opacity-50"
+              className="mono rounded-[6px] border border-[rgba(var(--mode-accent-rgb),0.32)] px-2 py-1 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.09)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               Apply
             </button>
@@ -2647,13 +2952,13 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
       data-task-activity-modal
       role="dialog"
       aria-label={`Task activity details: ${taskDescription}`}
-      className="fixed inset-0 z-[160] flex items-center justify-center bg-[rgba(3,8,14,0.66)] p-3 sm:p-5"
+      className="fixed inset-0 z-[160] flex items-center justify-center bg-[rgba(10,10,12,0.66)] p-3 sm:p-5"
     >
-      <div className="flex max-h-[min(86vh,880px)] w-[min(760px,calc(100vw-24px))] min-w-0 flex-col overflow-hidden rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.97)] shadow-[0_24px_70px_rgba(0,0,0,0.54)]">
-        <div className="flex shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(13,27,46,0.98)] px-4 py-3 sm:px-5">
+      <div className="flex max-h-[min(86vh,880px)] w-[min(760px,calc(100vw-24px))] min-w-0 flex-col overflow-hidden rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.97)] shadow-[0_24px_70px_rgba(0,0,0,0.54)]">
+        <div className="flex shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(22,22,25,0.98)] px-4 py-3 sm:px-5">
           <StatusDot tone={meta.tone} size={6} />
           <span className="mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--text-secondary)]">{meta.label}</span>
-          <button aria-label="Close task activity details" data-help="Close task activity details" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]">
+          <button aria-label="Close task activity details" data-help="Close task activity details" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
             <X size={16} />
           </button>
         </div>
@@ -2670,7 +2975,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
         </div>
         <div
           data-task-prompt
-          className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)] p-3"
+          className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)] p-3"
         >
           <div className="mono mb-1 text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Task prompt</div>
           <div className="max-h-[132px] overflow-y-auto overscroll-contain pr-1 text-[11px] font-semibold leading-[1.45] text-[var(--text-secondary)]">
@@ -2679,7 +2984,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
         </div>
         <div
           data-task-review-details
-          className="mt-3 flex flex-col gap-2 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
+          className="mt-3 flex flex-col gap-2 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.42)] p-3"
         >
           <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Review details</div>
           <ReviewDetailRow label="Completion criteria" value={review.completionCriteria} />
@@ -2707,14 +3012,14 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
                   {review.planningRepairContext.failedFieldPath}
                 </div>
               )}
-              <pre className="mt-1 max-h-[180px] overflow-auto overscroll-contain whitespace-pre-wrap rounded-[6px] border border-[var(--glass-border)] bg-[rgba(3,8,14,0.32)] p-2 text-[10px] leading-[1.45] text-[var(--text-secondary)]">
+              <pre className="mt-1 max-h-[180px] overflow-auto overscroll-contain whitespace-pre-wrap rounded-[6px] border border-[var(--glass-border)] bg-[rgba(10,10,12,0.32)] p-2 text-[10px] leading-[1.45] text-[var(--text-secondary)]">
                 {review.planningRepairContext.actionableSchemaCorrection}
               </pre>
             </div>
           )}
           {review.expectedDeliverables.length > 0 && (
             <div data-review-deliverables>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Expected deliverables</div>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--mode-accent)]">Expected deliverables</div>
               {review.expectedDeliverables.map((deliverable) => (
                 <div key={deliverable.id} className="mono break-all text-[10px] text-[var(--text-secondary)]">
                   {deliverable.id} ({deliverable.kind}){deliverable.path ? ` — ${deliverable.path}` : ""}
@@ -2724,7 +3029,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           )}
           {review.evidenceChecks.length > 0 && (
             <div data-review-evidence-checks>
-              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Evidence checks</div>
+              <div className="mono mb-0.5 text-[9px] uppercase tracking-[1.1px] text-[var(--mode-accent)]">Evidence checks</div>
               {review.evidenceChecks.map((check) => (
                 <div key={check.id} className="mono break-words text-[10px] text-[var(--text-secondary)]">
                   <span className={check.satisfied ? "text-[var(--status-green)]" : "text-[var(--status-amber)]"}>
@@ -2778,14 +3083,14 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <div
             data-observation-list
             data-no-raw-jsonl="true"
-            className="mt-4 flex max-h-[260px] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3"
+            className="mt-4 flex max-h-[260px] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.42)] p-3"
           >
             <div className="mono text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">Observations</div>
             {normalizedObservations.map((entry) => {
               if (entry.kind === "reasoning-group") {
                 return (
-                  <div key={entry.key} data-observation-kind="reasoning-group" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.48)] p-2">
-                    <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-cyan)]">Reasoning · {entry.count} steps</div>
+                  <div key={entry.key} data-observation-kind="reasoning-group" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.48)] p-2">
+                    <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--mode-accent)]">Reasoning · {entry.count} steps</div>
                     <p className="m-0 text-[11px] font-semibold leading-[1.45] text-[var(--text-secondary)]">{entry.content}</p>
                   </div>
                 );
@@ -2813,7 +3118,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
                   <div
                     key={entry.key}
                     data-observation-kind="tool-pair"
-                    className={`rounded-[7px] border p-2 ${commandFailed ? "border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)]" : "border-[rgba(58,123,213,0.28)] bg-[rgba(58,123,213,0.08)]"}`}
+                    className={`rounded-[7px] border p-2 ${commandFailed ? "border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)]" : "border-[rgba(79,157,217,0.28)] bg-[rgba(79,157,217,0.08)]"}`}
                   >
                     <div className={`mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] ${commandFailed ? "text-[var(--status-red)]" : "text-[var(--accent-blue)]"}`}>
                       {commandFailed ? "Command Failed" : "Command + Tool"}
@@ -2833,7 +3138,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
                 );
               }
               return (
-                <div key={entry.key} data-observation-kind="event-card" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] p-2">
+                <div key={entry.key} data-observation-kind="event-card" className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] p-2">
                   <div className="mono mb-1 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--text-muted)]">
                     {stringValue(entry.event.type) || "Event"}
                   </div>
@@ -2843,7 +3148,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
             })}
           </div>
         )}
-        <div className="mt-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)] p-3">
+        <div className="mt-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.42)] p-3">
           <div className="mono mb-2 text-[9px] uppercase tracking-[1.2px] text-[var(--text-muted)]">State history</div>
           {task.stateHistory.length === 0 ? (
             <div className="text-[11px] font-semibold text-[var(--text-secondary)]">No transitions recorded.</div>
@@ -2893,7 +3198,7 @@ function TaskDetailsPanel({
             "Bounds persist under the override data root",
             "Task board uses an anchored column",
           ].map((item) => (
-            <div key={item} className="flex items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.44)] px-3 py-2.5">
+            <div key={item} className="flex items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.44)] px-3 py-2.5">
               <StatusDot tone="green" size={5} />
               <span className="text-[12px] font-semibold text-[var(--text-primary)]">{item}</span>
             </div>
@@ -3143,21 +3448,21 @@ function ReasoningBlock({ content, streaming }: { content: string; streaming: bo
   return (
     <div
       data-chat-reasoning-block
-      className="mb-2 overflow-hidden rounded-[10px] border border-[rgba(77,184,200,0.18)] bg-[rgba(77,184,200,0.06)]"
+      className="mb-2 overflow-hidden rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.18)] bg-[rgba(231,229,224,0.07)]"
     >
       <button
         type="button"
         data-chat-reasoning-toggle
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
-        className="mono flex w-full items-center gap-2 px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]"
+        className="mono flex w-full items-center gap-2 px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]"
       >
         <ChevronDown size={11} className={cn("transition-transform", !open && "-rotate-90")} />
         <span>Reasoning</span>
         {streaming && <span className="text-[var(--text-muted)]">thinking…</span>}
       </button>
       {open && (
-        <div className="max-h-[260px] overflow-auto whitespace-pre-wrap border-t border-[rgba(77,184,200,0.14)] px-3 py-2 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
+        <div className="max-h-[260px] overflow-auto whitespace-pre-wrap border-t border-[rgba(var(--mode-accent-rgb),0.14)] px-3 py-2 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
           {content}
         </div>
       )}
@@ -3189,12 +3494,9 @@ function NewSessionEmptyState() {
         <img
           src="/code-dweller-logo.png"
           alt=""
-          className="h-[260px] w-[260px] translate-y-[-58px] object-contain brightness-110 drop-shadow-[0_0_34px_rgba(77,184,200,0.28)] max-[700px]:h-[190px] max-[700px]:w-[190px] max-[700px]:translate-y-[-38px]"
+          className="h-auto w-[440px] object-contain brightness-110 drop-shadow-[0_0_30px_rgba(var(--mode-accent-rgb),0.18)] max-[700px]:w-[320px]"
         />
-        <h1 className="m-0 mt-[-10px] text-center text-[44px] font-extrabold leading-none tracking-normal text-[var(--text-primary)] max-[700px]:text-[34px]">
-          Code Dweller
-        </h1>
-        <p className="mono m-0 mt-3 text-center text-[14px] tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-[11px] max-[700px]:tracking-[0.6px]">
+        <p className="mono m-0 mt-4 text-center text-[14px] tracking-[1.3px] text-[var(--text-secondary)] max-[700px]:text-[11px] max-[700px]:tracking-[0.6px]">
           Build shit. Break shit. Build it again.
         </p>
         <div className="mono mt-7 text-center text-[10px] font-semibold uppercase tracking-[3px] text-[var(--text-secondary)] max-[700px]:tracking-[1.4px]">
@@ -3208,7 +3510,7 @@ function NewSessionEmptyState() {
               onLoad={() => void loadSessionById(session.sessionId)}
             />
           ))}
-          <button className="mono flex min-h-[64px] items-center justify-center rounded-[10px] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.2)] px-4 text-[11px] tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--accent-cyan)] hover:bg-[rgba(77,184,200,0.06)] hover:text-[var(--accent-cyan)]">
+          <button className="mono flex min-h-[64px] items-center justify-center rounded-[10px] border border-dashed border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.2)] px-4 text-[11px] tracking-[0.8px] text-[var(--text-secondary)] transition hover:border-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.07)] hover:text-[var(--mode-accent)]">
             <History size={12} className="mr-2" />
             all {sessions.length} -&gt;
           </button>
@@ -3252,6 +3554,38 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const editUserMessage = useChatHistoryStore((state) => state.editUserMessage);
   const regenerateAssistantMessage = useChatHistoryStore((state) => state.regenerateAssistantMessage);
   const isStreaming = useChatHistoryStore((state) => state.isStreaming);
+  const permissionPending = usePermissionStore((state) => state.requests.length > 0);
+  const lastAssistantMessageId = useChatHistoryStore((state) => {
+    for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+      if (state.messages[i].role === "assistant") return state.messages[i].id;
+    }
+    return null;
+  });
+  const speakText = useTtsPlaybackStore((state) => state.speakText);
+  const stopVoice = useTtsPlaybackStore((state) => state.stop);
+  const isSpeakingThisMessage = useTtsPlaybackStore((state) => state.speakingMessageId === message.id);
+  const [readAloudPreparing, setReadAloudPreparing] = useState(false);
+  const handleReadAloud = async () => {
+    if (isSpeakingThisMessage) {
+      void stopVoice();
+      return;
+    }
+    if (readAloudPreparing) return;
+    // The main model must be free — the spoken rewrite is its own inference pass.
+    if (useChatHistoryStore.getState().isStreaming) {
+      setActionError("Wait for the current response to finish before reading aloud.");
+      return;
+    }
+    setReadAloudPreparing(true);
+    try {
+      const spoken = await getSpokenText(message.content);
+      if (spoken.trim()) await speakText(spoken, message.id);
+    } catch {
+      setActionError("Couldn't generate the spoken version.");
+    } finally {
+      setReadAloudPreparing(false);
+    }
+  };
   const [editing, setEditing] = useState(false);
   const [userMessageExpanded, setUserMessageExpanded] = useState(false);
   const [draft, setDraft] = useState(message.content);
@@ -3289,6 +3623,27 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   }, [editing, message.content]);
 
   if (message.status === "notice") {
+    // Two notice presentations: local command output (e.g. /skills, /help)
+    // renders as a left-aligned markdown panel like any other app's command
+    // results; the centered chip is reserved for one-line status notices
+    // (mode switches). Multi-line content from older sessions predates
+    // noticeVariant, so it falls back to the panel too.
+    const isPanel = message.noticeVariant === "panel" || message.content.includes("\n");
+    if (isPanel) {
+      return (
+        <article
+          data-chat-message-role={message.role}
+          data-chat-message-status={message.status}
+          data-chat-message-no-model={message.noModel ?? false}
+          data-chat-system-notice="panel"
+          className="flex justify-start"
+        >
+          <div className="w-full max-w-[min(720px,92%)] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.45)] px-4 py-3">
+            <MemoizedMarkdown content={message.content} />
+          </div>
+        </article>
+      );
+    }
     return (
       <article
         data-chat-message-role={message.role}
@@ -3346,8 +3701,8 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
     >
       {!isUser && (
         <div className="mb-2 flex items-center gap-2">
-          <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(77,184,200,0.25)] bg-[rgba(77,184,200,0.08)]">
-            <StatusDot tone={message.noModel ? "amber" : "cyan"} size={5} />
+          <div className="flex h-4 w-4 items-center justify-center rounded-full border border-[rgba(var(--mode-accent-rgb),0.25)] bg-[rgba(231,229,224,0.09)]">
+            <StatusDot tone={message.noModel ? "amber" : "accent"} size={5} />
           </div>
           <span className="mono text-[9.5px] font-semibold tracking-[2px] text-[var(--text-secondary)]">{agentLabel}</span>
           {statusText && <span className="mono text-[9px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">{statusText}</span>}
@@ -3357,7 +3712,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         className={cn(
           "max-w-[min(720px,92%)] rounded-[14px] px-4 py-3 text-[13.5px] font-semibold leading-[1.6] shadow-[0_10px_28px_rgba(0,0,0,0.14)]",
           isUser
-            ? "bg-[rgba(20,34,54,0.62)] text-[var(--text-primary)]"
+            ? "bg-[rgba(28,28,32,0.62)] text-[var(--text-primary)]"
             : message.noModel
               ? "border border-[rgba(217,144,58,0.35)] bg-[rgba(217,144,58,0.08)] text-[var(--text-primary)]"
               : "bg-transparent px-0 text-[var(--text-primary)] shadow-none",
@@ -3373,7 +3728,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               value={draft}
               rows={4}
               onChange={(event) => setDraft(event.currentTarget.value)}
-              className="min-h-[104px] w-full resize-none rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.58)] px-3 py-2 text-[13px] font-semibold leading-[1.5] text-[var(--text-primary)] outline-none focus:border-[rgba(77,184,200,0.42)]"
+              className="min-h-[104px] w-full resize-none rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.58)] px-3 py-2 text-[13px] font-semibold leading-[1.5] text-[var(--text-primary)] outline-none focus:border-[rgba(var(--mode-accent-rgb),0.42)]"
             />
             <div className="flex justify-end gap-1.5">
               <button
@@ -3394,7 +3749,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
                 data-chat-edit-confirm
                 disabled={isStreaming}
                 onClick={() => void handleEditConfirm()}
-                className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(77,184,200,0.35)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+                className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.35)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Check size={13} />
               </button>
@@ -3409,7 +3764,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
                 type="button"
                 data-chat-user-message-toggle="true"
                 onClick={() => setUserMessageExpanded((value) => !value)}
-                className="mt-1.5 block border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--accent-cyan)] opacity-75 hover:opacity-100"
+                className="mt-1.5 block border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--mode-accent)] opacity-75 hover:opacity-100"
               >
                 {userMessageExpanded ? "Show less" : "Show more"}
               </button>
@@ -3435,9 +3790,25 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         {isUser && message.attachments && message.attachments.length > 0 && (
           <SmartPasteTimelineCards attachments={message.attachments} />
         )}
-        {message.status === "streaming" && <span className="ml-1 animate-[blink_1s_infinite] border-r-2 border-[var(--accent-cyan)] pr-px"> </span>}
+        {(() => {
+          const working = message.status === "streaming" && !permissionPending;
+          const idle =
+            !isUser &&
+            ((message.status === "streaming" && permissionPending) ||
+              (message.status !== "streaming" && message.id === lastAssistantMessageId));
+          if (!working && !idle) return null;
+          return (
+            <img
+              src={working ? agentWorkingGif : agentIdleFrame}
+              alt={working ? "Agent working" : "Agent idle"}
+              aria-hidden="true"
+              className="ml-1 inline-block h-[1.9em] w-[1.9em] translate-y-[0.4em] select-none"
+              draggable={false}
+            />
+          );
+        })()}
         {!isUser && message.previousResponse && (
-          <details data-chat-previous-response className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.28)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+          <details data-chat-previous-response className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
             <summary className="mono cursor-pointer text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
               previous response
             </summary>
@@ -3468,9 +3839,31 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-copy-button
             disabled={message.status === "streaming"}
             onClick={() => void handleCopy()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {copySuccess ? <Check size={12} className="text-[var(--status-green)]" /> : <Copy size={12} />}
+          </button>
+          <button
+            type="button"
+            title={
+              isSpeakingThisMessage
+                ? "Stop reading"
+                : readAloudPreparing
+                  ? "Preparing spoken version…"
+                  : "Read aloud"
+            }
+            data-chat-readaloud-button
+            disabled={message.status === "streaming" || message.noModel}
+            onClick={() => void handleReadAloud()}
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {readAloudPreparing ? (
+              <RefreshCw size={12} className="animate-spin text-[var(--mode-accent)]" />
+            ) : isSpeakingThisMessage ? (
+              <VolumeX size={12} className="text-[var(--mode-accent)]" />
+            ) : (
+              <Volume2 size={12} />
+            )}
           </button>
           <button
             type="button"
@@ -3478,7 +3871,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-regenerate-button
             disabled={isStreaming || message.noModel}
             onClick={() => void handleRegenerate()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <RefreshCw size={12} />
           </button>
@@ -3492,7 +3885,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
             data-chat-copy-button
             disabled={message.status === "streaming"}
             onClick={() => void handleCopy()}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {copySuccess ? <Check size={12} className="text-[var(--status-green)]" /> : <Copy size={12} />}
           </button>
@@ -3505,7 +3898,7 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
               setDraft(message.content);
               setEditing(true);
             }}
-            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Pencil size={12} />
           </button>
@@ -3558,7 +3951,7 @@ function SmartPasteTimelineCards({ attachments }: { attachments: SmartPasteAttac
             data-smart-paste-kind={attachment.kind ?? "document"}
             title={attachment.displayLabel ?? attachment.filename}
             onClick={() => setPreview(attachment)}
-            className="group w-fit overflow-hidden rounded-[10px] border border-[rgba(77,184,200,0.24)] bg-[rgba(8,14,24,0.32)] text-left transition hover:border-[rgba(77,184,200,0.5)]"
+            className="group w-fit overflow-hidden rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)] text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
           >
             <img
               src={`data:${attachment.imageMeta?.mimeType ?? "image/png"};base64,${attachment.imageBase64}`}
@@ -3589,7 +3982,7 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
       data-smart-paste-rag={attachment.rag?.status === "ready"}
       data-smart-paste-retrieved-chunk-count={attachment.retrievedChunkCount ?? 0}
       data-expanded={expanded}
-      className="min-w-[min(560px,74vw)] overflow-hidden rounded-[10px] border border-[rgba(77,184,200,0.24)] bg-[rgba(8,14,24,0.32)]"
+      className="min-w-[min(560px,74vw)] overflow-hidden rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.24)] bg-[rgba(16,16,18,0.32)]"
     >
       <button
         type="button"
@@ -3597,7 +3990,7 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
         onClick={() => setExpanded((value) => !value)}
         className="flex w-full items-center gap-2 px-3 py-2 text-left"
       >
-        <FileText size={13} className="shrink-0 text-[var(--accent-cyan)]" />
+        <FileText size={13} className="shrink-0 text-[var(--mode-accent)]" />
         <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--text-primary)]">
           {attachment.filename}
         </span>
@@ -3616,7 +4009,7 @@ function SmartPasteTimelineCard({ attachment }: { attachment: SmartPasteAttachme
       {expanded && (
         <div
           data-smart-paste-card-body
-          className="max-h-[260px] overflow-auto border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.46)] px-3 py-3"
+          className="max-h-[260px] overflow-auto border-t border-[var(--glass-border)] bg-[rgba(16,16,18,0.46)] px-3 py-3"
         >
           {attachment.summary && (
             <div className="mb-3 rounded-[8px] border border-[rgba(201,168,76,0.2)] bg-[rgba(201,168,76,0.06)] px-3 py-2 text-[12px] leading-[1.55] text-[var(--accent-gold)]">
@@ -3659,7 +4052,7 @@ const chatMarkdownComponents: Components = {
       return (
         <div
           data-suppressed-tool-output="true"
-          className="my-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)] px-3 py-2 text-[11px] italic text-[var(--text-muted)]"
+          className="my-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)] px-3 py-2 text-[11px] italic text-[var(--text-muted)]"
         >
           Tool result — see the tool timeline above for details.
         </div>
@@ -3667,13 +4060,13 @@ const chatMarkdownComponents: Components = {
     }
     if (language) {
       return (
-        <div className="my-3 overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.72)]">
+        <div className="my-3 overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.72)]">
           <CodeBlock code={code} language={language} showLineNumbers={false} />
         </div>
       );
     }
     return (
-      <code className="mono rounded-[5px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.54)] px-1.5 py-0.5 text-[12px] text-[var(--accent-gold)]" {...props}>
+      <code className="mono rounded-[5px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.54)] px-1.5 py-0.5 text-[12px] text-[var(--accent-gold)]" {...props}>
         {children}
       </code>
     );
@@ -3689,7 +4082,7 @@ const chatMarkdownComponents: Components = {
   },
   a({ children, href }) {
     return (
-      <a href={href} className="text-[var(--accent-cyan)] underline decoration-[rgba(77,184,200,0.35)] underline-offset-4">
+      <a href={href} className="text-[var(--mode-accent)] underline decoration-[rgba(var(--mode-accent-rgb),0.35)] underline-offset-4">
         {children}
       </a>
     );
@@ -3773,7 +4166,7 @@ function SlashCommandPopup({
   return (
     <div
       data-slash-command-popup
-      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
       role="listbox"
       aria-label="Slash commands"
     >
@@ -3791,10 +4184,10 @@ function SlashCommandPopup({
           }}
           className={cn(
             "flex w-full items-center gap-3 rounded-[8px] px-3 py-2 text-left transition",
-            index === selectedIndex ? "bg-[rgba(77,184,200,0.13)]" : "hover:bg-[rgba(77,184,200,0.07)]",
+            index === selectedIndex ? "bg-[rgba(var(--mode-accent-rgb),0.13)]" : "hover:bg-[rgba(var(--mode-accent-rgb),0.07)]",
           )}
         >
-          <span className="mono w-[150px] shrink-0 text-[12px] font-semibold text-[var(--accent-cyan)]">
+          <span className="mono w-[150px] shrink-0 text-[12px] font-semibold text-[var(--mode-accent)]">
             /{command.displayName ?? command.name}
           </span>
           <span className="min-w-0 truncate text-[12px] font-semibold text-[var(--text-secondary)]">
@@ -3818,7 +4211,7 @@ function AtMentionPopup({
   return (
     <div
       data-at-mention-popup
-      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
+      className="mb-[-2px] w-full max-w-[760px] rounded-[12px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_16px_38px_rgba(0,0,0,0.42)] backdrop-blur-[28px]"
       role="listbox"
       aria-label="Attach workspace file"
     >
@@ -3836,16 +4229,20 @@ function AtMentionPopup({
           }}
           className={cn(
             "mono flex w-full items-center gap-2 rounded-[8px] px-3 py-2 text-left text-[12px] font-semibold transition",
-            index === selectedIndex ? "bg-[rgba(77,184,200,0.13)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[rgba(77,184,200,0.07)]",
+            index === selectedIndex ? "bg-[rgba(var(--mode-accent-rgb),0.13)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[rgba(var(--mode-accent-rgb),0.07)]",
           )}
         >
-          <FileText size={11} className="shrink-0 text-[var(--accent-cyan)]" />
+          <FileText size={11} className="shrink-0 text-[var(--mode-accent)]" />
           <span className="min-w-0 flex-1 truncate">{file.path}</span>
         </button>
       ))}
     </div>
   );
 }
+
+// ~8 lines of composer text at --font-body (14px) with 1.45 leading before the
+// textarea stops growing and scrolls.
+const COMPOSER_MAX_HEIGHT_PX = 164;
 
 function ChatBubble({
   mode = "caveman",
@@ -3868,12 +4265,25 @@ function ChatBubble({
   const [previewAttachment, setPreviewAttachment] = useState<SmartPasteAttachment | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // Grow with the draft up to ~8 lines (14px body font · 1.45 leading), then
+  // hand off to the scrollbar. Height is reset first so shrinking also works.
+  useLayoutEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const next = Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT_PX);
+    el.style.height = `${next}px`;
+    el.style.overflowY = el.scrollHeight > COMPOSER_MAX_HEIGHT_PX ? "auto" : "hidden";
+  }, [draft]);
   const isStreaming = useChatHistoryStore((state) => state.isStreaming);
   const sendMessage = useChatHistoryStore((state) => state.sendMessage);
   const stopActive = useChatHistoryStore((state) => state.stopActive);
   const createNewSession = useChatHistoryStore((state) => state.createNewSession);
   const insertAssistantNotice = useChatHistoryStore((state) => state.insertAssistantNotice);
   const runCompact = useChatHistoryStore((state) => state.runCompact);
+  const setSessionGoal = useChatHistoryStore((state) => state.setSessionGoal);
+  const sendSkillMessage = useChatHistoryStore((state) => state.sendSkillMessage);
+  const sessionId = useChatHistoryStore((state) => state.sessionId);
   const smartPasteAttachments = useChatHistoryStore((state) => state.smartPasteAttachments);
   const dismissSmartPasteAttachment = useChatHistoryStore((state) => state.dismissSmartPasteAttachment);
   const addSmartPasteAttachment = useChatHistoryStore((state) => state.addSmartPasteAttachment);
@@ -3883,7 +4293,12 @@ function ChatBubble({
   const tts = useTts();
   const transcribeVoice = tts.transcribe;
   const lastTranscription = tts.lastTranscription;
+  const isSpeaking = useTtsPlaybackStore((state) => state.isSpeaking);
+  const stopVoice = useTtsPlaybackStore((state) => state.stop);
   const [voiceBusy, setVoiceBusy] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const micCaptureRef = useRef<MicCapture | null>(null);
   const workspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
   const noThink = useSessionUiStore((state) => state.noThink);
   const toggleNoThink = useSessionUiStore((state) => state.toggleNoThink);
@@ -3905,7 +4320,9 @@ function ChatBubble({
   } as CSSProperties;
   const canSend = draft.trim().length > 0 || smartPasteAttachments.length > 0;
   const slashPrefix = draft.startsWith("/") && !draft.includes("\n") ? draft.slice(1).split(/\s+/)[0] : "";
-  const slashMatches = draft.startsWith("/") && !draft.includes("\n") ? filterSlashCommands(slashPrefix) : [];
+  const slashOpen = draft.startsWith("/") && !draft.includes("\n");
+  const [slashSkillCommands, setSlashSkillCommands] = useState<SlashCommandDefinition[]>([]);
+  const slashMatches = slashOpen ? filterSlashCommands(slashPrefix, slashSkillCommands) : [];
   const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
   const workspaceTree = useCodeModeStore((state) => state.tree);
   const addSmartPasteAttachmentAction = useChatHistoryStore((state) => state.addSmartPasteAttachment);
@@ -3927,6 +4344,26 @@ function ChatBubble({
   }, [slashPrefix]);
 
   useEffect(() => {
+    if (!slashOpen) {
+      setSlashSkillCommands([]);
+      return;
+    }
+
+    let cancelled = false;
+    void skillsList()
+      .then((skills) => {
+        if (!cancelled) setSlashSkillCommands(skillSlashCommandDefinitions(skills));
+      })
+      .catch(() => {
+        if (!cancelled) setSlashSkillCommands([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [slashOpen]);
+
+  useEffect(() => {
     setAtSelectedIndex(0);
   }, [atQuery]);
 
@@ -3945,14 +4382,137 @@ function ChatBubble({
     );
   };
 
-  const slashContext = {
+  const slashContext: SlashCommandContext = {
+    transport: "desktop",
+    sessionId,
+    operatorId: "desktop-user",
+    bridgeAuthorized: true,
     startNewSession: async () => {
       await createNewSession();
     },
     openModelCenter: () => onOpenModelCenter?.(),
     interrupt: stopActive,
-    insertAssistantMessage: insertAssistantNotice,
+    steer: (text: string) => useChatHistoryStore.getState().steerActive(text),
+    // Slash command output is command output, not a status blip — always the
+    // left-aligned markdown panel, never the centered chip.
+    insertAssistantMessage: (content: string) => insertAssistantNotice(content, { variant: "panel" }),
     runCompact,
+    getSessionGoal: () => useChatHistoryStore.getState().sessionGoal,
+    setSessionGoal,
+    listSkills: async (): Promise<SlashSkillEntry[]> => {
+      const list = await skillsList();
+      return list.map((skill) => ({
+        id: skill.id,
+        name: skill.name,
+        description: skill.description,
+        origin: skill.origin,
+        confidence: skill.confidence,
+      }));
+    },
+    readSkill: async (id: string) => {
+      const body = await skillsRead(id);
+      return { id: body.id, name: body.name, content: body.content };
+    },
+    sendSkill: async (skill: { id: string; name: string; content: string }, args: string) => {
+      await sendSkillMessage(skill, args);
+    },
+    // /loop rides the pulse scheduler as a custom_task, so loops created here
+    // show up (and are manageable) in Cave Workshop → Pulses via the same store.
+    createLoop: async ({
+      intervalCount,
+      intervalUnit,
+      prompt,
+    }: {
+      intervalCount: number;
+      intervalUnit: "minutes" | "hours" | "days";
+      prompt: string;
+    }) => {
+      const now = new Date();
+      const result = await usePulseStore.getState().createPulse({
+        title: `Loop: ${prompt.length > 48 ? `${prompt.slice(0, 47)}…` : prompt}`,
+        behavior: "custom_task",
+        intervalCount,
+        intervalUnit,
+        startAtHour: now.getHours(),
+        startAtMinute: now.getMinutes(),
+        missedRunBehavior: "skip",
+        taskDescription: prompt,
+        enabled: true,
+      });
+      return { ok: result.ok, reason: result.reason };
+    },
+    listLoops: async (): Promise<SlashLoopEntry[]> => {
+      await usePulseStore.getState().loadSnapshot();
+      return usePulseStore
+        .getState()
+        .pulses.filter((pulse) => pulse.behavior === "custom_task")
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map((pulse) => ({
+          id: pulse.id,
+          title: pulse.title,
+          taskDescription: pulse.taskDescription ?? null,
+          intervalCount: pulse.intervalCount,
+          intervalUnit: pulse.intervalUnit,
+          enabled: pulse.enabled,
+          nextRunAt: pulse.nextRunAt,
+        }));
+    },
+    stopLoop: async (target: string) => {
+      await usePulseStore.getState().loadSnapshot();
+      const loops = usePulseStore
+        .getState()
+        .pulses.filter((pulse) => pulse.behavior === "custom_task")
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const index = Number.parseInt(target, 10);
+      const match =
+        Number.isFinite(index) && index >= 1 && index <= loops.length
+          ? loops[index - 1]
+          : loops.find((pulse) => pulse.id === target);
+      if (!match) return { ok: false, reason: "no matching loop" };
+      const result = await usePulseStore.getState().deletePulse(match.id);
+      return { ok: result.ok, reason: result.reason };
+    },
+    armPlanFirst: () => useChatHistoryStore.getState().armPlanFirst(),
+    getPlanArtifact: () => {
+      const current = usePlanArtifactStore.getState().current;
+      return current ? { planId: current.planId, status: current.status } : null;
+    },
+    respondToPlan: async (decision, note) => {
+      const store = usePlanArtifactStore.getState();
+      if (decision === "accept") return store.accept();
+      if (decision === "reject") return store.reject(note ?? "");
+      return store.cancel();
+    },
+    getPendingPermissions: async () => {
+      await usePermissionStore.getState().initialize().catch(() => undefined);
+      const activeSession = useChatHistoryStore.getState().sessionId;
+      return usePermissionStore.getState().requests.filter((request) => {
+        const requestSessionId = typeof request.sessionId === "string" ? request.sessionId : null;
+        return !requestSessionId || !activeSession || requestSessionId === activeSession;
+      });
+    },
+    respondToPermission: async (requestId, decision, context) => {
+      await usePermissionStore.getState().respond(requestId, decision, context);
+    },
+    getPermissionMode: async () => {
+      const store = useAutonomousModeStore.getState();
+      if (!store.loaded) await store.load();
+      return deriveMode(useAutonomousModeStore.getState().snapshot);
+    },
+    setPermissionMode: async (permissionMode) => {
+      const store = useAutonomousModeStore.getState();
+      if (permissionMode === "fafo") {
+        await store.setFafo(true);
+      } else {
+        await store.setMode(permissionMode);
+      }
+    },
+    getInteractionMode: () => useChatHistoryStore.getState().interactionMode,
+    setInteractionMode: async (interactionMode) => {
+      await useChatHistoryStore.getState().setInteractionMode(interactionMode);
+    },
+    getAgentName: () => usePreferencesStore.getState().preferences?.agentName?.trim() || "The agent",
+    emitRuntimeEvent: slashRecordRuntimeEvent,
   };
 
   const dispatchDraftSlashCommand = async (input: string) => {
@@ -3962,10 +4522,36 @@ function ChatBubble({
     return true;
   };
 
+  // SLASH-STAGE-001: selecting a slash entry (mouse click or Enter/Tab in the
+  // popup) stages the command in the composer; only submitting the composer
+  // dispatches it. Selection prepares the action, Send commits it — the same
+  // contract as picking an MCP server or attachment.
+  const slashStageText = (command: SlashCommandDefinition) =>
+    command.fillInput ?? `/${command.name}${command.metadata.argumentShape === "none" ? "" : " "}`;
+
+  const slashDraftHasArgs = () => /^\/\S+\s+\S/.test(draft.trim());
+
+  const stageSlashCommand = (command: SlashCommandDefinition) => {
+    // Swap only the command token so args the user already typed survive
+    // switching between entries in the popup.
+    const args = draft.replace(/^\s*\/\S*\s*/, "");
+    const staged = slashStageText(command);
+    setDraft(args ? `${staged.trimEnd()} ${args}` : staged);
+    composerRef.current?.focus();
+  };
+
   const handleSubmit = async (event?: FormEvent) => {
     event?.preventDefault();
     setSendError(null);
     if (isStreaming) {
+      // STEER-001: /interrupt <message> is dispatchable mid-stream — it feeds
+      // the running turn instead of stopping it. Anything else keeps the
+      // established send-button-stops behavior.
+      const trimmed = draft.trim();
+      if (/^\/interrupt\s+\S/.test(trimmed)) {
+        await dispatchDraftSlashCommand(trimmed);
+        return;
+      }
       await stopActive();
       return;
     }
@@ -4021,14 +4607,23 @@ function ChatBubble({
         setDraft("");
         return;
       }
+      if (event.key === "Tab") {
+        event.preventDefault();
+        const command = slashMatches[slashSelectedIndex] ?? slashMatches[0];
+        if (!slashDraftHasArgs()) stageSlashCommand(command);
+        return;
+      }
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
         const command = slashMatches[slashSelectedIndex] ?? slashMatches[0];
-        if (command.fillInput) {
-          setDraft(command.fillInput);
+        // SLASH-STAGE-001: Enter completes the highlighted command into the
+        // composer; once the draft already carries the full command (or the
+        // user typed args), Enter submits it through the normal send path.
+        if (slashDraftHasArgs() || draft.trim() === slashStageText(command).trim()) {
+          void handleSubmit();
           return;
         }
-        void dispatchDraftSlashCommand(`/${command.name}`);
+        stageSlashCommand(command);
         return;
       }
     }
@@ -4085,14 +4680,50 @@ function ChatBubble({
     if (active) void useSessionUiStore.getState().triggerHint("incognito_enabled", "surface:incognito");
   };
 
+  // Push-to-talk: first click starts recording, second click stops, sends the
+  // captured PCM to the selected STT engine, and drops the transcript into the
+  // composer (auto-sending when the STT auto-send setting is on).
   const handleVoiceInput = async () => {
-    setVoiceBusy(true);
+    if (micCaptureRef.current) {
+      const capture = micCaptureRef.current;
+      micCaptureRef.current = null;
+      setIsRecording(false);
+      setMicLevel(0);
+      setVoiceBusy(true);
+      try {
+        const { audioBase64, sampleRate, durationSeconds } = await capture.stop();
+        if (durationSeconds < 0.4) return;
+        const result = await transcribeVoice(audioBase64, sampleRate);
+        const transcript = result.text.trim();
+        if (!transcript) return;
+        const merged = draft.trim() ? `${draft.trim()} ${transcript}` : transcript;
+        if (tts.state?.settings.sttAutoSend && !isStreaming) {
+          setDraft("");
+          try {
+            await sendMessage(merged);
+          } catch (error) {
+            setDraft(merged);
+            setSendError(describeError(error));
+          }
+        } else {
+          setDraft(merged);
+          window.requestAnimationFrame(() => composerRef.current?.focus());
+        }
+      } catch (error) {
+        setSendError(describeError(error));
+      } finally {
+        setVoiceBusy(false);
+      }
+      return;
+    }
     try {
-      const result = await transcribeVoice("composer-mic");
-      setDraft((current) => (current.trim() ? `${current.trim()} ${result.text}` : result.text));
-      window.requestAnimationFrame(() => composerRef.current?.focus());
-    } finally {
-      setVoiceBusy(false);
+      micCaptureRef.current = await startMicCapture({ onLevel: setMicLevel });
+      setIsRecording(true);
+      setMicLevel(0);
+      setSendError(null);
+    } catch (error) {
+      setMicLevel(0);
+      setSendError(`Microphone unavailable: ${describeError(error)}`);
     }
   };
 
@@ -4102,6 +4733,12 @@ function ChatBubble({
     if (files.length === 0) return;
     void Promise.all(
       files.map(async (file) => {
+        // Supported picker images share the clipboard image path (thumbnail +
+        // vision-capable transport) instead of becoming text placeholders.
+        if (file.type === "image/png" || file.type === "image/jpeg" || file.type === "image/webp") {
+          await attachClipboardImage(file);
+          return;
+        }
         const isText =
           file.type.startsWith("text/") ||
           /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|html|css|js|jsx|ts|tsx|rs|py|ps1|sh|yaml|yml)$/i.test(file.name);
@@ -4136,13 +4773,7 @@ function ChatBubble({
             <SlashCommandPopup
               commands={slashMatches}
               selectedIndex={slashSelectedIndex}
-              onSelect={(command) => {
-                if (command.fillInput) {
-                  setDraft(command.fillInput);
-                  return;
-                }
-                void dispatchDraftSlashCommand(`/${command.name}`);
-              }}
+              onSelect={(command) => stageSlashCommand(command)}
             />
           </PopMotion>
         )}
@@ -4190,8 +4821,9 @@ function ChatBubble({
             if (event.dataTransfer.types.includes("application/x-code-dweller-workspace-file")) event.preventDefault();
           }}
           placeholder={isEmptySession ? "what are we breaking today" : ""}
-          className="mb-3 block max-h-[150px] min-h-[46px] w-full resize-none border-0 bg-transparent text-[var(--font-body)] font-normal leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+          className="mb-3 block min-h-[46px] w-full resize-none border-0 bg-transparent text-[var(--font-body)] font-normal leading-[1.45] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
         />
+        <SttWaveIndicator recording={isRecording} busy={voiceBusy} level={micLevel} />
         {sendError && <div className="mb-2 text-[12px] font-semibold text-[var(--status-red)]">{sendError}</div>}
         <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-visible">
           <div data-composer-cluster="attachments" className="flex shrink-0 items-center gap-1">
@@ -4211,13 +4843,27 @@ function ChatBubble({
           <div className="flex-1" />
           <div data-composer-cluster="actions" className="flex shrink-0 items-center gap-1">
             <ModePicker mode={mode} onModeChange={onModeChange} />
+            {isSpeaking && (
+              <BubbleIcon
+                icon={VolumeX}
+                title="Stop speaking"
+                onClick={() => void stopVoice()}
+                data-tts-stop-button="true"
+                className="animate-pulse text-[var(--mode-accent)]"
+              />
+            )}
             <BubbleIcon
               icon={Mic}
-              title={voiceBusy ? "Transcribing" : "Voice"}
+              title={isRecording ? "Stop recording" : voiceBusy ? "Transcribing…" : "Voice"}
               onClick={() => void handleVoiceInput()}
               data-tts-mic-button="true"
-              data-stt-engine={lastTranscription?.engine ?? "faster-whisper"}
-              data-stt-noop-replaced={lastTranscription?.replacesWebSpeechNoop ?? false}
+              data-stt-recording={isRecording}
+              data-stt-engine={lastTranscription?.engine ?? "parakeet"}
+              className={cn(
+                (isRecording || voiceBusy) &&
+                  "text-[var(--mode-accent)] shadow-[0_0_12px_rgba(var(--mode-accent-rgb),0.35)]",
+                isRecording && "animate-pulse",
+              )}
             />
             <button
               type="submit"
@@ -4247,7 +4893,9 @@ function ChatBubble({
           <DiffReviewChip />
         </div>
         <div className="flex items-center justify-end gap-1">
+          <SubAgentModelPill />
           <ModelPicker />
+          <ReasoningPicker />
           <ContextRing active={contextOpen} onClick={onContextToggle} />
         </div>
       </div>
@@ -4269,7 +4917,7 @@ function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
   return (
     <div
       ref={ref}
-      className="mb-[-2px] w-[280px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(77,184,200,0.04)] backdrop-blur-[30px]"
+      className="mb-[-2px] w-[280px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.84)] px-4 py-3 shadow-[0_18px_42px_rgba(0,0,0,0.42),0_0_0_1px_rgba(231,229,224,0.05)] backdrop-blur-[30px]"
     >
       <div className="mono flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.9px] text-[var(--text-secondary)]">
         <span>Context</span>
@@ -4285,7 +4933,7 @@ function ContextDetailsPopover({ onClose }: { onClose: () => void }) {
           disabled={compactDisabled}
           title={compactDisabled ? "No session messages to compact" : "Compact this session"}
           onClick={() => void handleCompact()}
-          className="mono text-[9.5px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="mono text-[9.5px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           /compact -&gt;
         </button>
@@ -4320,7 +4968,7 @@ function ComposerSmartPasteCards({
               event.stopPropagation();
               onDismiss(attachment.id);
             }}
-            className="absolute right-1 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[rgba(8,14,24,0.85)] text-[var(--text-secondary)] opacity-0 transition group-hover:opacity-100 hover:text-[var(--status-red)]"
+            className="absolute right-1 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[rgba(16,16,18,0.85)] text-[var(--text-secondary)] opacity-0 transition group-hover:opacity-100 hover:text-[var(--status-red)]"
           >
             <X size={10} />
           </button>
@@ -4339,7 +4987,7 @@ function ComposerSmartPasteCards({
                 type="button"
                 title={attachment.displayLabel ?? attachment.filename}
                 onClick={() => onPreview(attachment)}
-                className="block h-[92px] w-[128px] overflow-hidden rounded-[10px] border border-[var(--glass-border)] transition hover:border-[rgba(77,184,200,0.5)]"
+                className="block h-[92px] w-[128px] overflow-hidden rounded-[10px] border border-[var(--glass-border)] transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
               >
                 <img
                   src={`data:image/png;base64,${attachment.imageBase64}`}
@@ -4348,7 +4996,7 @@ function ComposerSmartPasteCards({
                   draggable={false}
                 />
               </button>
-              <span className="mono pointer-events-none absolute bottom-1 left-1 rounded-[4px] bg-[rgba(8,14,24,0.85)] px-1.5 py-0.5 text-[7.5px] font-semibold uppercase tracking-[0.8px] text-[var(--accent-cyan)]">
+              <span className="mono pointer-events-none absolute bottom-1 left-1 rounded-[4px] bg-[rgba(16,16,18,0.85)] px-1.5 py-0.5 text-[7.5px] font-semibold uppercase tracking-[0.8px] text-[var(--mode-accent)]">
                 {badge}
               </span>
             </div>
@@ -4370,7 +5018,7 @@ function ComposerSmartPasteCards({
               type="button"
               title={attachment.displayLabel ?? attachment.filename}
               onClick={() => onPreview(attachment)}
-              className="flex h-[104px] w-[150px] flex-col overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.6)] p-2 text-left transition hover:border-[rgba(77,184,200,0.5)]"
+              className="flex h-[104px] w-[150px] flex-col overflow-hidden rounded-[10px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] p-2 text-left transition hover:border-[rgba(var(--mode-accent-rgb),0.5)]"
             >
               <div className="min-h-0 flex-1 overflow-hidden break-words text-[8.5px] leading-[1.4] text-[var(--text-secondary)]">
                 {attachment.text.slice(0, 320)}
@@ -4409,14 +5057,14 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
       <div
         data-attachment-preview
         data-attachment-preview-kind="image"
-        className="fixed inset-0 z-[75] flex flex-col items-center justify-center gap-3 bg-[rgba(4,8,14,0.82)] p-8 backdrop-blur-[6px]"
+        className="fixed inset-0 z-[75] flex flex-col items-center justify-center gap-3 bg-[rgba(11,11,13,0.82)] p-8 backdrop-blur-[6px]"
         onClick={onClose}
       >
         <button
           type="button"
           title="Close (Esc)"
           onClick={onClose}
-          className="absolute right-5 top-5 flex h-8 w-8 items-center justify-center rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.7)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          className="absolute right-5 top-5 flex h-8 w-8 items-center justify-center rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.7)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
         >
           <X size={15} />
         </button>
@@ -4440,12 +5088,12 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
     <div
       data-attachment-preview
       data-attachment-preview-kind="text"
-      className="fixed inset-0 z-[75] flex items-center justify-center bg-[rgba(4,8,14,0.6)] p-6 backdrop-blur-[6px]"
+      className="fixed inset-0 z-[75] flex items-center justify-center bg-[rgba(11,11,13,0.6)] p-6 backdrop-blur-[6px]"
       onClick={onClose}
     >
       <section
         onClick={(event) => event.stopPropagation()}
-        className="flex max-h-[82vh] w-full max-w-[760px] flex-col rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.97)] p-5 shadow-[0_24px_64px_rgba(0,0,0,0.55)]"
+        className="flex max-h-[82vh] w-full max-w-[760px] flex-col rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.97)] p-5 shadow-[0_24px_64px_rgba(0,0,0,0.55)]"
       >
         <div className="mb-1 flex items-start gap-3">
           <div className="min-w-0 flex-1">
@@ -4467,7 +5115,7 @@ function AttachmentPreview({ attachment, onClose }: { attachment: SmartPasteAtta
             <X size={13} />
           </button>
         </div>
-        <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-[10px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] p-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
+        <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-[10px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.34)] p-4 text-[12px] leading-[1.6] text-[var(--text-secondary)]">
           {attachment.text}
         </pre>
       </section>
@@ -4501,16 +5149,16 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-end justify-center bg-[rgba(4,8,14,0.46)] px-5 pb-[152px] backdrop-blur-[8px]">
+    <div className="fixed inset-0 z-[70] flex items-end justify-center bg-[rgba(11,11,13,0.46)] px-5 pb-[152px] backdrop-blur-[8px]">
       <div
         data-smart-paste-modal
         data-smart-paste-source={modal.source}
         data-smart-paste-sink={modal.sink}
         data-smart-paste-threshold={SMART_PASTE_THRESHOLD}
-        className="w-full max-w-[520px] rounded-[14px] border border-[rgba(77,184,200,0.28)] bg-[rgba(8,14,24,0.94)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
+        className="w-full max-w-[520px] rounded-[14px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(16,16,18,0.94)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.48)]"
       >
         <div className="mb-3 flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(77,184,200,0.26)] bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)]">
+          <div className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.26)] bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]">
             <ClipboardPaste size={15} />
           </div>
           <div className="min-w-0 flex-1">
@@ -4524,12 +5172,12 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             title="Close smart paste"
             data-smart-paste-action="close"
             onClick={closeSmartPaste}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--accent-cyan)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--mode-accent)]"
           >
             <X size={13} />
           </button>
         </div>
-        <div className="max-h-[120px] overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] px-3 py-2 text-[12px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
+        <div className="max-h-[120px] overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.36)] px-3 py-2 text-[12px] font-semibold leading-[1.55] text-[var(--text-secondary)]">
           {modal.text.slice(0, 360)}
           {modal.text.length > 360 ? "..." : ""}
         </div>
@@ -4547,7 +5195,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             type="button"
             data-smart-paste-action="paste-as-is"
             onClick={handleInsert}
-            className="h-8 rounded-[7px] border border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-cyan)]"
+            className="h-8 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] px-3 text-[11px] font-semibold text-[var(--mode-accent)]"
           >
             Paste as-is
           </button>
@@ -4555,7 +5203,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
             type="button"
             data-smart-paste-action="attach-context"
             onClick={() => void attachSmartPasteAsContext()}
-            className="h-8 rounded-[7px] border border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] px-3 text-[11px] font-semibold text-[var(--accent-cyan)]"
+            className="h-8 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] px-3 text-[11px] font-semibold text-[var(--mode-accent)]"
           >
             Attach as context
           </button>
@@ -4577,6 +5225,7 @@ function SmartPasteModal({ onInsert }: { onInsert: (text: string) => void }) {
 function BubbleIcon({
   icon: Icon,
   title,
+  className,
   ...buttonProps
 }: { icon: LucideIcon; title: string } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
@@ -4584,7 +5233,10 @@ function BubbleIcon({
       type="button"
       title={title}
       {...buttonProps}
-      className="flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-full bg-transparent text-[var(--text-muted)]"
+      className={cn(
+        "flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-full bg-transparent text-[var(--text-muted)]",
+        className,
+      )}
     >
       <Icon size={14} />
     </button>
@@ -4622,7 +5274,7 @@ function ComposerToggle({
         "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full border transition",
         disabled && "cursor-not-allowed opacity-40",
         active
-          ? "border-[rgba(77,184,200,0.32)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)] shadow-[0_0_12px_rgba(77,184,200,0.18)]"
+          ? "border-[rgba(var(--mode-accent-rgb),0.32)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)] shadow-[0_0_12px_rgba(var(--mode-accent-rgb),0.18)]"
           : "border-transparent bg-transparent text-[var(--text-muted)] hover:border-[var(--glass-border)] hover:text-[var(--text-primary)]",
       )}
     >
@@ -4709,9 +5361,9 @@ function DiffReviewChip() {
       data-applied-count={appliedCount}
       title="Review pending and applied changes in Live Diff"
       onClick={() => void handleClick()}
-      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-transparent bg-transparent px-1.5 py-1 text-[10.5px] text-[var(--accent-cyan)] transition hover:bg-[rgba(77,184,200,0.09)] hover:shadow-[0_0_14px_rgba(77,184,200,0.12)]"
+      className="mono flex shrink-0 items-center gap-1 rounded-[9px] border border-transparent bg-transparent px-1.5 py-1 text-[10.5px] text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(231,229,224,0.12)]"
     >
-      <Diff size={11} className="text-[var(--accent-cyan)]" />
+      <Diff size={11} className="text-[var(--mode-accent)]" />
       {pendingCount > 0 && <span className="text-[var(--accent-gold)]">{pendingCount} pending</span>}
       {pendingCount > 0 && appliedCount > 0 && <span className="text-[var(--text-muted)]">·</span>}
       {appliedCount > 0 && <span className="text-[var(--status-green)]">{appliedCount} applied</span>}
@@ -4772,7 +5424,7 @@ function PermissionsChip() {
       {isOpen && (
         <div
           role="menu"
-          className="absolute bottom-[calc(100%+8px)] left-0 z-50 w-[232px] overflow-hidden rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48)] backdrop-blur-[28px]"
+          className="absolute bottom-[calc(100%+8px)] left-0 z-50 w-[232px] overflow-hidden rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48)] backdrop-blur-[28px]"
         >
           {options.map((option) => {
             const selected = option.mode === mode;
@@ -4941,6 +5593,143 @@ function ModePicker({ mode = "code", onModeChange }: { mode?: ChatMode; onModeCh
   );
 }
 
+// Shared composer reasoning control for one agent role. The options come from
+// the per-model catalog (lib/reasoningEfforts.ts): each model exposes exactly
+// the efforts its provider documents, and models with no reasoning control
+// render nothing. The selection persists into the role's own preference
+// (cavemanReasoningEffort / subagentReasoningEffort), which the backend stamps
+// onto requests for that role and clamps per model at send time.
+function ReasoningEffortControl({
+  role,
+  route,
+  providerId,
+  modelId,
+}: {
+  role: "caveman" | "subagent";
+  route: string;
+  providerId: string;
+  modelId: string;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const menuRef = useDismissableMenu<HTMLDivElement>(isOpen, () => setIsOpen(false));
+  const preferences = usePreferencesStore((store) => store.preferences);
+  const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
+
+  const efforts = reasoningEffortsForRoute(route, providerId, modelId);
+  if (efforts.length === 0) return null;
+
+  const stored = role === "subagent" ? preferences?.subagentReasoningEffort : preferences?.cavemanReasoningEffort;
+  const effort = displayReasoningEffort(efforts, stored, modelId);
+  const setEffort = (value: ReasoningEffort) => {
+    setIsOpen(false);
+    void updatePreferences(
+      role === "subagent" ? { subagentReasoningEffort: value } : { cavemanReasoningEffort: value },
+    ).catch(() => undefined);
+  };
+  const activeLabel = REASONING_EFFORT_LABELS[effort];
+
+  return (
+    <div className="relative" ref={menuRef}>
+      <button
+        type="button"
+        data-composer-reasoning-picker={role}
+        data-composer-reasoning-effort={effort}
+        aria-expanded={isOpen}
+        aria-haspopup="menu"
+        onClick={() => setIsOpen((open) => !open)}
+        title={`Reasoning effort — ${activeLabel}`}
+        className="flex h-7 items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.14)]"
+      >
+        <Brain size={12} className="shrink-0 text-[var(--text-secondary)]" />
+        <span className="mono text-[10.5px] font-semibold text-[var(--text-secondary)]">{activeLabel}</span>
+      </button>
+      <AnimatePresence>
+        {isOpen && (
+          <PopMotion className="absolute bottom-[calc(100%+8px)] right-0 z-50">
+            <div
+              role="menu"
+              className="w-[150px] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
+            >
+              <div className="mono px-2 py-1 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+                Reasoning
+              </div>
+              {efforts.map((value) => {
+                const selected = value === effort;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    data-reasoning-option={value}
+                    onClick={() => setEffort(value)}
+                    className={cn(
+                      "flex w-full items-center justify-between rounded-[8px] px-2.5 py-1.5 text-left text-[11px] font-semibold transition hover:bg-[rgba(255,255,255,0.04)]",
+                      selected ? "text-[var(--mode-accent)]" : "text-[var(--text-secondary)]",
+                    )}
+                  >
+                    {REASONING_EFFORT_LABELS[value]}
+                    {selected && <StatusDot tone="green" size={5} />}
+                  </button>
+                );
+              })}
+            </div>
+          </PopMotion>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+// Main-agent reasoning control next to the model picker.
+function ReasoningPicker() {
+  const status = useActiveModelStore((state) => state.status);
+  if (!status?.loaded || !status.modelId) return null;
+  return (
+    <ReasoningEffortControl
+      role="caveman"
+      route={status.route ?? "local"}
+      providerId={status.providerId ?? ""}
+      modelId={status.modelId}
+    />
+  );
+}
+
+// Sub-agent model pill: appears left of the model picker whenever sub-agents
+// run on their own model (mirrors the top-right role-aware indicator), with
+// its own reasoning control when that route accepts reasoning effort.
+function SubAgentModelPill() {
+  const status = useActiveModelStore((state) => state.status);
+  const subagentModelId = status?.subagentModelId ?? null;
+  if (!subagentModelId) return null;
+  const subagentRoute = status?.subagentRoute ?? "local";
+  const subagentProviderId = status?.subagentProviderId ?? "";
+  return (
+    <>
+      <div
+        data-composer-subagent-model-id={subagentModelId}
+        data-composer-subagent-model-route={subagentRoute}
+        title={subagentModelId}
+        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2"
+      >
+        <GitFork size={12} className="shrink-0" style={{ color: "var(--status-green)" }} />
+        <span className="mono shrink-0 text-[9.5px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
+          sub-agent
+        </span>
+        <span className="mono min-w-0 truncate text-[10.5px] font-semibold" style={{ color: "var(--status-green)" }}>
+          {shortModelId(subagentModelId)}
+        </span>
+      </div>
+      <ReasoningEffortControl
+        role="subagent"
+        route={subagentRoute}
+        providerId={subagentProviderId}
+        modelId={subagentModelId}
+      />
+    </>
+  );
+}
+
 // Composer model picker: the active chat model (local sidecar or an activated
 // frontier/subscription route) plus a popover to switch between local GGUF
 // models and connected ChatGPT Subscription models. Selecting a subscription
@@ -4961,11 +5750,14 @@ function ModelPicker() {
 
   const subStatus = useSubscriptionStore((state) => state.status);
   const subModels = useSubscriptionStore((state) => state.models);
+  const xaiSubModels = useSubscriptionStore((state) => state.modelsByProvider.xai ?? EMPTY_SUBSCRIPTION_MODELS);
+  const xaiSubStatus = useSubscriptionStore((state) => state.statusesByProvider.xai ?? null);
   const refreshSub = useSubscriptionStore((state) => state.refresh);
   const refreshSubModels = useSubscriptionStore((state) => state.refreshModels);
 
   const frontierProviders = useFrontierStore((state) => state.providers);
   const refreshFrontier = useFrontierStore((state) => state.refresh);
+  const agentName = usePreferencesStore((store) => store.preferences?.agentName?.trim() || "Caveman");
 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -4991,6 +5783,7 @@ function ModelPicker() {
     return af - bf;
   });
   const subscriptionConnected = Boolean(subStatus?.connected);
+  const xaiSubscriptionConnected = Boolean(xaiSubStatus?.connected);
 
   // API-key frontier models (connected providers, excluding chatgpt which uses subscription).
   const apiFrontierModels = frontierProviders.flatMap((p) =>
@@ -5005,11 +5798,17 @@ function ModelPicker() {
         }))
       : []
   );
-  const loaded = Boolean(status?.loaded);
+  // The composer pill reports the main-agent (caveman) model only: a model
+  // loaded exclusively for sub-agents leaves it in the idle state.
   const activeId = status?.modelId ?? "";
+  const loaded = Boolean(status?.loaded) && activeId.length > 0;
   const activeRoute = status?.route ?? "local";
   const label = loaded ? shortModelId(activeId) : "No model";
   const tone = loaded ? "var(--status-green)" : "var(--text-muted)";
+  // Prefix the pill with the agent's name when the model is caveman-exclusive
+  // (same rule as the top-right role-aware indicator).
+  const mainExclusive =
+    loaded && (status?.modelRole === "caveman" || Boolean(status?.subagentModelId));
 
   const toggle = () => {
     const next = !isOpen;
@@ -5021,6 +5820,8 @@ function ModelPicker() {
       if (models.length === 0) void refreshModels(false).catch(() => undefined);
       void refreshSub();
       void refreshSubModels();
+      void refreshSub({ providerId: "xai" });
+      void refreshSubModels({ providerId: "xai" });
       void refreshActive();
       void refreshFrontier();
     }
@@ -5044,8 +5845,8 @@ function ModelPicker() {
     }
   };
 
-  const selectSubscription = (id: string, label: string, contextWindow: number) => {
-    setFrontierRoleFor({ fmId: `sub:${id}`, kind: "subscription", providerId: "chatgpt", modelId: id, contextWindow, name: label });
+  const selectSubscription = (providerId: string, id: string, label: string, contextWindow: number) => {
+    setFrontierRoleFor({ fmId: `sub:${providerId}:${id}`, kind: "subscription", providerId, modelId: id, contextWindow, name: label });
     setRoleChoiceFor(null);
   };
 
@@ -5057,7 +5858,7 @@ function ModelPicker() {
     setError(null);
     try {
       if (frf.kind === "subscription") {
-        await inferenceActivateSubscriptionModel(frf.modelId, role);
+        await inferenceActivateSubscriptionModel(frf.modelId, role, frf.providerId);
       } else {
         await inferenceActivateFrontierModel(frf.providerId, frf.modelId, frf.contextWindow, role);
       }
@@ -5081,9 +5882,14 @@ function ModelPicker() {
         aria-haspopup="menu"
         onClick={toggle}
         title={loaded ? activeId : "No model loaded — pick one"}
-        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2 transition hover:bg-[rgba(77,184,200,0.09)] hover:shadow-[0_0_14px_rgba(77,184,200,0.14)]"
+        className="flex h-7 max-w-[180px] items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2 transition hover:bg-[rgba(var(--mode-accent-rgb),0.09)] hover:shadow-[0_0_14px_rgba(var(--mode-accent-rgb),0.14)]"
       >
         <Cpu size={12} className="shrink-0" style={{ color: tone }} />
+        {mainExclusive && (
+          <span className="mono shrink-0 text-[9.5px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
+            {agentName}
+          </span>
+        )}
         <span className="mono min-w-0 truncate text-[10.5px] font-semibold" style={{ color: tone }}>
           {label}
         </span>
@@ -5093,7 +5899,7 @@ function ModelPicker() {
           <PopMotion className="absolute bottom-[calc(100%+8px)] left-0 z-50">
             <div
               role="menu"
-              className="max-h-[360px] w-[280px] overflow-auto rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(8,14,24,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(77,184,200,0.05)] backdrop-blur-[28px]"
+              className="max-h-[360px] w-[280px] overflow-auto rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(16,16,18,0.92)] p-1.5 shadow-[0_18px_46px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[28px]"
             >
           {error && <div className="px-3 py-2 text-[10.5px] font-semibold text-[var(--status-red)]">{error}</div>}
 
@@ -5111,7 +5917,7 @@ function ModelPicker() {
               </div>
               {[
                 { value: "both" as const, label: "Both", desc: "Main chat + sub-agents share this model." },
-                { value: "caveman" as const, label: "CAVEMAN", desc: "Main chat model only." },
+                { value: "caveman" as const, label: agentName, desc: "Main chat model only." },
                 { value: "subagent" as const, label: "Sub-agent", desc: "Reserved for spawned sub-agent work." },
               ].map((opt) => (
                 <button
@@ -5145,7 +5951,7 @@ function ModelPicker() {
               </div>
               {[
                 { value: "both" as const, label: "Both", desc: "Main chat + sub-agents share this model." },
-                { value: "caveman" as const, label: "CAVEMAN", desc: "Main chat model only." },
+                { value: "caveman" as const, label: agentName, desc: "Main chat model only." },
                 { value: "subagent" as const, label: "Sub-agent", desc: "Reserved for spawned sub-agent work." },
               ].map((opt) => (
                 <button
@@ -5223,8 +6029,8 @@ function ModelPicker() {
                 <div className="px-3 pb-2 text-[10.5px] text-[var(--text-muted)]">No subscription models available.</div>
               ) : (
                 sortedSubModels.map((model) => {
-                  const selected = activeRoute === "subscription" && loaded && activeId === model.id;
-                  const isBusy = busy === `sub:${model.id}`;
+                  const selected = activeRoute === "subscription" && status?.providerId === "chatgpt" && loaded && activeId === model.id;
+                  const isBusy = busy === `sub:chatgpt:${model.id}`;
                   const isFav = favorites.has(`sub:${model.id}`);
                   return (
                     <div key={model.id} className="group relative flex items-center">
@@ -5234,18 +6040,18 @@ function ModelPicker() {
                         role="menuitemradio"
                         aria-checked={selected}
                         disabled={Boolean(busy)}
-                        onClick={() => selectSubscription(model.id, model.label, model.context_window ?? 128000)}
+                        onClick={() => selectSubscription("chatgpt", model.id, model.label, model.context_window ?? 128000)}
                         className={cn(
                           "flex min-w-0 flex-1 items-center gap-2 rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
                           selected && "bg-[rgba(255,255,255,0.045)]",
                         )}
                       >
-                        <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.cyan }} />
+                        <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.accent }} />
                         <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.label}</span>
                         {isBusy ? (
                           <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
                         ) : (
-                          selected && <StatusDot tone="cyan" size={6} />
+                          selected && <StatusDot tone="accent" size={6} />
                         )}
                       </button>
                       <button
@@ -5265,9 +6071,41 @@ function ModelPicker() {
               )}
             </>
           )}
+          {xaiSubscriptionConnected && xaiSubModels.length > 0 && (
+            <>
+              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
+                Grok Subscription
+              </div>
+              {xaiSubModels.map((model) => {
+                const selected = activeRoute === "subscription" && status?.providerId === "xai" && loaded && activeId === model.id;
+                const isBusy = busy === `sub:xai:${model.id}`;
+                return (
+                  <button
+                    key={`xai:${model.id}`}
+                    type="button"
+                    data-model-picker-subscription={model.id}
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    disabled={Boolean(busy)}
+                    onClick={() => selectSubscription("xai", model.id, model.label, model.context_window ?? 128000)}
+                    className={cn(
+                      "mb-0.5 w-full rounded-[10px] px-3 py-2 text-left transition hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50",
+                      selected && "bg-[rgba(255,255,255,0.045)]",
+                    )}
+                  >
+                    <div className="flex items-center gap-2">
+                      <MessageCircle size={13} className="shrink-0" style={{ color: toneVar.gold }} />
+                      <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.label}</span>
+                      {isBusy ? <span className="mono text-[9px] text-[var(--text-muted)]">activating...</span> : selected && <StatusDot tone="gold" size={6} />}
+                    </div>
+                  </button>
+                );
+              })}
+            </>
+          )}
           {apiFrontierModels.length > 0 && (
             <>
-              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--accent-cyan)] opacity-80">
+              <div className="mono px-3 pb-1 pt-3 text-[9px] font-semibold uppercase tracking-[1.2px] text-[var(--mode-accent)] opacity-80">
                 Frontier API
               </div>
               {apiFrontierModels.map((model) => {
@@ -5288,12 +6126,12 @@ function ModelPicker() {
                     )}
                   >
                     <div className="flex items-center gap-2">
-                      <Sparkles size={13} className="shrink-0" style={{ color: toneVar.cyan }} />
+                      <Sparkles size={13} className="shrink-0" style={{ color: toneVar.accent }} />
                       <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{model.name}</span>
                       {isBusy ? (
                         <span className="mono text-[9px] text-[var(--text-muted)]">activating…</span>
                       ) : (
-                        selected && <StatusDot tone="cyan" size={6} />
+                        selected && <StatusDot tone="accent" size={6} />
                       )}
                     </div>
                     <div className="mono text-[9.5px] text-[var(--text-muted)]">{model.providerLabel}</div>
@@ -5438,11 +6276,11 @@ function Dashboard() {
             {recentSession ? (
               <SessionCard session={recentSession} onLoad={() => void loadSessionById(recentSession.sessionId)} />
             ) : (
-              <div className="mono rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.28)] px-3 py-5 text-center text-[var(--font-ui)] text-[var(--text-muted)]">
+              <div className="mono rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-5 text-center text-[var(--font-ui)] text-[var(--text-muted)]">
                 No saved sessions
               </div>
             )}
-            <div className="mt-3 flex items-center justify-between rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] px-3 py-2">
+            <div className="mt-3 flex items-center justify-between rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] px-3 py-2">
               <span className="text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">Model status</span>
               <ActiveModelIndicator compact />
             </div>
@@ -5454,7 +6292,7 @@ function Dashboard() {
                 topTasks.map((task) => {
                   const meta = taskStatusMeta[task.status];
                   return (
-                    <div key={task.taskId} className="rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.34)] px-3 py-2">
+                    <div key={task.taskId} className="rounded-[var(--r-sm)] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.34)] px-3 py-2">
                       <div className="flex items-center gap-2">
                         <span className="h-1.5 w-1.5 rounded-full" style={{ background: toneVar[meta.tone] }} />
                         <span className="min-w-0 flex-1 truncate text-[var(--font-ui)] font-semibold text-[var(--text-primary)]">{task.description}</span>
@@ -5531,7 +6369,7 @@ function RecentSessions() {
         />
       ))}
       {sessions.length === 0 && (
-        <div className="mono rounded-lg border border-[var(--glass-border)] bg-[rgba(20,34,54,0.24)] px-3 py-4 text-center text-[10.5px] tracking-[0.6px] text-[var(--text-muted)]">
+        <div className="mono rounded-lg border border-[var(--glass-border)] bg-[rgba(28,28,32,0.24)] px-3 py-4 text-center text-[10.5px] tracking-[0.6px] text-[var(--text-muted)]">
           No saved sessions
         </div>
       )}
@@ -5560,7 +6398,7 @@ function PanelBlock({
           <button
             type="button"
             onClick={onRightClick}
-            className="mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--accent-cyan)]"
+            className="mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--mode-accent)]"
           >
             {right}
           </button>
@@ -5679,7 +6517,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
             >
               Delete All
             </button>
-            <SmallButton tone="cyan" filled onClick={handleNewSession}>
+            <SmallButton tone="accent" filled onClick={handleNewSession}>
               + New Session
             </SmallButton>
           </>
@@ -5687,7 +6525,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
       />
       <div className="absolute bottom-0 left-[60px] right-0 top-12 overflow-auto px-6 py-5" data-session-library>
         <div className="mb-[22px] flex items-center gap-3.5">
-          <div className="flex h-[38px] w-80 items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.6)] px-3">
+          <div className="flex h-[38px] w-80 items-center gap-2 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.6)] px-3">
             <Search size={12} className="text-[var(--text-muted)]" />
             <input
               value={query}
@@ -5702,7 +6540,7 @@ function SessionsView({ setActiveView }: { setActiveView: (view: ViewId) => void
           <div className="flex-1" />
           <div className="flex items-center gap-1.5">
             <span className="mono text-[10.5px] tracking-[0.4px] text-[var(--text-muted)]">SORT</span>
-            <button className="flex items-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[rgba(13,27,46,0.6)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
+            <button className="flex items-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[rgba(22,22,25,0.6)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
               Recent <ChevronDown size={9} />
             </button>
           </div>
@@ -5748,9 +6586,9 @@ function SessionFilterPill({ children, active }: { children: ReactNode; active?:
     <button
       className="mono rounded-[7px] border px-3 py-1.5 text-[10.5px] font-semibold tracking-[0.4px]"
       style={{
-        borderColor: active ? toneVar.cyan : toneAlpha("cyan", 0.34),
-        background: active ? "rgba(77,184,200,0.13)" : "rgba(13,27,46,0.4)",
-        color: active ? toneVar.cyan : toneVar.cyan,
+        borderColor: active ? toneVar.accent : toneAlpha("accent", 0.34),
+        background: active ? "rgba(var(--mode-accent-rgb),0.13)" : "rgba(22,22,25,0.4)",
+        color: active ? toneVar.accent : toneVar.accent,
       }}
     >
       {children}
@@ -5789,7 +6627,7 @@ function SessionTrashSection({
           data-session-trash-toggle
           aria-expanded={open}
           onClick={onToggle}
-          className="flex items-center gap-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.35)] px-2.5 py-1.5 text-left"
+          className="flex items-center gap-2 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-1.5 text-left"
         >
           <ChevronDown
             size={11}
@@ -5869,7 +6707,7 @@ function SessionTrashCard({
           type="button"
           data-trash-restore
           onClick={onRestore}
-          className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2 text-[10.5px] font-semibold text-[var(--accent-cyan)]"
+          className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2 text-[10.5px] font-semibold text-[var(--mode-accent)]"
         >
           <ArchiveRestore size={12} /> Restore
         </button>
@@ -5889,89 +6727,40 @@ function SessionTrashCard({
   );
 }
 
-type Soul = {
-  id: string;
-  name: string;
-  canonical?: boolean;
-  enabled: boolean;
-  memory?: boolean;
-  desc: string;
-  model: string;
-  permissions: string[];
-  tools: string[];
+function workshopRelativeTime(value: string | null): string {
+  if (!value) return "—";
+  const target = new Date(value).getTime();
+  if (Number.isNaN(target)) return value;
+  const deltaMs = target - Date.now();
+  if (deltaMs <= 0) return "due";
+  const minutes = Math.round(deltaMs / 60_000);
+  if (minutes < 60) return `in ${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `in ${hours}h ${minutes % 60}m`;
+  return `in ${Math.floor(hours / 24)}d`;
+}
+
+function workshopPulseSchedule(pulse: PulseRecord): string {
+  const start = `${String(pulse.startAtHour).padStart(2, "0")}:${String(pulse.startAtMinute).padStart(2, "0")}`;
+  return `every ${pulse.intervalCount} ${pulse.intervalUnit} · ${start}`;
+}
+
+const skillOriginTone: Record<SkillSummary["origin"], Tone> = {
+  user: "accent",
+  generated: "blue",
+  sandbox: "gold",
 };
-
-type Pulse = {
-  id: string;
-  name: string;
-  interval: string;
-  enabled: boolean;
-  desc: string;
-  next: string;
-};
-
-type Skill = {
-  id: string;
-  name: string;
-  desc: string;
-  builtin?: boolean;
-  enabled?: boolean;
-  conf: number;
-};
-
-const souls: Soul[] = [
-  {
-    id: "caveman",
-    name: "CAVEMAN.md",
-    canonical: true,
-    enabled: true,
-    desc: "Canonical soul. Direct, surgical, never servile. Sets baseline voice and method for every other agent.",
-    model: "claude-opus-4.5",
-    permissions: ["fs:read", "fs:write:the_cave", "shell:safe", "web:fetch"],
-    tools: ["/compact", "planning", "research", "diff-aware-edit", "memory"],
-  },
-  {
-    id: "research",
-    name: "research.md",
-    enabled: true,
-    desc: "Web + corpus searcher. Pulls primary sources, dates them, and refuses to summarize without provenance.",
-    model: "sonnet-4.5",
-    permissions: ["web:fetch", "web:search", "fs:read"],
-    tools: ["research", "fetch-url", "cite"],
-  },
-  {
-    id: "coding",
-    name: "coding.md",
-    enabled: true,
-    memory: true,
-    desc: "Patch-author. Reads diff context before writing, prefers small reversible edits, narrates the seam.",
-    model: "opus-4.5",
-    permissions: ["fs:read", "fs:write:repo", "shell:safe", "git:read"],
-    tools: ["diff-aware-edit", "planning", "/compact", "test-runner"],
-  },
-];
-
-const pulses: Pulse[] = [
-  { id: "compact", name: "nightly memory compaction", interval: "every 24h · 04:00", enabled: true, desc: "Compacts the prior day of sessions; promotes durable facts to long-term memory.", next: "in 5h 18m" },
-  { id: "brief", name: "morning brief", interval: "daily · 08:00", enabled: true, desc: "Summarises overnight ticks + queued tasks. Drops on the dashboard before you sit down.", next: "in 9h 18m" },
-  { id: "drift", name: "weekly soul drift check", interval: "every 7d · Sun 03:00", enabled: false, desc: "Diffs every soul against its CAVEMAN.md baseline; flags voice or method drift > 12%.", next: "-" },
-];
-
-const skills: Skill[] = [
-  { id: "compact", name: "/compact", desc: "Session compaction. Folds rambling history into durable summaries.", builtin: true, conf: 1.0 },
-  { id: "plan", name: "planning", desc: "Decompose the user goal into discrete steps before send.", enabled: true, conf: 0.84 },
-  { id: "res", name: "research", desc: "Web + corpus search before answering; cites sources.", enabled: true, conf: 0.91 },
-  { id: "diff", name: "diff-aware-edit", desc: "Read diff context before writing patches; smaller commits.", enabled: false, conf: 0.72 },
-];
-
-const modelOptions = ["claude-opus-4.5", "sonnet-4.5", "haiku-4.5", "gpt-5o", "local · llama-3.3-70b", "local · qwen3-coder-32b"];
-const permOptions = ["fs:read", "fs:write:the_cave", "fs:write:repo", "shell:safe", "shell:any", "web:fetch", "web:search", "git:read", "git:write", "mcp:*"];
-const toolOptions = ["/compact", "planning", "research", "diff-aware-edit", "memory", "fetch-url", "cite", "test-runner", "lint", "soul-diff"];
 
 function WorkshopView() {
-  const [editing, setEditing] = useState<string | null>(null);
+  const load = useWorkshopStore((state) => state.load);
+  const lastError = useWorkshopStore((state) => state.lastError);
+  const editorOpen = useWorkshopStore((state) => Boolean(state.editor));
   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
-  const split = Boolean(editing);
+
+  useEffect(() => {
+    void load();
+    ensurePulseSubscription();
+  }, [load]);
 
   return (
     <>
@@ -5982,15 +6771,20 @@ function WorkshopView() {
           if (!target.closest("[data-dropdown]")) setOpenDropdown(null);
         }}
         className="absolute bottom-6 top-[60px] flex flex-col gap-[18px] overflow-auto pr-1 transition-[right] duration-300 ease-out"
-        style={{ left: 92, right: split ? "calc(50% + 18px)" : 24 }}
+        style={{ left: 92, right: editorOpen ? "calc(50% + 18px)" : 24 }}
       >
-        <SoulsSection openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} editing={editing} onEdit={setEditing} stacked={split} />
+        {lastError && (
+          <div className="rounded-[10px] border border-[rgba(255,91,91,0.35)] bg-[rgba(255,91,91,0.07)] px-3 py-2 text-[12px] text-[var(--status-red)]">
+            {lastError}
+          </div>
+        )}
+        <SoulsSection openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} stacked={editorOpen} />
         <SectionDivider />
-        <PulsesSection editing={editing} onEdit={(id) => setEditing(`pulse:${id}`)} />
+        <PulsesSection />
         <SectionDivider />
-        <SkillsSection editing={editing} onEdit={(id) => setEditing(`skill:${id}`)} />
+        <SkillsSection />
       </div>
-      <EditorPanel open={split} target={editing} onClose={() => setEditing(null)} />
+      <SoulEditorPanel />
     </>
   );
 }
@@ -6006,13 +6800,15 @@ function WorkshopSectionHeader({
   count,
   subtitle,
   newLabel,
+  onNew,
 }: {
   icon: LucideIcon;
   tone: Tone;
   title: string;
   count: string;
   subtitle: string;
-  newLabel: string;
+  newLabel?: string;
+  onNew?: () => void;
 }) {
   const color = toneVar[tone];
 
@@ -6030,10 +6826,12 @@ function WorkshopSectionHeader({
         </div>
         <div className="mono mt-0.5 text-[10.5px] tracking-[0.25px] text-[var(--text-muted)]">{subtitle}</div>
       </div>
-      <button className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11.5px] font-semibold tracking-[0.2px]" style={{ borderColor: toneAlpha(tone, 0.3), background: toneAlpha(tone, 0.06), color }}>
-        <Plus size={11} strokeWidth={2.2} />
-        {newLabel}
-      </button>
+      {newLabel && (
+        <button onClick={onNew} className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11.5px] font-semibold tracking-[0.2px]" style={{ borderColor: toneAlpha(tone, 0.3), background: toneAlpha(tone, 0.06), color }}>
+          <Plus size={11} strokeWidth={2.2} />
+          {newLabel}
+        </button>
+      )}
     </div>
   );
 }
@@ -6041,26 +6839,79 @@ function WorkshopSectionHeader({
 function SoulsSection({
   openDropdown,
   setOpenDropdown,
-  editing,
-  onEdit,
   stacked,
 }: {
   openDropdown: string | null;
   setOpenDropdown: (value: string | null) => void;
-  editing: string | null;
-  onEdit: (id: string) => void;
   stacked: boolean;
 }) {
+  const souls = useWorkshopStore((state) => state.souls);
+  const loaded = useWorkshopStore((state) => state.loaded);
+  const createSoul = useWorkshopStore((state) => state.createSoul);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newDescription, setNewDescription] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
+
+  async function submitCreate() {
+    if (!newName.trim() || createBusy) return;
+    setCreateBusy(true);
+    try {
+      const created = await createSoul(newName, newDescription.trim() || undefined);
+      if (created) {
+        setCreating(false);
+        setNewName("");
+        setNewDescription("");
+      }
+    } finally {
+      setCreateBusy(false);
+    }
+  }
+
   return (
     <section>
-      <WorkshopSectionHeader icon={FileText} tone="gold" title="Souls" count={`${souls.length} agents`} subtitle="identity · voice · scope · model assignment" newLabel="New soul" />
+      <WorkshopSectionHeader
+        icon={FileText}
+        tone="gold"
+        title="Souls"
+        count={`${souls.length} agents`}
+        subtitle="identity · voice · scope"
+        newLabel="New soul"
+        onNew={() => setCreating((value) => !value)}
+      />
       <div className="mb-2 flex justify-end">
         <ShowMeAroundButton
           source="t23b-soul-config"
           data-show-me-around-t23b
-          className="border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.07)] text-[var(--accent-cyan)]"
+          className="border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.07)] text-[var(--mode-accent)]"
         />
       </div>
+      {creating && (
+        <div className="mb-2.5 flex flex-col gap-2 rounded-[14px] border border-[rgba(201,168,76,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
+          <input
+            value={newName}
+            onChange={(event) => setNewName(event.target.value)}
+            placeholder="soul name (becomes NAME.md in cavemen/)"
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+          />
+          <input
+            value={newDescription}
+            onChange={(event) => setNewDescription(event.target.value)}
+            placeholder="one-line description (optional)"
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+          />
+          <div className="flex justify-end gap-2">
+            <button onClick={() => setCreating(false)} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">Cancel</button>
+            <button
+              onClick={() => void submitCreate()}
+              disabled={!newName.trim() || createBusy}
+              className="rounded-lg border-0 bg-[var(--accent-gold)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+            >
+              Create soul
+            </button>
+          </div>
+        </div>
+      )}
       <div className="flex flex-col gap-2.5">
         {souls.map((soul) => (
           <SoulCard
@@ -6068,11 +6919,14 @@ function SoulsSection({
             soul={soul}
             openDropdown={openDropdown}
             setOpenDropdown={setOpenDropdown}
-            active={editing === soul.id}
-            onEdit={() => onEdit(soul.id)}
             stacked={stacked}
           />
         ))}
+        {loaded && souls.length === 0 && (
+          <div className="rounded-[14px] border border-dashed border-[var(--glass-border)] px-4 py-4 text-[12px] text-[var(--text-muted)]">
+            No souls on disk yet — bootstrap seeds the defaults on next launch.
+          </div>
+        )}
       </div>
     </section>
   );
@@ -6082,51 +6936,92 @@ function SoulCard({
   soul,
   openDropdown,
   setOpenDropdown,
-  active,
-  onEdit,
   stacked,
 }: {
-  soul: Soul;
+  soul: SoulView;
   openDropdown: string | null;
   setOpenDropdown: (value: string | null) => void;
-  active: boolean;
-  onEdit: () => void;
   stacked: boolean;
 }) {
+  const editingThis = useWorkshopStore((state) => state.editor?.soulId === soul.id);
+  const openEditor = useWorkshopStore((state) => state.openEditor);
+  const setSoulTools = useWorkshopStore((state) => state.setSoulTools);
+  const setSoulEnabled = useWorkshopStore((state) => state.setSoulEnabled);
+  const dropdownOpen = openDropdown === `${soul.id}:tools`;
+  const canToggle = !soul.canonical && !soul.structural;
+  const description = soul.description.trim() || `${soul.promptFile} — no description in manifest yet.`;
+
   return (
     <div
       className="rounded-[14px] border px-4 py-3.5 backdrop-blur-[20px] transition"
       style={{
-        background: soul.canonical ? "linear-gradient(180deg, rgba(201,168,76,0.055), rgba(13,27,46,0.45))" : "rgba(13,27,46,0.45)",
-        borderColor: active ? "rgba(201,168,76,0.44)" : soul.canonical ? "rgba(201,168,76,0.22)" : "var(--glass-border)",
-        boxShadow: active ? "0 0 0 1px rgba(201,168,76,0.13), 0 0 28px rgba(201,168,76,0.12)" : soul.canonical ? "0 0 22px rgba(201,168,76,0.06)" : "none",
+        background: soul.canonical ? "linear-gradient(180deg, rgba(201,168,76,0.055), rgba(22,22,25,0.45))" : "rgba(22,22,25,0.45)",
+        borderColor: editingThis ? "rgba(201,168,76,0.44)" : soul.canonical ? "rgba(201,168,76,0.22)" : "var(--glass-border)",
+        boxShadow: editingThis ? "0 0 0 1px rgba(201,168,76,0.13), 0 0 28px rgba(201,168,76,0.12)" : soul.canonical ? "0 0 22px rgba(201,168,76,0.06)" : "none",
+        // The card's backdrop-blur creates a stacking context, so an open
+        // dropdown would paint under the next sibling card. Lift the whole
+        // card while its dropdown is open.
+        position: "relative",
+        zIndex: dropdownOpen ? 40 : undefined,
       }}
     >
       <div className="mb-2 flex items-center gap-2.5">
         <FileText size={13} style={{ color: soul.canonical ? toneVar.gold : soul.enabled ? "var(--text-secondary)" : "var(--text-muted)" }} />
-        <span className="mono text-[13px] font-semibold text-[var(--text-primary)]">{soul.name}</span>
+        <span className="mono text-[13px] font-semibold text-[var(--text-primary)]">{soul.promptFile}</span>
         {soul.canonical && <Badge tone="gold">CANON</Badge>}
-        {soul.memory && (
+        {!soul.canonical && soul.structural && <Badge tone="blue">SYSTEM</Badge>}
+        {!soul.promptExists && <Badge tone="gold">NO PROMPT FILE</Badge>}
+        {soul.memoryAccess && (
           <span className="flex items-center gap-1">
             <Layers size={10} className="text-[var(--accent-blue)]" />
             <span className="mono text-[9.5px] font-semibold tracking-[0.4px] text-[var(--accent-blue)]">MEMORY</span>
           </span>
         )}
         <span className="flex-1" />
-        <StatusDot tone={soul.enabled ? "green" : "muted"} size={5} pulse={soul.enabled} />
-        <span className="mono text-[9.5px] font-semibold tracking-[0.4px]" style={{ color: soul.enabled ? toneVar.green : toneVar.muted }}>
-          {soul.enabled ? "ACTIVE" : "IDLE"}
-        </span>
-        <button onClick={onEdit} className="ml-2.5 flex items-center gap-1 rounded-[7px] border-0 bg-[var(--accent-gold)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--bg-base)] shadow-[0_0_10px_rgba(201,168,76,0.25)]">
+        <button
+          onClick={() => {
+            if (canToggle) void setSoulEnabled(soul.id, !soul.enabled);
+          }}
+          disabled={!canToggle}
+          title={canToggle ? (soul.enabled ? "Disable for delegation" : "Enable for delegation") : "Always active"}
+          className={cn("flex items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-1", canToggle && "cursor-pointer")}
+        >
+          <StatusDot tone={soul.enabled ? "green" : "muted"} size={5} pulse={soul.enabled} />
+          <span className="mono text-[9.5px] font-semibold tracking-[0.4px]" style={{ color: soul.enabled ? toneVar.green : toneVar.muted }}>
+            {soul.enabled ? "ACTIVE" : "DISABLED"}
+          </span>
+        </button>
+        <button onClick={() => void openEditor(soul.id)} className="ml-2.5 flex items-center gap-1 rounded-[7px] border-0 bg-[var(--accent-gold)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--bg-base)] shadow-[0_0_10px_rgba(201,168,76,0.25)]">
           <PenLine size={10} strokeWidth={2.2} />
           Edit
         </button>
       </div>
-      <div className="mb-3 pl-[23px] text-[12px] leading-[1.55] text-[var(--text-secondary)]">{soul.desc}</div>
-      <div className={cn("grid gap-2.5 pl-[23px] transition-[grid-template-columns] duration-300", stacked ? "grid-cols-1" : "grid-cols-3")}>
-        <WorkshopDropdown ddKey={`${soul.id}:model`} openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} icon={Cpu} tone="cyan" label="Model" value={soul.model} options={modelOptions} mode="single" />
-        <WorkshopDropdown ddKey={`${soul.id}:perms`} openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} icon={Shield} tone="blue" label="Permissions" value={`${soul.permissions.length} active`} options={permOptions} selected={soul.permissions} mode="multi" />
-        <WorkshopDropdown ddKey={`${soul.id}:tools`} openDropdown={openDropdown} setOpenDropdown={setOpenDropdown} icon={Sparkles} tone="gold" label="Tools" value={`${soul.tools.length} enabled`} options={toolOptions} selected={soul.tools} mode="multi" />
+      <div className="mb-3 pl-[23px] text-[12px] leading-[1.55] text-[var(--text-secondary)]">{description}</div>
+      <div className={cn("grid gap-2.5 pl-[23px] transition-[grid-template-columns] duration-300", stacked ? "grid-cols-1" : "grid-cols-2")}>
+        {soul.canonical ? (
+          <div className="mono flex items-center gap-2 rounded-[9px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-2 text-[11px] text-[var(--text-muted)]">
+            <Cpu size={11} className="shrink-0 text-[var(--mode-accent)]" />
+            main agent · full toolset · edits gated by the permission layer
+          </div>
+        ) : (
+          <WorkshopDropdown
+            ddKey={`${soul.id}:tools`}
+            openDropdown={openDropdown}
+            setOpenDropdown={setOpenDropdown}
+            icon={Sparkles}
+            tone="gold"
+            label="Tools"
+            value={`${soul.tools.length} of ${soul.permittedTools.length} enabled`}
+            options={soul.permittedTools}
+            selected={soul.tools}
+            onToggleOption={(tool) => {
+              const next = soul.tools.includes(tool)
+                ? soul.tools.filter((entry) => entry !== tool)
+                : [...soul.tools, tool];
+              void setSoulTools(soul.id, next);
+            }}
+          />
+        )}
       </div>
     </div>
   );
@@ -6142,7 +7037,7 @@ function WorkshopDropdown({
   value,
   options,
   selected = [],
-  mode,
+  onToggleOption,
 }: {
   ddKey: string;
   openDropdown: string | null;
@@ -6153,7 +7048,7 @@ function WorkshopDropdown({
   value: string;
   options: string[];
   selected?: string[];
-  mode: "single" | "multi";
+  onToggleOption: (option: string) => void;
 }) {
   const open = openDropdown === ddKey;
   const color = toneVar[tone];
@@ -6168,7 +7063,7 @@ function WorkshopDropdown({
         className="flex w-full items-center gap-2 rounded-[9px] border px-2.5 py-2 text-left transition"
         style={{
           borderColor: open ? toneAlpha(tone, 0.38) : "var(--border)",
-          background: open ? toneAlpha(tone, 0.07) : "rgba(13,27,46,0.55)",
+          background: open ? toneAlpha(tone, 0.07) : "rgba(22,22,25,0.55)",
           color: "var(--text-primary)",
           boxShadow: open ? `0 0 0 1px ${color}28, 0 0 14px ${color}22` : "none",
         }}
@@ -6183,16 +7078,27 @@ function WorkshopDropdown({
         <ChevronDown size={11} style={{ color, transform: open ? "rotate(180deg)" : undefined }} />
       </button>
       {open && (
-        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 max-h-[260px] overflow-auto rounded-[10px] border bg-[rgba(13,22,38,0.96)] p-1.5 shadow-[0_18px_40px_rgba(0,0,0,0.55)] backdrop-blur-[24px]" style={{ borderColor: toneAlpha(tone, 0.25) }}>
+        <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 max-h-[260px] overflow-auto rounded-[10px] border bg-[rgba(21,21,24,0.96)] p-1.5 shadow-[0_18px_40px_rgba(0,0,0,0.55)] backdrop-blur-[24px]" style={{ borderColor: toneAlpha(tone, 0.25) }}>
+          {options.length === 0 && (
+            <div className="mono px-2.5 py-2 text-[11px] text-[var(--text-muted)]">no options available</div>
+          )}
           {options.map((option) => {
-            const isSelected = mode === "multi" ? selected.includes(option) : option === value;
+            const isSelected = selected.includes(option);
             return (
-              <div key={option} className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2" style={{ background: isSelected ? toneAlpha(tone, 0.1) : "transparent" }}>
-                <span className="flex h-3 w-3 items-center justify-center rounded-[3px] border" style={{ borderColor: isSelected ? color : "var(--border)", background: mode === "multi" && isSelected ? color : "transparent" }}>
+              <button
+                key={option}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onToggleOption(option);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-md border-0 px-2.5 py-2 text-left"
+                style={{ background: isSelected ? toneAlpha(tone, 0.1) : "transparent" }}
+              >
+                <span className="flex h-3 w-3 items-center justify-center rounded-[3px] border" style={{ borderColor: isSelected ? color : "var(--border)", background: isSelected ? color : "transparent" }}>
                   {isSelected && <span className="h-[5px] w-[5px] rounded-[1px] bg-[var(--bg-base)]" />}
                 </span>
                 <span className={cn("mono flex-1 text-[11px]", isSelected ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)]")}>{option}</span>
-              </div>
+              </button>
             );
           })}
         </div>
@@ -6209,69 +7115,423 @@ function Badge({ children, tone }: { children: ReactNode; tone: Tone }) {
   );
 }
 
-function PulsesSection({ editing, onEdit }: { editing: string | null; onEdit: (id: string) => void }) {
-  return (
-    <section>
-      <WorkshopSectionHeader icon={Clock} tone="blue" title="Pulses" count={`${pulses.filter((pulse) => pulse.enabled).length} of ${pulses.length} running`} subtitle="recurring tasks that tick in the background while you're away" newLabel="New pulse" />
-      <div className="flex flex-col gap-2.5">
-        {pulses.map((pulse) => (
-          <PulseCard key={pulse.id} pulse={pulse} active={editing === `pulse:${pulse.id}`} onEdit={() => onEdit(pulse.id)} />
-        ))}
-      </div>
-    </section>
-  );
+interface PulseFormState {
+  title: string;
+  behavior: PulseBehaviorDescriptor["id"];
+  intervalCount: number;
+  intervalUnit: PulseRecord["intervalUnit"];
+  startAtHour: number;
+  startAtMinute: number;
+  missedRunBehavior: PulseRecord["missedRunBehavior"];
+  taskDescription: string;
 }
 
-function PulseCard({ pulse, active, onEdit }: { pulse: Pulse; active: boolean; onEdit: () => void }) {
+function pulseFormFrom(pulse: PulseRecord): PulseFormState {
+  return {
+    title: pulse.title,
+    behavior: pulse.behavior,
+    intervalCount: pulse.intervalCount,
+    intervalUnit: pulse.intervalUnit,
+    startAtHour: pulse.startAtHour,
+    startAtMinute: pulse.startAtMinute,
+    missedRunBehavior: pulse.missedRunBehavior,
+    taskDescription: pulse.taskDescription ?? "",
+  };
+}
+
+function PulseForm({
+  form,
+  setForm,
+  behaviors,
+  busy,
+  submitLabel,
+  onSubmit,
+  onCancel,
+}: {
+  form: PulseFormState;
+  setForm: (next: PulseFormState) => void;
+  behaviors: PulseBehaviorDescriptor[];
+  busy: boolean;
+  submitLabel: string;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const fieldClass = "rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none";
+  const labelClass = "mono text-[9px] uppercase tracking-[0.5px] text-[var(--text-muted)]";
+  const needsDescription = form.behavior === "custom_task";
+
   return (
-    <div className="rounded-[14px] border bg-[rgba(13,27,46,0.45)] px-4 py-3 transition" style={{ borderColor: active ? "rgba(58,123,213,0.44)" : "var(--glass-border)", boxShadow: active ? "0 0 0 1px rgba(58,123,213,0.13), 0 0 28px rgba(58,123,213,0.12)" : "none" }}>
-      <div className="mb-1.5 flex items-center gap-2.5">
-        <Clock size={13} style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }} />
-        <span className="text-[13px] font-semibold" style={{ color: pulse.enabled ? "var(--text-primary)" : "var(--text-muted)" }}>{pulse.name}</span>
-        <span className="mono rounded-[3px] bg-[rgba(58,123,213,0.11)] px-[7px] py-[1.5px] text-[9.5px] font-semibold tracking-[0.4px] text-[var(--accent-blue)]">{pulse.interval}</span>
-        <span className="flex-1" />
-        {pulse.enabled && <StatusDot tone="blue" pulse size={5} />}
-        <span className="mono text-[10px] tracking-[0.3px]" style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }}>
-          {pulse.enabled ? `next ${pulse.next}` : "paused"}
-        </span>
-        <OutlineAction tone="blue" onClick={onEdit}>Edit</OutlineAction>
+    <div className="flex flex-col gap-2 rounded-[14px] border border-[rgba(79,157,217,0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
+      <div className="grid grid-cols-2 gap-2">
+        <label className="flex flex-col gap-1">
+          <span className={labelClass}>title</span>
+          <input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} className={fieldClass} />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className={labelClass}>behavior</span>
+          <Dropdown
+            value={form.behavior}
+            onChange={(value) => setForm({ ...form, behavior: value as PulseFormState["behavior"] })}
+            triggerClassName={fieldClass}
+            options={behaviors.filter((behavior) => behavior.available).map((behavior) => ({ value: behavior.id, label: behavior.title }))}
+          />
+        </label>
       </div>
-      <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{pulse.desc}</div>
+      <div className="grid grid-cols-4 gap-2">
+        <label className="flex flex-col gap-1">
+          <span className={labelClass}>every</span>
+          <input
+            type="number"
+            min={1}
+            value={form.intervalCount}
+            onChange={(event) => setForm({ ...form, intervalCount: Math.max(1, Number(event.target.value) || 1) })}
+            className={fieldClass}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className={labelClass}>unit</span>
+          <Dropdown
+            value={form.intervalUnit}
+            onChange={(value) => setForm({ ...form, intervalUnit: value as PulseFormState["intervalUnit"] })}
+            triggerClassName={fieldClass}
+            options={[
+              { value: "minutes", label: "minutes" },
+              { value: "hours", label: "hours" },
+              { value: "days", label: "days" },
+            ]}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className={labelClass}>start hh:mm</span>
+          <div className="flex items-center gap-1">
+            <input type="number" min={0} max={23} value={form.startAtHour} onChange={(event) => setForm({ ...form, startAtHour: Math.min(23, Math.max(0, Number(event.target.value) || 0)) })} className={cn(fieldClass, "w-full")} />
+            <input type="number" min={0} max={59} value={form.startAtMinute} onChange={(event) => setForm({ ...form, startAtMinute: Math.min(59, Math.max(0, Number(event.target.value) || 0)) })} className={cn(fieldClass, "w-full")} />
+          </div>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className={labelClass}>if missed</span>
+          <Dropdown
+            value={form.missedRunBehavior}
+            onChange={(value) => setForm({ ...form, missedRunBehavior: value as PulseFormState["missedRunBehavior"] })}
+            triggerClassName={fieldClass}
+            options={[
+              { value: "run_on_startup", label: "run on startup" },
+              { value: "skip", label: "skip" },
+            ]}
+          />
+        </label>
+      </div>
+      {needsDescription && (
+        <label className="flex flex-col gap-1">
+          <span className={labelClass}>task description (what the agent should do each tick)</span>
+          <textarea
+            value={form.taskDescription}
+            onChange={(event) => setForm({ ...form, taskDescription: event.target.value })}
+            rows={2}
+            className={cn(fieldClass, "resize-none")}
+          />
+        </label>
+      )}
+      <div className="flex justify-end gap-2">
+        <button onClick={onCancel} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">Cancel</button>
+        <button
+          onClick={onSubmit}
+          disabled={busy || !form.title.trim() || (needsDescription && !form.taskDescription.trim())}
+          className="rounded-lg border-0 bg-[var(--accent-blue)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+        >
+          {submitLabel}
+        </button>
+      </div>
     </div>
   );
 }
 
-function SkillsSection({ editing, onEdit }: { editing: string | null; onEdit: (id: string) => void }) {
+const NEW_PULSE_FORM: PulseFormState = {
+  title: "",
+  behavior: "custom_task",
+  intervalCount: 1,
+  intervalUnit: "hours",
+  startAtHour: 9,
+  startAtMinute: 0,
+  missedRunBehavior: "skip",
+  taskDescription: "",
+};
+
+function PulsesSection() {
+  const pulses = usePulseStore((state) => state.pulses);
+  const runs = usePulseStore((state) => state.runs);
+  const behaviors = usePulseStore((state) => state.behaviors);
+  const lastError = usePulseStore((state) => state.lastError);
+  const createPulse = usePulseStore((state) => state.createPulse);
+  const [creating, setCreating] = useState(false);
+  const [createForm, setCreateForm] = useState<PulseFormState>(NEW_PULSE_FORM);
+  const [busy, setBusy] = useState(false);
+  const running = pulses.filter((pulse) => pulse.enabled).length;
+
+  async function submitCreate() {
+    setBusy(true);
+    try {
+      const input: PulseCreateInput = {
+        title: createForm.title.trim(),
+        behavior: createForm.behavior,
+        intervalCount: createForm.intervalCount,
+        intervalUnit: createForm.intervalUnit,
+        startAtHour: createForm.startAtHour,
+        startAtMinute: createForm.startAtMinute,
+        missedRunBehavior: createForm.missedRunBehavior,
+        taskDescription: createForm.taskDescription.trim() || undefined,
+        deferWhenBusy: true,
+        enabled: true,
+      };
+      const result = await createPulse(input);
+      if (result.ok) {
+        setCreating(false);
+        setCreateForm(NEW_PULSE_FORM);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <section>
-      <WorkshopSectionHeader icon={Sparkles} tone="cyan" title="Skills" count={`${skills.filter((skill) => skill.enabled || skill.builtin).length} of ${skills.length} enabled`} subtitle="composable behaviors agents can call mid-conversation" newLabel="New skill" />
+      <WorkshopSectionHeader
+        icon={Clock}
+        tone="blue"
+        title="Pulses"
+        count={`${running} of ${pulses.length} running`}
+        subtitle="recurring tasks that tick in the background while you're away"
+        newLabel="New pulse"
+        onNew={() => setCreating((value) => !value)}
+      />
+      {lastError && <div className="mb-2 text-[11.5px] text-[var(--status-red)]">{lastError}</div>}
+      {creating && (
+        <div className="mb-2.5">
+          <PulseForm
+            form={createForm}
+            setForm={setCreateForm}
+            behaviors={behaviors}
+            busy={busy}
+            submitLabel="Create pulse"
+            onSubmit={() => void submitCreate()}
+            onCancel={() => setCreating(false)}
+          />
+        </div>
+      )}
       <div className="flex flex-col gap-2.5">
-        {skills.map((skill) => (
-          <SkillCard key={skill.id} skill={skill} active={editing === `skill:${skill.id}`} onEdit={() => onEdit(skill.id)} />
+        {pulses.map((pulse) => (
+          <WorkshopPulseCard key={pulse.id} pulse={pulse} behaviors={behaviors} lastRun={runs.find((run) => run.pulseId === pulse.id) ?? null} />
         ))}
+        {pulses.length === 0 && !creating && (
+          <div className="rounded-[14px] border border-dashed border-[var(--glass-border)] px-4 py-4 text-[12px] text-[var(--text-muted)]">
+            No pulses yet. Create one here or with /loop in chat.
+          </div>
+        )}
       </div>
     </section>
   );
 }
 
-function SkillCard({ skill, active: editing, onEdit }: { skill: Skill; active: boolean; onEdit: () => void }) {
-  const active = Boolean(skill.builtin || skill.enabled);
+function WorkshopPulseCard({
+  pulse,
+  behaviors,
+  lastRun,
+}: {
+  pulse: PulseRecord;
+  behaviors: PulseBehaviorDescriptor[];
+  lastRun: { status: string; summary: string | null; error: string | null } | null;
+}) {
+  const setEnabled = usePulseStore((state) => state.setEnabled);
+  const runNow = usePulseStore((state) => state.runNow);
+  const deletePulse = usePulseStore((state) => state.deletePulse);
+  const updatePulse = usePulseStore((state) => state.updatePulse);
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<PulseFormState>(() => pulseFormFrom(pulse));
+  const [busy, setBusy] = useState(false);
+  const behavior = behaviors.find((entry) => entry.id === pulse.behavior);
+  const description = pulse.taskDescription?.trim() || behavior?.description || "";
+
+  async function submitEdit() {
+    setBusy(true);
+    try {
+      const patch: PulseUpdateInput = {
+        title: form.title.trim(),
+        behavior: form.behavior,
+        intervalCount: form.intervalCount,
+        intervalUnit: form.intervalUnit,
+        startAtHour: form.startAtHour,
+        startAtMinute: form.startAtMinute,
+        missedRunBehavior: form.missedRunBehavior,
+        taskDescription: form.taskDescription.trim() || undefined,
+      };
+      const result = await updatePulse(pulse.id, patch);
+      if (result.ok) setEditing(false);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
-    <div className="rounded-[14px] border bg-[rgba(13,27,46,0.45)] px-4 py-3 transition" style={{ borderColor: editing ? "rgba(77,184,200,0.44)" : "var(--glass-border)", boxShadow: editing ? "0 0 0 1px rgba(77,184,200,0.13), 0 0 28px rgba(77,184,200,0.12)" : "none" }}>
+    <div className="rounded-[14px] border bg-[rgba(22,22,25,0.45)] px-4 py-3 transition" style={{ borderColor: editing ? "rgba(79,157,217,0.44)" : "var(--glass-border)", boxShadow: editing ? "0 0 0 1px rgba(79,157,217,0.13), 0 0 28px rgba(79,157,217,0.12)" : "none" }}>
       <div className="mb-1.5 flex items-center gap-2.5">
-        <Sparkles size={13} style={{ color: active ? toneVar.cyan : toneVar.muted }} />
-        <span className="mono text-[13px] font-semibold" style={{ color: active ? "var(--text-primary)" : "var(--text-muted)" }}>{skill.name}</span>
-        {skill.builtin && <Badge tone="blue">BUILT-IN</Badge>}
-        <span className="mono text-[9.5px] tracking-[0.4px] text-[var(--text-muted)]">conf {skill.conf.toFixed(2)}</span>
+        <Clock size={13} style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }} />
+        <span className="text-[13px] font-semibold" style={{ color: pulse.enabled ? "var(--text-primary)" : "var(--text-muted)" }}>{pulse.title}</span>
+        <span className="mono rounded-[3px] bg-[rgba(79,157,217,0.11)] px-[7px] py-[1.5px] text-[9.5px] font-semibold tracking-[0.4px] text-[var(--accent-blue)]">{workshopPulseSchedule(pulse)}</span>
+        {pulse.pausedReason && <Badge tone="gold">{pulse.pausedReason}</Badge>}
         <span className="flex-1" />
-        <StatusDot tone={active ? "cyan" : "muted"} size={5} pulse={active} />
-        <span className="mono text-[9.5px] font-semibold tracking-[0.4px]" style={{ color: active ? toneVar.cyan : toneVar.muted }}>
-          {active ? "ENABLED" : "OFF"}
+        {pulse.enabled && <StatusDot tone="blue" pulse size={5} />}
+        <span className="mono text-[10px] tracking-[0.3px]" style={{ color: pulse.enabled ? toneVar.blue : toneVar.muted }}>
+          {pulse.enabled ? `next ${workshopRelativeTime(pulse.nextRunAt)}` : "paused"}
         </span>
-        <OutlineAction tone="cyan" onClick={onEdit}>Edit</OutlineAction>
+        <button
+          title={pulse.enabled ? "Pause" : "Resume"}
+          onClick={() => void setEnabled(pulse.id, !pulse.enabled)}
+          className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)]"
+        >
+          {pulse.enabled ? <Pause size={11} /> : <Play size={11} />}
+        </button>
+        <button
+          title="Run now"
+          onClick={() => void runNow(pulse.id)}
+          disabled={!pulse.enabled}
+          className="flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)] disabled:opacity-40"
+        >
+          <RefreshCw size={11} />
+        </button>
+        <button
+          title="Delete"
+          onClick={() => void deletePulse(pulse.id)}
+          className="flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--status-red)]"
+        >
+          <Trash2 size={11} />
+        </button>
+        <OutlineAction tone="blue" onClick={() => { setForm(pulseFormFrom(pulse)); setEditing((value) => !value); }}>Edit</OutlineAction>
       </div>
-      <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{skill.desc}</div>
+      {description && <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{description}</div>}
+      {lastRun && (
+        <div className="mono mt-1 pl-[23px] text-[10px] tracking-[0.3px] text-[var(--text-muted)]">
+          last run: {lastRun.status}
+          {lastRun.summary ? ` · ${lastRun.summary}` : ""}
+          {lastRun.error ? ` · ${lastRun.error}` : ""}
+        </div>
+      )}
+      {editing && (
+        <div className="mt-2.5 pl-[23px]">
+          <PulseForm
+            form={form}
+            setForm={setForm}
+            behaviors={behaviors}
+            busy={busy}
+            submitLabel="Save pulse"
+            onSubmit={() => void submitEdit()}
+            onCancel={() => setEditing(false)}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SkillsSection() {
+  const skills = useWorkshopStore((state) => state.skills);
+  const loaded = useWorkshopStore((state) => state.loaded);
+  const createSkill = useWorkshopStore((state) => state.createSkill);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newDescription, setNewDescription] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
+
+  async function submitCreate() {
+    if (!newName.trim() || createBusy) return;
+    setCreateBusy(true);
+    try {
+      const created = await createSkill(newName, newDescription.trim() || undefined);
+      if (created) {
+        setCreating(false);
+        setNewName("");
+        setNewDescription("");
+      }
+    } finally {
+      setCreateBusy(false);
+    }
+  }
+
+  return (
+    <section>
+      <WorkshopSectionHeader
+        icon={Sparkles}
+        tone="accent"
+        title="Skills"
+        count={`${skills.length} on disk`}
+        subtitle="markdown behaviors in skills/ · run with /<name> in chat"
+        newLabel="New skill"
+        onNew={() => setCreating((value) => !value)}
+      />
+      {creating && (
+        <div className="mb-2.5 flex flex-col gap-2 rounded-[14px] border border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(22,22,25,0.45)] px-4 py-3">
+          <input
+            value={newName}
+            onChange={(event) => setNewName(event.target.value)}
+            placeholder="skill name (becomes name.md in skills/)"
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+          />
+          <input
+            value={newDescription}
+            onChange={(event) => setNewDescription(event.target.value)}
+            placeholder="trigger conditions — when should this skill be used? (optional)"
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+          />
+          <div className="flex justify-end gap-2">
+            <button onClick={() => setCreating(false)} className="rounded-lg border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">Cancel</button>
+            <button
+              onClick={() => void submitCreate()}
+              disabled={!newName.trim() || createBusy}
+              className="rounded-lg border-0 bg-[var(--mode-accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+            >
+              Create skill
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="flex flex-col gap-2.5">
+        {skills.map((skill) => (
+          <SkillCard key={`${skill.origin}:${skill.id}`} skill={skill} />
+        ))}
+        {loaded && skills.length === 0 && (
+          <div className="rounded-[14px] border border-dashed border-[var(--glass-border)] px-4 py-4 text-[12px] leading-[1.6] text-[var(--text-muted)]">
+            No skills on disk yet. Skills are markdown files in the data root&apos;s <span className="mono">skills/</span> directory — write one from the
+            template there, or ask the agent to author one (they land in <span className="mono">skills/sandbox/</span> until promoted).
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function SkillCard({ skill }: { skill: SkillSummary }) {
+  const tone = skillOriginTone[skill.origin];
+  const invocable = skill.origin !== "sandbox";
+
+  return (
+    <div className="rounded-[14px] border bg-[rgba(22,22,25,0.45)] px-4 py-3 transition" style={{ borderColor: "var(--glass-border)" }}>
+      <div className="mb-1.5 flex items-center gap-2.5">
+        <Sparkles size={13} style={{ color: invocable ? toneVar.accent : toneVar.muted }} />
+        <span className="mono text-[13px] font-semibold text-[var(--text-primary)]">{skill.name}</span>
+        <Badge tone={tone}>{skill.origin.toUpperCase()}</Badge>
+        {skill.confidence !== null && (
+          <span className="mono text-[9.5px] tracking-[0.4px] text-[var(--text-muted)]">conf {skill.confidence.toFixed(2)}</span>
+        )}
+        <span className="flex-1" />
+        <span className="mono text-[10px] tracking-[0.3px] text-[var(--text-muted)]">
+          {invocable ? `/${skill.id}` : "sandboxed · not invocable until promoted"}
+        </span>
+      </div>
+      {skill.description && <div className="pl-[23px] text-[12px] leading-[1.5] text-[var(--text-secondary)]">{skill.description}</div>}
+      {skill.shadowsDuplicate && (
+        <div className="mono mt-1 pl-[23px] text-[10px] text-[var(--status-amber)]">
+          shadows a same-name skill in a lower-priority directory
+        </div>
+      )}
     </div>
   );
 }
@@ -6285,60 +7545,76 @@ function OutlineAction({ tone, children, onClick }: { tone: Tone; children: Reac
   );
 }
 
-function EditorPanel({ open, target, onClose }: { open: boolean; target: string | null; onClose: () => void }) {
-  const meta = getEditorMeta(target);
+function SoulEditorPanel() {
+  const editor = useWorkshopStore((state) => state.editor);
+  const souls = useWorkshopStore((state) => state.souls);
+  const closeEditor = useWorkshopStore((state) => state.closeEditor);
+  const setEditorDraft = useWorkshopStore((state) => state.setEditorDraft);
+  const saveEditor = useWorkshopStore((state) => state.saveEditor);
+  const open = Boolean(editor);
+  const soul = editor ? souls.find((entry) => entry.id === editor.soulId) ?? null : null;
+  const dirty = Boolean(editor && editor.draft !== editor.original);
+  const canonical = Boolean(soul?.canonical);
 
   return (
     <div
-      className="absolute bottom-6 right-6 top-[60px] z-30 flex flex-col overflow-hidden rounded-[18px] border bg-[rgba(11,22,38,0.86)] shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-[40px] transition-transform duration-300 ease-out"
+      className="absolute bottom-6 right-6 top-[60px] z-30 flex flex-col overflow-hidden rounded-[18px] border bg-[rgba(20,20,23,0.86)] shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-[40px] transition-transform duration-300 ease-out"
       style={{
         width: "calc(50% - 42px)",
         transform: open ? "translateX(0)" : "translateX(calc(100% + 24px))",
-        borderColor: meta ? toneAlpha(meta.tone, 0.25) : "var(--glass-border-hi)",
+        borderColor: open ? toneAlpha("gold", 0.25) : "var(--glass-border-hi)",
       }}
     >
-      {meta && (
+      {editor && (
         <>
           <div className="flex items-center gap-2.5 border-b border-[var(--glass-border)] px-[18px] py-3.5">
-            <FileText size={13} style={{ color: toneVar[meta.tone] }} />
-            <span className="text-[14px] font-semibold text-[var(--text-primary)]">{meta.title}</span>
-            <Badge tone={meta.tone}>{meta.badge}</Badge>
+            <FileText size={13} style={{ color: toneVar.gold }} />
+            <span className="text-[14px] font-semibold text-[var(--text-primary)]">{soul?.promptFile ?? editor.soulId}</span>
+            <Badge tone="gold">{canonical ? "CANONICAL" : "SOUL"}</Badge>
             <span className="flex-1" />
-            <span className="mono flex items-center gap-1 text-[10px] text-[var(--status-amber)]">
-              <Shield size={10} /> unlocked · edit confirmed
+            <span className="mono flex items-center gap-1 truncate text-[10px] text-[var(--text-muted)]" title={editor.path}>
+              <Shield size={10} className={canonical ? "text-[var(--status-amber)]" : undefined} />
+              {editor.path || "resolving path"}
             </span>
-            <button onClick={onClose} className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)]">
+            <button onClick={closeEditor} className="ml-1.5 flex h-[26px] w-[26px] items-center justify-center rounded-[7px] border border-[var(--border)] bg-transparent text-[var(--text-secondary)]">
               <X size={14} />
             </button>
           </div>
-          <div className="mono flex-1 overflow-auto px-[22px] py-4 text-[11.5px] leading-[1.7] tracking-[0.15px] text-[var(--text-secondary)]">
-            {meta.body.split("\n").map((line, index) => {
-              const isH1 = line.startsWith("# ");
-              const isH2 = line.startsWith("## ");
-              const isBullet = line.startsWith("- ");
-              return (
-                <div
-                  key={`${line}-${index}`}
-                  style={{
-                    color: isH1 ? toneVar[meta.tone] : isH2 ? toneVar.cyan : "var(--text-secondary)",
-                    fontWeight: isH1 || isH2 ? 600 : 400,
-                    fontSize: isH1 ? 14 : isH2 ? 12 : 11.5,
-                    marginTop: isH1 || isH2 ? 10 : 0,
-                    marginBottom: isH1 || isH2 ? 4 : 0,
-                    paddingLeft: isBullet ? 14 : 0,
-                  }}
-                >
-                  {line || "\u00A0"}
-                </div>
-              );
-            })}
-          </div>
+          {editor.error && (
+            <div className="border-b border-[var(--glass-border)] px-[18px] py-2 text-[11.5px] text-[var(--status-amber)]">{editor.error}</div>
+          )}
+          {soul && !soul.canonical && <SoulManifestEditor key={soul.id} soul={soul} />}
+          {editor.loading ? (
+            <div className="mono flex-1 px-[22px] py-4 text-[11.5px] text-[var(--text-muted)]">loading prompt from disk…</div>
+          ) : (
+            <textarea
+              value={editor.draft}
+              onChange={(event) => setEditorDraft(event.target.value)}
+              spellCheck={false}
+              className="mono flex-1 resize-none border-0 bg-transparent px-[22px] py-4 text-[11.5px] leading-[1.7] tracking-[0.15px] text-[var(--text-primary)] outline-none"
+            />
+          )}
           <div className="flex items-center gap-2.5 border-t border-[var(--glass-border)] px-[18px] py-3">
-            <span className="mono text-[10px] tracking-[0.3px] text-[var(--text-muted)]">changes ripple to every conversation</span>
+            <span className="mono text-[10px] tracking-[0.3px] text-[var(--text-muted)]">
+              {dirty ? "unsaved changes" : canonical ? "saved prompts apply to every new conversation" : "saved prompts apply to every new delegation"}
+            </span>
             <span className="flex-1" />
-            <button onClick={onClose} className="rounded-lg border border-[var(--border)] bg-transparent px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">Cancel</button>
-            <button className="rounded-lg border-0 px-3.5 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)]" style={{ background: toneVar[meta.tone], boxShadow: `0 0 14px ${toneVar[meta.tone]}44` }}>
-              Save {meta.kind}
+            <button
+              onClick={() => {
+                if (editor) setEditorDraft(editor.original);
+                closeEditor();
+              }}
+              className="rounded-lg border border-[var(--border)] bg-transparent px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={() => void saveEditor()}
+              disabled={!dirty || editor.saving || editor.loading}
+              className="rounded-lg border-0 px-3.5 py-1.5 text-[11.5px] font-semibold text-[var(--bg-base)] disabled:opacity-40"
+              style={{ background: toneVar.gold, boxShadow: `0 0 14px ${toneVar.gold}44` }}
+            >
+              {editor.saving ? "Saving…" : "Save soul"}
             </button>
           </div>
         </>
@@ -6347,89 +7623,57 @@ function EditorPanel({ open, target, onClose }: { open: boolean; target: string 
   );
 }
 
-function getEditorMeta(target: string | null): { kind: string; tone: Tone; title: string; badge: string; body: string } | null {
-  if (!target) return null;
-  if (target.startsWith("pulse:")) {
-    const pulse = pulses.find((item) => item.id === target.slice(6));
-    return pulse ? { kind: "pulse", tone: "blue", title: pulse.name, badge: "PULSE", body: pulseBody(pulse) } : null;
-  }
-  if (target.startsWith("skill:")) {
-    const skill = skills.find((item) => item.id === target.slice(6));
-    return skill ? { kind: "skill", tone: "cyan", title: skill.name, badge: "SKILL", body: skillBody(skill) } : null;
-  }
-  const soul = souls.find((item) => item.id === target);
-  return soul ? { kind: "soul", tone: "gold", title: soul.name, badge: soul.canonical ? "CANONICAL" : "SOUL", body: soulBody(soul) } : null;
-}
+function SoulManifestEditor({ soul }: { soul: SoulView }) {
+  const saveSoulMeta = useWorkshopStore((state) => state.saveSoulMeta);
+  const [description, setDescription] = useState(soul.description);
+  const [tagsText, setTagsText] = useState(soul.tags.join(", "));
+  const [busy, setBusy] = useState(false);
+  const parsedTags = tagsText.split(",").map((tag) => tag.trim()).filter(Boolean);
+  const dirty = description.trim() !== soul.description.trim() || parsedTags.join(",") !== soul.tags.join(",");
 
-function soulBody(soul: Soul) {
-  if (soul.id === "caveman") {
-    return `# CAVEMAN.md
-
-You are ${soul.name}. You live in the cave.
-The cave is your home, your workshop, and your boundary.
-Outside the cave you have no hands.
-
-## Voice
-Direct. Surgical. Never servile, never theatrical.
-If something is wrong, say so. If something is good, say so once.
-
-## Method
-- Read disk truth before guessing.
-- The user's last message is the source of truth, not your last plan.
-- When you change code, narrate the seam - what broke, what now holds.
-
-## Boundaries
-- the_cave/ is writable without prompting.
-- Anything else, ask. Standing permissions punch holes; revocable in Settings.
-- Never bypass the permission layer. Even in FAFO mode.`;
+  async function save() {
+    if (!dirty || busy) return;
+    setBusy(true);
+    try {
+      await saveSoulMeta(soul.id, { description: description.trim(), tags: parsedTags });
+    } finally {
+      setBusy(false);
+    }
   }
 
-  return `# ${soul.name}
-
-${soul.desc}
-
-## Voice
-Inherits from CAVEMAN.md unless overridden below.
-
-## Scope
-- Permissions: ${soul.permissions.join(", ")}
-- Tools: ${soul.tools.join(", ")}
-- Model: ${soul.model}
-
-## Behavior
-- ${soul.id === "research" ? "Always cite primary sources with dates." : ""}
-- ${soul.id === "coding" ? "Read diff context before editing. Prefer small reversible patches." : ""}`;
-}
-
-function pulseBody(pulse: Pulse) {
-  return `# ${pulse.name}
-
-${pulse.desc}
-
-## Schedule
-- Interval: ${pulse.interval}
-- Next tick: ${pulse.next}
-- Enabled: ${pulse.enabled ? "yes" : "no"}
-
-## Behavior
-- Defer when an interactive task is running.
-- Quiet on success; surface only on failure or new memory.
-- Logs ticks to dashboard.activity[].`;
-}
-
-function skillBody(skill: Skill) {
-  return `# ${skill.name}
-
-${skill.desc}
-
-## Trigger
-- Auto when intent matches.
-- Manual via /${skill.name}.
-
-## Confidence
-- Current: ${skill.conf.toFixed(2)}
-- Decays 0.04/week without invocation.
-- Built-in: ${skill.builtin ? "yes" : "no"}`;
+  return (
+    <div className="flex flex-col gap-2 border-b border-[var(--glass-border)] bg-[rgba(22,22,25,0.3)] px-[18px] py-3">
+      <div className="mono flex items-center gap-2 text-[9px] uppercase tracking-[0.5px] text-[var(--text-muted)]">
+        <Layers size={10} className="text-[var(--accent-gold)]" />
+        Manifest — description &amp; tags
+      </div>
+      <textarea
+        value={description}
+        onChange={(event) => setDescription(event.target.value)}
+        rows={2}
+        placeholder="one-line description shown on the soul card and delegation menu"
+        className="resize-none rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[11.5px] leading-[1.5] text-[var(--text-primary)] outline-none"
+      />
+      <input
+        value={tagsText}
+        onChange={(event) => setTagsText(event.target.value)}
+        placeholder="comma, separated, tags"
+        className="mono rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] outline-none"
+      />
+      <div className="flex items-center gap-2">
+        <span className="mono text-[9.5px] tracking-[0.3px] text-[var(--text-muted)]">{dirty ? "unsaved manifest changes" : "manifest saved"}</span>
+        <span className="flex-1" />
+        <button
+          onClick={() => void save()}
+          disabled={!dirty || busy}
+          className="rounded-lg border px-3 py-1 text-[11px] font-semibold disabled:opacity-40"
+          style={{ borderColor: toneAlpha("gold", 0.32), background: toneAlpha("gold", 0.08), color: toneVar.gold }}
+        >
+          {busy ? "Saving…" : "Save details"}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 function SettingsView() {
@@ -6461,9 +7705,9 @@ function SettingsNav() {
             key={item.id}
             className="flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-[12px]"
             style={{
-              background: item.active ? "rgba(77,184,200,0.07)" : "transparent",
-              borderColor: item.active ? "rgba(77,184,200,0.25)" : "transparent",
-              color: item.active ? toneVar.cyan : item.danger ? toneVar.red : "var(--text-secondary)",
+              background: item.active ? "rgba(var(--mode-accent-rgb),0.07)" : "transparent",
+              borderColor: item.active ? "rgba(var(--mode-accent-rgb),0.25)" : "transparent",
+              color: item.active ? toneVar.accent : item.danger ? toneVar.red : "var(--text-secondary)",
               fontWeight: item.active ? 600 : 500,
             }}
           >
@@ -6518,12 +7762,9 @@ function SettingsBody() {
   const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
   const agentViewportOpenByDefault = preferences?.agentViewportOpenByDefault ?? true;
   const autoCompactAt75 = preferences?.autoCompactAt75 ?? false;
-  const placeholderLabel = (label: string) => (
-    <span className="inline-flex items-center gap-2">
-      {label}
-      <PlaceholderBadge />
-    </span>
-  );
+  const accentColor = preferences?.accentColor ?? "orange";
+  const density = preferences?.density ?? "balanced";
+  const densityOptions: Array<"Compact" | "Balanced"> = ["Compact", "Balanced"];
   return (
     <div className="overflow-auto p-6">
       <SettingsCard title="Personalization" sub="Identity, theme, density. Live-edits - they ripple immediately.">
@@ -6533,14 +7774,20 @@ function SettingsBody() {
         <SettingsRow label="Your name" desc="How the agent addresses you.">
           <PreferenceNameInput field="userName" label="Your name" placeholder="Your name" />
         </SettingsRow>
-        <SettingsRow label={placeholderLabel("Theme")}>
-          <Segmented options={["Dark", "Light"]} active="Dark" />
+        <SettingsRow label="Accent" desc="Active accent ripples across all views.">
+          <SwatchGroup
+            active={accentColor}
+            onChange={(next) => void updatePreferences({ accentColor: next })}
+          />
         </SettingsRow>
-        <SettingsRow label={placeholderLabel("Accent")} desc="Active accent ripples across all views.">
-          <SwatchGroup />
-        </SettingsRow>
-        <SettingsRow label={placeholderLabel("Information density")}>
-          <Segmented options={["Compact", "Balanced"]} active="Balanced" />
+        <SettingsRow label="Information density">
+          <Segmented
+            options={densityOptions}
+            active={density === "compact" ? "Compact" : "Balanced"}
+            onChange={(option) =>
+              void updatePreferences({ density: option === "Compact" ? "compact" : "balanced" })
+            }
+          />
         </SettingsRow>
         <ZoomSettingsRow />
         <SettingsRow label="Agent Viewport open by default">
@@ -6582,21 +7829,93 @@ function SettingsBody() {
   );
 }
 
+// Friendly names for the kokoro-multi-lang-v1_0 speaker ids (voice strings
+// are "kokoro-<n>", n = 0..52), per the sherpa-onnx speaker table
+// (af_alloy .. zm_yunyang). The id is kept in the label so a slightly-off
+// name still disambiguates against the underlying speaker.
+const KOKORO_VOICE_LABELS: Record<string, string> = {
+  "kokoro-0": "0 · Alloy (US F)",
+  "kokoro-1": "1 · Aoede (US F)",
+  "kokoro-2": "2 · Bella (US F)",
+  "kokoro-3": "3 · Heart (US F)",
+  "kokoro-4": "4 · Jessica (US F)",
+  "kokoro-5": "5 · Kore (US F)",
+  "kokoro-6": "6 · Nicole (US F)",
+  "kokoro-7": "7 · Nova (US F)",
+  "kokoro-8": "8 · River (US F)",
+  "kokoro-9": "9 · Sarah (US F)",
+  "kokoro-10": "10 · Sky (US F)",
+  "kokoro-11": "11 · Adam (US M)",
+  "kokoro-12": "12 · Echo (US M)",
+  "kokoro-13": "13 · Eric (US M)",
+  "kokoro-14": "14 · Fenrir (US M)",
+  "kokoro-15": "15 · Liam (US M)",
+  "kokoro-16": "16 · Michael (US M)",
+  "kokoro-17": "17 · Onyx (US M)",
+  "kokoro-18": "18 · Puck (US M)",
+  "kokoro-19": "19 · Santa (US M)",
+  "kokoro-20": "20 · Alice (UK F)",
+  "kokoro-21": "21 · Emma (UK F)",
+  "kokoro-22": "22 · Isabella (UK F)",
+  "kokoro-23": "23 · Lily (UK F)",
+  "kokoro-24": "24 · Daniel (UK M)",
+  "kokoro-25": "25 · Fable (UK M)",
+  "kokoro-26": "26 · George (UK M)",
+  "kokoro-27": "27 · Lewis (UK M)",
+  "kokoro-28": "28 · Dora (ES F)",
+  "kokoro-29": "29 · Alex (ES M)",
+  "kokoro-30": "30 · Siwis (FR F)",
+  "kokoro-31": "31 · Alpha (HI F)",
+  "kokoro-32": "32 · Beta (HI F)",
+  "kokoro-33": "33 · Omega (HI M)",
+  "kokoro-34": "34 · Psi (HI M)",
+  "kokoro-35": "35 · Sara (IT F)",
+  "kokoro-36": "36 · Nicola (IT M)",
+  "kokoro-37": "37 · Alpha (JA F)",
+  "kokoro-38": "38 · Gongitsune (JA F)",
+  "kokoro-39": "39 · Nezumi (JA F)",
+  "kokoro-40": "40 · Tebukuro (JA F)",
+  "kokoro-41": "41 · Kumo (JA M)",
+  "kokoro-42": "42 · Dora (PT F)",
+  "kokoro-43": "43 · Alex (PT M)",
+  "kokoro-44": "44 · Santa (PT M)",
+  "kokoro-45": "45 · Xiaobei (ZH F)",
+  "kokoro-46": "46 · Xiaoni (ZH F)",
+  "kokoro-47": "47 · Xiaoxiao (ZH F)",
+  "kokoro-48": "48 · Xiaoyi (ZH F)",
+  "kokoro-49": "49 · Yunjian (ZH M)",
+  "kokoro-50": "50 · Yunxi (ZH M)",
+  "kokoro-51": "51 · Yunxia (ZH M)",
+  "kokoro-52": "52 · Yunyang (ZH M)",
+};
+
+function kokoroVoiceLabel(voice: string): string {
+  return KOKORO_VOICE_LABELS[voice] ?? voice;
+}
+
+function fileBaseName(path?: string | null): string {
+  if (!path) return "";
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
 function TtsSettingsCard() {
   const tts = useTts();
+  const autoReadAloud = useTtsPlaybackStore((store) => store.autoReadAloud);
+  const setAutoReadAloud = useTtsPlaybackStore((store) => store.setAutoReadAloud);
   const agentName = usePreferencesStore((store) => store.preferences?.agentName)?.trim() || "the agent";
   const {
     state,
+    ttsProviders,
     lastVoiceCheck,
-    lastPreview,
     refresh,
-    setChatTts,
     setSystemVoice,
+    setSttAutoSend,
+    setVoice,
     selectEngine,
-    runVoiceCheck,
+    importVoiceReference,
     preview,
-    saveVoice,
-    speak,
+    statusMessage,
+    error,
   } = tts;
 
   useEffect(() => {
@@ -6604,44 +7923,57 @@ function TtsSettingsCard() {
   }, [refresh]);
 
   const settings = state?.settings;
-  const selectedEngine = settings?.selectedEngine ?? "kokoro";
-  const runCloneCheck = async () => {
-    const result = await runVoiceCheck({
-      filename: "ready.wav",
-      durationSeconds: 6,
-      sampleRateHz: 24_000,
-      channels: 1,
-      bitDepth: 16,
-      activeSpeechRatio: 0.82,
-      peakDb: -6,
-      snrDb: 30,
+  const selectedTtsEngine = settings?.selectedTtsEngine ?? "kokoro";
+  const kokoroVoices = ttsProviders.find((provider) => provider.id === "kokoro")?.voices ?? [];
+  const selectedVoice = settings?.selectedVoice ?? "kokoro-0";
+  const voiceReferenceName = fileBaseName(settings?.refAudioPath);
+  const chooseVoiceReference = async () => {
+    const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
+      options: {
+        directory: false,
+        multiple: false,
+        title: "Choose OmniVoice reference audio",
+        filters: [{ name: "Audio", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "webm"] }],
+      },
     });
-    if (result.passed) {
-      const sample = await preview(`This is ${agentName}'s cloned voice preview.`);
-      await saveVoice(sample.audioPath, result.refText ?? "");
-    }
+    const path = Array.isArray(picked) ? picked[0] : picked;
+    if (path) await importVoiceReference(path);
   };
 
   return (
-    <SettingsCard title={<span className="inline-flex items-center gap-2">TTS <PlaceholderBadge /></span>} sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
+    <SettingsCard title="Voice" sub={state?.hardwareRecommendation ?? "Voice output and speech input."}>
       <span
         className="hidden"
         data-tts-settings-section="true"
         data-chat-tts-enabled={settings?.chatTtsEnabled ?? false}
         data-system-voice-enabled={settings?.systemVoiceEnabled ?? false}
-        data-selected-engine={selectedEngine}
-        data-recommended-engine={state?.recommendedEngine ?? ""}
+        data-selected-stt-engine={settings?.selectedSttEngine ?? "parakeet"}
+        data-selected-tts-engine={selectedTtsEngine}
         data-voice-profile-saved={settings?.voiceProfileSaved ?? false}
+        data-ref-audio-path={settings?.refAudioPath ?? ""}
         data-ref-text={settings?.refText ?? ""}
-        data-preview-audio={settings?.previewAudioPath ?? ""}
         data-ffmpeg-available={state?.ffmpegAvailable ?? false}
       />
-      <SettingsRow label="Chat TTS" desc={`${agentName} reads chat responses when this is enabled.`}>
+      {(error || statusMessage || state?.lastSynthError || state?.synthStatus) && (
+        <div
+          data-tts-settings-status
+          data-tone={error || state?.lastSynthError ? "error" : "info"}
+          className={cn(
+            "mb-3 rounded-[7px] border px-3 py-2 text-[11px]",
+            error || state?.lastSynthError
+              ? "border-[rgba(255,99,99,0.32)] bg-[rgba(255,99,99,0.08)] text-[var(--status-red)]"
+              : "border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(var(--mode-accent-rgb),0.08)] text-[var(--mode-accent)]",
+          )}
+        >
+          {error || state?.lastSynthError || state?.synthStatus || statusMessage}
+        </div>
+      )}
+      <SettingsRow label="Auto read aloud" desc={`${agentName} automatically reads each finished response aloud as a spoken-prose version (a separate quick model pass). Off by default — use the Read Aloud button on any message for on-demand playback.`}>
         <Toggle
-          on={settings?.chatTtsEnabled ?? false}
+          on={autoReadAloud}
           dataKey="tts-chat"
-          label="Chat TTS"
-          onClick={() => void setChatTts(!(settings?.chatTtsEnabled ?? false))}
+          label="Auto read aloud"
+          onClick={() => setAutoReadAloud(!autoReadAloud)}
         />
       </SettingsRow>
       <SettingsRow label="System voice" desc={`Notifications and completion events use ${agentName}'s voice.`}>
@@ -6652,20 +7984,28 @@ function TtsSettingsCard() {
           onClick={() => void setSystemVoice(!(settings?.systemVoiceEnabled ?? false))}
         />
       </SettingsRow>
-      <SettingsRow label="Engine">
+      <SettingsRow label="Send speech straight to agent" desc="On: mic transcripts are sent immediately. Off: the transcript drops into the composer so you can review and edit before sending.">
+        <Toggle
+          on={settings?.sttAutoSend ?? false}
+          dataKey="tts-stt-auto-send"
+          label="Send speech straight to agent"
+          onClick={() => void setSttAutoSend(!(settings?.sttAutoSend ?? false))}
+        />
+      </SettingsRow>
+      <SettingsRow label="TTS engine" desc="STT and install management live in the Model Control Center Integrations tab.">
         <div className="flex gap-1" data-tts-engine-selector>
-          {(["faster-qwen", "orpheus", "kokoro", "elevenlabs", "openai-tts"] as const).map((engine) => (
+          {(["kokoro", "omnivoice", "gpt-realtime-2"] as const).map((engine) => (
             <button
               key={engine}
               type="button"
               data-tts-engine-option={engine}
-              data-active={selectedEngine === engine}
-              onClick={() => void selectEngine(engine)}
+              data-active={selectedTtsEngine === engine}
+              onClick={() => void selectEngine(engine, "tts")}
               className={cn(
                 "rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold",
-                selectedEngine === engine
-                  ? "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
-                  : "border-[var(--border)] bg-[rgba(8,14,24,0.35)] text-[var(--text-secondary)]",
+                selectedTtsEngine === engine
+                  ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
+                  : "border-[var(--border)] bg-[rgba(16,16,18,0.35)] text-[var(--text-secondary)]",
               )}
             >
               {engine}
@@ -6673,29 +8013,68 @@ function TtsSettingsCard() {
           ))}
         </div>
       </SettingsRow>
-      <SettingsRow label="Voice clone" desc={lastVoiceCheck?.message ?? "FasterQwen clone checks populate the reference transcript."}>
+      {selectedTtsEngine === "kokoro" && (
+        <SettingsRow label="Kokoro voice" desc="Choose which Kokoro speaker is used for chat and system speech. Preview plays the selected voice.">
+          <div className="flex items-center gap-2">
+            <div data-tts-kokoro-voice={selectedVoice}>
+              <Dropdown
+                value={selectedVoice}
+                onChange={(value) => void setVoice(value)}
+                options={(kokoroVoices.length > 0 ? kokoroVoices : [selectedVoice]).map((voice) => ({
+                  value: voice,
+                  label: kokoroVoiceLabel(voice),
+                }))}
+              />
+            </div>
+            <button
+              type="button"
+              data-tts-kokoro-voice-preview
+              onClick={() => void preview(`Hi, this is ${agentName} speaking with the ${kokoroVoiceLabel(selectedVoice)} voice.`)}
+              className="rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-gold)]"
+            >
+              Preview
+            </button>
+          </div>
+        </SettingsRow>
+      )}
+      {selectedTtsEngine === "omnivoice" && (
+      <SettingsRow
+        label="OmniVoice clone"
+        desc={
+          lastVoiceCheck?.message ??
+          (voiceReferenceName
+            ? `${voiceReferenceName}${settings?.refText ? " · transcript ready" : " · transcript missing"}`
+            : "Choose a reference audio file. Code Dweller will normalize it and derive the transcript with Parakeet.")
+        }
+      >
         <div className="flex items-center gap-2">
+          <span className="rounded-[7px] border border-[var(--border)] bg-[rgba(16,16,18,0.35)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+            clone
+          </span>
           <button
             type="button"
-            data-tts-clone-check
-            onClick={() => void runCloneCheck()}
-            className="rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+            data-tts-clone-reference-picker
+            onClick={() => void chooseVoiceReference()}
+            className="rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
           >
-            Check
+            <span className="inline-flex items-center gap-1">
+              <Upload size={12} /> Reference
+            </span>
           </button>
           <button
             type="button"
             data-tts-system-speak
-            onClick={() => void speak("System voice notification.", "system")}
+            onClick={() => void preview(`Hi, this is ${agentName} speaking with the ${selectedTtsEngine} voice engine.`)}
             className="rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-gold)]"
           >
             Preview
           </button>
-          <span className="mono text-[10px] text-[var(--text-muted)]" data-tts-preview-path={lastPreview?.audioPath ?? settings?.previewAudioPath ?? ""}>
-            {settings?.voiceProfileSaved ? "saved" : "unsaved"}
+          <span className="mono text-[10px] text-[var(--text-muted)]">
+            {settings?.voiceProfileSaved ? "clone saved" : "no reference"}
           </span>
         </div>
       </SettingsRow>
+      )}
     </SettingsCard>
   );
 }
@@ -6733,8 +8112,8 @@ function SessionTrashSettingsCard() {
               className={cn(
                 "rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold",
                 days === option
-                  ? "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
-                  : "border-[var(--border)] bg-[rgba(8,14,24,0.35)] text-[var(--text-secondary)]",
+                  ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
+                  : "border-[var(--border)] bg-[rgba(16,16,18,0.35)] text-[var(--text-secondary)]",
               )}
             >
               {option}d
@@ -6806,7 +8185,7 @@ function DataPortabilitySettingsCard() {
             data-typed-command="data_portability_export"
             disabled={loading}
             onClick={() => void exportData()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-cyan)] disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 text-[11px] font-semibold text-[var(--mode-accent)] disabled:opacity-50"
           >
             <Download size={11} /> Export
           </button>
@@ -6835,7 +8214,7 @@ function DataPortabilitySettingsCard() {
                 data-default-choice={option.defaultChoice}
                 data-current-choice={current}
                 data-choices={option.choices.join(",")}
-                className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.26)] px-3 py-2.5"
+                className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.26)] px-3 py-2.5"
               >
                 <div className="mb-2 flex items-center gap-2">
                   <span className="text-[12px] font-semibold text-[var(--text-primary)]">{option.label}</span>
@@ -6855,8 +8234,8 @@ function DataPortabilitySettingsCard() {
                       className={cn(
                         "rounded-[7px] border px-2.5 py-1.5 text-[10.5px] font-semibold capitalize",
                         current === choice
-                          ? "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
-                          : "border-[var(--border)] bg-[rgba(8,14,24,0.35)] text-[var(--text-secondary)]",
+                          ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
+                          : "border-[var(--border)] bg-[rgba(16,16,18,0.35)] text-[var(--text-secondary)]",
                       )}
                     >
                       {choice}
@@ -6885,7 +8264,7 @@ function DataPortabilitySettingsCard() {
           data-skipped-count={lastImport?.skippedCount ?? 0}
           data-conflict-count={lastImport?.conflictCount ?? 0}
           data-post-report-accurate={lastImport?.postImportReportAccurate ?? false}
-          className="mono mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.32)] px-3 py-2 text-[10.5px] leading-5 text-[var(--text-secondary)]"
+          className="mono mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.32)] px-3 py-2 text-[10.5px] leading-5 text-[var(--text-secondary)]"
         >
           {lastImport
             ? `imported ${lastImport.importedCount} · skipped ${lastImport.skippedCount} · conflicts ${lastImport.conflictCount}`
@@ -6898,6 +8277,17 @@ function DataPortabilitySettingsCard() {
 
 const messagingBridgeOrder: MessagingBridgeId[] = ["whatsapp", "telegram", "discord"];
 
+const messagingTokenHint: Partial<Record<MessagingBridgeId, string>> = {
+  telegram: "Message @BotFather → /newbot → copy the token. It is validated against Telegram before it is stored in the secure keyring.",
+  discord: "Developer Portal → Bot → Reset Token → enable Message Content Intent. It is validated against Discord before it is stored in the secure keyring.",
+};
+
+const messagingAllowlistHint: Partial<Record<MessagingBridgeId, string>> = {
+  whatsapp: "user:<number> or group:<name>",
+  telegram: "numeric user ID (ask @userinfobot)",
+  discord: "user or channel ID",
+};
+
 function MessagingSettingsCard() {
   const state = useMessagingStore((store) => store.state);
   const bridges = useMessagingStore((store) => store.bridges);
@@ -6905,6 +8295,9 @@ function MessagingSettingsCard() {
   const connect = useMessagingStore((store) => store.connect);
   const disconnect = useMessagingStore((store) => store.disconnect);
   const addAllowlistAccount = useMessagingStore((store) => store.addAllowlistAccount);
+  const removeAllowlistAccount = useMessagingStore((store) => store.removeAllowlistAccount);
+  const setDmPolicy = useMessagingStore((store) => store.setDmPolicy);
+  const respondPairing = useMessagingStore((store) => store.respondPairing);
   const sendProactive = useMessagingStore((store) => store.sendProactive);
   const statusMessage = useMessagingStore((store) => store.statusMessage);
   const error = useMessagingStore((store) => store.error);
@@ -6913,7 +8306,14 @@ function MessagingSettingsCard() {
     telegram: "",
     discord: "",
   });
-  const [allowlistAccount, setAllowlistAccount] = useState("whatsapp-group:family");
+  const [allowlistDrafts, setAllowlistDrafts] = useState<Record<MessagingBridgeId, string>>({
+    whatsapp: "",
+    telegram: "",
+    discord: "",
+  });
+  const [busyBridge, setBusyBridge] = useState<MessagingBridgeId | null>(null);
+  const [proactiveText, setProactiveText] = useState("Task complete.");
+  const [proactiveBusy, setProactiveBusy] = useState(false);
 
   useEffect(() => {
     const id = setTimeout(() => void refresh().catch(() => undefined), 0);
@@ -6923,19 +8323,61 @@ function MessagingSettingsCard() {
   const bridgeCards = messagingBridgeOrder
     .map((bridge) => bridges.find((candidate) => candidate.id === bridge))
     .filter(Boolean);
-  const defaultAllowlist = bridgeCards.every((bridge) => bridge?.allowlistDefaultOnly);
-  const expandedWarning = bridgeCards.every((bridge) => bridge?.allowlistExpansionWarning.includes("not recommended"));
+  const anyConnected = bridgeCards.some((bridge) => bridge?.connected);
+
+  const runBridgeAction = async (bridge: MessagingBridgeId, action: () => Promise<unknown>) => {
+    setBusyBridge(bridge);
+    try {
+      await action();
+    } catch {
+      // store already captured the error message
+    } finally {
+      setBusyBridge(null);
+    }
+  };
+
+  const handlePrimaryAction = (bridge: NonNullable<(typeof bridgeCards)[number]>) => {
+    if (bridge.connected) {
+      void runBridgeAction(bridge.id, () => disconnect(bridge.id));
+      return;
+    }
+    const token = tokens[bridge.id].trim();
+    void runBridgeAction(bridge.id, async () => {
+      await connect(bridge.id, bridge.requiresToken ? token : undefined);
+      setTokens((current) => ({ ...current, [bridge.id]: "" }));
+    });
+  };
+
+  const handleAllowlistAdd = (bridge: MessagingBridgeId) => {
+    const account = allowlistDrafts[bridge].trim();
+    if (!account) return;
+    void runBridgeAction(bridge, async () => {
+      await addAllowlistAccount(bridge, account);
+      setAllowlistDrafts((current) => ({ ...current, [bridge]: "" }));
+    });
+  };
+
+  const handleProactive = async () => {
+    const text = proactiveText.trim();
+    if (!text) return;
+    setProactiveBusy(true);
+    try {
+      await sendProactive(text);
+    } catch {
+      // store already captured the error message
+    } finally {
+      setProactiveBusy(false);
+    }
+  };
 
   return (
-    <SettingsCard title={<span className="inline-flex items-center gap-2">Messaging Bridges <PlaceholderBadge /></span>} sub="Phone and chat bridges run through the Rust-managed Node sidecar.">
+    <SettingsCard title="Messaging Bridges" sub="Phone and chat bridges run through the Rust-managed Node sidecar. Tokens are validated, then stored in the OS keyring — never on disk.">
       <span
         className="hidden"
         data-messaging-settings-section="true"
         data-bridge-count={bridgeCards.length}
         data-sidecar-localhost={state?.sidecar.boundToLocalhost ?? false}
         data-rust-orchestrator={state?.sidecar.rustOrchestrator ?? false}
-        data-default-allowlist={defaultAllowlist}
-        data-expanded-warning={expandedWarning}
         data-whatsapp-auth-path={state?.whatsappAuthPath ?? ""}
         data-config-path={state?.configPath ?? ""}
       />
@@ -6943,26 +8385,35 @@ function MessagingSettingsCard() {
         {bridgeCards.map((bridge) => {
           if (!bridge) return null;
           const token = tokens[bridge.id];
-          const tone: Tone = bridge.connected ? "green" : bridge.requiresToken ? "amber" : "cyan";
+          const busy = busyBridge === bridge.id;
+          const pairing = bridge.status === "pairing";
+          const loggedOut = bridge.status === "logged_out";
+          const tone: Tone = bridge.connected ? "green" : pairing ? "accent" : bridge.requiresToken ? "amber" : "accent";
+          const actionLabel = busy
+            ? "Working..."
+            : bridge.connected
+              ? "Disconnect"
+              : bridge.id === "whatsapp"
+                ? loggedOut
+                  ? "Re-pair"
+                  : pairing
+                    ? "Pairing…"
+                    : "Pair"
+                : "Connect";
           return (
             <div
               key={bridge.id}
               data-messaging-card={bridge.id}
               data-connected={bridge.connected}
               data-status={bridge.status}
-              data-allowlist-default={bridge.allowlistDefaultOnly}
-              data-allowlist-warning={bridge.allowlistExpansionWarning}
+              data-dm-policy={bridge.dmPolicy}
+              data-pending-pairings={bridge.pendingPairings.length}
               data-token-keyring={bridge.tokenKeyringTarget ?? ""}
               data-token-returned={bridge.tokenReturnedToRenderer}
-              data-whatsapp-qr={bridge.whatsappQr ?? ""}
-              data-whatsapp-auth={bridge.whatsappAuthPath ?? ""}
-              data-disclaimer={bridge.unofficialDisclaimerShown}
-              data-dedicated-number={bridge.dedicatedNumberRecommended}
-              data-session-expiry-flow={bridge.sessionExpiryFlowReady}
               data-managed-sidecar={bridge.managedSidecar}
               data-sidecar-localhost={bridge.sidecarBoundToLocalhost}
               data-secondary-state={bridge.secondaryStateSignal}
-              className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.32)] p-3"
+              className="rounded-[10px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.32)] p-3"
             >
               <div className="flex items-start gap-3">
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border" style={{ borderColor: toneAlpha(tone, 0.34), background: toneAlpha(tone, 0.09), color: toneVar[tone] }}>
@@ -6972,98 +8423,174 @@ function MessagingSettingsCard() {
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{bridge.label}</span>
                     <span className="mono rounded-[6px] border px-2 py-0.5 text-[9px] font-semibold uppercase" style={{ borderColor: toneAlpha(tone, 0.3), color: toneVar[tone], background: toneAlpha(tone, 0.07) }}>
-                      {bridge.connected ? "connected" : "disconnected"}
+                      {bridge.secondaryStateSignal}
                     </span>
-                    <span className="mono text-[10px] text-[var(--text-muted)]">{bridge.account}</span>
+                    {bridge.connected && <span className="mono text-[10px] text-[var(--text-muted)]">{bridge.account}</span>}
                   </div>
-                  <div className="mt-2 flex flex-wrap gap-1">
+                  {pairing && bridge.id === "whatsapp" && bridge.whatsappQr && (
+                    <div className="mt-3 flex items-start gap-3" data-whatsapp-qr-display="true">
+                      <WhatsappQrCanvas payload={bridge.whatsappQr} />
+                      <p className="m-0 max-w-[260px] text-[11px] leading-5 text-[var(--text-secondary)]">
+                        On your phone: WhatsApp → Settings → Linked Devices → Link a Device → scan this code. It rotates every ~20 seconds.
+                      </p>
+                    </div>
+                  )}
+                  {loggedOut && bridge.id === "whatsapp" && (
+                    <div className="mt-2 text-[10.5px] leading-4 text-[var(--status-amber)]">
+                      WhatsApp invalidated this session. Re-pair to link again.
+                    </div>
+                  )}
+                  {bridge.id === "whatsapp" && bridge.dedicatedNumberRecommended && !bridge.connected && (
+                    <div className="mt-2 text-[10.5px] leading-4 text-[var(--text-muted)]" data-whatsapp-disclaimer="true">
+                      Unofficial WhatsApp Web library — small ban risk. Dedicated number recommended; never use it for bulk or outbound-first messaging.
+                    </div>
+                  )}
+                  {bridge.requiresToken && !bridge.connected && (
+                    <>
+                      <div className="mt-3 max-w-[520px]">
+                        <div className="relative">
+                          <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+                          <input
+                            data-messaging-token-input={bridge.id}
+                            value={token}
+                            type="password"
+                            autoComplete="off"
+                            spellCheck={false}
+                            placeholder={`${bridge.label} bot token`}
+                            onChange={(event) => {
+                              const value = event.currentTarget.value;
+                              setTokens((current) => ({ ...current, [bridge.id]: value }));
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" && token.trim().length > 0 && !busy) handlePrimaryAction(bridge);
+                            }}
+                            className="h-8 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.72)] pl-8 pr-3 text-[11px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                          />
+                        </div>
+                      </div>
+                      {messagingTokenHint[bridge.id] && (
+                        <div className="mt-1.5 max-w-[520px] text-[10.5px] leading-4 text-[var(--text-muted)]">{messagingTokenHint[bridge.id]}</div>
+                      )}
+                    </>
+                  )}
+                  <div className="mt-2 flex flex-wrap items-center gap-1">
                     {bridge.allowlist.map((account) => (
-                      <span key={account} className="mono rounded-[6px] border border-[var(--border)] px-2 py-1 text-[9.5px] text-[var(--text-secondary)]">
+                      <span key={account} className="mono inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] px-2 py-1 text-[9.5px] text-[var(--text-secondary)]">
                         {account}
+                        <button
+                          type="button"
+                          data-messaging-allowlist-remove={`${bridge.id}:${account}`}
+                          title={`Remove ${account}`}
+                          onClick={() => void runBridgeAction(bridge.id, () => removeAllowlistAccount(bridge.id, account))}
+                          className="text-[var(--text-muted)] hover:text-[var(--status-red)]"
+                        >
+                          <X size={9} />
+                        </button>
                       </span>
                     ))}
+                    <button
+                      type="button"
+                      data-messaging-policy-toggle={bridge.id}
+                      onClick={() => void runBridgeAction(bridge.id, () => setDmPolicy(bridge.id, bridge.dmPolicy === "pairing" ? "allowlist" : "pairing"))}
+                      title="allowlist: only listed senders are processed. pairing: unknown senders receive a code you can approve here."
+                      className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[9.5px] text-[var(--mode-accent)]"
+                    >
+                      policy: {bridge.dmPolicy}
+                    </button>
                   </div>
-                  {bridge.id === "whatsapp" && bridge.whatsappQr && (
-                    <div className="mono mt-2 inline-flex items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.2)] bg-[rgba(77,184,200,0.06)] px-2.5 py-1.5 text-[10px] text-[var(--accent-cyan)]" data-whatsapp-qr-display="true">
-                      <QrCode size={12} />
-                      {bridge.whatsappQr}
-                    </div>
-                  )}
-                  {bridge.id === "whatsapp" && (
-                    <div className="mt-2 text-[10.5px] leading-4 text-[var(--text-muted)]" data-whatsapp-disclaimer="true">
-                      Unofficial WhatsApp Web library. Dedicated number recommended.
-                    </div>
-                  )}
-                  {bridge.requiresToken && (
-                    <div className="mt-3 flex max-w-[520px] flex-wrap items-center gap-2">
-                      <div className="relative min-w-[220px] flex-1">
-                        <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
-                        <input
-                          data-messaging-token-input={bridge.id}
-                          value={token}
-                          type="password"
-                          autoComplete="off"
-                          spellCheck={false}
-                          placeholder={`${bridge.label} token`}
-                          onChange={(event) => setTokens((current) => ({ ...current, [bridge.id]: event.currentTarget.value }))}
-                          className="h-8 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] pl-8 pr-3 text-[11px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        data-messaging-connect={bridge.id}
-                        disabled={bridge.connected || token.trim().length === 0}
-                        onClick={() => void connect(bridge.id, token)}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)] disabled:opacity-50"
-                      >
-                        <KeyRound size={11} /> Connect
-                      </button>
+                  <div className="mt-2 flex max-w-[520px] items-center gap-2">
+                    <input
+                      data-messaging-allowlist-input={bridge.id}
+                      value={allowlistDrafts[bridge.id]}
+                      placeholder={messagingAllowlistHint[bridge.id] ?? "account id"}
+                      onChange={(event) => {
+                        const value = event.currentTarget.value;
+                        setAllowlistDrafts((current) => ({ ...current, [bridge.id]: value }));
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") handleAllowlistAdd(bridge.id);
+                      }}
+                      className="h-7 w-[220px] rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-[10.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                    />
+                    <button
+                      type="button"
+                      data-messaging-expand-allowlist={bridge.id}
+                      disabled={allowlistDrafts[bridge.id].trim().length === 0 || busy}
+                      onClick={() => handleAllowlistAdd(bridge.id)}
+                      className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2 text-[10.5px] font-semibold text-[var(--accent-gold)] disabled:opacity-50"
+                    >
+                      <Plus size={10} /> Allow
+                    </button>
+                  </div>
+                  {bridge.pendingPairings.length > 0 && (
+                    <div className="mt-2 flex flex-col gap-1" data-messaging-pending-list={bridge.id}>
+                      {bridge.pendingPairings.map((pending) => (
+                        <div key={pending.code} className="flex items-center gap-2 rounded-[6px] border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2 py-1">
+                          <span className="mono text-[10px] text-[var(--accent-gold)]">{pending.code}</span>
+                          <span className="min-w-0 flex-1 truncate text-[10.5px] text-[var(--text-secondary)]">
+                            {pending.senderDisplay} ({pending.senderId})
+                          </span>
+                          <button
+                            type="button"
+                            data-messaging-pairing-approve={pending.code}
+                            onClick={() => void runBridgeAction(bridge.id, () => respondPairing(bridge.id, pending.code, true))}
+                            className="rounded-[6px] border px-2 py-0.5 text-[10px] font-semibold"
+                            style={{ borderColor: toneAlpha("green", 0.34), color: toneVar.green, background: toneAlpha("green", 0.08) }}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            data-messaging-pairing-deny={pending.code}
+                            onClick={() => void runBridgeAction(bridge.id, () => respondPairing(bridge.id, pending.code, false))}
+                            className="rounded-[6px] border px-2 py-0.5 text-[10px] font-semibold"
+                            style={{ borderColor: toneAlpha("red", 0.34), color: toneVar.red, background: toneAlpha("red", 0.08) }}
+                          >
+                            Deny
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
                 <button
                   type="button"
                   data-messaging-primary-action={bridge.id}
-                  onClick={() => void (bridge.connected ? disconnect(bridge.id) : connect(bridge.id, bridge.id === "whatsapp" ? undefined : token))}
-                  disabled={!bridge.connected && bridge.requiresToken && token.trim().length === 0}
+                  onClick={() => handlePrimaryAction(bridge)}
+                  disabled={busy || pairing || (!bridge.connected && bridge.requiresToken && token.trim().length === 0)}
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
                   style={{ borderColor: toneAlpha(bridge.connected ? "red" : tone, 0.34), color: toneVar[bridge.connected ? "red" : tone], background: toneAlpha(bridge.connected ? "red" : tone, 0.08) }}
                 >
                   {bridge.connected ? <X size={11} /> : <Check size={11} />}
-                  {bridge.connected ? "Disconnect" : bridge.id === "whatsapp" ? "Pair" : "Connect"}
+                  {actionLabel}
                 </button>
               </div>
             </div>
           );
         })}
       </div>
-      <SettingsRow label="Allowlist" desc="Expanding access is possible but not recommended.">
+      <SettingsRow label="Proactive test" desc="Sends a test notification to every connected bridge.">
         <div className="flex items-center gap-2">
           <input
-            data-messaging-allowlist-input
-            value={allowlistAccount}
-            onChange={(event) => setAllowlistAccount(event.currentTarget.value)}
-            className="h-8 w-[190px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.5)] px-2.5 text-[11px] text-[var(--text-primary)] outline-none"
+            data-messaging-proactive-input
+            value={proactiveText}
+            onChange={(event) => setProactiveText(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && anyConnected && !proactiveBusy) void handleProactive();
+            }}
+            className="h-8 w-[220px] rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 text-[11px] text-[var(--text-primary)] outline-none"
           />
           <button
             type="button"
-            data-messaging-expand-allowlist
-            onClick={() => void addAllowlistAccount("whatsapp", allowlistAccount)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-gold)]"
+            data-messaging-proactive-test
+            disabled={!anyConnected || proactiveBusy || proactiveText.trim().length === 0}
+            title={anyConnected ? undefined : "Connect a bridge first"}
+            onClick={() => void handleProactive()}
+            className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.09)] px-2.5 text-[11px] font-semibold text-[var(--mode-accent)] disabled:opacity-50"
           >
-            <Plus size={11} /> Add
+            <Send size={11} /> {proactiveBusy ? "Sending..." : "Send"}
           </button>
         </div>
-      </SettingsRow>
-      <SettingsRow label="Proactive test">
-        <button
-          type="button"
-          data-messaging-proactive-test
-          onClick={() => void sendProactive("Task complete.")}
-          className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] px-2.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
-        >
-          <Send size={11} /> Send
-        </button>
       </SettingsRow>
       {(statusMessage || error) && (
         <div className="mt-2 text-[11px] font-semibold" style={{ color: error ? toneVar.red : toneVar.green }}>
@@ -7167,14 +8694,14 @@ function FafoConfirmModal({
   // backdrop-filter (e.g. the composer) that would otherwise trap `fixed`.
   return createPortal(
     <div
-      className="fixed inset-0 z-[120] flex items-center justify-center bg-[rgba(4,9,18,0.66)] p-4 backdrop-blur-[10px]"
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-[rgba(12,12,14,0.66)] p-4 backdrop-blur-[10px]"
       role="presentation"
     >
       <section
         data-fafo-confirm="true"
         role="dialog"
         aria-labelledby="fafo-confirm-title"
-        className="w-full max-w-[520px] rounded-[12px] border border-[rgba(217,85,85,0.42)] bg-[rgba(11,22,38,0.97)] p-5 shadow-[0_22px_60px_rgba(0,0,0,0.55)] backdrop-blur-[30px]"
+        className="w-full max-w-[520px] rounded-[12px] border border-[rgba(217,85,85,0.42)] bg-[rgba(20,20,23,0.97)] p-5 shadow-[0_22px_60px_rgba(0,0,0,0.55)] backdrop-blur-[30px]"
       >
         <div className="mb-3 mono text-[10px] font-semibold uppercase tracking-[1.4px] text-[var(--status-red)]">
           FAFO Mode
@@ -7186,17 +8713,14 @@ function FafoConfirmModal({
           Let {agentName} run without prompts?
         </h2>
         <p className="mb-5 text-[12.5px] leading-[1.55] text-[var(--text-secondary)]">
-          FAFO runs ordinary actions immediately — no permission prompt and no pre-approval list.
-          Protected boundaries still follow your protected-boundary policy, and any attempt to change
-          permission, classifier, or gate authority stays hard-denied. You are responsible for
-          everything {agentName} does.
+          {fafoWarningText(agentName)}
         </p>
         <div className="flex justify-end gap-2">
           <button
             type="button"
             data-fafo-cancel
             onClick={onCancel}
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
           >
             Cancel
           </button>
@@ -7273,17 +8797,27 @@ function PreferenceNameInput({
       onKeyDown={(event) => {
         if (event.key === "Enter") event.currentTarget.blur();
       }}
-      className="w-[200px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.5)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      className="w-[200px] rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.5)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
     />
   );
 }
 
-function Segmented({ options, active }: { options: string[]; active: string }) {
+function Segmented({
+  options,
+  active,
+  onChange,
+}: {
+  options: string[];
+  active: string;
+  onChange?: (option: string) => void;
+}) {
   return (
-    <div className="flex gap-0.5 rounded-[7px] border border-[var(--border)] bg-[rgba(8,14,24,0.5)] p-[3px]">
+    <div className="flex gap-0.5 rounded-[7px] border border-[var(--border)] bg-[rgba(16,16,18,0.5)] p-[3px]">
       {options.map((option) => (
         <button
           key={option}
+          type="button"
+          onClick={() => onChange?.(option)}
           className="rounded-[5px] border-0 px-3 py-1 text-[11px]"
           style={{
             background: option === active ? "var(--bg-surface)" : "transparent",
@@ -7299,23 +8833,56 @@ function Segmented({ options, active }: { options: string[]; active: string }) {
   );
 }
 
-function SwatchGroup() {
+const ACCENT_SWATCHES: Array<{ value: AppAccentColor; label: string; tone: Tone }> = [
+  { value: "orange", label: "Orange", tone: "orange" },
+  { value: "blue", label: "Blue", tone: "blue" },
+  { value: "purple", label: "Purple", tone: "purple" },
+  { value: "green", label: "Green", tone: "green" },
+  { value: "gold", label: "Gold", tone: "gold" },
+];
+
+function SwatchGroup({
+  active,
+  onChange,
+}: {
+  active: AppAccentColor;
+  onChange?: (accent: AppAccentColor) => void;
+}) {
   return (
     <div className="flex gap-1.5" data-accent-contrast-validation="true">
-      <Swatch color={toneVar.cyan} active label="Cyan" />
-      <Swatch color={toneVar.blue} label="Blue" />
-      <Swatch color={toneVar.gold} label="Gold" />
+      {ACCENT_SWATCHES.map((accent) => (
+        <Swatch
+          key={accent.value}
+          color={toneVar[accent.tone]}
+          active={active === accent.value}
+          label={accent.label}
+          onClick={() => onChange?.(accent.value)}
+        />
+      ))}
     </div>
   );
 }
 
-function Swatch({ color, active = false, label }: { color: string; active?: boolean; label: string }) {
+function Swatch({
+  color,
+  active = false,
+  label,
+  onClick,
+}: {
+  color: string;
+  active?: boolean;
+  label: string;
+  onClick?: () => void;
+}) {
   return (
     <button
+      type="button"
       title={label}
       aria-label={`${label} accent`}
+      aria-pressed={active}
       data-help={`${label} accent, contrast checked for WCAG AA.`}
       data-accent-swatch={label.toLowerCase()}
+      onClick={onClick}
       className="h-[30px] w-[30px] rounded-lg bg-transparent p-0"
       style={{ border: `2px solid ${active ? color : "transparent"}`, boxShadow: active ? `0 0 12px ${color}50` : "none" }}
     >
@@ -7347,7 +8914,7 @@ function Toggle({
       title={helpLabel}
       onClick={onClick}
       className="relative h-5 w-9 rounded-[10px] border-0 p-0"
-      style={{ background: on ? toneVar.cyan : "rgba(255,255,255,0.1)", boxShadow: on ? "0 0 10px rgba(77,184,200,0.25)" : "none" }}
+      style={{ background: on ? toneVar.accent : "rgba(255,255,255,0.1)", boxShadow: on ? "0 0 10px rgba(var(--mode-accent-rgb),0.25)" : "none" }}
     >
       <div className="absolute top-0.5 h-4 w-4 rounded-lg bg-white transition-[left]" style={{ left: on ? 18 : 2 }} />
     </button>
@@ -7417,12 +8984,12 @@ function PermsList() {
         </div>
       )}
       {perms.length === 0 && (
-        <div data-standing-permission-empty="true" className="rounded-[9px] border border-[var(--border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5 text-[11px] font-semibold text-[var(--text-muted)]">
+        <div data-standing-permission-empty="true" className="rounded-[9px] border border-[var(--border)] bg-[rgba(28,28,32,0.4)] px-3 py-2.5 text-[11px] font-semibold text-[var(--text-muted)]">
           No standing permissions granted.
         </div>
       )}
       {perms.map(([actionType, perm]) => (
-        <div key={actionType} data-standing-permission-row={actionType} className="flex items-center gap-3 rounded-[9px] border border-[var(--border)] bg-[rgba(20,34,54,0.4)] px-3 py-2.5">
+        <div key={actionType} data-standing-permission-row={actionType} className="flex items-center gap-3 rounded-[9px] border border-[var(--border)] bg-[rgba(28,28,32,0.4)] px-3 py-2.5">
           <span
             className="mono rounded px-[7px] py-0.5 text-[9px] font-semibold uppercase tracking-[0.5px]"
             style={{

@@ -4,8 +4,6 @@ import { useSessionUiStore } from "../stores/sessionUiStore";
 export const AUTONOMOUS_COMMANDS = {
   getState: "autonomous_get_state",
   setState: "autonomous_set_state",
-  evaluateAction: "autonomous_evaluate_action",
-  readActionLog: "autonomous_read_action_log",
   getSecurityState: "autonomous_get_security_state",
   acknowledgeTamper: "autonomous_acknowledge_tamper",
 } as const;
@@ -24,42 +22,12 @@ export interface AutonomousStateUpdate {
   fafo?: boolean;
 }
 
-export interface AutonomousEvaluationInput {
-  actionType: string;
-  description: string;
-  target?: string | null;
-  mode?: AutonomousMode | null;
-  snapshotAvailable?: boolean;
-  snapshotId?: string | null;
-}
-
-export interface AutonomousEvaluationResult {
-  actionClass: string;
-  decision: "allow" | "prompt";
-  promptRequired: boolean;
-  silent: boolean;
-  reason: string;
-  requestId?: string | null;
-}
-
 export interface AutonomousSecurityState {
   tamperActive: boolean;
   source?: string | null;
   detail?: string | null;
   requiresAcknowledgement: boolean;
 }
-
-export interface ActionLogEntryView {
-  id?: string | null;
-  timestamp?: string | null;
-  actionType?: string | null;
-  description?: string | null;
-  target?: string | null;
-  mode?: string | null;
-  cancelled?: boolean | null;
-}
-
-
 
 function hasTauriRuntime() {
   return Boolean((globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
@@ -80,14 +48,6 @@ export async function autonomousSetState(update: AutonomousStateUpdate): Promise
     void useSessionUiStore.getState().triggerHint("autonomous_enabled", "surface:autonomous-state");
   }
   return next;
-}
-
-export async function autonomousEvaluateAction(action: AutonomousEvaluationInput): Promise<AutonomousEvaluationResult> {
-  return invoke<AutonomousEvaluationResult>(AUTONOMOUS_COMMANDS.evaluateAction, { action });
-}
-
-export async function autonomousReadActionLog(): Promise<ActionLogEntryView[]> {
-  return invoke<ActionLogEntryView[]>(AUTONOMOUS_COMMANDS.readActionLog);
 }
 
 export async function autonomousGetSecurityState(): Promise<AutonomousSecurityState> {

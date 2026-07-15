@@ -37,12 +37,30 @@ import type { GitDiffLine, GitDiffLineType } from "../lib/gitDiffModel";
 import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation";
 import { VirtualizedCode } from "./ui/VirtualizedLineSurface";
 import { eventTab, observationTab, isRecord, obsType, type ViewportTabId, type ObservationRecord } from "../lib/viewportEventRouting";
+import { ArtifactsTab } from "./ArtifactsTab";
+import { usePlanArtifactStore } from "../stores/planArtifactStore";
+import { isTerminalTaskStatus } from "./taskBoardModel";
+import { LiveDiffFileHeader } from "./LiveDiffFileHeader";
 
 export type { ViewportTabId, ObservationRecord };
 
 const SESSION_BINDING = "session" as const;
 type TaskBinding = string;
 type ViewportBinding = typeof SESSION_BINDING | TaskBinding;
+
+/** Tasks that may appear in the viewport Binding selector (non-terminal only). */
+export function bindableViewportTasks(tasks: TaskBoardTask[]): TaskBoardTask[] {
+  return tasks.filter((task) => !isTerminalTaskStatus(task.status));
+}
+
+/** Whether a viewport binding is still valid against the current bindable set. */
+export function isValidViewportBinding(
+  binding: ViewportBinding,
+  bindableTasks: TaskBoardTask[],
+): boolean {
+  if (binding === SESSION_BINDING) return true;
+  return bindableTasks.some((task) => (task.taskId || task.id) === binding);
+}
 
 const UNIFIED_TABS = [
   { id: "status", label: "Status", icon: Activity },
@@ -51,11 +69,12 @@ const UNIFIED_TABS = [
   { id: "terminal", label: "Terminal", icon: Terminal },
   { id: "browser", label: "Browser", icon: Eye },
   { id: "reasoning", label: "Reasoning", icon: Sparkles },
+  { id: "artifacts", label: "Artifacts", icon: FileText },
 ] as const satisfies Array<{ id: ViewportTabId; label: string; icon: LucideIcon }>;
 
 function sessionEventToObservation(entry: SessionViewportEvent): ObservationRecord {
   const event = entry.event as Record<string, unknown>;
-  return {
+  const observation = {
     ...event,
     type: event.type ?? entry.type,
     // Surface the correlation ids the ring buffer already extracted so the
@@ -63,6 +82,16 @@ function sessionEventToObservation(entry: SessionViewportEvent): ObservationReco
     requestId: event.requestId ?? event.request_id ?? entry.requestId ?? undefined,
     hostMessageId: event.hostMessageId ?? event.host_message_id ?? entry.hostMessageId ?? undefined,
   };
+  if (observation.type === "toolExecuted" && event.toolName) {
+    return {
+      ...observation,
+      type: "statusUpdate",
+      toolName: event.toolName,
+      ok: event.ok,
+      message: event.ok ? `${event.toolName} completed` : `${event.toolName} failed`,
+    };
+  }
+  return observation;
 }
 
 const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {
@@ -72,16 +101,18 @@ const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {
   terminal: false,
   browser: false,
   reasoning: false,
+  artifacts: false,
 };
 
 const STATUS_META: Record<TaskStatus, { label: string; icon: LucideIcon; color: string }> = {
   queued: { label: "Pending", icon: Clock, color: "var(--text-muted)" },
-  active: { label: "Active", icon: Radio, color: "var(--accent-cyan)" },
+  active: { label: "Active", icon: Radio, color: "var(--mode-accent)" },
   delegated: { label: "Delegated", icon: UserRound, color: "var(--accent-blue)" },
   needs_planning_review: { label: "Planning Review", icon: Clock, color: "var(--accent-gold)" },
   pending_agent_review: { label: "Pending Agent Review", icon: Clock, color: "var(--status-amber)" },
-  failed_pending_review: { label: "Failure Review", icon: AlertTriangle, color: "var(--status-red)" },
-  pending_user_review: { label: "Pending User Review", icon: Clock, color: "var(--accent-gold)" },
+  failed_pending_review: { label: "Failure Triage", icon: AlertTriangle, color: "var(--status-red)" },
+  awaiting_user_review: { label: "Incomplete · Pending User Review", icon: AlertTriangle, color: "var(--status-red)" },
+  pending_user_review: { label: "Completed · Pending User Review", icon: Clock, color: "var(--accent-gold)" },
   blocked_pending_external_read_grant: { label: "Awaiting Grant", icon: Clock, color: "var(--status-amber)" },
   completed: { label: "Completed", icon: CheckCircle2, color: "var(--status-green)" },
   failed: { label: "Failed/Cancelled", icon: AlertTriangle, color: "var(--status-red)" },
@@ -166,9 +197,24 @@ function nestedArray(observation: ObservationRecord, key: string): string[] {
   return Array.isArray(value) ? value.map((entry) => String(entry)) : [];
 }
 
-function observationBelongsToTask(event: ExecutionEvent, taskId: string) {
+function eventTargetsTask(event: ExecutionEvent, taskId: string) {
   const eventTaskId = String(event.taskId ?? event.task_id ?? event.id ?? "");
-  return !eventTaskId || eventTaskId === taskId;
+  return eventTaskId === taskId;
+}
+
+function activityTabForEvent(event: ExecutionEvent): ViewportTabId | null {
+  const observation = sessionEventToObservation({
+    event,
+    tab: eventTab(event),
+    timestamp: Date.now(),
+    type: String(event.type ?? ""),
+    taskId: null,
+    requestId: null,
+    hostMessageId: null,
+  });
+  const tab = observationTab(observation);
+  if (tab === "status" && !isMeaningfulStatusObservation(observation)) return null;
+  return tab;
 }
 
 function isLiveTask(task: TaskBoardTask | null): boolean {
@@ -257,16 +303,54 @@ export function AgentViewportPanel({
   const gitDiffError = useCodeModeStore((state) => state.gitDiffError);
   const loadGitDiff = useCodeModeStore((state) => state.loadGitDiff);
   const codeWorkspaceRoot = useCodeModeStore((state) => state.workspaceRoot);
+  const planArtifact = usePlanArtifactStore((state) => state.current);
+  const ensurePlanSubscribed = usePlanArtifactStore((state) => state.ensureSubscribed);
+  const artifactFocusNonce = usePlanArtifactStore((state) => state.artifactFocusNonce);
 
   useCodeViewportWorkspaceHydration(true);
+
+  // PLAN-GATE-001: keep the plan store live, and pull the Artifacts tab into
+  // focus the moment a plan is parked awaiting the user's decision.
+  useEffect(() => {
+    ensurePlanSubscribed();
+  }, [ensurePlanSubscribed]);
+  useEffect(() => {
+    if (planArtifact?.status === "awaiting_acceptance") {
+      setActiveTabState("artifacts");
+      setActivityByTab((state) => ({ ...state, artifacts: false }));
+    }
+  }, [planArtifact?.status]);
+  // A Task Work "Implementation plan" link bumps the focus nonce to pull the
+  // Artifacts tab into view (the click also docks the panel if it was closed).
+  // The mount value is skipped so opening the panel doesn't override the default
+  // tab.
+  const lastArtifactFocusNonceRef = useRef(artifactFocusNonce);
+  useEffect(() => {
+    if (artifactFocusNonce === lastArtifactFocusNonceRef.current) return;
+    lastArtifactFocusNonceRef.current = artifactFocusNonce;
+    setActiveTabState("artifacts");
+    setActivityByTab((state) => ({ ...state, artifacts: false }));
+  }, [artifactFocusNonce]);
 
   useEffect(() => {
     ensureSessionSubscribed();
   }, [ensureSessionSubscribed]);
 
+  // Binding selector options: non-terminal only. Terminal history stays on the
+  // Task Board drawer; completed/failed/cancelled never appear as bindable options.
+  const bindableTasks = useMemo(() => bindableViewportTasks(tasks), [tasks]);
+
+  // Drop stale task bindings immediately when the task is removed, becomes
+  // terminal, or otherwise leaves the bindable collection.
+  useEffect(() => {
+    if (!isValidViewportBinding(selectedBinding, bindableTasks)) {
+      setSelectedBinding(SESSION_BINDING);
+    }
+  }, [selectedBinding, bindableTasks]);
+
   const selectedTask = useMemo(
-    () => (isSessionBinding ? null : tasks.find((task) => taskKey(task) === selectedBinding) ?? null),
-    [isSessionBinding, selectedBinding, tasks],
+    () => (isSessionBinding ? null : bindableTasks.find((task) => taskKey(task) === selectedBinding) ?? null),
+    [isSessionBinding, selectedBinding, bindableTasks],
   );
   const selectedTaskKey = selectedTask ? taskKey(selectedTask) : isSessionBinding ? "" : selectedBinding;
   const taskObservations = useMemo(
@@ -322,12 +406,13 @@ export function AgentViewportPanel({
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listenExecutionEvents((event) => {
-      const tab = eventTab(event);
       const current = liveRef.current;
-      if (tab !== current.activeTab) {
+      if (current.selectedTaskId && !eventTargetsTask(event, current.selectedTaskId)) return;
+      const tab = activityTabForEvent(event);
+      if (tab && tab !== current.activeTab) {
         setActivityByTab((state) => ({ ...state, [tab]: true }));
       }
-      if (current.live && current.selectedTaskId && observationBelongsToTask(event, current.selectedTaskId)) {
+      if (current.live && current.selectedTaskId) {
         void useTaskBoardStore.getState().loadObservations(current.selectedTaskId);
       }
     })
@@ -366,7 +451,7 @@ export function AgentViewportPanel({
   const terminalObservations = observations.filter((observation) => obsType(observation) === "commandRan" && obsString(observation, "origin") === "agent");
   const browserObservations = observations.filter((observation) => obsType(observation) === "browserAction");
   const reasoningObservations = observations.filter((observation) => obsType(observation) === "reasoningStep");
-  const selectorLabels = new Set(tasks.map((task) => STATUS_META[task.status]?.label).filter(Boolean));
+  const selectorLabels = new Set(bindableTasks.map((task) => STATUS_META[task.status]?.label).filter(Boolean));
   const activeFileDiff = codePendingDiffs.find((diff) => diff.path === codeActiveFilePath) ?? null;
   const tabs = UNIFIED_TABS;
 
@@ -400,14 +485,14 @@ export function AgentViewportPanel({
               title={label}
               className={`relative flex h-8 min-w-0 shrink-0 items-center gap-1.5 border-b-2 transition gap-1 px-1.5 text-[10.5px] font-semibold tracking-normal ${
                 activeTab === id
-                  ? "border-[var(--accent-cyan)] text-[var(--accent-cyan)]"
+                  ? "border-[var(--mode-accent)] text-[var(--mode-accent)]"
                   : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               <Icon size={11} />
               <span className="truncate">{label}</span>
               {id === "live_diff" && codePendingDiffs.length > 0 && (
-                <span className="mono rounded-[4px] bg-[rgba(77,184,200,0.12)] px-1 py-0.5 text-[8px] tracking-[0.2px] text-[var(--accent-cyan)]">
+                <span className="mono rounded-[4px] bg-[rgba(231,229,224,0.12)] px-1 py-0.5 text-[8px] tracking-[0.2px] text-[var(--mode-accent)]">
                   +{codePendingDiffs.reduce((sum, diff) => sum + diff.added, 0)} -{codePendingDiffs.reduce((sum, diff) => sum + diff.removed, 0)}
                 </span>
               )}
@@ -419,13 +504,12 @@ export function AgentViewportPanel({
               )}
             </button>
           ))}
-          {activeTab === "live_diff" && (
+          {activeTab === "live_diff" && interactionMode === "code" && codePendingDiffs.length > 0 && (
             <button
               type="button"
               data-code-mode-accept-all="true"
-              disabled={codePendingDiffs.length === 0}
               onClick={() => void acceptAllCodeDiffs()}
-              className="mono ml-auto h-6 min-w-[68px] whitespace-nowrap rounded-[7px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)] disabled:cursor-not-allowed disabled:opacity-45"
+              className="mono ml-auto h-6 min-w-[68px] whitespace-nowrap rounded-[7px] border border-[rgba(201,168,76,0.32)] bg-[rgba(201,168,76,0.08)] px-2 text-[9px] font-semibold uppercase tracking-[0.3px] text-[var(--accent-gold)] transition hover:border-[rgba(201,168,76,0.52)]"
             >
               Accept all
             </button>
@@ -478,15 +562,16 @@ export function AgentViewportPanel({
           {activeTab === "reasoning" && (
             <ReasoningTab observations={reasoningObservations} live={live} historical={historical} />
           )}
+          {activeTab === "artifacts" && <ArtifactsTab />}
         </div>
         <div
           data-viewport-task-selector="true"
           data-selector-secondary-labels={selectorLabels.size > 0}
-          className="shrink-0 border-t border-[var(--glass-border)] bg-[rgba(8,14,24,0.52)] px-3 py-2"
+          className="shrink-0 border-t border-[var(--glass-border)] bg-[rgba(16,16,18,0.52)] px-3 py-2"
         >
           <div className="mono mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[1.3px] text-[var(--text-muted)]">
             <span>Binding</span>
-            <span data-task-selector-count={tasks.length}>{tasks.length} tasks</span>
+            <span data-task-selector-count={bindableTasks.length}>{bindableTasks.length} tasks</span>
           </div>
           <div className="flex max-h-[132px] flex-col gap-1 overflow-auto">
             <button
@@ -496,14 +581,14 @@ export function AgentViewportPanel({
               onClick={() => setSelectedBinding(SESSION_BINDING)}
               className={`grid grid-cols-[14px_minmax(0,1fr)] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
                 isSessionBinding
-                  ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
-                  : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
+                  ? "border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(231,229,224,0.11)]"
+                  : "border-[var(--glass-border)] bg-[rgba(28,28,32,0.32)] hover:border-[var(--glass-border-hi)]"
               }`}
             >
-              <Radio size={12} className="text-[var(--accent-cyan)]" />
+              <Radio size={12} className="text-[var(--mode-accent)]" />
               <span className="block truncate text-[11px] font-semibold text-[var(--text-primary)]">This session</span>
             </button>
-            {tasks.map((task) => {
+            {bindableTasks.map((task) => {
               const key = taskKey(task);
               const meta = STATUS_META[task.status];
               const Icon = meta.icon;
@@ -518,8 +603,8 @@ export function AgentViewportPanel({
                   onClick={() => setSelectedBinding(key)}
                   className={`grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left transition ${
                     key === selectedBinding
-                      ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.1)]"
-                      : "border-[var(--glass-border)] bg-[rgba(20,34,54,0.32)] hover:border-[var(--glass-border-hi)]"
+                      ? "border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(231,229,224,0.11)]"
+                      : "border-[var(--glass-border)] bg-[rgba(28,28,32,0.32)] hover:border-[var(--glass-border-hi)]"
                   }`}
                 >
                   <Icon size={12} style={{ color: meta.color }} />
@@ -617,7 +702,9 @@ function LiveDiffTab({
   const pendingCount = renderState.kind === "pending" ? renderState.scopedDiffs.length : 0;
   const gitLineCount = renderState.kind === "git" ? renderState.lines.length : 0;
   const fileAnchorCount =
-    (renderState.kind === "pending" ? renderState.scopedDiffs.length : 0) + visibleApplied.length;
+    (renderState.kind === "pending" ? renderState.scopedDiffs.length : 0) +
+    (renderState.kind === "git" ? renderState.files.length : 0) +
+    visibleApplied.length;
 
   function stepChange(direction: 1 | -1) {
     const container = scrollRef.current;
@@ -629,7 +716,8 @@ function LiveDiffTab({
     const currentIndex = anchors.findIndex((anchor) => anchor.getBoundingClientRect().top - top > 1);
     const base = currentIndex < 0 ? anchors.length - 1 : currentIndex;
     const nextIndex = Math.min(Math.max(base + direction, 0), anchors.length - 1);
-    anchors[nextIndex]?.scrollIntoView({ block: "start", behavior: "smooth" });
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    anchors[nextIndex]?.scrollIntoView({ block: "start", behavior: reducedMotion ? "auto" : "smooth" });
   }
 
   return (
@@ -656,7 +744,7 @@ function LiveDiffTab({
                 data-live-diff-step="prev"
                 title="Previous change"
                 onClick={() => stepChange(-1)}
-                className="rounded-[5px] border border-[var(--glass-border)] p-0.5 text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+                className="rounded-[5px] border border-[var(--glass-border)] p-0.5 text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)]"
               >
                 <ChevronLeft size={11} />
               </button>
@@ -665,7 +753,7 @@ function LiveDiffTab({
                 data-live-diff-step="next"
                 title="Next change"
                 onClick={() => stepChange(1)}
-                className="rounded-[5px] border border-[var(--glass-border)] p-0.5 text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+                className="rounded-[5px] border border-[var(--glass-border)] p-0.5 text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)]"
               >
                 <ChevronRight size={11} />
               </button>
@@ -676,7 +764,7 @@ function LiveDiffTab({
               type="button"
               data-diff-scope-clear="true"
               onClick={onClearScope}
-              className="shrink-0 rounded-[5px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--text-secondary)] transition hover:text-[var(--accent-cyan)]"
+              className="shrink-0 rounded-[5px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)]"
             >
               Show all
             </button>
@@ -716,33 +804,34 @@ function LiveDiffTab({
                   onRejectDiff(diff.path);
                 }
               }}
-              className={`outline-none focus-visible:bg-[rgba(77,184,200,0.06)] ${index > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : ""}`}
+              className={`scroll-mt-8 outline-none focus-visible:bg-[rgba(231,229,224,0.07)] ${index > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : ""}`}
             >
-              <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
-                <Diff size={10} className="text-[var(--accent-gold)]" />
-                <span className="min-w-0 flex-1 truncate">{diff.path}</span>
-                <span className="text-[var(--status-green)]">+{diff.added}</span>
-                <span className="text-[var(--status-red)]">-{diff.removed}</span>
-                <button
-                  type="button"
-                  data-center-stage-expand="diff"
-                  title="Expand"
-                  onClick={() =>
-                    useCenterStageStore.getState().openCenterStage({
-                      kind: "diff",
-                      path: diff.path,
-                      diff: buildDiffRows(diff)
-                        .map((row) => `${row.prefix}${row.code}`)
-                        .join("\n"),
-                    })
-                  }
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
-                >
-                  <Maximize2 size={9} />
-                </button>
-                <LiveDiffActionButton label="Accept" tone="accept" icon={Check} onClick={() => onAcceptDiff(diff.path)} />
-                <LiveDiffActionButton label="Reject" tone="reject" icon={X} onClick={() => onRejectDiff(diff.path)} />
-              </div>
+              <LiveDiffFileHeader
+                path={diff.path}
+                added={diff.added}
+                removed={diff.removed}
+                actions={(
+                  <>
+                    <button
+                      type="button"
+                      data-center-stage-expand="diff"
+                      title="Expand"
+                      onClick={() =>
+                        useCenterStageStore.getState().openCenterStage({
+                          kind: "diff",
+                          path: diff.path,
+                          diff: buildDiffRows(diff).map((row) => `${row.prefix}${row.code}`).join("\n"),
+                        })
+                      }
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+                    >
+                      <Maximize2 size={9} />
+                    </button>
+                    <LiveDiffActionButton label="Accept" tone="accept" icon={Check} onClick={() => onAcceptDiff(diff.path)} />
+                    <LiveDiffActionButton label="Reject" tone="reject" icon={X} onClick={() => onRejectDiff(diff.path)} />
+                  </>
+                )}
+              />
               <DiffPreview diff={diff} />
             </div>
           ))}
@@ -776,38 +865,48 @@ function LiveDiffTab({
                   onUndoDiff(diff.path);
                 }
               }}
-              className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)] outline-none focus-visible:bg-[rgba(77,184,200,0.06)]"
+              className="scroll-mt-8 outline-none focus-visible:bg-[rgba(231,229,224,0.07)]"
             >
-              <Diff size={10} className="text-[var(--status-green)]" />
-              <span className="min-w-0 flex-1 truncate">{diff.path}</span>
-              <span className="text-[var(--status-green)]">+{diff.added}</span>
-              <span className="text-[var(--status-red)]">-{diff.removed}</span>
-              <button
-                type="button"
-                data-center-stage-expand="applied-diff"
-                title="Expand"
-                onClick={() => void openAppliedDiffCenterStage(diff.path)}
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
-              >
-                <Maximize2 size={9} />
-              </button>
-              <LiveDiffActionButton
-                label="Keep"
-                tone="accept"
-                icon={Check}
-                onClick={() => setKeptPaths((prev) => new Set(prev).add(diff.path))}
+              <LiveDiffFileHeader
+                path={diff.path}
+                added={diff.added}
+                removed={diff.removed}
+                icon={Diff}
+                status={diff.turnId?.startsWith("task-") ? "agentic ledger" : "applied"}
+                actions={(
+                  <>
+                    <button
+                      type="button"
+                      data-center-stage-expand="applied-diff"
+                      title="Expand"
+                      onClick={() => void openAppliedDiffCenterStage(diff.path)}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+                    >
+                      <Maximize2 size={9} />
+                    </button>
+                    <LiveDiffActionButton
+                      label="Keep"
+                      tone="accept"
+                      icon={Check}
+                      onClick={() => setKeptPaths((prev) => new Set(prev).add(diff.path))}
+                    />
+                    <LiveDiffActionButton label="Undo" tone="undo" icon={RotateCcw} onClick={() => onUndoDiff(diff.path)} />
+                  </>
+                )}
               />
-              <LiveDiffActionButton label="Undo" tone="undo" icon={RotateCcw} onClick={() => onUndoDiff(diff.path)} />
             </div>
           ))}
         </section>
       )}
 
       {renderState.kind === "git" && (
-        <div data-live-diff-git-body="true" className={visibleApplied.length > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : undefined}>
+        <section data-live-diff-git-body="true" className={visibleApplied.length > 0 ? "border-t border-[var(--glass-border)] pt-1.5" : undefined}>
           <div className="flex items-center gap-2 px-3 py-1 text-[9px] uppercase tracking-[0.8px] text-[var(--text-muted)]">
-            <Diff size={10} className="text-[var(--accent-cyan)]" />
-            <span className="min-w-0 flex-1 truncate">Git working tree · {renderState.scopeLabel}</span>
+            <Diff size={10} className="text-[var(--mode-accent)]" />
+            <span className="min-w-0 flex-1 truncate">
+              Git working tree · {renderState.scopeLabel} · {renderState.files.length} {renderState.files.length === 1 ? "file" : "files"}
+              {renderState.refreshing ? " · refreshing" : ""}
+            </span>
             <button
               type="button"
               data-center-stage-expand="git-diff"
@@ -816,16 +915,50 @@ function LiveDiffTab({
                 useCenterStageStore.getState().openCenterStage({
                   kind: "diff",
                   path: renderState.scopeLabel,
-                  diff: renderState.lines.map((line) => line.text).join("\n"),
+                  diff: renderState.rawDiff,
                 })
               }
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
             >
               <Maximize2 size={9} />
             </button>
           </div>
-          <GitDiffPreview lines={renderState.lines} />
-        </div>
+          {renderState.files.map((file, index) => (
+            <article
+              key={`${file.path}-${file.oldPath ?? ""}`}
+              data-live-diff-file={file.path}
+              data-live-diff-git-file={file.path}
+              data-live-diff-file-status={file.status}
+              className={`scroll-mt-8 ${index > 0 ? "mt-2 border-t border-[var(--glass-border)] pt-1" : ""}`}
+            >
+              <LiveDiffFileHeader
+                path={file.path}
+                added={file.added}
+                removed={file.removed}
+                status={file.status}
+                actions={file.metadata.length > 0 ? (
+                  <details data-git-metadata-disclosure={file.path} className="relative">
+                    <summary className="cursor-pointer list-none rounded-[4px] border border-[var(--glass-border)] px-1 py-0.5 text-[7.5px] uppercase text-[var(--text-secondary)]">
+                      Details
+                    </summary>
+                    <div className="absolute right-0 top-6 z-20 max-h-48 min-w-[360px] overflow-auto rounded-[7px] border border-[var(--glass-border-hi)] bg-[rgb(20,20,23)] p-2 normal-case shadow-xl">
+                      {file.metadata.map((line, metadataIndex) => (
+                        <div key={`${metadataIndex}-${line.text}`} className="whitespace-pre text-[9px] text-[var(--text-muted)]">
+                          {line.text}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                ) : undefined}
+              />
+              {file.hunks.length > 0 ? (
+                <GitDiffPreview lines={file.hunks} />
+              ) : (
+                <div className="px-3 py-1.5 text-[9px] text-[var(--text-muted)]">No textual hunks.</div>
+              )}
+            </article>
+          ))}
+        </section>
       )}
 
       {renderState.kind !== "pending" && renderState.kind !== "git" && visibleApplied.length === 0 && (
@@ -849,10 +982,10 @@ async function openAppliedDiffCenterStage(path: string) {
 
 function GitDiffPreview({ lines }: { lines: GitDiffLine[] }) {
   return (
-    <div className="min-w-full overflow-x-auto py-1">
+    <div data-git-diff-file-content="true" className="min-w-full overflow-x-auto py-1">
       {lines.map((line, index) => (
         <div
-          key={`${index}-${line.text}`}
+          key={`${line.type}-${line.text}-${index}`}
           data-git-diff-line-type={line.type}
           className={`grid w-max min-w-full grid-cols-[42px_max-content] px-0 pr-3 ${gitDiffLineClass(line.type)}`}
         >
@@ -869,7 +1002,7 @@ function GitDiffPreview({ lines }: { lines: GitDiffLine[] }) {
 function gitDiffLineClass(type: GitDiffLineType): string {
   if (type === "add") return "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]";
   if (type === "rem") return "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]";
-  if (type === "hunk") return "bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)]";
+  if (type === "hunk") return "bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]";
   if (type === "meta") return "text-[var(--text-muted)]";
   return "text-[var(--text-secondary)]";
 }
@@ -901,22 +1034,22 @@ function WorkspaceCodeTab({
       data-cd-entity-id={path ? `file:${path}` : undefined}
       data-read-only="true"
       aria-readonly="true"
-      className="flex h-full flex-col overflow-hidden bg-[rgba(3,7,13,0.7)]"
+      className="flex h-full flex-col overflow-hidden bg-[rgba(10,10,12,0.7)]"
     >
-      <div className="sticky top-0 z-10 mono flex h-9 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(8,14,24,0.86)] px-3 text-[10px] text-[var(--text-secondary)] backdrop-blur-[18px]">
-        <FileText size={12} className="text-[var(--accent-cyan)]" />
+      <div className="sticky top-0 z-10 mono flex h-9 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] bg-[rgba(16,16,18,0.86)] px-3 text-[10px] text-[var(--text-secondary)] backdrop-blur-[18px]">
+        <FileText size={12} className="text-[var(--mode-accent)]" />
         <span className="min-w-0 flex-1 truncate">{path ?? "No file selected"}</span>
         {observation && (
           <span
             data-code-observed-read="true"
-            className="min-w-0 max-w-[46%] truncate rounded-[var(--r-sm)] border border-[rgba(77,184,200,0.24)] px-1.5 py-px text-[var(--font-label)] text-[var(--accent-cyan)]"
+            className="min-w-0 max-w-[46%] truncate rounded-[var(--r-sm)] border border-[rgba(var(--mode-accent-rgb),0.24)] px-1.5 py-px text-[var(--font-label)] text-[var(--mode-accent)]"
             title={`${observation.toolName}${observedRange ? ` · ${observedRange}` : ""}`}
           >
             {observation.toolName} · {observedRange}
           </span>
         )}
         {diff && (
-          <span className="rounded-[var(--r-sm)] border border-[rgba(77,184,200,0.24)] px-1.5 py-px text-[var(--font-label)] text-[var(--accent-cyan)]">
+          <span className="rounded-[var(--r-sm)] border border-[rgba(var(--mode-accent-rgb),0.24)] px-1.5 py-px text-[var(--font-label)] text-[var(--mode-accent)]">
             +{diff.added} -{diff.removed}
           </span>
         )}
@@ -934,7 +1067,7 @@ function WorkspaceCodeTab({
                 language: languageFromPath(path),
               })
             }
-            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
           >
             <Maximize2 size={10} />
           </button>
@@ -1057,7 +1190,7 @@ function coalesceReasoning(observations: ObservationRecord[]): ReasoningBlock[] 
   return blocks;
 }
 
-const STATUS_NOISE_TYPES = new Set(["tokencount", "tooltransportdiagnostic"]);
+const STATUS_NOISE_TYPES = new Set(["tokencount", "tooltransportdiagnostic", "reasoningstep"]);
 
 // The session ring buffer mixes user-facing lifecycle milestones with raw
 // diagnostics (token counts, transport probes) and empty placeholder events.
@@ -1101,7 +1234,7 @@ function StatusTab({
   const isDone = Boolean(task && ["completed", "failed", "cancelled"].includes(task.status));
   const statePill: "LIVE" | "FROZEN" | "DONE" = isDone ? "DONE" : live ? "LIVE" : "FROZEN";
   const stateColor =
-    statePill === "LIVE" ? "var(--accent-cyan)" : statePill === "DONE" ? "var(--status-green)" : "var(--text-muted)";
+    statePill === "LIVE" ? "var(--mode-accent)" : statePill === "DONE" ? "var(--status-green)" : "var(--text-muted)";
   const newestMilestone = milestones.length > 0 ? milestones[milestones.length - 1] : null;
   const nowLine = newestMilestone ? nowLineForObservation(newestMilestone) : "Waiting for activity";
   const agentLabel = task?.assignedAgent ?? (obsString(statusObservation, "agentName") || null);
@@ -1156,9 +1289,9 @@ function StatusTab({
                     type="button"
                     data-activity-row-type={obsType(observation)}
                     onClick={() => onNavigateTab(tab)}
-                    className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-2 py-1.5 text-left transition hover:border-[var(--glass-border-hi)]"
+                    className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] px-2 py-1.5 text-left transition hover:border-[var(--glass-border-hi)]"
                   >
-                    <div className="mono text-[8.5px] font-semibold uppercase tracking-[0.7px] text-[var(--accent-cyan)]">
+                    <div className="mono text-[8.5px] font-semibold uppercase tracking-[0.7px] text-[var(--mode-accent)]">
                       {obsType(observation)}
                     </div>
                     <div className="truncate text-[10.5px] text-[var(--text-secondary)]">
@@ -1179,7 +1312,7 @@ function StatusTab({
             {tokensMax !== null && tokensMax > 0 && (
               <div className="mt-1 h-1 overflow-hidden rounded-full bg-[rgba(255,255,255,0.08)]">
                 <div
-                  className="h-full bg-[var(--accent-cyan)]"
+                  className="h-full bg-[var(--mode-accent)]"
                   style={{ width: `${Math.min(100, Math.round((tokensUsed / tokensMax) * 100))}%` }}
                 />
               </div>
@@ -1194,7 +1327,7 @@ function StatusTab({
         <summary className="mono cursor-pointer text-[9px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">
           Raw status ({observations.length})
         </summary>
-        <div className="mono mt-1.5 max-h-[220px] overflow-auto rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)] p-2 text-[9.5px] text-[var(--text-secondary)]">
+        <div className="mono mt-1.5 max-h-[220px] overflow-auto rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)] p-2 text-[9.5px] text-[var(--text-secondary)]">
           <div className="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.6px] text-[var(--text-muted)]">Latest status</div>
           <pre className="whitespace-pre-wrap break-all">{JSON.stringify(statusObservation, null, 2)}</pre>
           {observations.length > 0 && (
@@ -1205,7 +1338,7 @@ function StatusTab({
               <div className="flex flex-col gap-0.5">
                 {[...observations].reverse().map((observation, index) => (
                   <div key={`raw-${index}`} data-status-raw-event-type={obsType(observation)} className="flex gap-2 border-b border-[rgba(255,255,255,0.04)] py-0.5">
-                    <span className="shrink-0 text-[var(--accent-cyan)] opacity-70">{obsType(observation) || "—"}</span>
+                    <span className="shrink-0 text-[var(--mode-accent)] opacity-70">{obsType(observation) || "—"}</span>
                     <span className="min-w-0 flex-1 truncate">{nowLineForObservation(observation)}</span>
                   </div>
                 ))}
@@ -1244,9 +1377,9 @@ function CodeTab({
         <EmptyLine>No code observations</EmptyLine>
       ) : (
         observations.map((observation, index) => (
-          <div key={`${obsString(observation, "path")}-${index}`} className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.46)]">
+          <div key={`${obsString(observation, "path")}-${index}`} className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.46)]">
             <div className="mono flex h-8 items-center gap-2 border-b border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">
-              <FileText size={11} className="text-[var(--accent-cyan)]" />
+              <FileText size={11} className="text-[var(--mode-accent)]" />
               <span className="min-w-0 flex-1 truncate">{obsString(observation, "path") || "code activity"}</span>
               <span className="uppercase">{obsString(observation, "mode") || "stream"}</span>
             </div>
@@ -1294,7 +1427,7 @@ function TerminalTab({
       data-terminal-historical={historical && hasCompletedOutput}
       data-command-log-count={observations.length}
       aria-readonly="true"
-      className="h-full overflow-auto bg-[rgba(3,7,13,0.7)] p-3"
+      className="h-full overflow-auto bg-[rgba(10,10,12,0.7)] p-3"
     >
       <div className="mono mb-2 text-[9px] font-semibold uppercase tracking-[1.4px] text-[var(--text-muted)]">
         Agent run_command stream
@@ -1307,14 +1440,14 @@ function TerminalTab({
             const exitCode = obsExitCode(observation);
             const status = obsString(observation, "status");
             const failed = status === "failed" || (exitCode !== null && exitCode !== 0);
-            const stdout = obsString(observation, "stdout");
-            const stderr = obsString(observation, "stderr");
+            const stdout = obsString(observation, "stdout") || obsString(observation, "stdoutSummary");
+            const stderr = obsString(observation, "stderr") || obsString(observation, "stderrSummary");
             return (
               <div
                 key={`${obsString(observation, "command")}-${index}`}
-                className={`rounded-[8px] border p-3 ${failed ? "border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)]" : "border-[var(--glass-border)] bg-[rgba(8,14,24,0.5)]"}`}
+                className={`rounded-[8px] border p-3 ${failed ? "border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)]" : "border-[var(--glass-border)] bg-[rgba(16,16,18,0.5)]"}`}
               >
-                <div className={`flex items-center gap-2 text-[10px] ${failed ? "text-[var(--status-red)]" : "text-[var(--accent-cyan)]"}`}>
+                <div className={`flex items-center gap-2 text-[10px] ${failed ? "text-[var(--status-red)]" : "text-[var(--mode-accent)]"}`}>
                   <Terminal size={12} />
                   <span className="mono min-w-0 flex-1 truncate">{obsString(observation, "command")}</span>
                   <span className={`mono ${failed ? "text-[var(--status-red)]" : "text-[var(--text-muted)]"}`}>
@@ -1393,7 +1526,7 @@ function HistoricalBrowserShot({
   return (
     <div
       data-historical-browser-shot={Boolean(png)}
-      className={`overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)] ${compact ? "min-h-[80px]" : "h-full min-h-[220px]"}`}
+      className={`overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.48)] ${compact ? "min-h-[80px]" : "h-full min-h-[220px]"}`}
     >
       {png ? (
         <img src={`data:image/png;base64,${png}`} alt="" className="h-full w-full object-contain" />
@@ -1442,12 +1575,12 @@ function ReasoningTab({
                 data-reasoning-block={block.key || index}
                 data-reasoning-block-chunks={block.chunks}
                 data-reasoning-block-live={isLive}
-                className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.36)] px-3 py-2"
+                className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.36)] px-3 py-2"
               >
                 <div className="mono mb-1 flex items-center gap-2 text-[9px] font-semibold uppercase tracking-[1.1px] text-[var(--accent-gold)]">
                   <span>Reasoning</span>
                   {isLive && (
-                    <span className="rounded-[4px] border border-[var(--accent-cyan)] px-1 py-px text-[7.5px] tracking-[0.4px] text-[var(--accent-cyan)]">
+                    <span className="rounded-[4px] border border-[var(--mode-accent)] px-1 py-px text-[7.5px] tracking-[0.4px] text-[var(--mode-accent)]">
                       Live
                     </span>
                   )}
@@ -1466,7 +1599,7 @@ function ReasoningTab({
 
 function EmptyLine({ children }: { children: ReactNode }) {
   return (
-    <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.36)] px-3 py-2 text-[10px] text-[var(--text-muted)]">
+    <div className="mono rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.36)] px-3 py-2 text-[10px] text-[var(--text-muted)]">
       {children}
     </div>
   );

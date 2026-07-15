@@ -169,7 +169,6 @@ mod tests {
     fn external_read_task() -> TaskPlan {
         TaskPlan {
             description: "compare repos".to_string(),
-            soul: "RESEARCH".to_string(),
             inputs: vec![
                 InputSpec::CodebaseSearch {
                     root: Some("source_root".to_string()),
@@ -225,7 +224,6 @@ mod tests {
     #[test]
     fn plain_file_read_task_needs_no_grant() {
         let task = TaskPlan {
-            soul: "CODING".to_string(),
             inputs: vec![InputSpec::FileRead {
                 path: "src-tauri/src/sub_agents.rs".to_string(),
             }],

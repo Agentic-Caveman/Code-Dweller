@@ -1,4 +1,4 @@
-import type { LogEventDetail, LogEventRecord, LogsQuery } from "../ipc/logs";
+import type { LogEventDetail, LogEventRecord, LogsQuery, RuntimeActivityItem } from "../ipc/logs";
 import type { SessionMetadata } from "../ipc/sessions";
 
 export const LOG_CATEGORY_VALUES = [
@@ -24,8 +24,7 @@ export type LogPresetKey =
   | "tool_repairs"
   | "runtime_normalization"
   | "finalization_decisions"
-  | "compaction_events"
-  | "file_changes";
+  | "compaction_events";
 export type LogSeverity = "error" | "warning" | "info";
 
 export const LOG_PRESET_QUERIES: Record<LogPresetKey, { label: string; eventTypeFilter: string }> = {
@@ -33,7 +32,6 @@ export const LOG_PRESET_QUERIES: Record<LogPresetKey, { label: string; eventType
   runtime_normalization: { label: "Runtime Normalization", eventTypeFilter: "runtimeNormalized" },
   finalization_decisions: { label: "Finalization Decisions", eventTypeFilter: "assistantFinalized" },
   compaction_events: { label: "Compaction Events", eventTypeFilter: "compact" },
-  file_changes: { label: "File Changes", eventTypeFilter: "fileModified" },
 };
 
 export interface RuntimeLogsFilters {
@@ -65,6 +63,16 @@ export interface RuntimeLogRowModel {
   targetLabel: string;
 }
 
+export interface RuntimeActivityRowModel {
+  title: string;
+  description: string;
+  primaryValue: string | null;
+  categoryLabel: string;
+  runtimeLabel: string | null;
+  severity: LogSeverity;
+  statusLabel: string;
+}
+
 export interface RuntimeLogDetailModel {
   title: string;
   sections: Array<{ title: string; body: string | string[] }>;
@@ -94,6 +102,35 @@ export function queryFromFilters(filters: RuntimeLogsFilters): LogsQuery | null 
     text: filters.text.trim() || null,
     logFile: filters.logFile || null,
     limit: 50,
+  };
+}
+
+/** Exact event facets are stored on raw records rather than the grouped
+ * activity view. Keep the UI and store on the same query lane whenever one of
+ * those filters is active. */
+export function filtersRequireRawEvents(filters: RuntimeLogsFilters): boolean {
+  return filters.category === "raw_events" || Boolean(filters.eventType || filters.status || filters.cause);
+}
+
+export function buildReadableActivityRow(activity: RuntimeActivityItem): RuntimeActivityRowModel {
+  const rawToolName = activity.title.replace(/^Tool executed:\s*/i, "").trim();
+  const isFlint = activity.runtime?.toLowerCase() === "flint" || rawToolName.toLowerCase() === "run_command";
+  const title = isFlint
+    ? "Flint ran a command"
+    : activity.kind === "toolExecution" && rawToolName
+      ? humanizeType(rawToolName)
+      : activity.title;
+  const primaryValue = activity.primaryValue?.trim() || null;
+  const summary = cleanActivitySummary(activity.summary, rawToolName);
+
+  return {
+    title,
+    description: summary || activity.title,
+    primaryValue,
+    categoryLabel: isFlint ? "Flint" : activity.category,
+    runtimeLabel: activity.runtime ? humanizeType(activity.runtime) : null,
+    severity: activity.severity === "error" ? "error" : activity.severity === "warning" ? "warning" : "info",
+    statusLabel: humanizeType(activity.status ?? "recorded"),
   };
 }
 
@@ -244,6 +281,18 @@ export function humanizeType(value: string): string {
     .replace(/[_-]+/g, " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function cleanActivitySummary(summary: string, toolName: string): string {
+  let cleaned = summary.trim();
+  if (toolName) {
+    const escaped = toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(new RegExp(`^${escaped}\\s*`, "i"), "");
+  }
+  return cleaned
+    .replace(/\s*[·|]\s*/g, " · ")
+    .replace(/^touched\s+/i, "Touched ")
+    .trim();
 }
 
 function formatTime(value?: string | null): string {

@@ -9,6 +9,7 @@ export const CODE_MODE_COMMANDS = {
   pendingDiffs: "pending_diffs",
   appliedDiffs: "applied_diffs",
   readWorkspaceFile: "read_workspace_file",
+  readOutputArtifact: "read_output_artifact",
   registerPendingDiff: "register_pending_diff",
   acceptDiff: "accept_diff",
   acceptAllDiffs: "accept_all_diffs",
@@ -42,6 +43,13 @@ export interface WorkspaceFileEntry {
   modified: boolean;
 }
 
+export interface WorkspaceDirectoryStat {
+  path: string;
+  added: number;
+  removed: number;
+  pending: boolean;
+}
+
 export interface WorkspaceTree {
   root: string;
   branch: string;
@@ -50,6 +58,8 @@ export interface WorkspaceTree {
   aggregateRemoved: number;
   truncated: boolean;
   limit: number;
+  totalFiles: number;
+  directoryStats: WorkspaceDirectoryStat[];
 }
 
 export interface PendingDiff {
@@ -95,6 +105,8 @@ export interface AppliedDiff {
   turnId?: string | null;
   appliedAt: string;
   existed: boolean;
+  beforeHash?: string;
+  afterHash?: string;
 }
 
 export interface ApplyDiffResult {
@@ -170,6 +182,16 @@ export async function codeModeAppliedDiffs(): Promise<AppliedDiff[]> {
 
 export async function codeModeReadWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
   return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readWorkspaceFile, { path });
+}
+
+/**
+ * Reads a produced deliverable by absolute path for the Artifacts-card preview.
+ * Bound to the run's output roots (the_cave / source root) rather than the
+ * selected workspace root, so previews work even when the deliverable was
+ * written outside a user-chosen code-mode root.
+ */
+export async function codeModeReadOutputArtifact(path: string): Promise<WorkspaceFileContent> {
+  return invoke<WorkspaceFileContent>(CODE_MODE_COMMANDS.readOutputArtifact, { path });
 }
 
 export async function codeModeRegisterPendingDiff(path: string, newContent: string): Promise<PendingDiff> {

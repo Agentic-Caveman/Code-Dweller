@@ -106,12 +106,14 @@ pub(crate) fn build_intake_messages(paths: &CodeDwellerPaths, task: &TaskBoardTa
     let soul_prompt = fs::read_to_string(&soul_path)
         .unwrap_or_else(|_| soul_defaults::TASK_BOARD_AGENT_MD.to_string());
     let package = serde_json::to_string_pretty(&intake_context_package(task)).unwrap_or_default();
+    // G1: the soul proposal is made against the real workforce capabilities.
+    let digest = crate::soul_capability_matrix::worker_capability_digest();
     vec![
         json!({ "role": "system", "content": soul_prompt.trim() }),
         json!({
             "role": "user",
             "content": format!(
-                "Triage this task. Determine what \"done\" means, propose completion criteria, expected deliverables/evidence, and the appropriate worker soul (or CAVEMAN for direct work). Return ONLY a JSON object shaped like {{ \"proposedCompletionCriteria\": \"...\", \"intendedSoulId\": \"RESEARCH | CODING | WRITER | GENERALIST | CAVEMAN\", \"intakeNotes\": \"...\" }} — no prose.\n\n{package}"
+                "Triage this task. Determine what \"done\" means, propose completion criteria, expected deliverables/evidence, and the appropriate worker soul (or CAVEMAN for direct work). Return ONLY a JSON object shaped like {{ \"proposedCompletionCriteria\": \"...\", \"intendedSoulId\": \"RESEARCH | CODING | WRITER | GENERALIST | BROWSER | CAVEMAN\", \"intakeNotes\": \"...\" }} — no prose.\n\n{digest}\n\n{package}"
             ),
         }),
     ]
@@ -212,7 +214,18 @@ pub(crate) async fn run_intake_for_task_from_app(
     )?;
 
     let messages = build_intake_messages(paths.inner(), &task);
-    match run_auxiliary_inference(app, messages, 1024, 0.1, "task-intake", None).await {
+    // JSON grammar (spec G4): malformed intake output is unsampleable on
+    // local routes; frontier routes fall through to the lenient parser.
+    match run_auxiliary_inference(
+        app,
+        messages,
+        1024,
+        0.1,
+        "task-intake",
+        Some(crate::agentic_planner::AGENTIC_PLAN_JSON_GRAMMAR.to_string()),
+    )
+    .await
+    {
         Ok(raw) => {
             let proposal = parse_intake_response(&raw);
             let mut tasks = read_tasks(paths.inner())?;

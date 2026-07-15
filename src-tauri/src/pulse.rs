@@ -45,7 +45,13 @@ pub enum PulseBehaviorId {
     LocalProjectStatusSummary,
     BrowserResearchPulse,
     CustomTask,
+    SkillSandboxCleanup,
 }
+
+/// Unpromoted sandbox skills older than this are pruned by the
+/// `skill_sandbox_cleanup` native behavior. Promotion out of skills/sandbox/
+/// is the only way a generated skill survives long-term.
+const SANDBOX_SKILL_RETENTION_DAYS: u64 = 7;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -594,6 +600,43 @@ fn fire_tick(
         defer_reason: None,
     };
 
+    // Native behaviors run in-process: no model, no task-board task, and no
+    // busy gate (they don't compete for inference).
+    if pulse.behavior == PulseBehaviorId::SkillSandboxCleanup {
+        run.status = PulseRunStatus::Running;
+        run.started_at = Some(now());
+        match prune_sandbox_skills(paths, SANDBOX_SKILL_RETENTION_DAYS * 24 * 60 * 60) {
+            Ok(pruned) => {
+                run.status = PulseRunStatus::Completed;
+                run.summary = Some(if pruned.is_empty() {
+                    "sandbox clean: nothing past retention".to_string()
+                } else {
+                    format!("pruned {}: {}", pruned.len(), pruned.join(", "))
+                });
+            }
+            Err(error) => {
+                run.status = PulseRunStatus::Failed;
+                run.error = Some(error);
+            }
+        }
+        run.finished_at = Some(now());
+        let ok = run.status == PulseRunStatus::Completed;
+        append_run(paths, run)?;
+        update_pulse_after_queue(paths, &pulse.id)?;
+        emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::PulseTickStarted,
+            json!({ "pulseId": pulse.id, "tickId": tick_id, "runId": run_id, "native": true }),
+        )?;
+        return Ok(PulseMutationResult {
+            ok,
+            pulse_id: Some(pulse.id),
+            task_id: None,
+            reason: None,
+        });
+    }
+
     if let Some(reason) = check_busy(
         paths,
         task_board_state,
@@ -636,6 +679,44 @@ fn fire_tick(
         task_id: Some(task_id),
         reason: None,
     })
+}
+
+/// Delete skills/sandbox/*.md older than `retention_seconds` (by mtime).
+/// Missing directory means nothing to prune. Returns the pruned file names.
+fn prune_sandbox_skills(
+    paths: &CodeDwellerPaths,
+    retention_seconds: u64,
+) -> Result<Vec<String>, String> {
+    let dir = paths.skills.join("sandbox");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read {}: {error}", dir.display())),
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(retention_seconds))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut pruned = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if modified < cutoff && fs::remove_file(&path).is_ok() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                pruned.push(name.to_string());
+            }
+        }
+    }
+    pruned.sort();
+    Ok(pruned)
 }
 
 fn check_busy(
@@ -921,6 +1002,21 @@ fn read_pulses(paths: &CodeDwellerPaths) -> CommandResult<PulseStoreFile> {
 
 fn write_pulses(paths: &CodeDwellerPaths, store: &PulseStoreFile) -> CommandResult<()> {
     atomic_write_json(paths, "pulses.json", store)
+}
+
+/// Task ids that still have an unfinished pulse run on record. Cheap read used
+/// by the board-emit finalization sweep so pulse bookkeeping cannot depend on
+/// which of the many finishing transition paths a task happened to take.
+pub(crate) fn open_task_run_ids(paths: &CodeDwellerPaths) -> Vec<String> {
+    let Ok(store) = read_runs(paths) else {
+        return Vec::new();
+    };
+    store
+        .runs
+        .iter()
+        .filter(|run| run.finished_at.is_none())
+        .filter_map(|run| run.task_id.clone())
+        .collect()
 }
 
 fn read_runs(paths: &CodeDwellerPaths) -> CommandResult<PulseRunStoreFile> {
@@ -1211,6 +1307,17 @@ fn behavior_descriptors() -> Vec<PulseBehaviorDescriptor> {
             available: true,
             unavailable_reason: None,
         },
+        PulseBehaviorDescriptor {
+            id: PulseBehaviorId::SkillSandboxCleanup,
+            title: "Skill sandbox cleanup".to_string(),
+            description: format!(
+                "Prune unpromoted sandbox skills older than {SANDBOX_SKILL_RETENTION_DAYS} days. Runs natively — no model required."
+            ),
+            default_interval_seconds: 60 * 60 * 24 * 7,
+            requires_capability: None,
+            available: true,
+            unavailable_reason: None,
+        },
     ]
 }
 
@@ -1234,6 +1341,9 @@ fn build_task_description(pulse: &Pulse, behavior: &PulseBehaviorDescriptor) -> 
         PulseBehaviorId::LocalProjectStatusSummary => "Produce a short status summary of the active project: recent task activity, outstanding follow-ups, and anything blocking progress. Keep it under 200 words.".to_string(),
         PulseBehaviorId::BrowserResearchPulse => "Scheduled browser research task. Delegate current research to a browser-designated sub-agent and record sourced findings.".to_string(),
         PulseBehaviorId::CustomTask => "Pulse: custom task. No description was provided; ask for clarification in the task review.".to_string(),
+        // Native behavior; never reaches the task board. Present only to keep
+        // this match exhaustive.
+        PulseBehaviorId::SkillSandboxCleanup => "Prune unpromoted sandbox skills past retention.".to_string(),
     }
 }
 
@@ -1579,6 +1689,32 @@ mod lifecycle_tests {
             read_pulses(&paths).unwrap().pulses[0].consecutive_failures,
             2
         );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn sandbox_cleanup_prunes_only_stale_markdown() {
+        let (base, paths) = temp_paths();
+        let sandbox = paths.skills.join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join("stale.md"), "# Skill: Stale").unwrap();
+        fs::write(sandbox.join("notes.txt"), "not a skill").unwrap();
+
+        // Long retention keeps everything.
+        assert!(prune_sandbox_skills(&paths, 24 * 60 * 60)
+            .unwrap()
+            .is_empty());
+        assert!(sandbox.join("stale.md").exists());
+
+        // Zero retention prunes the markdown but never touches non-md files.
+        let pruned = prune_sandbox_skills(&paths, 0).unwrap();
+        assert_eq!(pruned, vec!["stale.md".to_string()]);
+        assert!(!sandbox.join("stale.md").exists());
+        assert!(sandbox.join("notes.txt").exists());
+
+        // Missing directory is not an error.
+        fs::remove_dir_all(&sandbox).unwrap();
+        assert!(prune_sandbox_skills(&paths, 0).unwrap().is_empty());
         let _ = fs::remove_dir_all(base);
     }
 }

@@ -49,8 +49,8 @@ export class ErrorBoundary extends Component<Props, State> {
           justifyContent: "center",
           gap: 16,
           padding: 24,
-          background: "var(--bg-primary, #03070d)",
-          color: "var(--text-primary, #d4e4f7)",
+          background: "var(--bg-primary, #0a0a0c)",
+          color: "var(--text-primary, #e7e5e0)",
           fontFamily: '"JetBrains Mono", Consolas, monospace',
           textAlign: "center",
         }}
@@ -58,7 +58,7 @@ export class ErrorBoundary extends Component<Props, State> {
         <div style={{ fontSize: 15, fontWeight: 600 }}>
           Code Dweller hit an unexpected error.
         </div>
-        <div style={{ fontSize: 12.5, color: "var(--text-secondary, #9fb3cc)", maxWidth: 560 }}>
+        <div style={{ fontSize: 12.5, color: "var(--text-secondary, #a6a29a)", maxWidth: 560 }}>
           The view crashed but the app is still running. Reloading the window usually recovers
           without losing your saved sessions.
         </div>
@@ -74,7 +74,7 @@ export class ErrorBoundary extends Component<Props, State> {
             whiteSpace: "pre-wrap",
             borderRadius: 8,
             border: "1px solid rgba(217,85,85,0.38)",
-            background: "rgba(20,18,28,0.94)",
+            background: "rgba(22,22,25,0.94)",
             color: "var(--status-red, #d95555)",
           }}
         >
@@ -90,7 +90,7 @@ export class ErrorBoundary extends Component<Props, State> {
             borderRadius: 7,
             border: "1px solid rgba(217,85,85,0.4)",
             background: "transparent",
-            color: "var(--text-primary, #d4e4f7)",
+            color: "var(--text-primary, #e7e5e0)",
           }}
         >
           Reload window

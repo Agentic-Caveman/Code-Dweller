@@ -6,15 +6,15 @@ use crate::{
     paths::CodeDwellerPaths,
     sub_agents::{spawn_sub_agent_inner, SpawnOutcome},
     task_board::{
-        emit_task_event, held_binding, issue_binding_inner, normalize_agent, read_tasks,
-        task_bound, write_tasks, ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus,
-        TaskStatus,
+        emit_board_updated, emit_task_event, held_binding, issue_binding_inner, normalize_agent,
+        read_tasks, task_bound, write_tasks, ActivationPolicy, TaskBoardState, TaskBoardTask,
+        TaskIntakeStatus, TaskStatus,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, sync::Mutex};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 
 const CAVEMAN_AGENT_ID: &str = "CAVEMAN";
 
@@ -62,7 +62,10 @@ impl TaskExecutorState {
         }
     }
 
-    #[allow(dead_code)] // reader for the Slice D worker loop; populated in Slice C.
+    /// Test-only observability of the tracked worker set. The set itself is
+    /// production state (spawn tracks, run-finish untracks); nothing in
+    /// production enumerates it.
+    #[cfg(test)]
     pub(crate) fn active_sub_agents(&self) -> Vec<String> {
         self.runtime
             .lock()
@@ -80,20 +83,12 @@ pub enum QueueWakeTrigger {
     TaskQueued,
     #[serde(rename = "taskStateChanged")]
     TaskStateChanged,
-    #[serde(rename = "bindingReleased")]
-    BindingReleased,
-    #[serde(rename = "inferenceIdle")]
-    InferenceIdle,
     #[serde(rename = "modelLoaded")]
     ModelLoaded,
-    #[serde(rename = "compactFired")]
-    CompactFired,
     #[serde(rename = "phaseComplete")]
     PhaseComplete,
     #[serde(rename = "user-start")]
     UserStart,
-    #[serde(rename = "sessionRestore")]
-    SessionRestore,
     #[serde(rename = "task-run-finished")]
     TaskRunFinished,
 }
@@ -103,13 +98,9 @@ impl QueueWakeTrigger {
         match self {
             Self::TaskQueued => "taskQueued",
             Self::TaskStateChanged => "taskStateChanged",
-            Self::BindingReleased => "bindingReleased",
-            Self::InferenceIdle => "inferenceIdle",
             Self::ModelLoaded => "modelLoaded",
-            Self::CompactFired => "compactFired",
             Self::PhaseComplete => "phaseComplete",
             Self::UserStart => "user-start",
-            Self::SessionRestore => "sessionRestore",
             Self::TaskRunFinished => "task-run-finished",
         }
     }
@@ -144,23 +135,6 @@ pub struct TaskExecutorDecision {
     pub binding_released: bool,
 }
 
-#[tauri::command]
-pub fn task_executor_wake(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    board_state: State<'_, TaskBoardState>,
-    executor_state: State<'_, TaskExecutorState>,
-    request: TaskExecutorWakeRequest,
-) -> CommandResult<TaskExecutorDecision> {
-    wake_inner(
-        &app,
-        &paths,
-        board_state.inner(),
-        executor_state.inner(),
-        request,
-    )
-}
-
 pub(crate) fn task_executor_has_in_flight(state: &TaskExecutorState) -> bool {
     state
         .runtime
@@ -174,7 +148,25 @@ pub(crate) fn task_executor_has_in_flight(state: &TaskExecutorState) -> bool {
 /// event subscriptions). Called after plan intake, worker completion, and
 /// reviewer verdicts — direct Rust call, no event bus. Failures are observed
 /// through the wake's own emitted events, never propagated to the caller.
+pub(crate) fn wake_task_from_app(
+    app: &AppHandle,
+    trigger: QueueWakeTrigger,
+    reason: &str,
+    task_id: String,
+) {
+    wake_from_app_inner(app, trigger, reason, Some(vec![task_id]));
+}
+
 pub(crate) fn wake_from_app(app: &AppHandle, trigger: QueueWakeTrigger, reason: &str) {
+    wake_from_app_inner(app, trigger, reason, None);
+}
+
+fn wake_from_app_inner(
+    app: &AppHandle,
+    trigger: QueueWakeTrigger,
+    reason: &str,
+    task_id_scope: Option<Vec<String>>,
+) {
     let (Some(paths), Some(board_state), Some(executor_state)) = (
         app.try_state::<CodeDwellerPaths>(),
         app.try_state::<TaskBoardState>(),
@@ -203,7 +195,7 @@ pub(crate) fn wake_from_app(app: &AppHandle, trigger: QueueWakeTrigger, reason: 
             reason: Some(reason.to_string()),
             model_loaded: Some(model_loaded),
             inference_busy: None,
-            task_id_scope: None,
+            task_id_scope,
         },
     );
     if model_loaded {
@@ -252,7 +244,28 @@ fn wake_inner(
     // When the caller knows no inference route is available, do not bind workers
     // either — they would only fail at the inference boundary.
     if request.model_loaded != Some(false) {
-        let _ = pump_sub_agents(app, paths, board_state, executor_state);
+        crate::agentic_runtime::start_pending_synthesis_scan(app);
+        if let Ok(summary) = pump_sub_agents(app, paths, board_state, executor_state) {
+            // The pump's aggregate outcome is real wake diagnostics: Runtime
+            // Logs shows what each wake actually did instead of discarding it.
+            if !summary.spawned.is_empty()
+                || !summary.blocked.is_empty()
+                || !summary.skipped.is_empty()
+            {
+                let _ = emit_task_event(
+                    app,
+                    paths,
+                    ExecutionEventType::QueueWake,
+                    json!({
+                        "trigger": request.trigger.as_str(),
+                        "reason": "worker pump result",
+                        "spawned": summary.spawned,
+                        "blocked": summary.blocked.len(),
+                        "skipped": summary.skipped.len(),
+                    }),
+                );
+            }
+        }
     }
 
     {
@@ -320,7 +333,8 @@ fn run_wake_decision(
         let scoped_ids = scope.iter().map(String::as_str).collect::<HashSet<_>>();
         tasks.retain(|task| scoped_ids.contains(task.task_id.as_str()));
     }
-    let Some(task) = next_eligible_task(&tasks, request.trigger) else {
+    let Some(task) = next_eligible_task(&tasks, request.trigger, request.task_id_scope.as_deref())
+    else {
         emit_task_event(
             app,
             paths,
@@ -375,10 +389,15 @@ fn run_wake_decision(
     })
 }
 
-fn next_eligible_task(tasks: &[TaskBoardTask], trigger: QueueWakeTrigger) -> Option<TaskBoardTask> {
+fn next_eligible_task(
+    tasks: &[TaskBoardTask],
+    trigger: QueueWakeTrigger,
+    task_id_scope: Option<&[String]>,
+) -> Option<TaskBoardTask> {
     tasks
         .iter()
         .filter(|task| task.status == TaskStatus::Queued)
+        .filter(|task| task_id_scope.is_none_or(|scope| scope.iter().any(|id| id == &task.task_id)))
         // Worker subtasks belong to the pump, not the CAVEMAN slot-0 path. A
         // non-executable parent (`executable == false`) is a plan container, not
         // a standalone task — never grab it as CAVEMAN work.
@@ -515,11 +534,9 @@ fn subtask_gate(task: &TaskBoardTask, all_tasks: &[TaskBoardTask]) -> SubtaskGat
 }
 
 /// What one pump pass decided. Side effects (binding, delegation, events) have
-/// already happened; this is the observable record for the wake path / tests.
-/// The fields are read by tests and by the Slice D worker loop that drains the
-/// spawned set; the wake path observes the pump only through its events.
+/// already happened; the wake path folds these counts into its QueueWake
+/// diagnostics event, and tests assert on the fields directly.
 #[derive(Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct PumpSummary {
     pub spawned: Vec<String>,
     pub blocked: Vec<(String, String)>,
@@ -557,7 +574,7 @@ pub(crate) fn pump_sub_agents(
             }
             SubtaskGate::Blocked(reason) => {
                 emit_worker_blocked(app, paths, &task.task_id, reason)?;
-                persist_blocked_reason(paths, &task.task_id, reason);
+                persist_blocked_reason(app, paths, &task.task_id, reason);
                 summary
                     .blocked
                     .push((task.task_id.clone(), reason.to_string()));
@@ -568,6 +585,7 @@ pub(crate) fn pump_sub_agents(
         // Binding availability: one agent ⇒ one active task, one task ⇒ one
         // active agent. A busy agent or already-bound task stays queued.
         if held_binding(board_state, &agent_id).is_some() {
+            persist_blocked_reason(app, paths, &task.task_id, "blocked_no_worker_slot");
             summary
                 .skipped
                 .push((task.task_id.clone(), "agent_busy".to_string()));
@@ -587,17 +605,25 @@ pub(crate) fn pump_sub_agents(
                 summary.spawned.push(task.task_id.clone());
             }
             SpawnOutcome::BlockedNoWorkerSlot => {
+                persist_blocked_reason(app, paths, &task.task_id, "blocked_no_worker_slot");
                 summary
                     .blocked
                     .push((task.task_id.clone(), "blocked_no_worker_slot".to_string()));
             }
             SpawnOutcome::DependencyBlocked => {
+                persist_blocked_reason(
+                    app,
+                    paths,
+                    &task.task_id,
+                    "dependency_artifact_unavailable",
+                );
                 summary.blocked.push((
                     task.task_id.clone(),
                     "dependency_artifact_unavailable".to_string(),
                 ));
             }
             SpawnOutcome::FailedBeforeSpawn(reason) => {
+                persist_blocked_reason(app, paths, &task.task_id, &reason);
                 summary.blocked.push((task.task_id.clone(), reason));
             }
         }
@@ -620,10 +646,49 @@ fn emit_worker_blocked(
     )
 }
 
+/// A blocker that persists unchanged this long is a stall: the card stops
+/// reading as patient QUEUED and surfaces in the board's STALLED section.
+const STALL_AFTER_SECONDS: i64 = 600;
+const STALL_AFTER_PUMPS: u32 = 10;
+
+fn update_blocked_tracking(
+    metadata: &mut crate::agentic_types::AgenticTaskMetadata,
+    reason: &str,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> (bool, bool) {
+    if metadata.blocked_reason.as_deref() != Some(reason) {
+        metadata.blocked_reason = Some(reason.to_string());
+        metadata.blocked_since = Some(now.to_rfc3339());
+        metadata.blocked_pump_count = Some(1);
+        metadata.stalled = None;
+        return (true, false);
+    }
+
+    let next_count = metadata.blocked_pump_count.unwrap_or(0).saturating_add(1);
+    metadata.blocked_pump_count = Some(next_count);
+    if metadata.blocked_since.is_none() {
+        metadata.blocked_since = Some(now.to_rfc3339());
+    }
+    let elapsed_stall = metadata
+        .blocked_since
+        .as_deref()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .is_some_and(|since| (now - since).num_seconds() >= STALL_AFTER_SECONDS);
+    let newly_stalled =
+        metadata.stalled != Some(true) && (next_count >= STALL_AFTER_PUMPS || elapsed_stall);
+    if newly_stalled {
+        metadata.stalled = Some(true);
+    }
+    // The count is persisted on each pass, but the board only repaints when
+    // the visible reason changes or the card first becomes stalled.
+    (newly_stalled, newly_stalled)
+}
+
 /// Make a pump-blocked reason visible on the task record (cards render
-/// `agentic.blockedReason`). Best-effort — a write failure never breaks the
-/// pump pass.
-fn persist_blocked_reason(paths: &CodeDwellerPaths, task_id: &str, reason: &str) {
+/// `agentic.blockedReason`). Tracks how long the same blocker has persisted and
+/// flips `stalled` past the threshold so long-lived blocks are visually
+/// distinct. Best-effort — a write failure never breaks the pump pass.
+fn persist_blocked_reason(app: &AppHandle, paths: &CodeDwellerPaths, task_id: &str, reason: &str) {
     let Ok(mut tasks) = read_tasks(paths) else {
         return;
     };
@@ -633,14 +698,28 @@ fn persist_blocked_reason(paths: &CodeDwellerPaths, task_id: &str, reason: &str)
     let Some(metadata) = task.agentic.as_mut() else {
         return;
     };
-    if metadata.blocked_reason.as_deref() == Some(reason) {
-        return;
+    let (board_changed, newly_stalled) =
+        update_blocked_tracking(metadata, reason, chrono::Local::now().fixed_offset());
+    if newly_stalled {
+        task.has_unread_activity = Some(true);
     }
-    metadata.blocked_reason = Some(reason.to_string());
-    if let Err(error) = write_tasks(paths, &tasks) {
-        // Cosmetic best-effort label (see fn doc) — never fatal, and not a
-        // user-visible data-loss event, but no longer silently dropped.
-        eprintln!("[task_executor] persist blocked reason failed (non-fatal): {error:?}");
+    match write_tasks(paths, &tasks) {
+        Ok(()) => {
+            if newly_stalled {
+                let _ = emit_task_event(
+                    app,
+                    paths,
+                    ExecutionEventType::QueueSkippedBlocked,
+                    json!({ "taskId": task_id, "reason": reason, "stalled": true }),
+                );
+            }
+            if board_changed {
+                let _ = emit_board_updated(app, paths);
+            }
+        }
+        Err(error) => {
+            eprintln!("[task_executor] persist blocked reason failed (non-fatal): {error:?}");
+        }
     }
 }
 
@@ -971,7 +1050,7 @@ mod slice_c_tests {
         let mut task = base_task("direct-1", TaskStatus::Queued);
         task.source = "user-direct".to_string();
         task.intake_status = Some(TaskIntakeStatus::Needed);
-        assert!(next_eligible_task(&[task], QueueWakeTrigger::TaskQueued).is_none());
+        assert!(next_eligible_task(&[task], QueueWakeTrigger::TaskQueued, None).is_none());
     }
 
     #[test]
@@ -979,7 +1058,7 @@ mod slice_c_tests {
         let mut task = base_task("direct-1", TaskStatus::Queued);
         task.source = "user-direct".to_string();
         task.intake_status = Some(TaskIntakeStatus::Failed);
-        assert!(next_eligible_task(&[task], QueueWakeTrigger::TaskQueued).is_none());
+        assert!(next_eligible_task(&[task], QueueWakeTrigger::TaskQueued, None).is_none());
     }
 
     #[test]
@@ -1044,8 +1123,8 @@ mod slice_c_tests {
         let mut legacy_agentic = base_task("agentic-1", TaskStatus::Queued);
         legacy_agentic.source = "chat-agentic".to_string();
         let all = vec![code_task, legacy_agentic];
-        assert!(next_eligible_task(&all, QueueWakeTrigger::TaskQueued).is_none());
-        assert!(next_eligible_task(&all, QueueWakeTrigger::UserStart).is_none());
+        assert!(next_eligible_task(&all, QueueWakeTrigger::TaskQueued, None).is_none());
+        assert!(next_eligible_task(&all, QueueWakeTrigger::UserStart, None).is_none());
     }
 
     #[test]
@@ -1057,7 +1136,22 @@ mod slice_c_tests {
             ..AgenticTaskMetadata::default()
         });
         let all = vec![review_item];
-        assert!(next_eligible_task(&all, QueueWakeTrigger::TaskQueued).is_none());
+        assert!(next_eligible_task(&all, QueueWakeTrigger::TaskQueued, None).is_none());
+    }
+
+    #[test]
+    fn user_start_only_selects_the_named_manual_task() {
+        let mut first = base_task("manual-1", TaskStatus::Queued);
+        first.intake_status = Some(TaskIntakeStatus::Complete);
+        first.activation_policy = Some(ActivationPolicy::Manual);
+        let mut second = base_task("manual-2", TaskStatus::Queued);
+        second.intake_status = Some(TaskIntakeStatus::Complete);
+        second.activation_policy = Some(ActivationPolicy::Manual);
+        let all = vec![first, second];
+        let scope = vec!["manual-2".to_string()];
+        let picked = next_eligible_task(&all, QueueWakeTrigger::UserStart, Some(&scope)).unwrap();
+        assert_eq!(picked.task_id, "manual-2");
+        assert!(next_eligible_task(&all, QueueWakeTrigger::TaskQueued, Some(&scope)).is_none());
     }
 
     #[test]
@@ -1074,8 +1168,46 @@ mod slice_c_tests {
         let mut caveman_task = base_task("caveman-1", TaskStatus::Queued);
         caveman_task.intake_status = Some(TaskIntakeStatus::Complete);
         let all = vec![p, sub, caveman_task];
-        let picked = next_eligible_task(&all, QueueWakeTrigger::UserStart).unwrap();
+        let picked = next_eligible_task(&all, QueueWakeTrigger::UserStart, None).unwrap();
         assert_eq!(picked.task_id, "caveman-1");
+    }
+
+    #[test]
+    fn unchanged_blocker_stalls_on_tenth_pump_and_reason_change_resets_it() {
+        let now = chrono::Local::now().fixed_offset();
+        let mut metadata = AgenticTaskMetadata::default();
+        let (board_changed, newly_stalled) =
+            update_blocked_tracking(&mut metadata, "blocked_no_worker_slot", now);
+        assert!(board_changed);
+        assert!(!newly_stalled);
+        for _ in 2..STALL_AFTER_PUMPS {
+            let (board_changed, newly_stalled) =
+                update_blocked_tracking(&mut metadata, "blocked_no_worker_slot", now);
+            assert!(!board_changed);
+            assert!(!newly_stalled);
+        }
+        let (board_changed, newly_stalled) =
+            update_blocked_tracking(&mut metadata, "blocked_no_worker_slot", now);
+        assert!(board_changed);
+        assert!(newly_stalled);
+        assert_eq!(metadata.blocked_pump_count, Some(STALL_AFTER_PUMPS));
+        assert_eq!(metadata.stalled, Some(true));
+
+        update_blocked_tracking(&mut metadata, "phase_not_active", now);
+        assert_eq!(metadata.blocked_pump_count, Some(1));
+        assert_eq!(metadata.stalled, None);
+    }
+
+    #[test]
+    fn unchanged_blocker_stalls_after_ten_minutes() {
+        let now = chrono::Local::now().fixed_offset();
+        let mut metadata = AgenticTaskMetadata::default();
+        update_blocked_tracking(&mut metadata, "phase_not_active", now);
+        metadata.blocked_since =
+            Some((now - chrono::Duration::seconds(STALL_AFTER_SECONDS + 1)).to_rfc3339());
+        let (_, newly_stalled) = update_blocked_tracking(&mut metadata, "phase_not_active", now);
+        assert!(newly_stalled);
+        assert_eq!(metadata.stalled, Some(true));
     }
 
     /// The pump must prepare and bind only — never run worker inference, execute

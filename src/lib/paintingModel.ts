@@ -16,6 +16,7 @@ import {
   type Point,
   type Rect,
 } from "./paintingGeometry";
+import { normalizeImageMarkInput } from "./imageMarkModel";
 
 export type { Mark, MarkStyle, Point, Rect };
 export {
@@ -23,10 +24,22 @@ export {
   translated,
   isLinear,
   isShape,
+  isImage,
   newSeed,
   DEFAULT_STYLE,
   INK,
 } from "./paintingGeometry";
+export type { ImageMark } from "./paintingGeometry";
+export {
+  createImageMark,
+  normalizeImageMarkInput,
+  normalizeImageMimeType,
+  imageMarkAssetError,
+  ImageMarkError,
+  SUPPORTED_IMAGE_MARK_MIME_TYPES,
+  assertValidImageAssetId,
+} from "./imageMarkModel";
+export type { ImageMarkCreateInput, SupportedImageMarkMimeType } from "./imageMarkModel";
 
 export interface PaintingObject {
   id: string;
@@ -48,6 +61,7 @@ const LABEL_PREFIX: Record<Mark["kind"], string> = {
   arrow: "A",
   line: "L",
   text: "N",
+  image: "I",
 };
 
 export function assignLabel(counters: LabelCounters, kind: Mark["kind"]): { label: string; counters: LabelCounters } {
@@ -234,6 +248,11 @@ function migrateBinding(raw: unknown): Binding | undefined {
 export function migrateMark(raw: Record<string, unknown>): Mark {
   const kind = raw.kind as string;
   if (kind === "redact") return raw as unknown as Mark;
+  if (kind === "image") {
+    // Lenient load path: strip embedded raster fields; never throw on open.
+    // New marks must use createImageMark / normalizeImageMarkInput({ strict: true }).
+    return normalizeImageMarkInput(raw, { strict: false });
+  }
   if ((kind === "arrow" || kind === "line") && !Array.isArray(raw.points)) {
     return {
       kind,
@@ -245,7 +264,7 @@ export function migrateMark(raw: Record<string, unknown>): Mark {
       style: normalizeStyle(undefined, LEGACY_STYLE_FALLBACK),
     };
   }
-  const mark = { ...(raw as unknown as Mark) } as Exclude<Mark, { kind: "redact" }>;
+  const mark = { ...(raw as unknown as Mark) } as Exclude<Mark, { kind: "redact" | "image" }>;
   if (mark.kind !== "text" && !(raw.seed as number)) {
     (mark as { seed: number }).seed = newSeed();
   }
@@ -282,6 +301,7 @@ const KIND_DESCRIPTION: Record<Mark["kind"], string> = {
   arrow: "arrow",
   line: "line",
   text: "note",
+  image: "image",
 };
 
 function describeMatch(match: AnchorMatch): string {
@@ -299,10 +319,14 @@ function describeMatch(match: AnchorMatch): string {
 function describeObject(object: PaintingObject, anchors: AnchorMatch[] | undefined): string {
   const box = markBounds(object.mark);
   const at = `at x=${Math.round(box.x)} y=${Math.round(box.y)} w=${Math.round(box.width)} h=${Math.round(box.height)}`;
-  const base =
-    object.mark.kind === "text"
-      ? `${object.label}: note "${object.mark.text}" ${at}`
-      : `${object.label}: ${KIND_DESCRIPTION[object.mark.kind]} ${at}`;
+  let base: string;
+  if (object.mark.kind === "text") {
+    base = `${object.label}: note "${object.mark.text}" ${at}`;
+  } else if (object.mark.kind === "image") {
+    base = `${object.label}: image asset=${object.mark.assetId} (${object.mark.mimeType}) ${at}`;
+  } else {
+    base = `${object.label}: ${KIND_DESCRIPTION[object.mark.kind]} ${at}`;
+  }
   const note = object.note ? `\n  note: "${object.note}"` : "";
   if (!anchors || anchors.length === 0) return base + note;
   return `${base}\n  → ${anchors.map(describeMatch).join("; ")}${note}`;

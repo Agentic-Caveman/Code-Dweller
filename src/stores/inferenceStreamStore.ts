@@ -3,6 +3,7 @@ import {
   createInferenceRequestId,
   inferenceCancel,
   inferenceGenerate,
+  inferenceSteer,
   listenInferenceDone,
   listenInferenceErrors,
   listenInferenceTokens,
@@ -61,6 +62,9 @@ interface InferenceStreamStore {
     options?: StreamOptions,
   ) => Promise<InferenceStreamRun>;
   cancelActive: () => Promise<boolean>;
+  /** STEER-001: inject text into the running turn (Codex-style steer).
+   *  False when nothing is streaming — caller falls back to a normal send. */
+  steerActive: (text: string) => Promise<boolean>;
   reset: () => void;
 }
 
@@ -196,6 +200,11 @@ export const useInferenceStreamStore = create<InferenceStreamStore>((set, get) =
     const requestId = get().activeRequestId;
     if (!requestId) return false;
     return inferenceCancel(requestId);
+  },
+  steerActive: async (text) => {
+    const requestId = get().activeRequestId;
+    if (!requestId) return false;
+    return inferenceSteer(requestId, text);
   },
   reset: () =>
     set({

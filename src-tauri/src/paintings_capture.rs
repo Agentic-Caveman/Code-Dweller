@@ -123,8 +123,8 @@ async fn capture_webview_png(window: &tauri::WebviewWindow) -> Result<Vec<u8>, S
     use std::sync::mpsc;
     use webview2_com::CapturePreviewCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
-    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
 
@@ -178,8 +178,12 @@ async fn capture_webview_png(window: &tauri::WebviewWindow) -> Result<Vec<u8>, S
                         let _ = tx_done.send(payload);
                         Ok(())
                     }));
-                    core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
-                        .map_err(|error| format!("CapturePreview call: {error}"))?;
+                    core.CapturePreview(
+                        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                        &stream,
+                        &handler,
+                    )
+                    .map_err(|error| format!("CapturePreview call: {error}"))?;
                     Ok(())
                 })();
                 if let Err(error) = outcome {

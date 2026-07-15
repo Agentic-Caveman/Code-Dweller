@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   PLAN_END,
   PLAN_START,
-  AGENTIC_PLAN_JSON_GRAMMAR,
   buildPlanOnlyInstruction,
   buildPromotionAttachment,
   routePlannerResponse,
@@ -27,20 +26,18 @@ describe("buildPromotionAttachment", () => {
       "",
       PLAN_START,
       "{",
-      "\"goal\": \"one sentence\",",
       "\"phases\": [",
       "{",
-      "\"phase\": 1,",
-      "\"label\": \"short label\",",
+      "\"id\": \"phase_1\",",
+      "\"description\": \"short phase description\",",
+      "\"dependsOn\": null,",
       "\"tasks\": [",
       "{",
-      "\"id\": \"t1\",",
       "\"description\": \"what the worker does\",",
-      "\"soul\": \"CODING | RESEARCH | WRITER | GENERALIST\",",
       "\"completionCriteria\": \"specific, measurable definition of done\",",
       "\"inputs\": [],",
       "\"output\": { \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] },",
-      "\"dependsOn\": []",
+      "\"evidenceRequirements\": [ { \"id\": \"e1\", \"kind\": \"file_artifact\", \"checks\": \"what must be verifiably true\" } ]",
       "}",
       "]",
       "}",
@@ -71,6 +68,9 @@ describe("buildPromotionAttachment", () => {
       "{ \"kind\": \"the_cave\", \"path\": \"task-folder\", \"deliverables\": [\"artifact.md\"] }",
       "{ \"kind\": \"source_root_write\", \"path\": \"src/main.rs\" }",
       "{ \"kind\": \"none\", \"reason\": \"coordination only\" }",
+      "",
+      "Every task must declare an evidenceRequirements array; every entry must declare a kind from: file_artifact, command_output, browser_observation, web_citation, inline_analysis.",
+      "Never include a soul or worker field on any task — the backend derives the worker from the declared evidence kinds and output kind. If one task would need evidence kinds no single worker serves, split it into dependent tasks.",
     ].join("\n"));
   });
 
@@ -111,17 +111,12 @@ describe("buildPromotionAttachment", () => {
 });
 
 describe("buildPlanOnlyInstruction", () => {
-  test("JSON grammar ends at the final object instead of allowing infinite trailing whitespace", () => {
-    expect(AGENTIC_PLAN_JSON_GRAMMAR).toContain("root ::= object");
-    expect(AGENTIC_PLAN_JSON_GRAMMAR).not.toContain("root ::= ws object ws");
-  });
-
   test("standalone planner prompt emits JSON only and leaves the queued message to the app", () => {
-    const instruction = buildPlanOnlyInstruction("Ghost");
+    const instruction = buildPlanOnlyInstruction("SampleUser");
 
     expect(instruction).toContain("one JSON object");
     expect(instruction).toContain("Do not write prose, delimiters, markdown, or a closing sentence");
-    expect(instruction).toContain("The application will tell Ghost when the plan has been queued");
+    expect(instruction).toContain("The application will tell SampleUser when the plan has been queued");
     expect(instruction).not.toContain(PLAN_START);
     expect(instruction).not.toContain(PLAN_END);
     expect(instruction).not.toContain("After the closing");

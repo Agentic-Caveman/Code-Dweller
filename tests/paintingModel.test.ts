@@ -538,3 +538,105 @@ describe("model-facing manifest", () => {
     expect(buildPaintingManifest(painting, { imageDelivered: true })).toContain("attached as an image");
   });
 });
+
+
+describe("image marks", () => {
+  const image: Mark = {
+    kind: "image",
+    assetId: "asset-img-1",
+    x: 40,
+    y: 60,
+    width: 200,
+    height: 120,
+    mimeType: "image/png",
+    naturalWidth: 400,
+    naturalHeight: 240,
+  };
+
+  test("bounds, translation, resize handles, and hit testing treat images as boxes", () => {
+    expect(markBounds(image)).toEqual({ x: 40, y: 60, width: 200, height: 120 });
+    const moved = translated(image, 10, -5);
+    if (moved.kind !== "image") throw new Error("kind changed");
+    expect(moved.x).toBe(50);
+    expect(moved.y).toBe(55);
+    expect(moved.assetId).toBe("asset-img-1");
+    expect(handlesFor(image).filter((handle) => handle.type === "resize")).toHaveLength(4);
+    expect(markHit(image, { x: 100, y: 100 })).toBe(true);
+    expect(markHit(image, { x: 10, y: 10 })).toBe(false);
+    const resized = resizedShape(image, "se", { x: 300, y: 200 });
+    if (resized.kind !== "image") throw new Error("kind changed");
+    expect(resized.width).toBe(260);
+    expect(resized.height).toBe(140);
+    expect(resized.assetId).toBe("asset-img-1");
+    expect(resized.naturalWidth).toBe(400);
+  });
+
+  test("labels use the I prefix for images", () => {
+    const { label } = assignLabel({}, "image");
+    expect(label).toBe("I1");
+  });
+
+  test("migration keeps durable asset identity and layout; strips embedded raster bytes", () => {
+    const migrated = migrateMark({
+      kind: "image",
+      assetId: "a-9",
+      x: 1,
+      y: 2,
+      width: 3,
+      height: 4,
+      mimeType: "image/jpeg",
+      naturalWidth: 10,
+      naturalHeight: 20,
+      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      base64: "not-durable",
+      src: "data:image/png;base64,AAAA",
+      bytes: [1, 2, 3],
+    });
+    expect(migrated).toEqual({
+      kind: "image",
+      assetId: "a-9",
+      x: 1,
+      y: 2,
+      width: 3,
+      height: 4,
+      mimeType: "image/jpeg",
+      naturalWidth: 10,
+      naturalHeight: 20,
+    });
+    const serialized = JSON.stringify(migrated);
+    expect(serialized).toContain('"assetId":"a-9"');
+    expect(serialized).not.toContain("base64");
+    expect(serialized).not.toContain("iVBORw0KGgo");
+    expect(serialized).not.toContain("data:image");
+    expect(serialized).not.toContain('"bytes"');
+  });
+
+  test("manifest describes image marks by asset id without raster payload", () => {
+    const painting: Painting = {
+      title: "With image",
+      source: { kind: "caveWall" },
+      objects: [
+        {
+          id: "img1",
+          label: "I1",
+          mark: image,
+          createdAt: "t",
+        },
+        {
+          id: "r1",
+          label: "S1",
+          mark: { kind: "rect", x: 0, y: 0, width: 10, height: 10, seed: 1, style },
+          createdAt: "t",
+        },
+      ],
+      objectAnchors: {},
+      labelCounters: { I: 1, S: 1 },
+      privacy: { incognito: false, redactionsApplied: false },
+    };
+    const manifest = buildPaintingManifest(painting, { imageDelivered: false });
+    expect(manifest).toContain("I1: image asset=asset-img-1 (image/png)");
+    expect(manifest).toContain("S1: rectangle at");
+    expect(manifest).not.toContain("base64");
+    expect(manifest).not.toContain("iVBORw0KGgo");
+  });
+});

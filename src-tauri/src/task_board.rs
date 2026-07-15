@@ -1,7 +1,7 @@
 use crate::{
     agentic_plan::{
-        validate_and_preflight, DeliverableSpec, EvidenceRequirement, OutputKind, OutputSpec,
-        PhasePlan, PlanEnvelope, TaskPlan, ValidationResult,
+        resolve_validated_plan, DeliverableSpec, EvidenceRequirement, OutputKind, OutputSpec,
+        PhasePlan, PlanEnvelope, ResolvedTaskPlan, TaskPlan, ValidationError, ValidationResult,
     },
     agentic_types::{
         AgenticTaskMetadata, BlockerType, DependencyContract, EvidenceCheck, EvidenceSeverity,
@@ -16,7 +16,6 @@ use crate::{
     },
     paths::CodeDwellerPaths,
     pulse,
-    soul_defaults::worker_soul_allowlist,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -28,7 +27,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Default)]
 pub struct TaskBoardState {
@@ -50,6 +49,11 @@ pub enum TaskStatus {
     NeedsPlanningReview,
     PendingAgentReview,
     FailedPendingReview,
+    /// Spec I1 — the automated failure lane is DONE with this task (budget
+    /// exhausted, depth cap, dedup guard, or its decision was rejected) and a
+    /// human verdict is the only path forward. `failed_pending_review` belongs
+    /// to the automated lane exclusively; this state is the user's turn.
+    AwaitingUserReview,
     PendingUserReview,
     /// WS5 — a correctly-authored `external_read` task that passed WS3 preflight
     /// and is waiting for an explicit user/root grant. NOT a failure, NOT under
@@ -232,13 +236,12 @@ fn archive_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::PathBuf {
 }
 
 fn can_archive_task_status(status: &TaskStatus) -> bool {
-    matches!(
+    // Every status must offer either cancel or archive. Live/queued work is
+    // cancelable instead; everything else — terminal, review, triage, and
+    // blocked states — must remain archivable so no card is ever stuck.
+    !matches!(
         status,
-        TaskStatus::Completed
-            | TaskStatus::Failed
-            | TaskStatus::Cancelled
-            | TaskStatus::PendingAgentReview
-            | TaskStatus::NeedsPlanningReview
+        TaskStatus::Queued | TaskStatus::Active | TaskStatus::Delegated
     )
 }
 
@@ -265,28 +268,44 @@ pub(crate) fn read_observations_raw(
     paths: &CodeDwellerPaths,
     task_id: &str,
 ) -> CommandResult<Vec<Value>> {
+    read_observations_with_skips(paths, task_id).map(|(observations, _)| observations)
+}
+
+/// A5 (evidence-pipeline spec): observation logs are append-only JSONL that a
+/// crash can leave with a torn final line. A corrupt line must never make
+/// evidence derivation fail permanently — skip it, count it, and let the
+/// verifier surface the count as an observation.
+pub(crate) fn read_observations_with_skips(
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+) -> CommandResult<(Vec<Value>, usize)> {
     let path = observations_path(paths, task_id);
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let body = fs::read_to_string(&path).map_err(|error| {
         CommandError::TaskBoardFailed(format!("read {}: {error}", path.display()))
     })?;
     let mut observations = Vec::new();
+    let mut skipped = 0usize;
     for (index, line) in body.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        observations.push(serde_json::from_str::<Value>(trimmed).map_err(|error| {
-            CommandError::TaskBoardFailed(format!(
-                "parse {} line {}: {error}",
-                path.display(),
-                index + 1
-            ))
-        })?);
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => observations.push(value),
+            Err(error) => {
+                skipped += 1;
+                eprintln!(
+                    "[TaskObservations] skipping unparseable line {} in {}: {error}",
+                    index + 1,
+                    path.display()
+                );
+            }
+        }
     }
-    Ok(observations)
+    Ok((observations, skipped))
 }
 
 fn compact_observation_for_renderer(mut observation: Value) -> Value {
@@ -487,7 +506,34 @@ pub(crate) fn emit_task_event(
 }
 
 pub(crate) fn emit_board_updated(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {
+    finalize_open_pulse_runs(app, paths);
     emit_task_event(app, paths, ExecutionEventType::TaskBoardUpdated, json!({}))
+}
+
+/// Pulse-run finalization sweep at the board-emit choke point. Every finishing
+/// transition path emits a board update, so finalization no longer depends on
+/// which of the ~15 paths a pulse-origin task happened to take.
+/// `pulse::finalize_task_run` is idempotent (no-op without an open run), and the
+/// sweep is best-effort: pulse bookkeeping must never fail a board emit.
+fn finalize_open_pulse_runs(app: &AppHandle, paths: &CodeDwellerPaths) {
+    let open = pulse::open_task_run_ids(paths);
+    if open.is_empty() {
+        return;
+    }
+    let Ok(tasks) = read_tasks(paths) else {
+        return;
+    };
+    for task_id in open {
+        let finalizing = tasks
+            .iter()
+            .find(|task| task.task_id == task_id)
+            .is_some_and(|task| {
+                is_pulse_origin_task(task) && is_pulse_finalizing_status(&task.status)
+            });
+        if finalizing {
+            let _ = pulse::finalize_task_run(app, paths, &task_id);
+        }
+    }
 }
 
 pub(crate) fn try_recompute_phases(
@@ -510,10 +556,37 @@ pub(crate) fn run_parent_phase_maintenance(
     paths: &CodeDwellerPaths,
     parent_id: &str,
 ) {
-    let _ = crate::sub_agents::recompute_and_persist_phases(app, paths, parent_id);
-    if let Ok(tasks) = read_tasks(paths) {
-        if crate::sub_agents::parent_ready_for_synthesis(&tasks, parent_id).is_ok() {
+    if let Err(error) = crate::sub_agents::recompute_and_persist_phases(app, paths, parent_id) {
+        let _ = emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::ErrorOccurred,
+            json!({
+                "module": "taskBoard",
+                "code": "PHASE_RECOMPUTE_FAILED",
+                "taskId": parent_id,
+                "message": format!("{error:?}"),
+            }),
+        );
+        return;
+    }
+    match read_tasks(paths) {
+        Ok(tasks) if crate::sub_agents::parent_ready_for_synthesis(&tasks, parent_id).is_ok() => {
             crate::agentic_runtime::start_final_synthesis(app.clone(), parent_id.to_string());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let _ = emit_task_event(
+                app,
+                paths,
+                ExecutionEventType::ErrorOccurred,
+                json!({
+                    "module": "taskBoard",
+                    "code": "PARENT_READINESS_READ_FAILED",
+                    "taskId": parent_id,
+                    "message": format!("{error:?}"),
+                }),
+            );
         }
     }
 }
@@ -586,11 +659,28 @@ pub fn task_board_create_task(
     paths: State<'_, CodeDwellerPaths>,
     request: CreateTaskRequest,
 ) -> CommandResult<TaskBoardTask> {
+    let source = request
+        .source
+        .clone()
+        .unwrap_or_else(|| "user-direct".to_string());
+    // Authoritative pre-write gate for user-direct: require sub-agent execution
+    // availability (role both OR complete separate subagent model+route). Reject
+    // with the exact typed failure before any tasks.json mutation so no stranded
+    // task record is left behind. Role "both" remains eligible.
+    if source == "user-direct" {
+        let sidecar = app.state::<crate::sidecar::LlamaSidecarState>();
+        let inference = app.state::<crate::inference::InferenceState>();
+        let status = crate::inference::inference_status_snapshot(&sidecar, &inference);
+        if !crate::inference::is_subagent_execution_available(&status) {
+            return Err(CommandError::SubagentExecutionUnavailable(
+                crate::inference::SUBAGENT_EXECUTION_UNAVAILABLE_USER_DIRECT_MESSAGE.to_string(),
+            ));
+        }
+    }
     let mut tasks = read_tasks(&paths)?;
     let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
     let task_id = format!("task-{stamp}");
     let status = request.status.unwrap_or(TaskStatus::Queued);
-    let source = request.source.unwrap_or_else(|| "user-direct".to_string());
     // Direct board adds go through TASK_BOARD_AGENT intake triage before they
     // are executor-eligible — never run under-specified work with default
     // criteria (Electron parity: source 'user-direct' ⇒ intakeStatus 'needed').
@@ -646,37 +736,105 @@ pub fn task_board_create_task(
 }
 
 #[tauri::command]
+pub fn task_board_start_task(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    task_id: String,
+) -> CommandResult<TaskBoardTask> {
+    let task = read_tasks(&paths)?
+        .into_iter()
+        .find(|candidate| candidate.task_id == task_id)
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    if task.status != TaskStatus::Queued
+        || task.activation_policy.as_ref() != Some(&ActivationPolicy::Manual)
+    {
+        return Err(CommandError::TaskBoardFailed(
+            "only queued manual-activation tasks can be started".to_string(),
+        ));
+    }
+    crate::task_executor::wake_task_from_app(
+        &app,
+        crate::task_executor::QueueWakeTrigger::UserStart,
+        "user started task",
+        task_id,
+    );
+    Ok(task)
+}
+
+/// Terminal board statuses that must never leave a live agent↔task binding.
+fn is_binding_releasing_status(status: &TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+    )
+}
+
+#[tauri::command]
 pub fn task_board_set_status(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
+    board_state: State<'_, TaskBoardState>,
     task_id: String,
     status: TaskStatus,
     by: Option<String>,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(&paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
+    // `board_state` is required so the command always has the binding registry;
+    // the shared inner also resolves state from the app handle for non-command
+    // callers (messaging bridge) that already hold an AppHandle.
+    let _ = board_state.inner();
+    set_task_status_inner(&app, &paths, &task_id, status, by)
+}
+
+/// Shared status-set path for the board command and every non-command surface
+/// (messaging bridge, future callers): one transition helper, phase recompute,
+/// events, and the pulse-finalization sweep via `emit_board_updated`.
+/// Terminal statuses (completed / failed / cancelled) defensively release any
+/// stale agent↔task binding via the canonical dissolution path.
+pub(crate) fn set_task_status_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    status: TaskStatus,
+    by: Option<String>,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = read_tasks(paths)?;
+    let index = tasks
+        .iter()
+        .position(|candidate| candidate.task_id == task_id)
         .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    let from = task.status.clone();
-    task.status = status.clone();
-    task.state_history.push(TaskStateTransition {
-        at: now(),
-        from,
-        to: status.clone(),
-        by,
-    });
-    let next = task.clone();
-    write_tasks(&paths, &tasks)?;
-    maybe_finalize_pulse_task_run(&app, &paths, &next)?;
-    try_recompute_phases(&app, &paths, &next);
+    transition_task_status(&mut tasks[index], status.clone(), by);
+    let resumed = if status == TaskStatus::Completed {
+        crate::reviewer_lane::resume_tasks_waiting_on_prerequisite(&mut tasks, task_id)?
+    } else {
+        Vec::new()
+    };
+    let next = tasks[index].clone();
+    write_tasks(paths, &tasks)?;
+    if is_binding_releasing_status(&status) {
+        // Idempotent: already-unbound tasks are a no-op.
+        if let Some(board_state) = app.try_state::<TaskBoardState>() {
+            let _ = release_task_binding_inner(app, paths, board_state.inner(), task_id)?;
+        }
+    }
+    try_recompute_phases(app, paths, &next);
     emit_task_event(
-        &app,
-        &paths,
+        app,
+        paths,
         ExecutionEventType::TaskStateChanged,
         json!({ "taskId": task_id, "status": status }),
     )?;
-    emit_board_updated(&app, &paths)?;
+    for resumed_task_id in resumed {
+        emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::TaskResumedAfterPrerequisite,
+            json!({
+                "taskId": resumed_task_id,
+                "prerequisiteTaskId": task_id,
+            }),
+        )?;
+    }
+    emit_board_updated(app, paths)?;
     Ok(next)
 }
 
@@ -684,11 +842,13 @@ pub fn task_board_set_status(
 pub fn task_board_verify_task(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
+    board_state: State<'_, TaskBoardState>,
     task_id: String,
 ) -> CommandResult<TaskBoardTask> {
     task_board_set_status(
         app,
         paths,
+        board_state,
         task_id,
         TaskStatus::Completed,
         Some("user-verified".to_string()),
@@ -742,45 +902,63 @@ pub(crate) fn apply_user_rejection(task: &mut TaskBoardTask, reason: &str) -> Ta
 pub fn task_board_reject_task(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
+    board_state: State<'_, TaskBoardState>,
     task_id: String,
     reason: String,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(&paths)?;
+    let _ = board_state.inner();
+    reject_task_inner(&app, &paths, &task_id, &reason)
+}
+
+/// Shared rejection path for the board command and the messaging bridge: the
+/// same rework-vs-cancel semantics, rejection history, phase recompute, events,
+/// and wake regardless of which surface the rejection arrived through.
+pub(crate) fn reject_task_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    task_id: &str,
+    reason: &str,
+) -> CommandResult<TaskBoardTask> {
+    let mut tasks = read_tasks(paths)?;
     let task = tasks
         .iter_mut()
         .find(|candidate| candidate.task_id == task_id)
         .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
     let from = task.status.clone();
-    let outcome = apply_user_rejection(task, &reason);
+    let outcome = apply_user_rejection(task, reason);
     let next = task.clone();
-    write_tasks(&paths, &tasks)?;
-    maybe_finalize_pulse_task_run(&app, &paths, &next)?;
-    try_recompute_phases(&app, &paths, &next);
+    write_tasks(paths, &tasks)?;
+    if is_binding_releasing_status(&outcome) {
+        if let Some(board_state) = app.try_state::<TaskBoardState>() {
+            let _ = release_task_binding_inner(app, paths, board_state.inner(), task_id)?;
+        }
+    }
+    try_recompute_phases(app, paths, &next);
     if outcome == TaskStatus::Queued {
         emit_task_event(
-            &app,
-            &paths,
+            app,
+            paths,
             ExecutionEventType::UserRejectedTask,
             json!({ "taskId": task_id, "reason": reason }),
         )?;
         emit_task_event(
-            &app,
-            &paths,
+            app,
+            paths,
             ExecutionEventType::TaskRequeuedForRework,
             json!({ "taskId": task_id, "previousState": from, "queuedReason": "rework" }),
         )?;
     } else {
         emit_task_event(
-            &app,
-            &paths,
+            app,
+            paths,
             ExecutionEventType::TaskCancelled,
             json!({ "taskId": task_id }),
         )?;
     }
-    emit_board_updated(&app, &paths)?;
+    emit_board_updated(app, paths)?;
     // Rework is immediately eligible again.
     crate::task_executor::wake_from_app(
-        &app,
+        app,
         crate::task_executor::QueueWakeTrigger::TaskStateChanged,
         "task rejected",
     );
@@ -813,6 +991,9 @@ pub(crate) fn apply_external_read_grant(task: &mut TaskBoardTask) -> CommandResu
     task.activation_policy = Some(ActivationPolicy::ResumeWhenFree);
     if let Some(metadata) = task.agentic.as_mut() {
         metadata.blocked_reason = None;
+        metadata.blocked_since = None;
+        metadata.blocked_pump_count = None;
+        metadata.stalled = None;
     }
     transition_task_status(
         task,
@@ -1092,6 +1273,25 @@ pub(crate) fn dissolve_binding_inner(
     state: &TaskBoardState,
     agent_id: &str,
 ) -> CommandResult<Option<String>> {
+    dissolve_binding_with_emitter(state, agent_id, |task_id, agent_id| {
+        emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::LockReleased,
+            json!({ "taskId": task_id, "agentId": agent_id }),
+        )?;
+        emit_board_updated(app, paths)
+    })
+}
+
+fn dissolve_binding_with_emitter<F>(
+    state: &TaskBoardState,
+    agent_id: &str,
+    mut emit_release: F,
+) -> CommandResult<Option<String>>
+where
+    F: FnMut(&str, &str) -> CommandResult<()>,
+{
     let agent_id = normalize_agent(agent_id);
     let task_id = {
         let mut registry = state.bindings.lock().unwrap();
@@ -1102,21 +1302,51 @@ pub(crate) fn dissolve_binding_inner(
         task_id
     };
     if let Some(task_id) = task_id.as_ref() {
+        emit_release(task_id, &agent_id)?;
+    }
+    Ok(task_id)
+}
+
+fn release_task_binding_with_emitter<F>(
+    state: &TaskBoardState,
+    task_id: &str,
+    emit_release: F,
+) -> CommandResult<Option<String>>
+where
+    F: FnMut(&str, &str) -> CommandResult<()>,
+{
+    let Some(agent_id) = task_bound(state, task_id) else {
+        return Ok(None);
+    };
+    let _ = dissolve_binding_with_emitter(state, &agent_id, emit_release)?;
+    Ok(Some(agent_id))
+}
+
+/// Task-scoped dissolve: look up the agent bound to `task_id` and run the
+/// canonical agent-scoped dissolution (both maps + `LockReleased`). Safe when
+/// the task is already unbound (returns `Ok(None)`).
+pub(crate) fn release_task_binding_inner(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    state: &TaskBoardState,
+    task_id: &str,
+) -> CommandResult<Option<String>> {
+    release_task_binding_with_emitter(state, task_id, |task_id, agent_id| {
         emit_task_event(
             app,
             paths,
             ExecutionEventType::LockReleased,
             json!({ "taskId": task_id, "agentId": agent_id }),
         )?;
-        emit_board_updated(app, paths)?;
-    }
-    Ok(task_id)
+        emit_board_updated(app, paths)
+    })
 }
 
 #[tauri::command]
 pub fn task_board_remove_task(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
+    board_state: State<'_, TaskBoardState>,
     task_id: String,
 ) -> CommandResult<TaskArchiveResult> {
     let mut tasks = read_tasks(&paths)?;
@@ -1124,12 +1354,39 @@ pub fn task_board_remove_task(
         .iter()
         .position(|candidate| candidate.task_id == task_id)
         .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    let task = tasks.remove(index);
+    let mut task = tasks.remove(index);
     if !can_archive_task_status(&task.status) {
         return Err(CommandError::TaskBoardFailed(format!(
             "cannot remove active task: {task_id}"
         )));
     }
+    // Defensive: archiving a bound terminal task must leave no registry entry.
+    let _ = release_task_binding_inner(&app, &paths, &board_state, &task_id)?;
+    // Archiving a card that is mid-failure-triage or awaiting the user's
+    // failure verdict IS the verdict: abandon. Stamp it so the archived record
+    // and the event log carry a real decision instead of the task silently
+    // vanishing with no outcome.
+    if matches!(
+        task.status,
+        TaskStatus::FailedPendingReview | TaskStatus::AwaitingUserReview
+    ) {
+        let reason = "abandoned: archived from board by user".to_string();
+        if task.error.is_none() {
+            task.error = Some(reason.clone());
+        }
+        task.reviewer_notes = Some(reason.clone());
+        transition_task_status(&mut task, TaskStatus::Failed, Some("user".to_string()));
+        emit_task_event(
+            &app,
+            &paths,
+            ExecutionEventType::SubtaskFailureDecision,
+            json!({ "taskId": task_id, "actor": "user", "decision": "abandon", "reason": reason, "via": "archive" }),
+        )?;
+    }
+    // Finalize any open pulse run while the record still exists on disk — after
+    // the archive write removes it, the emit-time sweep can no longer see it and
+    // the run would stay open forever.
+    maybe_finalize_pulse_task_run(&app, &paths, &task)?;
     fs::create_dir_all(paths.tasks.join("archive")).map_err(|error| {
         CommandError::TaskBoardFailed(format!("create task archive dir: {error}"))
     })?;
@@ -1149,7 +1406,27 @@ pub fn task_board_remove_task(
     .map_err(|error| {
         CommandError::TaskBoardFailed(format!("write {}: {error}", archive_path.display()))
     })?;
+    let parent_id = task
+        .agentic
+        .as_ref()
+        .and_then(|metadata| metadata.parent_task_id.clone());
+    if let Some(parent_id) = parent_id.as_deref() {
+        if let Some(parent) = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == parent_id)
+        {
+            phase_roster_remove(parent, &task_id);
+        }
+    }
     write_tasks(&paths, &tasks)?;
+    if let Some(parent_id) = parent_id.as_deref() {
+        run_parent_phase_maintenance(&app, &paths, parent_id);
+        crate::task_executor::wake_from_app(
+            &app,
+            crate::task_executor::QueueWakeTrigger::TaskStateChanged,
+            "task archived",
+        );
+    }
     emit_board_updated(&app, &paths)?;
     Ok(TaskArchiveResult {
         task_id,
@@ -1221,7 +1498,12 @@ fn new_task_id() -> String {
 
 /// Build a `TaskBoardTask` with all non-agentic fields defaulted. Callers fill
 /// the agentic metadata / type / criteria they need.
-fn blank_task(id: String, description: String, status: TaskStatus, source: &str) -> TaskBoardTask {
+pub(crate) fn blank_task(
+    id: String,
+    description: String,
+    status: TaskStatus,
+    source: &str,
+) -> TaskBoardTask {
     TaskBoardTask {
         id: id.clone(),
         task_id: id,
@@ -1353,9 +1635,7 @@ fn expected_deliverables_for_task(
                 || (!existing.path.trim().is_empty()
                     && Path::new(&existing.path)
                         .file_name()
-                        .is_some_and(|existing_name| {
-                            existing_name.to_string_lossy() == file_name
-                        }))
+                        .is_some_and(|existing_name| existing_name.to_string_lossy() == file_name))
         });
         if duplicate {
             continue;
@@ -1394,6 +1674,11 @@ fn map_evidence_check(req: &EvidenceRequirement) -> EvidenceCheck {
             .unwrap_or_default(),
         severity: evidence_severity(req.severity.as_deref()),
         satisfied: false,
+        kind: req
+            .kind
+            .as_deref()
+            .and_then(crate::agentic_types::EvidenceKind::parse)
+            .unwrap_or_default(),
     }
 }
 
@@ -1489,6 +1774,82 @@ fn resolve_task_inputs(
     })
 }
 
+fn path_resolution_validation_error(
+    phase_id: &str,
+    task_description: &str,
+    error: PathResolutionError,
+) -> ValidationError {
+    let phase_id = phase_id.to_string();
+    let task_description = task_description.to_string();
+    match error {
+        PathResolutionError::SourceMissing { named } => ValidationError::SourceInputMissing {
+            phase_id,
+            task_description,
+            path: named,
+        },
+        PathResolutionError::SourceUnreadable { named } => ValidationError::SourceInputUnreadable {
+            phase_id,
+            task_description,
+            path: named,
+        },
+        PathResolutionError::SourceOutsideApprovedRoot { named } => {
+            ValidationError::SourceOutsideApprovedRoot {
+                phase_id,
+                task_description,
+                path: named,
+            }
+        }
+        PathResolutionError::OutputOutsideApprovedRoot { named } => {
+            ValidationError::OutputOutsideApprovedRoot {
+                phase_id,
+                task_description,
+                path: named,
+            }
+        }
+        PathResolutionError::OutputFileCannotContainDeliverable { named, deliverable } => {
+            ValidationError::OutputFileCannotContainDeliverable {
+                phase_id,
+                task_description,
+                path: named,
+                deliverable,
+            }
+        }
+    }
+}
+
+/// Run the complete repairable preflight: plan validation/soul derivation,
+/// followed by filesystem-aware input and output resolution. Resolution errors
+/// retain their stable code and authored path so the model can repair the
+/// complete original plan before intake materializes any task records.
+pub(crate) fn validate_and_preflight_with_paths(
+    paths: &CodeDwellerPaths,
+    envelope: &PlanEnvelope,
+) -> ValidationResult {
+    let validation = crate::agentic_plan::validate_and_preflight(envelope);
+    if !validation.is_valid() {
+        return validation;
+    }
+
+    let mut errors = Vec::new();
+    for phase in &envelope.phases {
+        for task in &phase.tasks {
+            if let Err(error) = resolve_task_inputs(task, paths) {
+                errors.push(path_resolution_validation_error(
+                    phase.id.trim(),
+                    task.description.trim(),
+                    error,
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        ValidationResult::valid()
+    } else {
+        ValidationResult::invalid(errors)
+    }
+}
+
 fn default_omitted_output_for_task(task: &TaskPlan) -> OutputSpec {
     let slug = task_slug(&task.description);
     let digest = sha256_hex(task.description.as_bytes());
@@ -1545,14 +1906,17 @@ fn dependency_contracts(task: &TaskPlan) -> Vec<DependencyContract> {
         .collect()
 }
 
-/// Build one durable subtask record from a plan task. Returns the task and its
-/// resolved inputs already validated by the caller.
+/// Build one durable subtask record from an already-RESOLVED plan task (spec
+/// G3): the soul was derived upstream by the canonical matrix resolver and is
+/// stamped here verbatim. Materialization makes no assignment decision — an
+/// unresolved `TaskPlan` cannot even be passed in.
 fn build_subtask(
     parent_task_id: &str,
     phase_id: &str,
-    task: &TaskPlan,
+    resolved_task: &ResolvedTaskPlan<'_>,
     resolved: ResolvedTaskInputs,
 ) -> TaskBoardTask {
+    let task = resolved_task.plan;
     let mut record = blank_task(
         new_task_id(),
         task.description.trim().to_string(),
@@ -1577,7 +1941,9 @@ fn build_subtask(
     let metadata = AgenticTaskMetadata {
         parent_task_id: Some(parent_task_id.to_string()),
         phase_id: Some(phase_id.to_string()),
-        soul_id: Some(task.soul.trim().to_uppercase()),
+        // The derived assignment from the canonical resolver — the board
+        // record's soul is execution state, never a model declaration.
+        soul_id: Some(resolved_task.soul.to_string()),
         executable: Some(true),
         resolved_inputs: Some(resolved),
         external_read_requests: external_read_requests.clone(),
@@ -1596,6 +1962,17 @@ fn build_subtask(
         // Plan-task criteria are CAVEMAN-authored and survived plan validation,
         // so they are ratified at intake (the delegation gate requires this).
         completion_criteria_source: Some("CAVEMAN".to_string()),
+        // The structured rubric travels with the record so the worker and the
+        // reviewer judge against the same criteria the planner authored — the
+        // prose summary alone loses must-have / must-not-have / rubric detail.
+        completion_criteria_detail: {
+            let criteria = &task.completion_criteria;
+            let structured = !criteria.must_have.is_empty()
+                || !criteria.must_not_have.is_empty()
+                || !criteria.quality_bar.is_empty()
+                || !criteria.acceptance_rubric.is_empty();
+            structured.then(|| criteria.clone())
+        },
         ..AgenticTaskMetadata::default()
     };
     record.agentic = Some(metadata);
@@ -1609,6 +1986,26 @@ fn build_subtask(
         );
     }
     record
+}
+
+pub(crate) fn phase_roster_add(parent: &mut TaskBoardTask, phase_id: &str, task_id: &str) {
+    if let Some(phase) = parent
+        .phase_registry
+        .as_mut()
+        .and_then(|registry| registry.get_mut(phase_id))
+    {
+        if !phase.tasks.iter().any(|id| id == task_id) {
+            phase.tasks.push(task_id.to_string());
+        }
+    }
+}
+
+pub(crate) fn phase_roster_remove(parent: &mut TaskBoardTask, task_id: &str) {
+    if let Some(registry) = parent.phase_registry.as_mut() {
+        for phase in registry.values_mut() {
+            phase.tasks.retain(|id| id != task_id);
+        }
+    }
 }
 
 /// Build the dynamic phase registry from plan phases — plan-derived IDs,
@@ -1839,24 +2236,26 @@ pub(crate) fn intake_validated_plan(
     paths: &CodeDwellerPaths,
     envelope: &PlanEnvelope,
 ) -> CommandResult<IntakeOutcome> {
-    let souls = worker_soul_allowlist();
-    // Parser/graph validation + WS3 plan preflight (capability / empty-inputs /
-    // dangling-deliverable). Preflight runs before any materialization below and,
-    // on failure, routes to needs_planning_review with zero subtasks created.
-    let validation = validate_and_preflight(envelope, &souls);
-
-    // Validation failure → one non-executable needs_planning_review parent.
-    if !validation.is_valid() {
-        let parent = needs_review_parent(envelope, &validation);
-        let parent_id = parent.task_id.clone();
-        let mut tasks = read_tasks(paths)?;
-        tasks.push(parent);
-        write_tasks(paths, &tasks)?;
-        return Ok(IntakeOutcome::NeedsPlanningReview {
-            parent_task_id: parent_id,
-            validation_codes: validation.codes(),
-        });
-    }
+    // The single acceptance chokepoint (spec G3): parser/graph validation +
+    // WS3 preflight + soul derivation. It runs before any materialization
+    // below and, on failure, routes to needs_planning_review with zero
+    // subtasks created. On success every task already carries its derived
+    // soul — materialization only stamps it.
+    let resolved_plan = match resolve_validated_plan(envelope) {
+        Ok(resolved_plan) => resolved_plan,
+        // Validation failure → one non-executable needs_planning_review parent.
+        Err(validation) => {
+            let parent = needs_review_parent(envelope, &validation);
+            let parent_id = parent.task_id.clone();
+            let mut tasks = read_tasks(paths)?;
+            tasks.push(parent);
+            write_tasks(paths, &tasks)?;
+            return Ok(IntakeOutcome::NeedsPlanningReview {
+                parent_task_id: parent_id,
+                validation_codes: validation.codes(),
+            });
+        }
+    };
 
     let parent_id = new_task_id();
 
@@ -1864,10 +2263,10 @@ pub(crate) fn intake_validated_plan(
     // whole intake before any record is written — no fake executable work.
     let mut subtasks: Vec<TaskBoardTask> = Vec::new();
     let mut phase_subtasks: HashMap<String, Vec<String>> = HashMap::new();
-    for phase in &envelope.phases {
-        let phase_id = phase.id.trim().to_string();
-        for task in &phase.tasks {
-            let resolved = match resolve_task_inputs(task, paths) {
+    for phase in &resolved_plan.phases {
+        let phase_id = phase.plan.id.trim().to_string();
+        for resolved_task in &phase.tasks {
+            let resolved = match resolve_task_inputs(resolved_task.plan, paths) {
                 Ok(resolved) => resolved,
                 Err(err) => {
                     return Ok(IntakeOutcome::Blocked {
@@ -1876,7 +2275,7 @@ pub(crate) fn intake_validated_plan(
                     });
                 }
             };
-            let subtask = build_subtask(&parent_id, &phase_id, task, resolved);
+            let subtask = build_subtask(&parent_id, &phase_id, resolved_task, resolved);
             phase_subtasks
                 .entry(phase_id.clone())
                 .or_default()
@@ -2016,15 +2415,17 @@ pub(crate) fn intake_agentic_plan(
 // ---------------------------------------------------------------------------
 
 /// Register CAVEMAN-generated tasks into an existing (previously empty) phase
-/// of an agentic parent. Path-resolution failures abort before any record is
-/// written. Stamps parent/phase ids, the parent's hostMessageId, and the
-/// CAVEMAN criteria-source (criteria were validated before this call).
+/// of an agentic parent. Consumes already-RESOLVED tasks (spec G3) — the soul
+/// was derived by the canonical resolver before acceptance; this layer never
+/// assigns. Path-resolution failures abort before any record is written.
+/// Stamps parent/phase ids, the parent's hostMessageId, and the CAVEMAN
+/// criteria-source (criteria were validated before this call).
 pub(crate) fn register_phase_tasks(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     parent_task_id: &str,
     phase_id: &str,
-    plan_tasks: &[TaskPlan],
+    plan_tasks: &[ResolvedTaskPlan<'_>],
 ) -> CommandResult<Vec<String>> {
     let mut tasks = read_tasks(paths)?;
     let parent_host = tasks
@@ -2034,11 +2435,11 @@ pub(crate) fn register_phase_tasks(
 
     // Build everything in memory first — a resolution failure writes nothing.
     let mut subtasks = Vec::new();
-    for task in plan_tasks {
-        let resolved = resolve_task_inputs(task, paths).map_err(|error| {
+    for resolved_task in plan_tasks {
+        let resolved = resolve_task_inputs(resolved_task.plan, paths).map_err(|error| {
             CommandError::TaskBoardFailed(format!("{}: {}", error.code(), error.message()))
         })?;
-        let mut subtask = build_subtask(parent_task_id, phase_id, task, resolved);
+        let mut subtask = build_subtask(parent_task_id, phase_id, resolved_task, resolved);
         subtask.host_message_id = parent_host.clone();
         subtasks.push(subtask);
     }
@@ -2057,6 +2458,10 @@ pub(crate) fn register_phase_tasks(
         .get_mut(phase_id)
         .ok_or_else(|| CommandError::TaskBoardFailed(format!("phase not found: {phase_id}")))?;
     phase.tasks.extend(subtask_ids.iter().cloned());
+    parent.review_retry = None;
+    if let Some(metadata) = parent.agentic.as_mut() {
+        metadata.phase_population_attempts.remove(phase_id);
+    }
     tasks.extend(subtasks);
     write_tasks(paths, &tasks)?;
 
@@ -2104,6 +2509,10 @@ pub(crate) fn complete_populated_phase(
     {
         phase.state = crate::agentic_types::PhaseState::Completed;
     }
+    parent.review_retry = None;
+    if let Some(metadata) = parent.agentic.as_mut() {
+        metadata.phase_population_attempts.remove(phase_id);
+    }
     write_tasks(paths, &tasks)?;
     emit_task_event(
         app,
@@ -2140,17 +2549,60 @@ pub(crate) fn mark_phase_population_failed(
         .ok_or_else(|| {
             CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
         })?;
-    if let Some(phase) = parent
-        .phase_registry
-        .as_mut()
-        .and_then(|registry| registry.get_mut(phase_id))
-    {
-        phase.state = crate::agentic_types::PhaseState::Blocked;
+    let attempts = {
+        let metadata = parent
+            .agentic
+            .get_or_insert_with(AgenticTaskMetadata::default);
+        let counter = metadata
+            .phase_population_attempts
+            .entry(phase_id.to_string())
+            .or_insert(0);
+        *counter += 1;
+        *counter
+    };
+    let exhausted = attempts >= MAX_PHASE_POPULATION_ATTEMPTS;
+    let retry_delay = if exhausted {
+        parent.review_retry = None;
+        None
+    } else {
+        let delay_ms = 2_u64.saturating_pow(attempts).saturating_mul(2000);
+        let next_retry = chrono::Local::now() + chrono::Duration::milliseconds(delay_ms as i64);
+        parent.review_retry = Some(ReviewRetryState {
+            retry_count: attempts,
+            next_retry_ts: Some(next_retry.to_rfc3339()),
+            failure_class: Some(crate::reviewer_lane::classify_reviewer_inference_failure(
+                reason,
+            )),
+        });
+        Some(delay_ms)
+    };
+    parent.error = Some(format!(
+        "phase \"{phase_id}\" population failed (attempt {attempts}/{MAX_PHASE_POPULATION_ATTEMPTS}): {reason}"
+    ));
+    if exhausted {
+        // Cap reached: the phase becomes Blocked (user decision required) and
+        // the parent escalates to the triage section that has real exits,
+        // instead of camouflaging as a patient Queued card forever.
+        if let Some(phase) = parent
+            .phase_registry
+            .as_mut()
+            .and_then(|registry| registry.get_mut(phase_id))
+        {
+            phase.state = crate::agentic_types::PhaseState::Blocked;
+        }
+        if let Some(metadata) = parent.agentic.as_mut() {
+            metadata.blocked_reason = Some(format!("phase_population_failed:{phase_id}"));
+        }
+        parent.has_unread_activity = Some(true);
+        transition_task_status(
+            parent,
+            TaskStatus::AwaitingUserReview,
+            Some("phase-population-exhausted".to_string()),
+        );
     }
-    parent.error = Some(format!("phase \"{phase_id}\" population failed: {reason}"));
-    if let Some(metadata) = parent.agentic.as_mut() {
-        metadata.blocked_reason = Some(format!("phase_population_failed:{phase_id}"));
-    }
+    // Below the cap the phase stays Active-empty so the wake-driven pending-
+    // population scan retries it; only the attempt counter and error advance.
+    let escalated = parent.clone();
     write_tasks(paths, &tasks)?;
     emit_task_event(
         app,
@@ -2161,10 +2613,94 @@ pub(crate) fn mark_phase_population_failed(
             "message": format!("I couldn't populate the next phase (\"{phase_id}\"): {reason}"),
             "parentTaskId": parent_task_id,
             "phaseId": phase_id,
+            "attempt": attempts,
+            "exhausted": exhausted,
         }),
     )?;
+    if exhausted {
+        emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::TaskStateChanged,
+            json!({ "taskId": parent_task_id, "status": escalated.status }),
+        )?;
+    }
     emit_board_updated(app, paths)?;
+    if let Some(delay_ms) = retry_delay {
+        schedule_phase_population_retry(app, delay_ms);
+    }
     Ok(())
+}
+
+/// Dynamic phase population gets this many attempts (retried by the wake-driven
+/// pending-population scan) before the parent escalates to AwaitingUserReview.
+pub(crate) const MAX_PHASE_POPULATION_ATTEMPTS: u32 = 3;
+
+fn schedule_phase_population_retry(app: &AppHandle, delay_ms: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        crate::agentic_runtime::start_pending_population_scan(&app);
+    });
+}
+
+/// User "retry" exit for a parent escalated on exhausted phase population:
+/// reset the failed phase to Active-empty, clear the attempt counter and
+/// blocker, requeue the parent, and re-run the pending-population scan.
+/// Returns `Ok(None)` when the task is not a population escalation, so the
+/// failure-lane applier falls through to its normal Retry semantics.
+pub(crate) fn retry_phase_population(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    parent_task_id: &str,
+) -> CommandResult<Option<TaskBoardTask>> {
+    let mut tasks = read_tasks(paths)?;
+    let Some(parent) = tasks.iter_mut().find(|task| task.task_id == parent_task_id) else {
+        return Ok(None);
+    };
+    let phase_id = match parent
+        .agentic
+        .as_ref()
+        .and_then(|metadata| metadata.blocked_reason.as_deref())
+        .and_then(|reason| reason.strip_prefix("phase_population_failed:"))
+    {
+        Some(phase_id) => phase_id.to_string(),
+        None => return Ok(None),
+    };
+    if let Some(phase) = parent
+        .phase_registry
+        .as_mut()
+        .and_then(|registry| registry.get_mut(&phase_id))
+    {
+        // Blocked is terminal for the recompute; the user retry is the one
+        // path that deliberately reopens it.
+        phase.state = crate::agentic_types::PhaseState::Active;
+    }
+    if let Some(metadata) = parent.agentic.as_mut() {
+        metadata.blocked_reason = None;
+        metadata.blocked_since = None;
+        metadata.blocked_pump_count = None;
+        metadata.stalled = None;
+        metadata.phase_population_attempts.remove(&phase_id);
+    }
+    parent.error = None;
+    parent.review_retry = None;
+    transition_task_status(
+        parent,
+        TaskStatus::Queued,
+        Some("user-retry-phase-population".to_string()),
+    );
+    let next = parent.clone();
+    write_tasks(paths, &tasks)?;
+    emit_task_event(
+        app,
+        paths,
+        ExecutionEventType::TaskStateChanged,
+        json!({ "taskId": parent_task_id, "status": next.status }),
+    )?;
+    emit_board_updated(app, paths)?;
+    crate::agentic_runtime::start_pending_population_scan(app);
+    Ok(Some(next))
 }
 
 #[cfg(test)]
@@ -2199,11 +2735,22 @@ mod intake_tests {
         }
     }
 
-    fn task(desc: &str, soul: &str) -> TaskPlan {
+    fn evidence(id: &str, kind: &str) -> EvidenceRequirement {
+        EvidenceRequirement {
+            id: id.to_string(),
+            checks: Some(format!("{id} verifiably present")),
+            kind: Some(kind.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn task(desc: &str) -> TaskPlan {
         TaskPlan {
             description: desc.to_string(),
-            soul: soul.to_string(),
             completion_criteria: criteria("does the thing"),
+            // G3: staffing derives from declared evidence kinds; read/search
+            // proof is the minimal declaration for these mechanics fixtures.
+            evidence_requirements: vec![evidence("proof", "inline_analysis")],
             // WS3: these intake fixtures exercise materialization/registry
             // mechanics, not authored-input richness. They declare the explicit
             // coordination-only marker (output.kind == none) so plan preflight's
@@ -2236,15 +2783,11 @@ mod intake_tests {
             intent_summary: "Build the thing for the user".to_string(),
             parent_completion_criteria: criteria("Deliver the thing"),
             phases: vec![
-                phase(
-                    "phase_discover",
-                    None,
-                    vec![task("Discover schema", "RESEARCH")],
-                ),
+                phase("phase_discover", None, vec![task("Discover schema")]),
                 phase(
                     "phase_build",
                     Some("phase_discover"),
-                    vec![task("Build report", "CODING")],
+                    vec![task("Build report")],
                 ),
             ],
             expected_deliverables: vec![DeliverableSpec {
@@ -2262,7 +2805,7 @@ mod intake_tests {
     // itself (`design_research.md\design_research.md`).
     #[test]
     fn deliverable_not_nested_when_output_path_names_the_file() {
-        let mut plan = task("Research design trends", "RESEARCH");
+        let mut plan = task("Research design trends");
         plan.output = Some(OutputSpec {
             kind: OutputKind::TheCave,
             path: Some("design_research.md".to_string()),
@@ -2272,9 +2815,7 @@ mod intake_tests {
         // WS4 resolves output.path against the_cave, yielding the file itself.
         let root = ResolvedOutputRoot {
             path: "C:\\Users\\test\\the_cave\\design_research.md".to_string(),
-            parent_exists: true,
             approved_root: true,
-            creatable: true,
         };
         let deliverables = expected_deliverables_for_task(&plan, &root);
         assert_eq!(deliverables.len(), 1);
@@ -2293,7 +2834,7 @@ mod intake_tests {
     // directory, so the deliverable lands inside it.
     #[test]
     fn deliverable_nested_when_output_path_is_a_directory() {
-        let mut plan = task("Research design trends", "RESEARCH");
+        let mut plan = task("Research design trends");
         plan.output = Some(OutputSpec {
             kind: OutputKind::TheCave,
             path: Some("design_research".to_string()),
@@ -2302,9 +2843,7 @@ mod intake_tests {
         });
         let root = ResolvedOutputRoot {
             path: "C:\\Users\\test\\the_cave\\design_research".to_string(),
-            parent_exists: true,
             approved_root: true,
-            creatable: true,
         };
         let deliverables = expected_deliverables_for_task(&plan, &root);
         assert_eq!(deliverables.len(), 1);
@@ -2413,6 +2952,99 @@ mod intake_tests {
         assert!(registry["phase_discover"]
             .tasks
             .contains(&discover_task.task_id));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // G3: the soul on the materialized board task is the canonical resolver's
+    // derivation (inline_analysis + output none → RESEARCH), and the declared
+    // evidence checks arrive on the record unchanged — same count, same ids,
+    // same kinds, unsatisfied.
+    #[test]
+    fn g3_materialized_subtask_carries_derived_soul_and_untouched_evidence() {
+        let (base, paths) = temp_paths();
+        intake_validated_plan(&paths, &valid_envelope()).unwrap();
+        let tasks = read_tasks(&paths).unwrap();
+        let subtasks: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+            .collect();
+        assert_eq!(subtasks.len(), 2);
+        for sub in subtasks {
+            let meta = sub.agentic.as_ref().unwrap();
+            assert_eq!(
+                meta.soul_id.as_deref(),
+                Some(
+                    crate::soul_capability_matrix::soul_for_task_requirements(
+                        &[crate::agentic_types::EvidenceKind::InlineAnalysis],
+                        "none",
+                    )
+                    .unwrap()
+                ),
+                "board soul must equal the canonical matrix derivation"
+            );
+            assert_eq!(meta.evidence_checks.len(), 1);
+            assert_eq!(meta.evidence_checks[0].id, "proof");
+            assert_eq!(
+                meta.evidence_checks[0].kind,
+                crate::agentic_types::EvidenceKind::InlineAnalysis
+            );
+            assert!(!meta.evidence_checks[0].satisfied);
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // G3: a plan whose task declares a soul never materializes — it routes to
+    // needs_planning_review with the DECLARED_SOUL code and zero subtasks.
+    #[test]
+    fn g3_declared_soul_plan_never_materializes() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        envelope.phases[0].tasks[0].declared_soul = Some("CODING".to_string());
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        let codes = match outcome {
+            IntakeOutcome::NeedsPlanningReview {
+                validation_codes, ..
+            } => validation_codes,
+            other => panic!("expected NeedsPlanningReview, got {other:?}"),
+        };
+        assert!(codes.contains(&"DECLARED_SOUL".to_string()));
+        let tasks = read_tasks(&paths).unwrap();
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+                .count(),
+            0,
+            "a declared-soul plan must create no executable work"
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    // G3: an unsatisfiable evidence union never materializes either.
+    #[test]
+    fn g3_unsatisfiable_union_plan_never_materializes() {
+        let (base, paths) = temp_paths();
+        let mut envelope = valid_envelope();
+        envelope.phases[0].tasks[0].evidence_requirements = vec![
+            evidence("build", "command_output"),
+            evidence("render", "browser_observation"),
+        ];
+        let outcome = intake_validated_plan(&paths, &envelope).unwrap();
+        let codes = match outcome {
+            IntakeOutcome::NeedsPlanningReview {
+                validation_codes, ..
+            } => validation_codes,
+            other => panic!("expected NeedsPlanningReview, got {other:?}"),
+        };
+        assert!(codes.contains(&"UNSATISFIABLE_EVIDENCE_KINDS".to_string()));
+        let tasks = read_tasks(&paths).unwrap();
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
+                .count(),
+            0
+        );
         let _ = fs::remove_dir_all(base);
     }
 
@@ -2598,7 +3230,9 @@ mod intake_tests {
     fn test_ws4_coding_with_source_root_write() {
         let (base, paths) = temp_paths();
         let mut envelope = valid_envelope();
-        // CODING task (subtask 1 in phase_build is CODING)
+        // The phase_build task authors a source_root_write output; its derived
+        // soul must be the source-writing specialist. GENERALIST remains a
+        // fallback only when no specialist can satisfy the requirements.
         envelope.phases[1].tasks[0].inputs = vec![InputSpec::CodebaseSearch {
             root: Some("source_root".to_string()),
             query: "some search".to_string(),
@@ -2616,8 +3250,13 @@ mod intake_tests {
         let tasks = read_tasks(&paths).unwrap();
         let subtask = tasks
             .iter()
-            .find(|t| t.agentic.as_ref().unwrap().soul_id.as_deref() == Some("CODING"))
-            .expect("CODING subtask created");
+            .find(|t| t.description == "Build report")
+            .expect("source-writing subtask created");
+        assert_eq!(
+            subtask.agentic.as_ref().unwrap().soul_id.as_deref(),
+            Some("CODING"),
+            "derived soul must allow source_root_write"
+        );
         let resolved = subtask
             .agentic
             .as_ref()
@@ -2651,7 +3290,6 @@ mod intake_tests {
 
         let task_a = TaskPlan {
             description: "Task A".to_string(),
-            soul: "CODING".to_string(),
             completion_criteria: criteria("criteria"),
             inputs: vec![InputSpec::FileRead {
                 path: input_a.to_string_lossy().to_string(),
@@ -2662,7 +3300,6 @@ mod intake_tests {
 
         let task_b = TaskPlan {
             description: "Task B".to_string(),
-            soul: "CODING".to_string(),
             completion_criteria: criteria("criteria"),
             inputs: vec![InputSpec::FileRead {
                 path: input_b.to_string_lossy().to_string(),
@@ -2715,18 +3352,15 @@ mod intake_tests {
                 None,
                 vec![TaskPlan {
                     description: "Inventory the application stack".to_string(),
-                    soul: "RESEARCH".to_string(),
                     completion_criteria: criteria("inventory produced"),
+                    evidence_requirements: vec![evidence("inventory", "file_artifact")],
                     inputs: vec![InputSpec::FileRead {
                         path: input_file.to_string_lossy().to_string(),
                     }],
                     output: Some(OutputSpec {
                         kind: OutputKind::TheCave,
                         path: Some("task-folder".to_string()),
-                        deliverables: vec![
-                            "inventory.md".to_string(),
-                            "evidence.json".to_string(),
-                        ],
+                        deliverables: vec!["inventory.md".to_string(), "evidence.json".to_string()],
                         reason: None,
                     }),
                     ..Default::default()
@@ -2779,13 +3413,10 @@ mod intake_tests {
     fn canonical_deliverables_dedupe_against_legacy_and_confine_escaping_names() {
         let root = ResolvedOutputRoot {
             path: "C:\\cave\\task-x".to_string(),
-            parent_exists: true,
             approved_root: true,
-            creatable: true,
         };
         let task = TaskPlan {
             description: "Dedupe test".to_string(),
-            soul: "RESEARCH".to_string(),
             completion_criteria: criteria("done"),
             expected_deliverables: vec![DeliverableSpec {
                 id: "inventory.md".to_string(),
@@ -2820,13 +3451,10 @@ mod intake_tests {
     fn coordination_only_output_contributes_no_deliverables() {
         let root = ResolvedOutputRoot {
             path: String::new(),
-            parent_exists: true,
             approved_root: true,
-            creatable: true,
         };
         let task = TaskPlan {
             description: "Coordination".to_string(),
-            soul: "RESEARCH".to_string(),
             completion_criteria: criteria("done"),
             output: Some(OutputSpec {
                 kind: OutputKind::None,
@@ -2857,8 +3485,8 @@ mod intake_tests {
                 None,
                 vec![TaskPlan {
                     description: "Repaired task".to_string(),
-                    soul: "CODING".to_string(),
                     completion_criteria: criteria("done"),
+                    evidence_requirements: vec![evidence("proof", "inline_analysis")],
                     inputs: vec![InputSpec::FileRead {
                         path: input_file.to_string_lossy().to_string(),
                     }],
@@ -2884,8 +3512,6 @@ mod intake_tests {
             .resolved_inputs
             .as_ref()
             .unwrap();
-        assert!(resolved.output_root.creatable);
-        assert!(resolved.output_root.parent_exists);
         assert!(!resolved.output_root.path.is_empty());
         assert!(crate::path_safety::contains(
             &paths.the_cave,
@@ -2905,8 +3531,8 @@ mod intake_tests {
                 None,
                 vec![TaskPlan {
                     description: "Raw task".to_string(),
-                    soul: "CODING".to_string(),
                     completion_criteria: criteria("done"),
+                    evidence_requirements: vec![evidence("proof", "inline_analysis")],
                     inputs: vec![],
                     output: None,
                     ..Default::default()
@@ -2943,8 +3569,8 @@ mod intake_tests {
     fn external_read_task() -> TaskPlan {
         TaskPlan {
             description: "Compare this repo to the controller checkout".to_string(),
-            soul: "RESEARCH".to_string(),
             completion_criteria: criteria("diff produced"),
+            evidence_requirements: vec![evidence("diff", "file_artifact")],
             inputs: vec![
                 InputSpec::CodebaseSearch {
                     root: Some("source_root".to_string()),
@@ -3154,8 +3780,8 @@ mod intake_tests {
         fs::write(&file, "// x").unwrap();
         let normal = TaskPlan {
             description: "Read a local file".to_string(),
-            soul: "RESEARCH".to_string(),
             completion_criteria: criteria("read"),
+            evidence_requirements: vec![evidence("notes", "file_artifact")],
             inputs: vec![InputSpec::FileRead {
                 path: file.to_string_lossy().to_string(),
             }],
@@ -3183,6 +3809,17 @@ mod intake_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn release_binding_recorded(
+        state: &TaskBoardState,
+        task_id: &str,
+        releases: &mut Vec<(String, String)>,
+    ) -> CommandResult<Option<String>> {
+        release_task_binding_with_emitter(state, task_id, |released_task, agent_id| {
+            releases.push((released_task.to_string(), agent_id.to_string()));
+            Ok(())
+        })
+    }
 
     /// A minimal pre-Slice-A task record: the fields old `tasks.json` files
     /// always carried, and none of the agentic/Slice-A additions. Proves old
@@ -3288,6 +3925,12 @@ mod tests {
         assert!(can_archive_task_status(&TaskStatus::NeedsPlanningReview));
         assert!(can_archive_task_status(&TaskStatus::PendingAgentReview));
         assert!(can_archive_task_status(&TaskStatus::Completed));
+        assert!(can_archive_task_status(&TaskStatus::FailedPendingReview));
+        assert!(can_archive_task_status(&TaskStatus::AwaitingUserReview));
+        assert!(can_archive_task_status(&TaskStatus::PendingUserReview));
+        assert!(can_archive_task_status(
+            &TaskStatus::BlockedPendingExternalReadGrant
+        ));
         assert!(!can_archive_task_status(&TaskStatus::Queued));
         assert!(!can_archive_task_status(&TaskStatus::Active));
         assert!(!can_archive_task_status(&TaskStatus::Delegated));
@@ -3311,5 +3954,131 @@ mod tests {
         // so old records are not rewritten with noise.
         assert!(!reserialized.contains("waitingForPrerequisite"));
         assert!(!reserialized.contains("reviewRetry"));
+    }
+
+    #[test]
+    fn terminal_statuses_are_binding_releasing() {
+        assert!(is_binding_releasing_status(&TaskStatus::Completed));
+        assert!(is_binding_releasing_status(&TaskStatus::Failed));
+        assert!(is_binding_releasing_status(&TaskStatus::Cancelled));
+        assert!(!is_binding_releasing_status(&TaskStatus::Queued));
+        assert!(!is_binding_releasing_status(&TaskStatus::Active));
+        assert!(!is_binding_releasing_status(&TaskStatus::Delegated));
+        assert!(!is_binding_releasing_status(&TaskStatus::PendingUserReview));
+    }
+
+    #[test]
+    fn bound_task_release_clears_both_binding_maps() {
+        let state = TaskBoardState::default();
+        let mut releases = Vec::new();
+        reserve_binding(&state, "CAVEMAN", "task-bound-1").expect("reserve");
+        assert_eq!(
+            task_bound(&state, "task-bound-1").as_deref(),
+            Some("CAVEMAN")
+        );
+        assert_eq!(
+            held_binding(&state, "CAVEMAN").as_deref(),
+            Some("task-bound-1")
+        );
+
+        let agent = release_binding_recorded(&state, "task-bound-1", &mut releases)
+            .expect("canonical task-scoped release core");
+        assert_eq!(agent.as_deref(), Some("CAVEMAN"));
+        assert!(task_bound(&state, "task-bound-1").is_none());
+        assert!(held_binding(&state, "CAVEMAN").is_none());
+        // Both maps empty after cancel/complete-style release.
+        let registry = state.bindings.lock().unwrap();
+        assert!(registry.agent_to_task.is_empty());
+        assert!(registry.task_to_agent.is_empty());
+        assert_eq!(
+            releases,
+            vec![("task-bound-1".to_string(), "CAVEMAN".to_string())]
+        );
+    }
+
+    #[test]
+    fn unbound_task_release_is_idempotent_no_op() {
+        let state = TaskBoardState::default();
+        let mut releases = Vec::new();
+        // Queued/unbound cancel path: dissolution must succeed without error.
+        assert!(
+            release_binding_recorded(&state, "task-never-bound", &mut releases)
+                .expect("first canonical no-op release")
+                .is_none()
+        );
+        assert!(task_bound(&state, "task-never-bound").is_none());
+        // Second call remains safe (defensive cleanup for already-unbound).
+        assert!(
+            release_binding_recorded(&state, "task-never-bound", &mut releases)
+                .expect("second canonical no-op release")
+                .is_none()
+        );
+        assert!(releases.is_empty());
+    }
+
+    #[test]
+    fn defensive_completed_and_failed_cleanup_clears_stale_bindings() {
+        let state = TaskBoardState::default();
+        let mut releases = Vec::new();
+        reserve_binding(&state, "WORKER-A", "task-stale-complete").expect("reserve");
+        // Simulate completed transition cleanup (same pure map clear the command uses).
+        assert!(is_binding_releasing_status(&TaskStatus::Completed));
+        assert_eq!(
+            release_binding_recorded(&state, "task-stale-complete", &mut releases)
+                .expect("completed-task canonical release")
+                .as_deref(),
+            Some("WORKER-A")
+        );
+        assert!(task_bound(&state, "task-stale-complete").is_none());
+
+        reserve_binding(&state, "WORKER-B", "task-stale-fail").expect("reserve");
+        assert!(is_binding_releasing_status(&TaskStatus::Failed));
+        assert_eq!(
+            release_binding_recorded(&state, "task-stale-fail", &mut releases)
+                .expect("failed-task canonical release")
+                .as_deref(),
+            Some("WORKER-B")
+        );
+        assert!(task_bound(&state, "task-stale-fail").is_none());
+        assert!(held_binding(&state, "WORKER-B").is_none());
+        assert_eq!(releases.len(), 2);
+    }
+
+    #[test]
+    fn archive_removal_style_release_leaves_no_registry_entry() {
+        let state = TaskBoardState::default();
+        let mut releases = Vec::new();
+        reserve_binding(&state, "CAVEMAN", "task-archive-me").expect("reserve");
+        // task_board_remove_task calls release_task_binding_inner → maps clear.
+        let agent = release_binding_recorded(&state, "task-archive-me", &mut releases)
+            .expect("archive canonical release");
+        assert_eq!(agent.as_deref(), Some("CAVEMAN"));
+        assert!(task_bound(&state, "task-archive-me").is_none());
+        assert!(held_binding(&state, "CAVEMAN").is_none());
+        let registry = state.bindings.lock().unwrap();
+        assert!(!registry.task_to_agent.contains_key("task-archive-me"));
+        assert!(!registry.agent_to_task.contains_key("CAVEMAN"));
+        assert_eq!(releases.len(), 1);
+    }
+
+    #[test]
+    fn freed_agent_can_bind_newly_queued_task_without_orphan_recovery() {
+        let state = TaskBoardState::default();
+        let mut releases = Vec::new();
+        reserve_binding(&state, "CAVEMAN", "task-old").expect("first bind");
+        // Cancel/complete releases binding (normal path, not orphan recovery).
+        assert_eq!(
+            release_binding_recorded(&state, "task-old", &mut releases)
+                .expect("canonical release before rebind")
+                .as_deref(),
+            Some("CAVEMAN")
+        );
+        // Immediate rebind of a newly queued task must succeed.
+        reserve_binding(&state, "CAVEMAN", "task-new").expect("rebind without orphan recovery");
+        assert_eq!(task_bound(&state, "task-new").as_deref(), Some("CAVEMAN"));
+        assert_eq!(held_binding(&state, "CAVEMAN").as_deref(), Some("task-new"));
+        // Old task must not remain in either map.
+        assert!(task_bound(&state, "task-old").is_none());
+        assert_eq!(releases.len(), 1);
     }
 }

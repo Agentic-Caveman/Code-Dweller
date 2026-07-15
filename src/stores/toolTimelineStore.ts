@@ -19,6 +19,7 @@ import { useChatHistoryStore } from "./chatHistoryStore";
 import { subscribeReasoningProgress, useStreamingMessageStore } from "./streamingMessageStore";
 import { submitOrdered } from "../lib/timelineSequencer";
 import {
+  appendArtifactLink,
   applyDiffCardEvent,
   applyToolEvent,
   ensureTimeline,
@@ -27,12 +28,14 @@ import {
   eventSequence,
   normalizeDiffCardEvent,
   normalizeExecutionEvent,
+  proseMatchesArtifact,
   type DiffCardEvent,
   type NormalizedToolEvent,
   type ToolTimelineHost,
   type ToolTimelineSource,
 } from "../lib/toolTimeline";
 import { useCodeModeStore } from "./codeModeStore";
+import { usePlanArtifactStore } from "./planArtifactStore";
 
 let unlisten: UnlistenFn | null = null;
 let unlistenReasoningProgress: (() => void) | null = null;
@@ -117,6 +120,18 @@ function pendingProseFor(hostMessageId: string, isNewRow: boolean): { prose: str
   };
 }
 
+// If the prose about to be flushed IS the current implementation plan markdown
+// (already captured in the plan artifact store), return a compact artifact-link
+// descriptor to insert instead of the verbatim blob; otherwise null.
+function planArtifactLinkFor(
+  prose: string,
+): { artifactType: "implementation_plan"; label: string; planId?: string } | null {
+  const plan = usePlanArtifactStore.getState().current;
+  if (!plan || !plan.markdown) return null;
+  if (!proseMatchesArtifact(prose, plan.markdown)) return null;
+  return { artifactType: "implementation_plan", label: "Implementation plan", planId: plan.planId };
+}
+
 function applyEvent(event: NormalizedToolEvent): void {
   const hostMessageId = resolveHostMessageId(event);
   if (!hostMessageId) return; // no backend-owned host -> cannot correlate; drop.
@@ -127,8 +142,15 @@ function applyEvent(event: NormalizedToolEvent): void {
     const existing = message.toolTimeline;
     const isNewRow = event.kind === "checkpoint" ? true : !existing || !findToolCall(existing, event.toolCallId);
     const flush = pendingProseFor(hostMessageId, isNewRow);
-    const base = ensureTimeline(existing, hostFor(hostMessageId, event));
-    const nextTimeline = applyToolEvent(base, event, flush.prose);
+    let base = ensureTimeline(existing, hostFor(hostMessageId, event));
+    // PLAN-GATE-001: once the accepted plan has been captured as an artifact
+    // (Viewport → Artifacts), do not dump its full markdown into Task Work as a
+    // progress blob. Replace that one flush with a compact clickable link; all
+    // other pre-tool narration flushes normally.
+    const planLink = flush.prose ? planArtifactLinkFor(flush.prose) : null;
+    const proseToFlush = planLink ? "" : flush.prose;
+    if (planLink) base = appendArtifactLink(base, planLink);
+    const nextTimeline = applyToolEvent(base, event, proseToFlush);
     const messages = state.messages.slice();
     messages[index] = {
       ...message,
@@ -185,6 +207,65 @@ function ensureReasoningProgressSubscription(): void {
   unlistenReasoningProgress = subscribeReasoningProgress(applyReasoningProgress);
 }
 
+// PLAN-GATE-001: when the plan artifact is created, collapse the plan markdown
+// already sitting on the host chat message into a compact artifact link, right
+// away — not only at the first tool event (which never arrives while the run is
+// parked at the acceptance gate). Compares against the event's own markdown so
+// there is no ordering dependency on the plan artifact store's listener.
+function applyPlanArtifactCollapse(event: ExecutionEvent): boolean {
+  const eventType = str(event.eventType) ?? str(event.event_type) ?? str(event.type);
+  if (eventType !== "planArtifactCreated") return false;
+  const payload = event.payload && typeof event.payload === "object" ? (event.payload as Record<string, unknown>) : event;
+  const markdown = str(payload.markdown);
+  const planId = str(payload.planId);
+  const requestId = str(payload.requestId) ?? str(event.requestId);
+  if (!markdown) return true;
+  const chat = useChatHistoryStore.getState();
+  const hostMessageId =
+    requestId && requestId === chat.activeRequestId ? chat.activeAssistantMessageId : null;
+  if (!hostMessageId) return true;
+  useChatHistoryStore.setState((state) => {
+    const index = state.messages.findIndex((message) => message.id === hostMessageId);
+    if (index < 0) return {};
+    const message = state.messages[index];
+    const streaming = useStreamingMessageStore.getState();
+    let contentUpdate: { content: string } | null = null;
+    let matched = false;
+    if (streaming.activeMessageId === hostMessageId) {
+      // Streaming path: move the prose out of the model-facing content via the
+      // watermark, exactly like a pre-tool flush.
+      const prose = streaming.commitProgressFlush();
+      if (!prose) return {};
+      matched = proseMatchesArtifact(prose, markdown);
+      let timeline = ensureTimeline(message.toolTimeline, hostForPlanCollapse(hostMessageId, requestId));
+      timeline = matched
+        ? appendArtifactLink(timeline, { artifactType: "implementation_plan", label: "Implementation plan", planId })
+        : flushProgress(timeline, prose);
+      contentUpdate = { content: streaming.modelFacingContent() };
+      const messages = state.messages.slice();
+      messages[index] = { ...message, ...contentUpdate, toolTimeline: timeline };
+      return { messages };
+    }
+    // Finalized path: the pass already committed its content to the message
+    // (assistantFinalized precedes planArtifactCreated). Swap the verbatim plan
+    // blob for the link directly on the message.
+    matched = proseMatchesArtifact(message.content ?? "", markdown);
+    if (!matched) return {};
+    const timeline = appendArtifactLink(
+      ensureTimeline(message.toolTimeline, hostForPlanCollapse(hostMessageId, requestId)),
+      { artifactType: "implementation_plan", label: "Implementation plan", planId },
+    );
+    const messages = state.messages.slice();
+    messages[index] = { ...message, content: "", toolTimeline: timeline };
+    return { messages };
+  });
+  return true;
+}
+
+function hostForPlanCollapse(messageId: string, requestId: string | undefined): ToolTimelineHost {
+  return { messageId, source: "chat", requestId };
+}
+
 /** Single ingestion path: decode a raw execution event and apply it. Used by
  *  the live subscription and exercised directly by tests. */
 export function ingestExecutionEvent(event: ExecutionEvent): void {
@@ -192,6 +273,7 @@ export function ingestExecutionEvent(event: ExecutionEvent): void {
   const diffCardEvent = normalizeDiffCardEvent(event);
   if (diffCardEvent) applyDiffCard(diffCardEvent);
   if (markAnswerStarted(event)) return;
+  if (applyPlanArtifactCollapse(event)) return;
   const normalized = normalizeExecutionEvent(event);
   if (normalized) applyEvent(normalized);
 }

@@ -23,12 +23,12 @@ export function BrowserViewportPanel() {
       data-screenshot-count={browserState?.screenshotCount ?? 0}
       data-action-count={browserState?.actionCount ?? 0}
       data-status={browserState?.status ?? "idle"}
-      className="flex h-full min-h-[240px] flex-col overflow-hidden border border-[var(--glass-border)] bg-[rgba(8,14,24,0.42)]"
+      className="flex h-full min-h-[240px] flex-col overflow-hidden border border-[var(--glass-border)] bg-[rgba(16,16,18,0.42)]"
     >
       <div className="flex h-10 items-center gap-2 border-b border-[var(--glass-border)] px-3">
-        <ScreenShare size={14} className="text-[var(--accent-cyan)]" />
+        <ScreenShare size={14} className="text-[var(--mode-accent)]" />
         <div className="min-w-0 flex-1">
-          <div className="mono truncate text-[10px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]">
+          <div className="mono truncate text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
             Browser
           </div>
           <div className="truncate text-[11px] text-[var(--text-secondary)]">
@@ -39,12 +39,12 @@ export function BrowserViewportPanel() {
           type="button"
           title="Refresh browser state"
           onClick={() => void load().catch(() => undefined)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] bg-[rgba(20,34,54,0.42)] text-[var(--text-secondary)]"
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.42)] text-[var(--text-secondary)]"
         >
           <RefreshCw size={12} />
         </button>
       </div>
-      <div className="relative flex min-h-0 flex-1 items-center justify-center bg-[rgba(3,7,13,0.7)]">
+      <div className="relative flex min-h-0 flex-1 items-center justify-center bg-[rgba(10,10,12,0.7)]">
         {hasScreenshot ? (
           <img
             data-browser-screenshot="true"

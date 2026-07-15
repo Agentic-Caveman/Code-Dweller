@@ -12,11 +12,6 @@ export interface GenerationConfig {
   stop: string[];
 }
 
-export interface MigrationV1Result {
-  alreadyRun: boolean;
-  profilesUpdated: number;
-}
-
 export function defaultGenerationConfig(): GenerationConfig {
   return {
     temperature: 0.7,
@@ -36,12 +31,4 @@ export async function loadGenerationConfig(): Promise<GenerationConfig> {
 
 export async function saveGenerationConfig(config: GenerationConfig): Promise<GenerationConfig> {
   return invoke<GenerationConfig>("save_generation_config", { config });
-}
-
-export async function migrateProfileDefaultsV1(): Promise<MigrationV1Result> {
-  return invoke<MigrationV1Result>("migrate_profile_defaults_v1");
-}
-
-export async function migrateProfileDefaultsV2(): Promise<MigrationV1Result> {
-  return invoke<MigrationV1Result>("migrate_profile_defaults_v2");
 }

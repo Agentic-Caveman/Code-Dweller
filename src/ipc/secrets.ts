@@ -29,11 +29,22 @@ export interface VaultedHandleView {
   fingerprint: string;
 }
 
+export type UnresolvedReason =
+  | "credentialMissing"
+  | "credentialUnreadable"
+  | "indexUnreadable"
+  | "fingerprintMismatch";
+
+export interface UnresolvedHandleView extends VaultedHandleView {
+  createdAt: string;
+  reason: UnresolvedReason;
+}
+
 export interface SessionSecurityView {
   sessionId: string;
   tainted: boolean;
   taintReason?: string | null;
-  unresolvedHandles: VaultedHandleView[];
+  unresolvedHandles: UnresolvedHandleView[];
 }
 
 export interface GrantRequirements {
@@ -112,12 +123,6 @@ export async function secretDiscardHandle(handle: string): Promise<void> {
 }
 
 const SECRET_HANDLE_RE = /\{\{secret:(ref-[0-9a-f-]+)\}\}/g;
-
-/** True if `text` contains at least one vaulted-secret handle token. */
-export function hasSecretHandle(text: string): boolean {
-  SECRET_HANDLE_RE.lastIndex = 0;
-  return SECRET_HANDLE_RE.test(text);
-}
 
 export interface TextSegment {
   type: "text" | "handle";

@@ -136,6 +136,10 @@ pub struct ToolTargetView {
     pub query: Option<String>,
     /// Always present: a one-line human label for the call.
     pub summary: String,
+    /// Model-stated intent for the call (redacted/capped), when it supplied
+    /// one. Rendered as a detail row, never in the summary line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_intent: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +207,11 @@ pub struct ToolCall {
     pub runtime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<ToolOutputView>,
+    /// Typed per-operation semantic evidence (kind-tagged; file-edit diff view
+    /// today, Flint per-command evidence later). Additive optional field —
+    /// schema version stays 1; absent on all pre-existing rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantics: Option<crate::tool_semantics::ToolSemanticsView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +544,17 @@ fn filename_of(path: &str) -> &str {
 /// is the single place where raw inputs are turned into the frontend-facing
 /// representation; callers must never forward `args` directly.
 pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> ToolTargetView {
+    let mut view = build_target_view_inner(tool_name, args);
+    // The model's stated intent is detail-row material, never headline
+    // material: it belongs with the other expanded details, not
+    // crammed into the one-line summary.
+    view.agent_intent = first_str_arg(args, &["agentIntent", "agent_intent"])
+        .map(|value| redact_and_cap(&value, MAX_GENERIC_VALUE_CHARS, true))
+        .filter(|value| !value.trim().is_empty());
+    view
+}
+
+fn build_target_view_inner(tool_name: &str, args: &BTreeMap<String, Value>) -> ToolTargetView {
     match tool_name {
         "read_file"
         | "read_file_range"
@@ -622,6 +642,21 @@ pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> Too
                 ..Default::default()
             }
         }
+        // Dedicated arm: the generic fallback would preview old_string/new_string
+        // bodies into the summary — edit content does not belong in a label.
+        "edit_file" => {
+            let path = first_str_arg(args, &["path", "file"])
+                .map(|value| redact_and_cap(&value, MAX_PATH_CHARS, true));
+            let summary = match &path {
+                Some(p) => format!("Edit {}", filename_of(p)),
+                None => "Edit file".to_string(),
+            };
+            ToolTargetView {
+                path,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
         "run_command" => {
             let command_preview = first_str_arg(args, &["command", "cmd"])
                 .map(|value| redact_and_cap(&value, MAX_COMMAND_PREVIEW_CHARS, true));
@@ -671,6 +706,57 @@ pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> Too
                 ..Default::default()
             }
         }
+        "browser_navigate" => {
+            let url = first_str_arg(args, &["url"])
+                .map(|value| redact_and_cap(&value, MAX_URL_CHARS, true));
+            let summary = match &url {
+                Some(url) => format!("Open {url}"),
+                None => "Open page".to_string(),
+            };
+            ToolTargetView {
+                url,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "browser_search" => {
+            let query = first_str_arg(args, &["query"])
+                .map(|value| redact_and_cap(&value, MAX_QUERY_CHARS, true));
+            let summary = match &query {
+                Some(query) => format!("Search the web for {query}"),
+                None => "Search the web".to_string(),
+            };
+            ToolTargetView {
+                query,
+                summary: cap_chars(&summary, MAX_SUMMARY_CHARS),
+                ..Default::default()
+            }
+        }
+        "browser_scrape" => simple_target("Read page content"),
+        "browser_screenshot" => simple_target("Take browser screenshot"),
+        "browser_snapshot" => simple_target("Inspect page controls"),
+        "browser_eval" => simple_target("Evaluate page JavaScript"),
+        "browser_click" => simple_target("Click page element"),
+        "browser_fill" => simple_target("Fill page field"),
+        "browser_select" => simple_target("Select page option"),
+        "browser_scroll" => simple_target("Scroll page"),
+        "browser_press_key" => {
+            let key = first_str_arg(args, &["key"])
+                .map(|value| redact_and_cap(&value, MAX_GENERIC_VALUE_CHARS, true));
+            let summary = key
+                .map(|key| format!("Press {key}"))
+                .unwrap_or_else(|| "Press browser key".to_string());
+            simple_target(&summary)
+        }
+        "browser_wait_for" => simple_target("Wait for page"),
+        "debug_attach" => simple_target("Attach browser debugger"),
+        "debug_dom" => simple_target("Inspect browser DOM"),
+        "debug_console" => simple_target("Read browser console"),
+        "debug_network" => simple_target("Read browser network activity"),
+        "debug_screenshot" => simple_target("Take debug screenshot"),
+        "debug_eval" => simple_target("Evaluate page state"),
+        "debug_drive" => simple_target("Interact with debug target"),
+        "debug_detach" => simple_target("Detach browser debugger"),
         _ => {
             // Unknown tool: never forward raw args. Surface a redacted, capped,
             // compact key=value preview of string args so the user can still see
@@ -689,10 +775,21 @@ pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> Too
     }
 }
 
+fn simple_target(summary: &str) -> ToolTargetView {
+    ToolTargetView {
+        summary: cap_chars(summary, MAX_SUMMARY_CHARS),
+        ..Default::default()
+    }
+}
+
 /// Redacted, capped `key=value` preview of an unknown tool's string args.
+/// `agentIntent` is excluded — it has its own structured field and detail row.
 fn compact_arg_preview(args: &BTreeMap<String, Value>) -> String {
     let mut parts: Vec<String> = Vec::new();
     for (key, value) in args {
+        if key == "agentIntent" || key == "agent_intent" {
+            continue;
+        }
         if let Some(text) = value.as_str() {
             let redacted = redact_and_cap(text, MAX_GENERIC_VALUE_CHARS, true);
             if !redacted.trim().is_empty() {
@@ -758,6 +855,7 @@ mod tests {
                             text: Some("import ...".to_string()),
                             ..Default::default()
                         }),
+                        semantics: None,
                         error: None,
                         permission: Some(PermissionDetail {
                             action_class: "action:read-file".to_string(),
@@ -1170,6 +1268,21 @@ mod tests {
     }
 
     #[test]
+    fn edit_file_target_view_never_previews_edit_bodies() {
+        let view = build_target_view(
+            "edit_file",
+            &args(&[
+                ("path", json!("E:\\repo\\src\\main.rs")),
+                ("old_string", json!("let secret_body = 1;")),
+                ("new_string", json!("let secret_body = 2;")),
+            ]),
+        );
+        assert_eq!(view.path.as_deref(), Some("E:\\repo\\src\\main.rs"));
+        assert_eq!(view.summary, "Edit main.rs");
+        assert!(!view.summary.contains("secret_body"));
+    }
+
+    #[test]
     fn knowledge_write_target_view_uses_node_identity_not_file_fallback() {
         let view = build_target_view(
             "knowledge_write",
@@ -1205,6 +1318,38 @@ mod tests {
         assert!(view.summary.contains("value=ok"));
         assert!(view.path.is_none());
         assert!(view.command_preview.is_none());
+    }
+
+    #[test]
+    fn agent_intent_is_detail_only_and_omitted_when_absent() {
+        let view = build_target_view(
+            "browser_screenshot",
+            &args(&[("agentIntent", json!("Verify the settings screen"))]),
+        );
+        assert_eq!(view.summary, "Take browser screenshot");
+        assert_eq!(
+            view.agent_intent.as_deref(),
+            Some("Verify the settings screen")
+        );
+        assert!(!view.summary.contains("agentIntent"));
+        assert!(!view.summary.contains("Verify the settings screen"));
+
+        let without_intent = build_target_view("browser_screenshot", &BTreeMap::new());
+        assert!(without_intent.agent_intent.is_none());
+    }
+
+    #[test]
+    fn browser_tools_use_clean_action_summaries() {
+        let snapshot = build_target_view("browser_snapshot", &BTreeMap::new());
+        assert_eq!(snapshot.summary, "Inspect page controls");
+        assert!(!snapshot.summary.contains("Used browser_"));
+
+        let eval = build_target_view(
+            "browser_eval",
+            &args(&[("expression", json!("document.title"))]),
+        );
+        assert_eq!(eval.summary, "Evaluate page JavaScript");
+        assert!(!eval.summary.contains("document.title"));
     }
 
     // --- Redaction / truncation BEFORE any frontend-facing payload --------

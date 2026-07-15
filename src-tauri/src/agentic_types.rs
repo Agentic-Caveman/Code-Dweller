@@ -49,9 +49,7 @@ pub struct ResolvedSourceInput {
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedOutputRoot {
     pub path: String,
-    pub parent_exists: bool,
     pub approved_root: bool,
-    pub creatable: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -137,6 +135,50 @@ pub enum EvidenceSeverity {
     ReviewNote,
 }
 
+/// Closed vocabulary for what kind of proof an evidence check demands. This is
+/// the single declaration the whole pipeline derives from (spec G3): staffing
+/// (soul derivation), review scope, and verifier relevance all key off these
+/// tags — prose criteria are never parsed for intent. `Unspecified` exists only
+/// for legacy records written before the tag existed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    FileArtifact,
+    CommandOutput,
+    BrowserObservation,
+    WebCitation,
+    InlineAnalysis,
+    #[default]
+    Unspecified,
+}
+
+impl EvidenceKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        // Structured evidence declarations use a closed enum. Do not trim,
+        // case-fold, or otherwise reinterpret model/user-authored values.
+        match raw {
+            "file_artifact" => Some(Self::FileArtifact),
+            "command_output" => Some(Self::CommandOutput),
+            "browser_observation" => Some(Self::BrowserObservation),
+            "web_citation" => Some(Self::WebCitation),
+            "inline_analysis" => Some(Self::InlineAnalysis),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FileArtifact => "file_artifact",
+            Self::CommandOutput => "command_output",
+            Self::BrowserObservation => "browser_observation",
+            Self::WebCitation => "web_citation",
+            Self::InlineAnalysis => "inline_analysis",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceCheck {
@@ -144,6 +186,10 @@ pub struct EvidenceCheck {
     pub description: String,
     pub severity: EvidenceSeverity,
     pub satisfied: bool,
+    /// What kind of proof this check demands (spec G3). Legacy records
+    /// deserialize as `Unspecified`.
+    #[serde(default)]
+    pub kind: EvidenceKind,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -285,6 +331,11 @@ pub struct PrerequisiteTaskRequest {
     pub prerequisite_title: String,
     #[serde(default)]
     pub success_criteria: Vec<String>,
+    /// Evidence kinds the prerequisite must produce (spec D3/G3). The
+    /// prerequisite's soul and toolset are derived from these — never
+    /// hardcoded. Empty (legacy/omitted) derives as read-only research.
+    #[serde(default)]
+    pub evidence_kinds: Vec<EvidenceKind>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -343,6 +394,8 @@ pub struct AgentLaneRecord {
 #[serde(rename_all = "camelCase")]
 pub struct AgenticTaskMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_id: Option<String>,
@@ -368,6 +421,30 @@ pub struct AgenticTaskMetadata {
     pub reviewer_verdict: Option<ReviewerVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    /// When the current `blocked_reason` was first stamped (RFC3339). Reset on
+    /// every reason change; cleared with the reason on spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_since: Option<String>,
+    /// Number of consecutive pump passes that observed the same blocker.
+    /// Reaching the pump threshold stalls immediately even before the wall-clock
+    /// threshold expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_pump_count: Option<u32>,
+    /// True once the same blocker has persisted past the stall threshold — the
+    /// board surfaces these in a dedicated STALLED section instead of letting
+    /// them camouflage as patient QUEUED cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<bool>,
+    /// Structured completion criteria (must-have / must-not-have / quality bar /
+    /// acceptance rubric) persisted at materialization so the worker and the
+    /// reviewer judge against the same rubric the planner authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria_detail: Option<CompletionCriteria>,
+    /// Dynamic phase-population failure counter, keyed by phase id. Below the
+    /// cap the phase stays Active-empty and the pending-population scan retries;
+    /// at the cap the parent escalates to AwaitingUserReview.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub phase_population_attempts: std::collections::BTreeMap<String, u32>,
     /// WS5 — external roots this task requested grant for. Populated at intake
     /// when the task holds at `blocked_pending_external_read_grant`; surfaced to
     /// the grant/deny UI so the user can see exactly which out-of-root path is
@@ -397,11 +474,17 @@ pub struct AgenticTaskMetadata {
     /// inferred from the criteria string merely existing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_criteria_source: Option<String>,
+    /// How many prerequisite hops separate this task from a real (non-prereq)
+    /// task (spec D1). 0 for plan/board tasks; a prerequisite gets its blocked
+    /// task's depth + 1. Bounds prereq-of-prereq recursion.
+    #[serde(default)]
+    pub prerequisite_depth: u32,
 }
 
 impl Default for AgenticTaskMetadata {
     fn default() -> Self {
         Self {
+            derived_from_task_id: None,
             parent_task_id: None,
             phase_id: None,
             soul_id: None,
@@ -415,6 +498,11 @@ impl Default for AgenticTaskMetadata {
             deliverables: Vec::new(),
             reviewer_verdict: None,
             blocked_reason: None,
+            blocked_since: None,
+            blocked_pump_count: None,
+            stalled: None,
+            completion_criteria_detail: None,
+            phase_population_attempts: std::collections::BTreeMap::new(),
             external_read_requests: Vec::new(),
             lane_state: None,
             scoped_tools: Vec::new(),
@@ -423,6 +511,7 @@ impl Default for AgenticTaskMetadata {
             intake_notes: None,
             planning_repair_context: None,
             completion_criteria_source: None,
+            prerequisite_depth: 0,
         }
     }
 }
@@ -439,7 +528,8 @@ pub struct PlanningRepairContext {
 }
 
 /// One acceptance-rubric line: a criterion and the condition under which it
-/// passes. Consumed by the reviewer lane in a later slice.
+/// passes. Persisted on the task record and serialized into both the worker
+/// context package and the reviewer packet.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AcceptanceRubricItem {

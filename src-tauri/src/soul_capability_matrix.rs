@@ -266,6 +266,9 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "git_status",
             "git_diff",
             "git_branches",
+            // C2 (evidence-pipeline spec): scoped window into the task's
+            // observation log so command-evidence claims are verifiable.
+            "read_task_observations",
         ],
         artifact_write_tools: &[],
         forbidden_tools: &[
@@ -346,6 +349,104 @@ pub static SOUL_CAPABILITY_MATRIX: &[SoulCapability] = &[
             "browser snapshots, screenshots, DOM, console, or network observations",
     },
 ];
+
+/// Capability families implied by an evidence kind (spec G3). Fixed table —
+/// staffing is a lookup, never a judgment.
+fn kind_satisfied_by(kind: crate::agentic_types::EvidenceKind, soul: &SoulCapability) -> bool {
+    use crate::agentic_types::EvidenceKind;
+    let has_tool = |tool: &str| soul.granted_tools.contains(&tool);
+    let can_write_artifact =
+        has_tool("write_file") || soul.artifact_write_tools.contains(&"write_file");
+    match kind {
+        EvidenceKind::CommandOutput => soul.may_run_commands,
+        EvidenceKind::BrowserObservation => has_tool("browser_navigate"),
+        EvidenceKind::WebCitation => soul.may_use_web_search,
+        EvidenceKind::FileArtifact => can_write_artifact,
+        // Read/search-only proof: every worker soul qualifies.
+        EvidenceKind::InlineAnalysis | EvidenceKind::Unspecified => has_tool("read_file"),
+    }
+}
+
+/// Derive the worker soul for a task's complete requirement set (spec G3):
+/// the union of its declared evidence kinds plus its authored output kind.
+/// Intersect the requirements against the matrix and pick the most-restricted
+/// qualifying specialist (fewest granted tools). GENERALIST is a fallback
+/// pool of one: it is selected only when no specialist can satisfy the complete
+/// requirement set. The stable sort makes matrix order the deterministic
+/// tie-break if equal-sized specialist grants ever appear. Returns
+/// `None` when no single worker soul serves the whole union; callers treat
+/// that as "split the task", never as a validator failure. REVIEWER never
+/// qualifies (not a worker). This is the ONLY evidence-kinds→soul resolver;
+/// plan acceptance, materialization, and the failure lane all route through it.
+pub fn soul_for_task_requirements(
+    kinds: &[crate::agentic_types::EvidenceKind],
+    output_kind: &str,
+) -> Option<&'static str> {
+    // `none` authorizes no artifact destination. A file_artifact declaration
+    // therefore cannot be satisfied even by a soul that has write tools.
+    if output_kind == "none" && kinds.contains(&crate::agentic_types::EvidenceKind::FileArtifact) {
+        return None;
+    }
+    let qualifiers: Vec<&'static SoulCapability> = SOUL_CAPABILITY_MATRIX
+        .iter()
+        .filter(|soul| soul.id != "REVIEWER")
+        .filter(|soul| soul.allowed_output_kinds.contains(&output_kind))
+        .filter(|soul| kinds.iter().all(|kind| kind_satisfied_by(*kind, soul)))
+        .collect();
+    let mut specialists = qualifiers
+        .iter()
+        .copied()
+        .filter(|soul| soul.id != "GENERALIST")
+        .collect::<Vec<_>>();
+    specialists.sort_by_key(|soul| soul.granted_tools.len());
+    specialists
+        .first()
+        .map(|soul| soul.id)
+        .or_else(|| qualifiers.iter().find(|soul| soul.id == "GENERALIST").map(|soul| soul.id))
+}
+
+/// Evidence-kinds-only derivation for spawned failure-lane tasks
+/// (prerequisites / accept-partial remainders). Those contracts do not carry a
+/// plan output object: file-artifact evidence uses the cave output scope;
+/// observation/inline evidence uses none. Thin wrapper over the canonical
+/// resolver, never a second capability lookup.
+pub fn soul_for_evidence_kinds(
+    kinds: &[crate::agentic_types::EvidenceKind],
+) -> Option<&'static str> {
+    let output_kind = if kinds.contains(&crate::agentic_types::EvidenceKind::FileArtifact) {
+        "the_cave"
+    } else {
+        "none"
+    };
+    soul_for_task_requirements(kinds, output_kind)
+}
+
+/// Compact per-soul capability digest injected into assignment-time prompts
+/// (planner, intake, failure lane — spec G1) so the model deciding what a task
+/// needs knows what the workforce can actually do. One line per worker soul,
+/// derived from the same matrix that scopes runtime grants.
+pub fn worker_capability_digest() -> String {
+    let mut lines = vec!["WORKER CAPABILITIES (authoritative):".to_string()];
+    for soul in SOUL_CAPABILITY_MATRIX {
+        if soul.id == "REVIEWER" {
+            continue;
+        }
+        let browser = soul.granted_tools.contains(&"browser_navigate");
+        let artifact_write = soul.granted_tools.contains(&"write_file")
+            || soul.artifact_write_tools.contains(&"write_file");
+        lines.push(format!(
+            "- {}: commands={} web_search={} browser={} artifact_write={} write_scope={} style={}",
+            soul.id,
+            if soul.may_run_commands { "yes" } else { "no" },
+            if soul.may_use_web_search { "yes" } else { "no" },
+            if browser { "yes" } else { "no" },
+            if artifact_write { "yes" } else { "no" },
+            soul.write_scope,
+            soul.deliverable_style,
+        ));
+    }
+    lines.join("\n")
+}
 
 /// Look up a soul's capability entry by id.
 pub fn soul_capability(id: &str) -> Option<&'static SoulCapability> {
@@ -638,6 +739,116 @@ mod tests {
         for tool in ["git_status", "git_diff", "git_branches"] {
             assert!(reviewer.granted_tools.contains(&tool));
         }
+    }
+
+    // --- G3 canonical resolver: evidence-kind union + output kind → soul ---
+
+    use crate::agentic_types::EvidenceKind;
+
+    #[test]
+    fn evidence_union_derives_least_privilege_soul() {
+        // Read/search-only proof: every worker qualifies; RESEARCH has the
+        // fewest granted tools and wins.
+        assert_eq!(
+            soul_for_task_requirements(&[EvidenceKind::InlineAnalysis], "none"),
+            Some("RESEARCH")
+        );
+        // Artifact + web citation: only RESEARCH has both a web tool and
+        // (conditional) artifact write.
+        assert_eq!(
+            soul_for_task_requirements(
+                &[EvidenceKind::FileArtifact, EvidenceKind::WebCitation],
+                "the_cave"
+            ),
+            Some("RESEARCH")
+        );
+        // Command output: CODING is the qualifying specialist. GENERALIST is
+        // deliberately excluded while a specialist is available.
+        assert_eq!(
+            soul_for_task_requirements(&[EvidenceKind::CommandOutput], "the_cave"),
+            Some("CODING")
+        );
+        // Browser observation with no artifact output derives BROWSER.
+        assert_eq!(
+            soul_for_task_requirements(&[EvidenceKind::BrowserObservation], "none"),
+            Some("BROWSER")
+        );
+    }
+
+    #[test]
+    fn output_kind_participates_in_derivation() {
+        // file_artifact alone is served by WRITER/RESEARCH too, but
+        // source_root_write narrows the field to CODING/GENERALIST and the
+        // specialist wins.
+        assert_eq!(
+            soul_for_task_requirements(&[EvidenceKind::FileArtifact], "source_root_write"),
+            Some("CODING")
+        );
+        // BROWSER allows only output kind "none": an artifact output excludes
+        // it even for pure browser evidence.
+        assert_eq!(
+            soul_for_task_requirements(&[EvidenceKind::BrowserObservation], "the_cave"),
+            None
+        );
+        // output none authorizes no artifact destination, regardless of the
+        // worker's latent write capability.
+        assert_eq!(
+            soul_for_task_requirements(&[EvidenceKind::FileArtifact], "none"),
+            None
+        );
+    }
+
+    #[test]
+    fn unsatisfiable_union_derives_no_soul() {
+        // The spec's canonical example: no worker serves shell + browser.
+        assert_eq!(
+            soul_for_task_requirements(
+                &[
+                    EvidenceKind::CommandOutput,
+                    EvidenceKind::BrowserObservation
+                ],
+                "none"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn browser_plus_file_artifact_stays_unsatisfiable_and_browser_stays_read_only() {
+        // Required case: browser evidence + a file artifact must NOT grant
+        // BROWSER write capability — the union is unsatisfiable instead.
+        assert_eq!(
+            soul_for_task_requirements(
+                &[EvidenceKind::BrowserObservation, EvidenceKind::FileArtifact],
+                "the_cave"
+            ),
+            None
+        );
+        let browser = soul_capability("BROWSER").expect("BROWSER capability");
+        assert!(browser.artifact_write_tools.is_empty());
+        for tool in [
+            "write_file",
+            "write_file_chunked",
+            "edit_file",
+            "run_command",
+        ] {
+            assert!(
+                !browser.granted_tools.contains(&tool),
+                "BROWSER must not gain write tool {tool}"
+            );
+            assert!(browser.forbidden_tools.contains(&tool));
+        }
+        assert_eq!(browser.allowed_output_kinds, &["none"]);
+    }
+
+    #[test]
+    fn reviewer_never_qualifies() {
+        // Read-only analysis is REVIEWER's whole toolset, but REVIEWER is not
+        // a worker and must never be derived.
+        assert_ne!(
+            soul_for_task_requirements(&[EvidenceKind::InlineAnalysis], "none"),
+            Some("REVIEWER")
+        );
     }
 
     #[test]

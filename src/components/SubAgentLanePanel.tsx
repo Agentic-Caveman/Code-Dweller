@@ -33,7 +33,7 @@ export function SubAgentLanePanel() {
       data-completed-collapsed={completedCollapsed}
       data-active-preserved={activePreserved}
       data-plan-summary={Boolean(planSummary)}
-      className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-3.5"
+      className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-3.5"
     >
       <div className="mb-3 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2">
@@ -65,7 +65,7 @@ export function SubAgentLanePanel() {
             data-soul-label={lane.soulLabel}
             data-lane-status={lane.status}
             data-collapsed={lane.collapsed}
-            className="rounded-[7px] border border-[rgba(58,123,213,0.24)] bg-[rgba(8,16,28,0.38)] px-3 py-2.5"
+            className="rounded-[7px] border border-[rgba(79,157,217,0.24)] bg-[rgba(17,17,20,0.38)] px-3 py-2.5"
           >
             <div className="flex items-center gap-2">
               <ChevronRight size={13} className={lane.collapsed ? "text-[var(--text-muted)]" : "text-[var(--accent-blue)]"} />

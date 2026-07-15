@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  FileText,
   LoaderCircle,
   ShieldAlert,
   ShieldX,
@@ -12,6 +13,8 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
+import { openPanelDocked } from "../../panels/panelController";
+import { usePlanArtifactStore } from "../../stores/planArtifactStore";
 import { useEffect, useRef, useState } from "react";
 import type {
   ToolCall,
@@ -22,7 +25,8 @@ import type {
   ToolTimelineItem,
   ToolWorkspaceCheckpoint,
 } from "../../lib/toolTimeline";
-import { DiffTimelineCard } from "./DiffTimelineCard";
+import { DiffTimelineCard, GitDiffBody } from "./DiffTimelineCard";
+import { parseGitDiffLines } from "../../lib/gitDiffModel";
 
 type DetailEntry = {
   label: string;
@@ -53,7 +57,7 @@ type StatusMeta = {
 export const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
   pending: {
     label: "pending",
-    className: "border-[rgba(148,176,212,0.28)] bg-[rgba(148,176,212,0.08)] text-[var(--text-secondary)]",
+    className: "border-[rgba(168,166,158,0.28)] bg-[rgba(168,166,158,0.08)] text-[var(--text-secondary)]",
     Icon: Clock,
   },
   permission_required: {
@@ -63,7 +67,7 @@ export const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
   },
   running: {
     label: "running",
-    className: "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.1)] text-[var(--accent-cyan)]",
+    className: "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.11)] text-[var(--mode-accent)]",
     Icon: LoaderCircle,
   },
   success: {
@@ -103,7 +107,7 @@ export const STATUS_META: Record<ToolCallStatus, StatusMeta> = {
   },
   redirect: {
     label: "Redirected",
-    className: "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.1)] text-[var(--accent-cyan)]",
+    className: "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.11)] text-[var(--mode-accent)]",
     Icon: ArrowRightCircle,
   },
   cancelled: {
@@ -199,7 +203,7 @@ function DetailList({ entries }: { entries: DetailEntry[] }) {
           <dd className="m-0 min-w-0">
             {entry.pre ? (
               <pre
-                className={`mono m-0 max-h-[140px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.46)] px-2 py-1.5 text-[10px] leading-[1.5] ${
+                className={`mono m-0 max-h-[140px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.46)] px-2 py-1.5 text-[10px] leading-[1.5] ${
                   entry.tone === "error" ? "text-[var(--status-red)]" : "text-[var(--text-secondary)]"
                 }`}
               >
@@ -224,16 +228,18 @@ function toolTitle(name: string): string {
   if (name === "read_json") return "Read JSON";
   if (name === "list_directory") return "List folder";
   if (name === "search_large_file") return "Search large file";
+  if (name === "write_file" || name === "write_file_chunked") return "Write file";
+  if (name === "edit_file") return "Edit file";
   return name.replace(/_/g, " ");
 }
 
 function primaryEntries(tool: ToolCall): DetailEntry[] {
   const entries: Array<DetailEntry | null> = [];
+  if (tool.target.agentIntent) entries.push(maybeEntry("Agent Intent", tool.target.agentIntent));
   if (tool.target.path) entries.push(maybeEntry("Path", tool.target.path));
   if (tool.target.commandPreview) entries.push(maybeEntry("Command", tool.target.commandPreview, true));
   if (tool.target.cwd) entries.push(maybeEntry("Runs from", tool.target.cwd));
   if (tool.permission?.userFacingRisk) entries.push(maybeEntry("Risk", tool.permission.userFacingRisk));
-  entries.push(maybeEntry("Result", STATUS_META[tool.status].label));
   if (tool.error) entries.push({ label: "Error", value: preview(tool.error, 240), pre: true, tone: "error" });
   for (const entry of outputEntries(tool.output)) {
     if (PRIMARY_OUTPUT_KEYS.has(entry.label)) entries.push(entry);
@@ -252,7 +258,12 @@ function ToolRow({ tool }: { tool: ToolCall }) {
     ...permissionEntries(tool),
   ];
   const Chevron = open ? ChevronDown : ChevronRight;
-  const summary = [toolTitle(tool.toolName), tool.target.summary || tool.toolName].filter(Boolean).join(" · ");
+  // The backend summary is already the complete human-readable action label
+  // (for example, "Edit iphone-home-screen.html"). Prefixing it with the
+  // tool category produced noisy duplicates such as "Edit file · Edit ...".
+  const summary = tool.target.summary || toolTitle(tool.toolName);
+  const fileEdit = tool.semantics?.kind === "fileEdit" ? tool.semantics : undefined;
+  const commandExecution = tool.semantics?.kind === "commandExecution" ? tool.semantics : undefined;
 
   return (
     <article
@@ -260,18 +271,33 @@ function ToolRow({ tool }: { tool: ToolCall }) {
       data-tool-call-id={tool.toolCallId}
       data-tool-name={tool.toolName}
       data-tool-status={tool.status}
-      className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.34)]"
+      className="overflow-hidden rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)]"
     >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex min-w-0 w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-[rgba(77,184,200,0.04)]"
+        className="flex min-w-0 w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-[rgba(231,229,224,0.05)]"
       >
         <Chevron size={11} className="shrink-0 text-[var(--text-muted)]" />
-        <Terminal size={12} className="shrink-0 text-[var(--accent-cyan)]" />
+        <Terminal size={12} className="shrink-0 text-[var(--mode-accent)]" />
         <span className="mono min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">
           {summary}
         </span>
+        {fileEdit && (
+          <>
+            <span data-tool-edit-added="true" className="mono shrink-0 text-[10px] text-[var(--status-green)]">
+              +{fileEdit.added}
+            </span>
+            <span data-tool-edit-removed="true" className="mono shrink-0 text-[10px] text-[var(--status-red)]">
+              -{fileEdit.removed}
+            </span>
+          </>
+        )}
+        {commandExecution && (
+          <span className="mono shrink-0 text-[10px] text-[var(--text-muted)]">
+            {commandExecution.commands.length} node{commandExecution.commands.length === 1 ? "" : "s"}
+          </span>
+        )}
         <span
           data-tool-status-label={tool.status}
           className={`mono inline-flex shrink-0 items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[9px] font-semibold uppercase ${status.className}`}
@@ -285,14 +311,41 @@ function ToolRow({ tool }: { tool: ToolCall }) {
           data-tool-redirect-guidance="true"
           className="border-t border-[var(--glass-border)] px-3 py-2 text-[10px] text-[var(--text-secondary)]"
         >
-          <span className="mono font-semibold text-[var(--accent-cyan)]">{tool.output.useTool}</span>
+          <span className="mono font-semibold text-[var(--mode-accent)]">{tool.output.useTool}</span>
           {tool.output.instruction ? <span className="ml-2">{tool.output.instruction}</span> : null}
         </div>
       )}
       {open && (
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
+          {fileEdit?.diff && (
+            <div
+              data-tool-edit-diff="true"
+              className="mb-2 max-h-[280px] overflow-auto rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)]"
+            >
+              <GitDiffBody lines={parseGitDiffLines(fileEdit.diff)} />
+              {fileEdit.truncated && (
+                <div className="border-t border-[var(--glass-border)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]">
+                  Diff truncated for display.
+                </div>
+              )}
+            </div>
+          )}
+          {commandExecution && commandExecution.commands.length > 0 && (
+            <div data-tool-command-evidence="true" className="mb-2 overflow-hidden rounded-[6px] border border-[var(--glass-border)]">
+              {commandExecution.commands.map((command) => (
+                <div key={`${command.pipelineId}:${command.nodeId}`} className="border-b border-[var(--glass-border)] px-2 py-1.5 last:border-b-0">
+                  <div className="mono flex items-center gap-2 text-[9.5px]">
+                    <span className={command.shellExitCode === 0 ? "text-[var(--status-green)]" : "text-[var(--status-red)]"}>exit {command.shellExitCode}</span>
+                    <span className="text-[var(--text-primary)]">{command.command}</span>
+                    <span className="text-[var(--text-muted)]">p{command.pipelineId}/n{command.nodeId} · {command.durationMs}ms · {command.stdoutBytes + command.stderrBytes}B</span>
+                  </div>
+                  <div className="mono mt-0.5 truncate text-[9px] text-[var(--text-muted)]">{command.argv.join(" ")}</div>
+                </div>
+              ))}
+            </div>
+          )}
           <DetailList entries={primary} />
-          <details className="mono mt-2 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.3)] px-2 py-1.5 text-[9.5px] text-[var(--text-muted)]">
+          <details className="mono mt-2 rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2 py-1.5 text-[9.5px] text-[var(--text-muted)]">
             <summary>Raw</summary>
             <DetailList entries={rawEntries} />
           </details>
@@ -406,6 +459,37 @@ function ToolGroup({
   );
 }
 
+function ArtifactLinkRow({
+  item,
+}: {
+  item: Extract<ToolTimelineItem, { kind: "artifactLink" }>;
+}) {
+  const focusArtifact = usePlanArtifactStore((state) => state.focusArtifact);
+  const openArtifact = () => {
+    // Dock/open the viewport (no-op if already docked), then ask it to switch to
+    // the Artifacts tab and surface the current implementation plan.
+    void openPanelDocked("viewport");
+    focusArtifact();
+  };
+  return (
+    <button
+      type="button"
+      data-tool-timeline-artifact-link={item.artifactType}
+      data-plan-id={item.planId ?? ""}
+      onClick={openArtifact}
+      className="group flex min-w-0 items-center gap-2 self-start rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.34)] px-3 py-2 text-left transition hover:border-[var(--glass-border-hi)] hover:bg-[rgba(231,229,224,0.05)]"
+    >
+      <FileText size={13} className="shrink-0 text-[var(--mode-accent)]" />
+      <span className="min-w-0 truncate text-[12px] font-semibold text-[var(--text-primary)]">
+        {item.label}
+      </span>
+      <span className="mono shrink-0 text-[9.5px] uppercase tracking-[0.6px] text-[var(--text-muted)] group-hover:text-[var(--mode-accent)]">
+        Open in Artifacts
+      </span>
+    </button>
+  );
+}
+
 function CheckpointRow({ checkpoint }: { checkpoint: ToolWorkspaceCheckpoint }) {
   const tokenDelta =
     typeof checkpoint.toolWorkspaceTokensBefore === "number" && typeof checkpoint.toolWorkspaceTokensAfter === "number"
@@ -420,9 +504,9 @@ function CheckpointRow({ checkpoint }: { checkpoint: ToolWorkspaceCheckpoint }) 
   return (
     <div
       data-tool-timeline-checkpoint="true"
-      className="flex min-w-0 items-center gap-2 rounded-md border border-[rgba(56,189,248,0.28)] bg-[rgba(56,189,248,0.08)] px-3 py-2 text-[12px] text-[var(--text-secondary)]"
+      className="flex min-w-0 items-center gap-2 rounded-md border border-[rgba(95,168,220,0.28)] bg-[rgba(95,168,220,0.08)] px-3 py-2 text-[12px] text-[var(--text-secondary)]"
     >
-      <CheckCircle2 className="h-3.5 w-3.5 flex-none text-[var(--accent-cyan)]" aria-hidden="true" />
+      <CheckCircle2 className="h-3.5 w-3.5 flex-none text-[var(--mode-accent)]" aria-hidden="true" />
       <span className="min-w-0 flex-1 truncate">
         Checkpointed {checkpoint.collapsedPairs} completed {checkpoint.collapsedPairs === 1 ? "tool pair" : "tool pairs"}
         {checkpoint.retainedPairs > 0 ? `; retained ${checkpoint.retainedPairs}` : ""}
@@ -508,11 +592,15 @@ export function ToolTimelineBlock({
             <div
               key={item.id}
               data-tool-timeline-progress="true"
-              className="border-l-2 border-[var(--accent-cyan)] py-1.5 pl-3 text-[13px] font-semibold leading-[1.65] text-[var(--text-primary)]"
+              className="border-l-2 border-[var(--mode-accent)] py-1.5 pl-3 text-[13px] font-semibold leading-[1.65] text-[var(--text-primary)]"
             >
               {item.content}
             </div>
           );
+        }
+
+        if (item.kind === "artifactLink") {
+          return <ArtifactLinkRow key={item.id} item={item} />;
         }
 
         if (item.kind === "checkpoint") {

@@ -17,6 +17,19 @@ export interface GitDiffLine {
   text: string;
 }
 
+export type GitDiffFileStatus = "modified" | "added" | "deleted" | "renamed" | "binary" | "mode";
+
+export interface GitDiffFile {
+  path: string;
+  oldPath: string | null;
+  newPath: string | null;
+  added: number;
+  removed: number;
+  status: GitDiffFileStatus;
+  metadata: GitDiffLine[];
+  hunks: GitDiffLine[];
+}
+
 // Header/metadata prefixes must be tested before the +/- prefixes: "--- a/x"
 // and "+++ b/x" are file headers, not removed/added lines.
 const META_PREFIXES = [
@@ -36,7 +49,7 @@ const META_PREFIXES = [
   "Binary files",
 ];
 
-function classifyDiffLine(line: string): GitDiffLineType {
+export function classifyDiffLine(line: string): GitDiffLineType {
   if (META_PREFIXES.some((prefix) => line.startsWith(prefix))) return "meta";
   if (line.startsWith("@@")) return "hunk";
   if (line.startsWith("+")) return "add";
@@ -55,4 +68,77 @@ export function parseGitDiffLines(diff: string): GitDiffLine[] {
     .replace(/\r?\n$/, "")
     .split(/\r?\n/)
     .map((text) => ({ type: classifyDiffLine(text), text }));
+}
+
+function decodeGitPath(raw: string): string | null {
+  const value = raw.trim();
+  if (!value || value === "/dev/null") return null;
+  let decoded = value;
+  if (decoded.startsWith('"') && decoded.endsWith('"')) {
+    decoded = decoded.slice(1, -1).replace(/\\([0-7]{3}|[\\"tnr])/g, (_match, escape: string) => {
+      if (/^[0-7]{3}$/.test(escape)) return String.fromCharCode(Number.parseInt(escape, 8));
+      return escape === "t" ? "\t" : escape === "n" ? "\n" : escape === "r" ? "\r" : escape;
+    });
+  }
+  return decoded.replace(/^[ab]\//, "");
+}
+
+function diffHeaderPaths(line: string): [string | null, string | null] {
+  const input = line.slice("diff --git ".length);
+  const tokens = input.match(/"(?:\\.|[^"])*"|\S+/g) ?? [];
+  return [decodeGitPath(tokens[0] ?? ""), decodeGitPath(tokens[1] ?? "")];
+}
+
+/** Parse a complete Git diff into stable file sections. Raw metadata remains
+ * attached to its file but is separate from the normally visible hunk stream. */
+export function parseGitDiffFiles(diff: string): GitDiffFile[] {
+  const rawLines = parseGitDiffLines(diff);
+  if (rawLines.length === 0) return [];
+  const sections: GitDiffLine[][] = [];
+  let current: GitDiffLine[] = [];
+  for (const line of rawLines) {
+    if (line.text.startsWith("diff --git ") && current.length > 0) {
+      sections.push(current);
+      current = [];
+    }
+    current.push(line);
+  }
+  if (current.length > 0) sections.push(current);
+
+  return sections.map((lines, index) => {
+    const metadata = lines.filter((line) => line.type === "meta");
+    const hunks = lines.filter((line) => line.type !== "meta");
+    const header = lines.find((line) => line.text.startsWith("diff --git "))?.text;
+    let [oldPath, newPath] = header ? diffHeaderPaths(header) : [null, null];
+    const oldHeader = lines.find((line) => line.text.startsWith("--- "));
+    const newHeader = lines.find((line) => line.text.startsWith("+++ "));
+    if (oldHeader) oldPath = decodeGitPath(oldHeader.text.slice(4));
+    if (newHeader) newPath = decodeGitPath(newHeader.text.slice(4));
+    const renameFrom = lines.find((line) => line.text.startsWith("rename from "));
+    const renameTo = lines.find((line) => line.text.startsWith("rename to "));
+    if (renameFrom) oldPath = decodeGitPath(renameFrom.text.slice("rename from ".length));
+    if (renameTo) newPath = decodeGitPath(renameTo.text.slice("rename to ".length));
+    const texts = lines.map((line) => line.text);
+    const status: GitDiffFileStatus = texts.some((line) => line.startsWith("Binary files"))
+      ? "binary"
+      : renameFrom || renameTo
+        ? "renamed"
+        : texts.some((line) => line.startsWith("new file"))
+          ? "added"
+          : texts.some((line) => line.startsWith("deleted file"))
+            ? "deleted"
+            : texts.some((line) => line.startsWith("old mode") || line.startsWith("new mode")) && hunks.length === 0
+              ? "mode"
+              : "modified";
+    return {
+      path: newPath ?? oldPath ?? `unknown-file-${index + 1}`,
+      oldPath,
+      newPath,
+      added: hunks.filter((line) => line.type === "add").length,
+      removed: hunks.filter((line) => line.type === "rem").length,
+      status,
+      metadata,
+      hunks,
+    };
+  });
 }

@@ -159,6 +159,49 @@ pub fn browser_state_snapshot(
     Ok(state.snapshot())
 }
 
+/// SEC-BROWSER-SCHEME: the agent's web browser is authorized for *web browsing*,
+/// which is a distinct grant from local-file access. `browser_navigate` therefore
+/// refuses any explicit non-web URL scheme. This shrinks the blast radius of the
+/// prompt-injection that any unmonitored web-surfing agent is inherently subject
+/// to: a page (or an injected instruction) cannot pivot the browser into
+/// `file://` (arbitrary local read), `data:`/`javascript:` (in-page code), or
+/// other privileged schemes. Legitimate local reads have their own authorized
+/// path via the `read_file` tools; rendered-artifact previews use the dedicated
+/// `artifactpreview://` protocol, not this browser. `http`/`https`/`about:` and
+/// bare host[:port] navigations are allowed.
+fn ensure_web_navigation_scheme(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("about:")
+    {
+        return Ok(());
+    }
+    // Look for an explicit `scheme:` prefix. A URL scheme is ALPHA followed by
+    // ALPHA / DIGIT / "+" / "-" / ".". We deliberately treat `host:port` (a colon
+    // followed by a digit) as NOT a scheme so bare `example.com:8080` and
+    // `localhost:3000` navigations still resolve as web pages.
+    if let Some(colon) = trimmed.find(':') {
+        let scheme = &trimmed[..colon];
+        let after = trimmed[colon + 1..].chars().next();
+        let looks_like_scheme = scheme.len() > 1
+            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !matches!(after, Some(c) if c.is_ascii_digit());
+        if looks_like_scheme {
+            let scheme_lower = scheme.to_ascii_lowercase();
+            return Err(format!(
+                "BROWSER_NAVIGATE_SCHEME_REFUSED: '{scheme_lower}:' URLs are not allowed. \
+                 browser_navigate opens web pages over http:// and https:// only. To read a \
+                 local file use the read_file tool; file://, data:, javascript:, and other \
+                 non-web schemes are refused here."
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute_browser_tool(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -170,6 +213,7 @@ pub(crate) async fn execute_browser_tool(
     match tool_name {
         "browser_navigate" => {
             let url = string_arg(args, "url")?;
+            ensure_web_navigation_scheme(&url)?;
             let mut guard = ensure_session(app, paths, state).await?;
             let session = session_mut(&mut guard)?;
             session
@@ -335,6 +379,38 @@ pub(crate) async fn execute_browser_tool(
             Ok(browser_data(
                 json!({ "generation": session.generation, "elements": elements }),
             ))
+        }
+        "browser_eval" => {
+            let expression = string_arg(args, "expression")?;
+            let mut guard = ensure_session(app, paths, state).await?;
+            let session = session_mut(&mut guard)?;
+            let result: Value = session
+                .page
+                .evaluate_expression(expression)
+                .await
+                .map_err(browser_error)?
+                .into_value()
+                .map_err(browser_error)?;
+            append_browser_observation(
+                paths,
+                metadata,
+                "browser_eval",
+                json!({ "resultType": result_type(&result), "actionClass": "action:debug-eval" }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            emit_browser_event(
+                app,
+                paths,
+                ExecutionEventType::DebugEvalExecuted,
+                json!({
+                    "tool": "browser_eval",
+                    "resultType": result_type(&result),
+                    "taskId": metadata.task_id,
+                    "timestamp": Local::now().to_rfc3339(),
+                }),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(browser_data(json!({ "result": result })))
         }
         "browser_click" => {
             let ref_id = string_arg(args, "ref")?;
@@ -1273,7 +1349,18 @@ async fn snapshot_elements(page: &Page) -> Result<Vec<BrowserSnapshotElement>, S
         if (tag === 'input') return type === 'checkbox' ? 'checkbox' : 'textbox';
         return tag;
       };
-      return Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[tabindex]:not([tabindex="-1"])'))
+      // Include semantic controls and common custom-control patterns. Modern
+      // apps frequently implement buttons as div/span/li elements, so limiting
+      // refs to native form controls makes a visibly clickable UI unreachable.
+      const interactiveSelector = [
+        'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
+        '[onclick]', '[contenteditable]:not([contenteditable="false"])',
+        '[role="button"]', '[role="link"]', '[role="checkbox"]',
+        '[role="menuitem"]', '[role="option"]', '[role="radio"]',
+        '[role="slider"]', '[role="switch"]', '[role="tab"]',
+        '[tabindex]:not([tabindex="-1"])', '[data-action]', '[data-click]'
+      ].join(',');
+      return Array.from(document.querySelectorAll(interactiveSelector))
         .filter((el) => {
           const rect = el.getBoundingClientRect();
           const style = getComputedStyle(el);
@@ -1509,6 +1596,15 @@ fn append_debug_observation(
 
 fn bundled_browser_path(app: &AppHandle) -> CommandResult<PathBuf> {
     let mut candidates = Vec::new();
+    // Prefer the opt-in installed engine (data_root/deps/chrome-headless), which
+    // mirrors the bundled `binaries/chrome-headless-shell-win64/` layout. Purely
+    // additive: falls through to the dev/bundled candidates if absent.
+    if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
+        candidates.push(
+            crate::deps_install::component_dir(&paths, "chrome-headless")
+                .join(BUNDLED_BROWSER_FILE),
+        );
+    }
     if let Ok(current) = std::env::current_dir() {
         candidates.push(current.join(BUNDLED_BROWSER_FILE));
         candidates.push(current.join("src-tauri").join(BUNDLED_BROWSER_FILE));
@@ -1657,4 +1753,49 @@ pub fn terminate_browser_on_exit(app: &AppHandle) {
     tauri::async_runtime::block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(5), close_browser(state.inner())).await;
     });
+}
+
+#[cfg(test)]
+mod scheme_guard_tests {
+    use super::ensure_web_navigation_scheme;
+
+    #[test]
+    fn allows_web_and_bare_hosts() {
+        for url in [
+            "https://example.com/path",
+            "http://example.com",
+            "  https://example.com  ",
+            "HTTPS://EXAMPLE.COM",
+            "about:blank",
+            "example.com",
+            "example.com:8080/path",
+            "localhost:3000",
+        ] {
+            assert!(
+                ensure_web_navigation_scheme(url).is_ok(),
+                "expected allowed: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_non_web_schemes() {
+        for url in [
+            "file:///E:/path/to/page.html",
+            "file://C:/Users/secret/.ssh/id_rsa",
+            "FILE:///etc/passwd",
+            "data:text/html,<script>1</script>",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "view-source:https://example.com",
+            "ftp://host/file",
+        ] {
+            let result = ensure_web_navigation_scheme(url);
+            assert!(result.is_err(), "expected refused: {url}");
+            assert!(
+                result.unwrap_err().starts_with("BROWSER_NAVIGATE_SCHEME_REFUSED"),
+                "wrong error for: {url}"
+            );
+        }
+    }
 }

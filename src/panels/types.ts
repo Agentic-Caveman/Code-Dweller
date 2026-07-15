@@ -28,7 +28,7 @@ export interface PanelConfig {
   minWidth: number;
   minHeight: number;
   icon: LucideIcon;
-  tone: "cyan" | "blue" | "gold";
+  tone: "accent" | "blue" | "gold";
   defaultBounds: PanelBounds;
 }
 
@@ -50,7 +50,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     minWidth: 320,
     minHeight: 220,
     icon: Eye,
-    tone: "cyan",
+    tone: "accent",
     defaultBounds: { x: 980, y: 120, width: 760, height: 560 } },
   taskBoard: {
     id: "taskBoard",
@@ -86,7 +86,7 @@ export const PANEL_CONFIG: Record<PanelId, PanelConfig> = {
     minWidth: 420,
     minHeight: 300,
     icon: Terminal,
-    tone: "cyan",
+    tone: "accent",
     defaultBounds: { x: 920, y: 180, width: 760, height: 440 } },
   projectRoot: {
     id: "projectRoot",

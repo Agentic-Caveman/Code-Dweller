@@ -222,16 +222,40 @@ pub fn validate_run_command_semantics(
     let runtime_lower = runtime.trim().to_ascii_lowercase();
     let command_lower = command.to_ascii_lowercase();
     let is_powershell = runtime_lower.contains("powershell") || runtime_lower == "pwsh";
-    if !is_powershell {
+    if runtime_lower == "flint" {
+        if let Err(error) = crate::flint::validate(command) {
+            return Some(run_command_rejection(
+                command,
+                runtime,
+                &format!("Flint rejected the command before execution: {error}"),
+                "Rewrite the command using the supported Flint batch-shell subset described by run_command.",
+                native_alternatives_for_command(&command_lower),
+            ));
+        }
         return None;
     }
-
-    if uses_posix_syntax_in_powershell(&command_lower) {
+    if !is_powershell {
         return Some(run_command_rejection(
             command,
             runtime,
-            "the command uses POSIX/Bash syntax, but the active runtime is Windows PowerShell.",
-            "Use native tools for file discovery/search/listing: list_directory for directory listing, search_files for code/text search, and read_file for file contents. Or emit a PowerShell-compatible command.",
+            "the selected command runtime is unsupported.",
+            "Use Flint, or select the explicit PowerShell fallback through the user verbatim-shell surface.",
+            Vec::new(),
+        ));
+    }
+
+    if uses_posix_syntax_in_powershell(&command_lower) {
+        // Post-Flint: "rewrite it for PowerShell" is a dead end for agent
+        // calls — the agent lane hard-rejects runtime "powershell" without a
+        // user-selected verbatim-shell action, and Flint already speaks the
+        // POSIX subset the model just emitted. Steer to Flint, not dialect
+        // translation (2026-07-13 incident: model self-repaired only by
+        // guessing the flint lane).
+        return Some(run_command_rejection(
+            command,
+            runtime,
+            "the command uses POSIX/Bash syntax, but the requested runtime is Windows PowerShell.",
+            "Resend the command with the runtime argument omitted (or set to \"flint\") — Flint, the agent shell, executes the Bash/POSIX-shaped subset directly. Reserve \"powershell\" for user-selected verbatim PowerShell-syntax commands. For basic file discovery/search/listing prefer native tools: list_directory for directory listing, search_files for code/text search, and read_file for file contents.",
             native_alternatives_for_command(&command_lower),
         ));
     }
@@ -277,14 +301,24 @@ fn run_command_rejection(
 }
 
 fn uses_posix_syntax_in_powershell(command_lower: &str) -> bool {
+    // ` -name `/` -type `/` -o ` are `find(1)` predicates, but they are also
+    // legal PowerShell parameters (`Get-ChildItem -Name`, `New-Item -Type`).
+    // They only signal POSIX when the command is actually a POSIX binary —
+    // matching them bare falsely rejects valid PowerShell (2026-07-09
+    // incident: `Get-ChildItem -Name boot*.rs` classified as Bash).
+    let posix_binary = starts_with_any_command(
+        command_lower,
+        &["find", "grep", "sed", "awk", "xargs", "cat", "ls"],
+    );
     command_lower.contains(" && ")
         || command_lower.contains(" || ")
         || command_lower.contains("find . -maxdepth")
         || command_lower.contains(r"\(")
         || command_lower.contains(r"\)")
-        || command_lower.contains(" -name ")
-        || command_lower.contains(" -type ")
-        || command_lower.contains(" -o ")
+        || (posix_binary
+            && (command_lower.contains(" -name ")
+                || command_lower.contains(" -type ")
+                || command_lower.contains(" -o ")))
         || starts_with_any_command(command_lower, &["grep", "sed", "awk", "xargs", "cat"])
 }
 
@@ -1245,9 +1279,37 @@ mod tests {
         assert!(rejection.reason.contains("POSIX/Bash syntax"));
         assert!(rejection.expected_correction.contains("list_directory"));
         assert!(rejection.expected_correction.contains("search_files"));
+        // Post-Flint steering: the correction must point at the flint lane
+        // and never suggest translating the command into PowerShell dialect.
+        assert!(rejection.expected_correction.contains("\"flint\""));
+        assert!(!rejection.expected_correction.contains("PowerShell-compatible"));
         assert!(rejection
             .message()
             .contains("The requested run_command was not executed."));
+    }
+
+    #[test]
+    fn powershell_parameters_are_not_posix_predicates() {
+        // Regression (2026-07-09): `Get-ChildItem -Name`/`New-Item -Type` are
+        // valid PowerShell; the bare ` -name `/` -type ` substrings must not
+        // classify them as POSIX. (They may still be redirected to native
+        // tools by the file-inspection policy — but never as "Bash syntax".)
+        for command in [
+            r"Get-ChildItem -Name src-tauri\src\boot*.rs -ErrorAction SilentlyContinue",
+            "New-Item -Type Directory build-output",
+            "Get-ChildItem -Name src -Filter *.rs; Select-String -Path package.json -Pattern test",
+        ] {
+            if let Some(rejection) = validate_run_command_semantics(command, "powershell") {
+                assert!(
+                    !rejection.reason.contains("POSIX/Bash syntax"),
+                    "falsely classified as POSIX: {command}"
+                );
+            }
+        }
+        // The real thing must still be caught.
+        let posix = validate_run_command_semantics("find . -name '*.rs' -type f", "powershell")
+            .expect("find -name must be rejected");
+        assert!(posix.reason.contains("POSIX/Bash syntax"));
     }
 
     #[test]

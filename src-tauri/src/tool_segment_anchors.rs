@@ -280,9 +280,9 @@ pub fn validate_synthesis(
         if reference.is_empty() {
             continue;
         }
-        let known = segment_tool_calls.iter().any(|call| {
-            reference.contains(&call.id) || reference.contains(call.name.as_str())
-        });
+        let known = segment_tool_calls
+            .iter()
+            .any(|call| reference.contains(&call.id) || reference.contains(call.name.as_str()));
         if !known {
             return Err(format!(
                 "evidence ref \"{reference}\" references tool calls outside this segment"
@@ -425,7 +425,14 @@ mod tests {
     }
 
     fn state(eligible: bool) -> SegmentAnchorState {
-        SegmentAnchorState::new(eligible, "req-1", "local", None, Some("task-1".into()), None)
+        SegmentAnchorState::new(
+            eligible,
+            "req-1",
+            "local",
+            None,
+            Some("task-1".into()),
+            None,
+        )
     }
 
     #[test]

@@ -226,68 +226,6 @@ pub fn knowledge_snapshot(paths: State<'_, CodeDwellerPaths>) -> CommandResult<K
 }
 
 #[tauri::command]
-pub fn knowledge_query(
-    paths: State<'_, CodeDwellerPaths>,
-    options: Option<KnowledgeQueryOptions>,
-) -> CommandResult<Vec<KnowledgeSearchHit>> {
-    query_inner(paths.inner(), options.unwrap_or_default())
-}
-
-#[tauri::command]
-pub fn knowledge_search(
-    paths: State<'_, CodeDwellerPaths>,
-    query: String,
-    options: Option<KnowledgeSearchOptions>,
-) -> CommandResult<Vec<KnowledgeIndexEntry>> {
-    search_inner(paths.inner(), query, options.unwrap_or_default())
-}
-
-#[tauri::command]
-pub fn knowledge_write(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    input: KnowledgeWriteInput,
-    options: Option<KnowledgeWriteOptions>,
-) -> CommandResult<KnowledgeWriteResult> {
-    write_inner(
-        &app,
-        paths.inner(),
-        input,
-        options.unwrap_or_default(),
-        SnapshotMode::Normal,
-    )
-}
-
-#[tauri::command]
-pub fn knowledge_get_node(
-    paths: State<'_, CodeDwellerPaths>,
-    node_id: String,
-    session_id: Option<String>,
-    increment_access: Option<bool>,
-) -> CommandResult<Option<KnowledgeNode>> {
-    get_node_inner(
-        paths.inner(),
-        &node_id,
-        session_id.as_deref(),
-        increment_access.unwrap_or(true),
-    )
-}
-
-#[tauri::command]
-pub fn knowledge_get_user_model(
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<Vec<KnowledgeNode>> {
-    get_user_model_nodes(paths.inner())
-}
-
-#[tauri::command]
-pub fn knowledge_get_registry(
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<KnowledgeRegistry> {
-    read_registry(paths.inner())
-}
-
-#[tauri::command]
 pub fn knowledge_register_type(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
@@ -693,42 +631,6 @@ fn write_inner(
         instruction: None,
         snapshot_id: Some(snapshot_id),
     })
-}
-
-fn get_node_inner(
-    paths: &CodeDwellerPaths,
-    node_id: &str,
-    session_id: Option<&str>,
-    increment_access: bool,
-) -> CommandResult<Option<KnowledgeNode>> {
-    if !safe_node_id(node_id) {
-        return Ok(None);
-    }
-    let Some(mut node) = read_node_file_raw(paths, node_id)? else {
-        return Ok(None);
-    };
-    if increment_access {
-        increment_access_count(paths, node_id, session_id)?;
-        node.access_count = node.access_count.saturating_add(1);
-        if node.access_count >= bookmark_threshold(paths) {
-            node.bookmarked = true;
-        }
-    }
-    Ok(Some(node))
-}
-
-fn get_user_model_nodes(paths: &CodeDwellerPaths) -> CommandResult<Vec<KnowledgeNode>> {
-    let mut nodes = Vec::new();
-    for entry in read_index(paths)?.entries {
-        if !USER_MODEL_TYPES.contains(&entry.node_type.as_str()) {
-            continue;
-        }
-        if let Some(node) = read_node_file_raw(paths, &entry.node_id)? {
-            nodes.push(node);
-        }
-    }
-    nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(nodes)
 }
 
 fn register_node_type_inner(

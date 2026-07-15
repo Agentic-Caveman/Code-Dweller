@@ -88,6 +88,10 @@ pub struct SessionData {
     workspace_root: Option<String>,
     #[serde(default = "default_edit_policy")]
     edit_policy: String,
+    /// /goal: a session-scoped objective injected as a stable system-prompt
+    /// block. Optional for backward compatibility with existing session files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_goal: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,6 +114,8 @@ pub struct SessionSaveInput {
     workspace_root: Option<String>,
     #[serde(default = "default_edit_policy")]
     edit_policy: String,
+    #[serde(default)]
+    session_goal: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,6 +234,7 @@ pub fn create_session(
         interaction_mode: default_interaction_mode(),
         workspace_root: None,
         edit_policy: default_edit_policy(),
+        session_goal: None,
     };
     write_session_atomic(&paths, &session)?;
     // A freshly created session starts untainted and becomes the active session
@@ -274,6 +281,10 @@ pub fn save_session(
         interaction_mode: normalize_interaction_mode(&session.interaction_mode),
         workspace_root: normalize_workspace_root(session.workspace_root),
         edit_policy: normalize_edit_policy(&session.edit_policy),
+        session_goal: session
+            .session_goal
+            .map(|goal| goal.trim().to_string())
+            .filter(|goal| !goal.is_empty()),
     };
     if let Err(error) = write_session_atomic(&paths, &data) {
         // Session save carries the user's conversation: a write failure must not

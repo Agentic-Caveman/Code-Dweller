@@ -75,7 +75,7 @@ fn run_python_import_check() -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
-    Err("DuckDuckGo search is not installed yet. Use Install to let Code Dweller add the managed Python dependency.".to_string())
+    Err("DuckDuckGo search is not installed yet. Use Install to run python -m pip install duckduckgo-search with the Python interpreter on PATH.".to_string())
 }
 
 fn run_python_duckduckgo(query: &str, max_results: u64) -> Result<String, String> {

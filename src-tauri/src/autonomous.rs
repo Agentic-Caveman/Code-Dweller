@@ -5,7 +5,7 @@ use crate::{
     permissions::PermissionBrokerState,
     secure_keyring,
 };
-use chrono::Local;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -129,16 +129,11 @@ pub struct AutonomousSecurityState {
     pub requires_acknowledgement: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActionLogEntryView {
-    pub id: Option<String>,
-    pub timestamp: Option<String>,
-    pub action_type: Option<String>,
-    pub description: Option<String>,
-    pub target: Option<String>,
-    pub mode: Option<String>,
-    pub cancelled: Option<bool>,
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct ActionLogEntryView {
+    description: Option<String>,
+    cancelled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -316,6 +311,14 @@ impl AutonomousState {
             paused: inner.paused,
             fafo: inner.fafo,
         }
+    }
+
+    /// PLAN-GATE-001: true when the user-facing permission mode is "ask" —
+    /// the exact mirror of the frontend `deriveMode` (autonomousModeStore.ts):
+    /// fafo → "fafo", enabled && !paused → "autonomous", otherwise "ask".
+    pub fn permission_mode_is_ask(&self) -> bool {
+        let snapshot = self.snapshot();
+        !snapshot.fafo && !(snapshot.enabled && !snapshot.paused)
     }
 
     fn security_state(&self) -> AutonomousSecurityState {
@@ -533,7 +536,7 @@ impl AutonomousState {
         let trailing = &lines[committed_count..];
         let quarantine_path = paths.logs.join(format!(
             "action-log-quarantine-{}.jsonl",
-            Local::now().format("%Y-%m-%dT%H-%M-%S%.3f")
+            Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ")
         ));
         write_chained_lines(&quarantine_path, trailing)?;
         write_chained_lines(&action_log_path(paths), &lines[..committed_count])?;
@@ -578,12 +581,12 @@ impl AutonomousState {
         let incident_id = Uuid::new_v4().to_string();
         let quarantine_file = format!(
             "action-log-quarantine-{}-{}.jsonl",
-            Local::now().format("%Y-%m-%dT%H-%M-%S%.3f"),
+            Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ"),
             &incident_id[..8]
         );
         let incident = ActionLogIncident {
             incident_id,
-            detected_at: Local::now().to_rfc3339(),
+            detected_at: Utc::now().to_rfc3339(),
             root_id: self.root_id.clone(),
             reason_code: reason_code.to_string(),
             internally_invalid,
@@ -737,7 +740,7 @@ impl AutonomousState {
 
         let entry = json!({
             "id": Uuid::new_v4().to_string(),
-            "timestamp": Local::now().to_rfc3339(),
+            "timestamp": Utc::now().to_rfc3339(),
             "reversibility": "none",
             "actionType": "security:action-log:recovery-genesis",
             "description": format!(
@@ -839,7 +842,7 @@ impl AutonomousState {
                     "enabled": snapshot.enabled,
                     "paused": snapshot.paused,
                     "fafo": snapshot.fafo,
-                    "timestamp": Local::now().to_rfc3339(),
+                    "timestamp": Utc::now().to_rfc3339(),
                 }),
             },
         )?;
@@ -904,7 +907,7 @@ impl AutonomousState {
                         },
                         "source": "autonomous",
                         "reason": reason,
-                        "timestamp": Local::now().to_rfc3339(),
+                        "timestamp": Utc::now().to_rfc3339(),
                     }),
                 },
             )?;
@@ -998,7 +1001,7 @@ impl AutonomousState {
     ) -> CommandResult<()> {
         let entry = json!({
             "id": Uuid::new_v4().to_string(),
-            "timestamp": Local::now().to_rfc3339(),
+            "timestamp": Utc::now().to_rfc3339(),
             "reversibility": reversibility(action_class),
             "reversibilityNote": snapshot_id,
             "actionType": action_type,
@@ -1047,7 +1050,7 @@ impl AutonomousState {
                         "prevHash": prev_hash,
                         "hash": hash,
                         "entryCount": next_count,
-                        "timestamp": Local::now().to_rfc3339(),
+                        "timestamp": Utc::now().to_rfc3339(),
                     }),
                 },
             )?;
@@ -1055,7 +1058,17 @@ impl AutonomousState {
         Ok(())
     }
 
+    /// Test-only read path over the chained action log. The production
+    /// `autonomous_read_action_log` command that exposed this was removed as
+    /// dead IPC surface; tests keep it to assert cancelled-stamp semantics.
+    #[cfg(test)]
     fn read_entries(&self, paths: &CodeDwellerPaths) -> CommandResult<Vec<ActionLogEntryView>> {
+        fn string_field(value: &Value, key: &str) -> Option<String> {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        }
         let lines = read_chained_lines(&action_log_path(paths))?;
         let committed = self.read_chain_head(&self.head_target).ok().flatten();
         let validation = validate_lines_against_head(&lines, committed.as_ref());
@@ -1073,12 +1086,7 @@ impl AutonomousState {
             .rev()
             .take(200)
             .map(|line| ActionLogEntryView {
-                id: string_field(&line.entry, "id"),
-                timestamp: string_field(&line.entry, "timestamp"),
-                action_type: string_field(&line.entry, "actionType"),
                 description: string_field(&line.entry, "description"),
-                target: string_field(&line.entry, "target"),
-                mode: string_field(&line.entry, "mode"),
                 cancelled: line.entry.get("cancelled").and_then(Value::as_bool),
             })
             .collect())
@@ -1103,7 +1111,7 @@ impl AutonomousState {
                             "source": source,
                             "detail": detail,
                             "requiresAcknowledgement": true,
-                            "timestamp": Local::now().to_rfc3339(),
+                            "timestamp": Utc::now().to_rfc3339(),
                         }),
                     },
                 )?;
@@ -1242,7 +1250,7 @@ impl AutonomousState {
                         "source": "action-log",
                         "detail": "Action-log integrity incident acknowledged by user.",
                         "incidentId": incident.incident_id,
-                        "timestamp": Local::now().to_rfc3339(),
+                        "timestamp": Utc::now().to_rfc3339(),
                     }),
                 },
             )?;
@@ -1266,24 +1274,6 @@ pub fn autonomous_set_state(
     update: AutonomousStateUpdate,
 ) -> CommandResult<AutonomousStateSnapshot> {
     state.update_state(&app, paths.inner(), update)
-}
-
-#[tauri::command]
-pub fn autonomous_evaluate_action(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    state: State<'_, AutonomousState>,
-    action: AutonomousEvaluationInput,
-) -> CommandResult<AutonomousEvaluationResult> {
-    state.evaluate_action(&app, paths.inner(), action, None, true, true)
-}
-
-#[tauri::command]
-pub fn autonomous_read_action_log(
-    paths: State<'_, CodeDwellerPaths>,
-    state: State<'_, AutonomousState>,
-) -> CommandResult<Vec<ActionLogEntryView>> {
-    state.read_entries(paths.inner())
 }
 
 #[tauri::command]
@@ -1580,13 +1570,6 @@ fn filter_by_replacer_keys(value: &Value, keys: &[String]) -> Value {
         ),
         other => other.clone(),
     }
-}
-
-fn string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -2412,7 +2395,7 @@ mod tests {
 
         let mut incident = ActionLogIncident {
             incident_id: Uuid::new_v4().to_string(),
-            detected_at: Local::now().to_rfc3339(),
+            detected_at: Utc::now().to_rfc3339(),
             root_id: data_root_id(&paths),
             reason_code: "action-log-external-mismatch".to_string(),
             internally_invalid: false,
@@ -2710,7 +2693,7 @@ mod tests {
         for index in 0..count {
             let entry = json!({
                 "id": Uuid::new_v4().to_string(),
-                "timestamp": Local::now().to_rfc3339(),
+                "timestamp": Utc::now().to_rfc3339(),
                 "reversibility": "snapshot",
                 "actionType": format!("tool:write_file-{index}"),
                 "description": "seed",

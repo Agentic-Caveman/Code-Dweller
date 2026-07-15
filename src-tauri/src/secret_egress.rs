@@ -146,6 +146,11 @@ pub enum EgressVerdict {
     Allow,
     BlockDestination,
     BlockFingerprint(Vec<String>),
+    /// Tainted session whose vault could not verify some secrets: the DLP filter
+    /// is blind to them, so egress fails closed (F3-1 §3).
+    BlockUnverifiedVault {
+        unverified: usize,
+    },
 }
 
 /// Untainted sessions allow any destination; tainted sessions allow only hosts
@@ -170,10 +175,24 @@ pub fn evaluate(
     allowlist: &[String],
     vault: &SecretVault,
 ) -> EgressVerdict {
-    let hits = vault.scan_for_known_secrets(inspectable);
-    if !hits.is_empty() {
-        return EgressVerdict::BlockFingerprint(hits);
+    let scan = vault.scan_for_known_secrets(inspectable);
+    if !scan.hits.is_empty() {
+        return EgressVerdict::BlockFingerprint(scan.hits);
     }
+    // F3-1 §3 authority policy. A tainted session already exposed a plaintext
+    // secret (that grant was the approval). If the vault cannot verify some of
+    // its secrets, the DLP filter is blind to them — fail closed rather than
+    // certify content clean we could not check. Do NOT add a second consent
+    // prompt here: that would be a hidden authorization layer after the grant.
+    if tainted && scan.unverified > 0 {
+        return EgressVerdict::BlockUnverifiedVault {
+            unverified: scan.unverified,
+        };
+    }
+    // Untainted session: nothing is being certified and no plaintext is in
+    // context. An unhealthy vault must NOT fail closed here — that would break
+    // ordinary tool egress over a transient credential-store hiccup. Degrade
+    // open; Tier 1/2 remain load-bearing.
     if !hostname_allowed(host, tainted, allowlist) {
         return EgressVerdict::BlockDestination;
     }
@@ -537,6 +556,41 @@ mod tests {
             EgressVerdict::BlockFingerprint(ids) => assert_eq!(ids, vec![vaulted.fingerprint]),
             other => panic!("expected fingerprint block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn evaluate_unverified_vault_fails_closed_only_when_tainted() {
+        // Build an unhealthy vault: index has a handle, store is empty, so the
+        // DLP scan reports unverified > 0.
+        let store = crate::secret_vault::MemoryStore::default();
+        let index = std::env::temp_dir().join(format!(
+            "cd-egress-unverified-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let seed =
+                SecretVault::with_store_for_test(Box::new(store.clone()), Some(index.clone()));
+            seed.vault("super-secret-value-123456", "high-entropy")
+                .unwrap();
+        }
+        let unhealthy = SecretVault::with_store_for_test(
+            Box::new(crate::secret_vault::MemoryStore::default()),
+            Some(index.clone()),
+        );
+        // Untainted: degrade open (ordinary tool egress must not break).
+        assert_eq!(
+            evaluate("example.com", "GET /", false, &allowlist(), &unhealthy),
+            EgressVerdict::Allow
+        );
+        // Tainted: fail closed — the DLP filter is blind.
+        match evaluate("localhost", "GET /", true, &allowlist(), &unhealthy) {
+            EgressVerdict::BlockUnverifiedVault { unverified } => assert_eq!(unverified, 1),
+            other => panic!("expected unverified-vault block, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(index);
     }
 
     #[test]

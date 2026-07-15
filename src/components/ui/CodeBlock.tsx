@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { chalkDark } from "../../lib/chalkSyntaxTheme";
 
 // Memoized because Prism tokenizes the entire string synchronously on the main
 // thread; without memo, any parent re-render (panel resize, tab focus, store
@@ -17,7 +17,7 @@ export const CodeBlock = memo(function CodeBlock({
   return (
     <SyntaxHighlighter
       language={language}
-      style={oneDark}
+      style={chalkDark}
       showLineNumbers={showLineNumbers}
       customStyle={{
         margin: 0,

@@ -1,21 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowUpRight,
-  Circle,
   Crosshair,
-  Diamond,
   Eye,
-  EyeOff,
   LayoutTemplate,
   Lock,
   LockOpen,
-  Minus,
-  MousePointer2,
-  Pencil,
   Redo2,
   Send,
-  Square,
-  Type,
   Undo2,
   X,
   ZoomIn,
@@ -37,6 +28,13 @@ import { PaintingLayer } from "./PaintingLayer";
 import { PaintingTextEditor } from "./PaintingTextEditor";
 import { StylePanel } from "./StylePanel";
 import { usePaintingCanvas, type PaintingTool } from "./usePaintingCanvas";
+import {
+  DRAWING_TOOL_BY_KEY,
+  DRAWING_TOOLS,
+  SharedDrawingToolButtons,
+  ToolbarSeparator,
+  TOOLBAR_SHELL,
+} from "./SharedPaintingToolbar";
 import { useSessionUiStore } from "../../stores/sessionUiStore";
 import { useChatHistoryStore } from "../../stores/chatHistoryStore";
 
@@ -49,19 +47,9 @@ import { useChatHistoryStore } from "../../stores/chatHistoryStore";
  * Entry: Ctrl+Alt+P.
  */
 
-const TOOL_ORDER: Array<{ tool: PaintingTool; icon: ReactNode; label: string; key: string }> = [
-  { tool: "select", icon: <MousePointer2 size={15} />, label: "Select / move (1)", key: "1" },
-  { tool: "pen", icon: <Pencil size={15} />, label: "Pen (2)", key: "2" },
-  { tool: "rect", icon: <Square size={15} />, label: "Rectangle (3)", key: "3" },
-  { tool: "ellipse", icon: <Circle size={15} />, label: "Ellipse (4)", key: "4" },
-  { tool: "diamond", icon: <Diamond size={15} />, label: "Diamond (5)", key: "5" },
-  { tool: "arrow", icon: <ArrowUpRight size={15} />, label: "Arrow (6) — drag for straight, or click-click to place bends (Enter/Esc to finish)", key: "6" },
-  { tool: "line", icon: <Minus size={15} />, label: "Line (7) — drag for straight, or click-click to place bends (Enter/Esc to finish)", key: "7" },
-  { tool: "text", icon: <Type size={15} />, label: "Text (8) — or double-click anywhere", key: "8" },
-  { tool: "redact", icon: <EyeOff size={15} />, label: "Redact (9) — baked opaque before send/save", key: "9" },
-];
-
-const TOOL_BY_KEY: Record<string, PaintingTool> = Object.fromEntries(TOOL_ORDER.map((entry) => [entry.key, entry.tool]));
+/** Shared DRAWING_TOOLS identity keeps overlay keyboard map aligned with the dual-surface tray. */
+type SharedDrawingTool = (typeof DRAWING_TOOLS)[number]["tool"];
+const TOOL_BY_KEY: Record<string, SharedDrawingTool & PaintingTool> = DRAWING_TOOL_BY_KEY;
 
 type OverlayState =
   | { step: "closed" }
@@ -89,8 +77,11 @@ function buildPainting(input: {
     source: { kind: "overlay", surface: "app" },
     frame: {
       assetId: "",
-      cssWidth: window.innerWidth,
-      cssHeight: window.innerHeight,
+      // Derived from the capture itself — the live window may have been
+      // resized (or UI-zoomed) since the freeze, and mark coordinates are in
+      // captured-frame css px.
+      cssWidth: input.frame.physicalWidth / input.frame.devicePixelRatio,
+      cssHeight: input.frame.physicalHeight / input.frame.devicePixelRatio,
       devicePixelRatio: input.frame.devicePixelRatio,
       capturedAt: input.frame.capturedAt,
     },
@@ -119,7 +110,7 @@ export function PaintOverlay() {
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const canvas = usePaintingCanvas({ zoom: paintZoom });
-  const { tool, setTool, undo, redo, deleteSelected, setSelectedId, selectedId, editingText } = canvas;
+  const { tool, setTool, undo, redo, deleteSelected, setSelectedId, selectedIds, editingText } = canvas;
 
   const reset = useCallback(() => {
     setState({ step: "closed" });
@@ -195,7 +186,7 @@ export function PaintOverlay() {
         canvas.finalizeMulti();
         return;
       }
-      if ((event.key === "Delete" || event.key === "Backspace") && selectedId) {
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedIds.length > 0) {
         event.preventDefault();
         deleteSelected();
         return;
@@ -217,7 +208,7 @@ export function PaintOverlay() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state.step, hidden, activate, requestClose, reset, confirmClose, editingText, selectedId, canvas, deleteSelected, undo, redo, setTool, setSelectedId]);
+  }, [state.step, hidden, activate, requestClose, reset, confirmClose, editingText, selectedIds, canvas, deleteSelected, undo, redo, setTool, setSelectedId]);
 
   // The Tools drawer's Cave Painting entry opens the overlay without the
   // keyboard shortcut. Two rAFs in beginCapture let the drawer unmount first.
@@ -315,8 +306,8 @@ export function PaintOverlay() {
 
   if (state.step === "detachedWarning") {
     return (
-      <div className="fixed inset-0 z-[400] flex items-center justify-center bg-[rgba(4,8,14,0.7)]">
-        <div className="max-w-[440px] rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.96)] p-5">
+      <div className="fixed inset-0 z-[400] flex items-center justify-center bg-[rgba(11,11,13,0.7)]">
+        <div className="max-w-[440px] rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.96)] p-5">
           <div className="mono mb-2 text-[11px] font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
             Detached panels are not included in this capture
           </div>
@@ -335,7 +326,7 @@ export function PaintOverlay() {
             <button
               type="button"
               onClick={beginCapture}
-              className="mono rounded-[8px] border border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+              className="mono rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
             >
               Continue
             </button>
@@ -349,8 +340,8 @@ export function PaintOverlay() {
 
   if (state.step === "error") {
     return (
-      <div className="fixed inset-0 z-[400] flex items-center justify-center bg-[rgba(4,8,14,0.7)]" onClick={reset}>
-        <div className="mono max-w-[520px] rounded-[14px] border border-[rgba(217,85,85,0.4)] bg-[rgba(13,27,46,0.96)] p-5 text-[12px] text-[var(--status-red)]">
+      <div className="fixed inset-0 z-[400] flex items-center justify-center bg-[rgba(11,11,13,0.7)]" onClick={reset}>
+        <div className="mono max-w-[520px] rounded-[14px] border border-[rgba(217,85,85,0.4)] bg-[rgba(22,22,25,0.96)] p-5 text-[12px] text-[var(--status-red)]">
           Capture failed: {state.message}
           <div className="mt-2 text-[var(--text-muted)]">Click anywhere or press Esc to dismiss.</div>
         </div>
@@ -365,7 +356,7 @@ export function PaintOverlay() {
           type="button"
           title="Bring the painting back over a fresh capture of the current screen"
           onClick={showAgain}
-          className="mono flex h-8 items-center gap-1.5 rounded-[10px] border border-[rgba(77,184,200,0.4)] bg-[rgba(13,27,46,0.94)] px-3 text-[10px] font-semibold uppercase tracking-[0.5px] text-[var(--accent-cyan)] shadow-[0_12px_36px_rgba(0,0,0,0.5)]"
+          className="mono flex h-8 items-center gap-1.5 rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(22,22,25,0.94)] px-3 text-[10px] font-semibold uppercase tracking-[0.5px] text-[var(--mode-accent)] shadow-[0_12px_36px_rgba(0,0,0,0.5)]"
         >
           <Eye size={13} />
           Show painting ({canvas.objects.length})
@@ -375,15 +366,41 @@ export function PaintOverlay() {
   }
 
   const { frame, anchors } = state;
-  const framePoint = (event: React.PointerEvent | React.MouseEvent) => ({
-    x: event.clientX / paintZoom,
-    y: event.clientY / paintZoom,
-  });
+  // Captured-frame css size, derived from the capture itself (not the live
+  // window, which may have been resized since the freeze).
+  const frameCssWidth = frame.physicalWidth / frame.devicePixelRatio;
+  const frameCssHeight = frame.physicalHeight / frame.devicePixelRatio;
+  // Overlay marks live in CAPTURED-FRAME css px (frameCssWidth space): that
+  // is what the bake (dpr × paintZoom) and Cave Wall reopen assume. Pointer
+  // clientX/Y are rendered viewport px, which equal frame px only at 100% UI
+  // zoom with an unresized window — so map through the svg's live bounding
+  // rect. The svg's viewBox pins its user units to the same frame space, so
+  // what the pointer places is exactly what renders (no drift under
+  // documentElement.style.zoom, and marks stay glued to the stretched frame
+  // image if the window is resized after capture).
+  const framePoint = (event: React.PointerEvent | React.MouseEvent) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    const sx = rect && rect.width > 0 ? frameCssWidth / rect.width : 1;
+    const sy = rect && rect.height > 0 ? frameCssHeight / rect.height : 1;
+    return {
+      x: ((event.clientX - (rect?.left ?? 0)) * sx) / paintZoom,
+      y: ((event.clientY - (rect?.top ?? 0)) * sy) / paintZoom,
+    };
+  };
+  // Frame px → overlay-local css px (the coordinate space of HTML siblings
+  // like the text editor). Inverse of the rendered↔logical UI-zoom factor.
+  const frameToLocalScale = () => {
+    const svg = svgRef.current;
+    return {
+      x: svg && svg.clientWidth > 0 ? svg.clientWidth / frameCssWidth : 1,
+      y: svg && svg.clientHeight > 0 ? svg.clientHeight / frameCssHeight : 1,
+    };
+  };
   const modifiers = (event: React.PointerEvent) => ({ ctrlKey: event.ctrlKey, altKey: event.altKey });
   const showBindingHint = tool === "arrow" || tool === "line" || canvas.multiActive;
 
   return (
-    <div data-paint-overlay="true" className="fixed inset-0 z-[400] select-none bg-[#04080e]">
+    <div data-paint-overlay="true" className="fixed inset-0 z-[400] select-none bg-[#0b0b0d]">
       <img
         src={`data:image/png;base64,${frame.pngBase64}`}
         alt="Frozen app frame"
@@ -393,6 +410,8 @@ export function PaintOverlay() {
       <div className="pointer-events-none absolute inset-0 border-2 border-[rgba(255,92,56,0.55)]" />
       <svg
         ref={svgRef}
+        viewBox={`0 0 ${frameCssWidth} ${frameCssHeight}`}
+        preserveAspectRatio="none"
         className={`absolute inset-0 h-full w-full ${tool === "select" ? "cursor-default" : "cursor-crosshair"}`}
         onPointerDown={(event) => {
           event.currentTarget.setPointerCapture(event.pointerId);
@@ -414,11 +433,11 @@ export function PaintOverlay() {
                 width={anchor.rect.width}
                 height={anchor.rect.height}
                 fill="none"
-                stroke="rgba(77,184,200,0.85)"
+                stroke="rgba(var(--mode-accent-rgb),0.85)"
                 strokeWidth={1.5}
                 strokeDasharray="6 4"
               />
-              <text x={anchor.rect.x + 6} y={anchor.rect.y + 16} fill="rgba(77,184,200,0.85)" fontSize={11} fontFamily="monospace">
+              <text x={anchor.rect.x + 6} y={anchor.rect.y + 16} fill="rgba(var(--mode-accent-rgb),0.85)" fontSize={11} fontFamily="monospace">
                 {anchor.entityId}
               </text>
             </g>
@@ -427,8 +446,9 @@ export function PaintOverlay() {
           <PaintingLayer
             objects={canvas.objects}
             draft={canvas.draft}
-            selectedId={canvas.selectedId}
+            selectedIds={canvas.selectedIds}
             selectedMark={canvas.selectedMark}
+            marquee={canvas.marquee}
             bindCandidateId={canvas.bindCandidateId}
             zoom={paintZoom}
             showLabels={showOutlines}
@@ -447,58 +467,52 @@ export function PaintOverlay() {
         </g>
       </svg>
 
-      {editingText && (
-        <PaintingTextEditor
-          editing={{ ...editingText, x: editingText.x * paintZoom, y: editingText.y * paintZoom }}
-          fontSize={canvas.style.fontSize * paintZoom}
-          color={canvas.style.strokeColor}
-          onChange={(value) => canvas.setEditingText({ ...editingText, value })}
-          onCommit={canvas.commitEditingText}
-        />
-      )}
+      {editingText && (() => {
+        // The editor is an HTML sibling of the svg, so its px are overlay-local
+        // css px — convert from frame space or it drifts under UI zoom exactly
+        // like the marks used to.
+        const s = frameToLocalScale();
+        return (
+          <PaintingTextEditor
+            editing={{ ...editingText, x: editingText.x * paintZoom * s.x, y: editingText.y * paintZoom * s.y }}
+            fontSize={canvas.style.fontSize * paintZoom * s.x}
+            color={canvas.style.strokeColor}
+            onChange={(value) => canvas.setEditingText({ ...editingText, value })}
+            onCommit={canvas.commitEditingText}
+          />
+        );
+      })()}
 
       <div className="absolute left-4 top-16">
         <StylePanel style={canvas.style} onChange={canvas.setStyle} />
       </div>
 
       <div className="absolute left-1/2 top-4 flex -translate-x-1/2 flex-col items-center gap-1">
-        <div className="flex items-center gap-0.5 rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.94)] px-1.5 py-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.5)]">
-          {TOOL_ORDER.map(({ tool: option, icon, label, key }) => (
-            <button
-              key={option}
-              type="button"
-              title={label}
-              onClick={() => {
-                setTool(option);
-                setSelectedId(null);
-              }}
-              className={`relative flex h-8 w-8 items-center justify-center rounded-[8px] transition ${
-                tool === option
-                  ? "bg-[rgba(77,184,200,0.18)] text-[var(--accent-cyan)]"
-                  : "text-[var(--text-secondary)] hover:bg-[rgba(77,184,200,0.08)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {icon}
-              <span className="absolute bottom-0.5 right-1 text-[8px] text-[var(--text-muted)]">{key}</span>
-            </button>
-          ))}
+        <div className={TOOLBAR_SHELL.trayClass} data-testid="overlay-painting-toolbar-tray">
+          <SharedDrawingToolButtons
+            activeTool={tool}
+            onSelect={(option) => {
+              setTool(option);
+              setSelectedId(null);
+            }}
+          />
           <button
             type="button"
             title={canvas.toolLocked ? "Tool stays active after drawing (click to release)" : "Keep tool active after drawing"}
             onClick={() => canvas.setToolLocked(!canvas.toolLocked)}
             className={`flex h-8 w-8 items-center justify-center rounded-[8px] transition ${
-              canvas.toolLocked ? "bg-[rgba(77,184,200,0.18)] text-[var(--accent-cyan)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              canvas.toolLocked ? "bg-[rgba(var(--mode-accent-rgb),0.18)] text-[var(--mode-accent)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
             {canvas.toolLocked ? <Lock size={14} /> : <LockOpen size={14} />}
           </button>
-          <span className="mx-1 h-5 w-px bg-[var(--glass-border)]" />
+          <ToolbarSeparator />
           <button
             type="button"
             title="Alignment check: outlines entity anchors over the captured pixels (dev)"
             onClick={() => setShowOutlines((value) => !value)}
             className={`flex h-8 w-8 items-center justify-center rounded-[8px] transition ${
-              showOutlines ? "bg-[rgba(77,184,200,0.18)] text-[var(--accent-cyan)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              showOutlines ? "bg-[rgba(var(--mode-accent-rgb),0.18)] text-[var(--mode-accent)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
             <Crosshair size={15} />
@@ -533,13 +547,13 @@ export function PaintOverlay() {
           <button type="button" title="Redo (Ctrl+Y)" onClick={redo} className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
             <Redo2 size={15} />
           </button>
-          <span className="mx-1 h-5 w-px bg-[var(--glass-border)]" />
+          <ToolbarSeparator />
           <button
             type="button"
             title="Send annotations to the agent"
             disabled={busy !== null}
             onClick={() => void sendToAgent()}
-            className="flex h-8 items-center gap-1.5 rounded-[8px] bg-[rgba(77,184,200,0.16)] px-2.5 text-[var(--accent-cyan)] transition disabled:opacity-50"
+            className="flex h-8 items-center gap-1.5 rounded-[8px] bg-[rgba(var(--mode-accent-rgb),0.16)] px-2.5 text-[var(--mode-accent)] transition disabled:opacity-50"
           >
             <Send size={14} />
             <span className="mono text-[10px] font-semibold uppercase tracking-[0.5px]">{busy === "send" ? "Attaching…" : "Send to Agent"}</span>
@@ -559,7 +573,7 @@ export function PaintOverlay() {
           </button>
         </div>
         {showBindingHint && (
-          <div className="mono rounded-[8px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.85)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]">
+          <div className="mono rounded-[8px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.85)] px-2.5 py-1 text-[10px] text-[var(--text-muted)]">
             Drop inside a shape to pin the tip there · near an edge to attach at the border · hold{" "}
             <kbd className="rounded bg-[rgba(255,255,255,0.06)] px-1">Ctrl</kbd> for no attachment
             {canvas.multiActive && (
@@ -573,8 +587,8 @@ export function PaintOverlay() {
       </div>
 
       {confirmClose && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(4,8,14,0.6)]">
-          <div className="max-w-[380px] rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.97)] p-5">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(11,11,13,0.6)]">
+          <div className="max-w-[380px] rounded-[14px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.97)] p-5">
             <div className="mono mb-2 text-[11px] font-semibold uppercase tracking-[1.5px] text-[var(--accent-gold)]">
               Discard {canvas.objects.length} mark(s)?
             </div>
@@ -585,7 +599,7 @@ export function PaintOverlay() {
               <button
                 type="button"
                 onClick={() => setConfirmClose(false)}
-                className="mono rounded-[8px] border border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+                className="mono rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-3 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
               >
                 Keep painting
               </button>
@@ -601,7 +615,7 @@ export function PaintOverlay() {
         </div>
       )}
 
-      <div className="mono absolute bottom-4 left-1/2 -translate-x-1/2 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.92)] px-3 py-1.5 text-[10px] text-[var(--text-muted)]">
+      <div className="mono absolute bottom-4 left-1/2 -translate-x-1/2 rounded-[10px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.92)] px-3 py-1.5 text-[10px] text-[var(--text-muted)]">
         {notice ??
           `dpr ${frame.devicePixelRatio} · paint zoom ${(paintZoom * 100).toFixed(0)}% · ${canvas.objects.length} mark(s) · arrow/line: click-click places bends · drag midpoint to bend · double-click to label · Esc never deletes`}
       </div>

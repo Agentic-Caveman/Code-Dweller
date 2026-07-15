@@ -10,11 +10,7 @@ import {
   type ProtectedPolicyOption,
   type ProtectedPolicyStateView,
 } from "../ipc/permissions";
-
-// Solid (non-transparent) surface so the native option list stays readable.
-const SELECT_CLASS =
-  "rounded-[8px] border border-[var(--border)] bg-[#16243b] px-2 py-1 text-[12px] font-semibold text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]";
-const OPTION_CLASS = "bg-[#16243b] text-[var(--text-primary)]";
+import { Dropdown } from "./ui/Dropdown";
 
 function PolicySelect({
   value,
@@ -30,18 +26,15 @@ function PolicySelect({
   className?: string;
 }) {
   return (
-    <select
-      className={`${SELECT_CLASS} ${className ?? ""}`}
-      data-protected-policy-select={testIdValue}
-      value={value}
-      onChange={(event) => onChange(event.target.value as ProtectedPolicy)}
-    >
-      {options.map((option) => (
-        <option key={option.value} value={option.value} className={OPTION_CLASS}>
-          {option.label}
-        </option>
-      ))}
-    </select>
+    <div data-protected-policy-select={testIdValue}>
+      <Dropdown
+        className={className}
+        triggerClassName="rounded-[8px] px-2 py-1 text-[12px]"
+        value={value}
+        onChange={(next) => onChange(next as ProtectedPolicy)}
+        options={options}
+      />
+    </div>
   );
 }
 
@@ -128,7 +121,7 @@ export function ProtectedBoundaryPolicyPanel() {
           <div
             key={boundary.key}
             data-protected-builtin={boundary.key}
-            className="flex items-center justify-between gap-3 rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-3 py-2"
+            className="flex items-center justify-between gap-3 rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2"
           >
             <span className="text-[12px] font-semibold text-[var(--text-primary)]">
               {boundary.label}
@@ -154,7 +147,7 @@ export function ProtectedBoundaryPolicyPanel() {
               <div
                 key={entry.id}
                 data-protected-custom={entry.id}
-                className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-3 py-2"
+                className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2"
               >
                 <div className="flex min-w-0 flex-col">
                   <span className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
@@ -197,21 +190,19 @@ export function ProtectedBoundaryPolicyPanel() {
             onKeyDown={(event) => {
               if (event.key === "Enter") void addCustom();
             }}
-            className="min-w-0 flex-1 rounded-[8px] border border-[var(--border)] bg-[#16243b] px-3 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]"
+            className="min-w-0 flex-1 rounded-[8px] border border-[var(--border)] bg-[#1e1e22] px-3 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-blue)]"
           />
-          <select
-            className={SELECT_CLASS}
-            value={draftKind}
-            data-protected-custom-kind-input
-            onChange={(event) => setDraftKind(event.target.value as ProtectedCustomKind)}
-          >
-            <option value="folder" className={OPTION_CLASS}>
-              Folder
-            </option>
-            <option value="file" className={OPTION_CLASS}>
-              File
-            </option>
-          </select>
+          <div data-protected-custom-kind-input={draftKind}>
+            <Dropdown
+              triggerClassName="rounded-[8px] px-2 py-1 text-[12px]"
+              value={draftKind}
+              onChange={(value) => setDraftKind(value as ProtectedCustomKind)}
+              options={[
+                { value: "folder", label: "Folder" },
+                { value: "file", label: "File" },
+              ]}
+            />
+          </div>
           <PolicySelect
             value={draftPolicy}
             options={state.states}

@@ -50,8 +50,8 @@ export function SessionCard({
     "group relative flex flex-col border border-[var(--glass-border)] text-left transition",
     compact ? "min-h-[70px] rounded-[var(--r-md)] px-3 py-2.5" : "min-h-[118px] rounded-[var(--r-md)] px-3.5 py-3",
     active
-      ? "border-[rgba(77,184,200,0.42)] bg-[rgba(77,184,200,0.08)]"
-      : "bg-[rgba(20,34,54,0.4)] hover:border-[rgba(77,184,200,0.34)] hover:bg-[rgba(20,34,54,0.56)]",
+      ? "border-[rgba(var(--mode-accent-rgb),0.42)] bg-[rgba(231,229,224,0.09)]"
+      : "bg-[rgba(28,28,32,0.4)] hover:border-[rgba(var(--mode-accent-rgb),0.34)] hover:bg-[rgba(28,28,32,0.56)]",
     className,
   ]
     .filter(Boolean)
@@ -72,8 +72,8 @@ export function SessionCard({
             aria-hidden="true"
             className="h-[7px] w-[7px] rounded-full"
             style={{
-              background: active ? toneVar.cyan : toneVar.muted,
-              boxShadow: active ? `0 0 0 4px ${toneAlpha("cyan", 0.11)}` : "none",
+              background: active ? toneVar.accent : toneVar.muted,
+              boxShadow: active ? `0 0 0 4px ${toneAlpha("accent", 0.11)}` : "none",
             }}
           />
           <span className="mono text-[var(--font-label)] font-semibold uppercase tracking-[0.7px] text-[var(--text-muted)]">

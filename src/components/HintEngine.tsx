@@ -70,14 +70,14 @@ export function HintEngine() {
       <div
         data-hint-dim="true"
         data-background-nonblocking="true"
-        className="pointer-events-none fixed inset-0 z-[70] bg-[rgba(2,7,12,0.18)]"
+        className="pointer-events-none fixed inset-0 z-[70] bg-[rgba(9,9,11,0.18)]"
       />
       {rect && (
         <motion.div
           data-hint-highlight="true"
           data-hint-id={activeHint.id}
           data-hint-target-selector={activeHint.targetSelector}
-          className="pointer-events-none fixed z-[85] rounded-[12px] border border-[rgba(77,184,200,0.78)] shadow-[0_0_0_2px_rgba(77,184,200,0.16),0_0_30px_rgba(77,184,200,0.42)]"
+          className="pointer-events-none fixed z-[85] rounded-[12px] border border-[rgba(var(--mode-accent-rgb),0.78)] shadow-[0_0_0_2px_rgba(var(--mode-accent-rgb),0.16),0_0_30px_rgba(var(--mode-accent-rgb),0.42)]"
           style={{
             left: rect.left,
             top: rect.top,
@@ -97,7 +97,7 @@ export function HintEngine() {
         animate={{ y: 0, opacity: 1 }}
         exit={{ y: 18, opacity: 0 }}
         transition={{ duration: 0.18, ease: "easeOut" }}
-        className="fixed bottom-5 right-5 z-[90] w-[min(360px,calc(100vw-32px))] rounded-[10px] border border-[rgba(77,184,200,0.36)] bg-[rgba(11,22,36,0.95)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(77,184,200,0.08)] backdrop-blur-[22px]"
+        className="fixed bottom-5 right-5 z-[90] w-[min(360px,calc(100vw-32px))] rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.36)] bg-[rgba(20,20,23,0.95)] p-4 shadow-[0_18px_52px_rgba(0,0,0,0.44),0_0_0_1px_rgba(231,229,224,0.09)] backdrop-blur-[22px]"
       >
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1">
@@ -109,7 +109,7 @@ export function HintEngine() {
             title="Dismiss hint"
             data-hint-dismiss
             onClick={() => void dismissActive("manual").catch(() => undefined)}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-muted)] transition hover:border-[var(--glass-border)] hover:text-[var(--accent-cyan)]"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-transparent text-[var(--text-muted)] transition hover:border-[var(--glass-border)] hover:text-[var(--mode-accent)]"
           >
             <X size={14} />
           </button>

@@ -1,24 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
-  ArrowUpRight,
-  Circle,
-  Diamond,
-  EyeOff,
   Hand,
+  ImagePlus,
   Lock,
   LockOpen,
-  Minus,
-  MousePointer2,
-  Pencil,
   PenLine,
   Plus,
   Redo2,
   Save as SaveIcon,
   Send,
-  Square,
   Trash2,
-  Type,
   Undo2,
   ZoomIn,
   ZoomOut,
@@ -37,12 +29,41 @@ import {
   migratePainting,
   type Painting,
 } from "../../lib/paintingModel";
-import { bakeToPng } from "./markRendering";
+import {
+  bakeToPng,
+  imageAssetDataUrl,
+  type ResolvedImageAsset,
+  type ResolveImageAsset,
+} from "./markRendering";
+import {
+  IMPORT_IMAGE_ACCEPT,
+  buildInsertedImageMark,
+  formatImageImportError,
+  imageFileFromDataTransfer,
+  normalizeRasterToPngBase64,
+} from "./imageImport";
 import { PaintingLayer } from "./PaintingLayer";
 import { PaintingTextEditor } from "./PaintingTextEditor";
 import { StylePanel } from "./StylePanel";
 import { usePaintingCanvas, type PaintingTool } from "./usePaintingCanvas";
 import { useChatHistoryStore } from "../../stores/chatHistoryStore";
+import {
+  clientToFrame,
+  clientToLogicalSurface,
+  logicalSurfaceCenter,
+  renderedDeltaToLogical,
+  surfaceMetricsFromElement,
+  viewportInFrame,
+  zoomCameraAtLogicalCursor,
+} from "./surfaceCoordinateConversion";
+import {
+  CaveWallTitleCluster,
+  DRAWING_TOOL_BY_KEY,
+  PaintingToolbarShell,
+  SharedDrawingToolButtons,
+  ToolbarSeparator,
+  toolbarButtonClass,
+} from "./SharedPaintingToolbar";
 
 /**
  * Cave Wall: the persistent whiteboard home for paintings. New blank
@@ -51,24 +72,7 @@ import { useChatHistoryStore } from "../../stores/chatHistoryStore";
  * camera, with the same keyboard contract.
  */
 
-const TOOLS: Array<{ tool: PaintingTool | "pan"; icon: ReactNode; label: string; key?: string }> = [
-  { tool: "pan", icon: <Hand size={15} />, label: "Pan (or hold Space and drag; wheel zooms)" },
-  { tool: "select", icon: <MousePointer2 size={15} />, label: "Select / move (1)", key: "1" },
-  { tool: "pen", icon: <Pencil size={15} />, label: "Pen (2)", key: "2" },
-  { tool: "rect", icon: <Square size={15} />, label: "Rectangle (3)", key: "3" },
-  { tool: "ellipse", icon: <Circle size={15} />, label: "Ellipse (4)", key: "4" },
-  { tool: "diamond", icon: <Diamond size={15} />, label: "Diamond (5)", key: "5" },
-  { tool: "arrow", icon: <ArrowUpRight size={15} />, label: "Arrow (6) — drag for straight, or click-click to place bends (Enter/Esc to finish)", key: "6" },
-  { tool: "line", icon: <Minus size={15} />, label: "Line (7) — drag for straight, or click-click to place bends (Enter/Esc to finish)", key: "7" },
-  { tool: "text", icon: <Type size={15} />, label: "Text (8) — or double-click anywhere", key: "8" },
-  { tool: "redact", icon: <EyeOff size={15} />, label: "Redact (9) — baked into pixels on save", key: "9" },
-];
-
-const TOOL_BY_KEY: Record<string, PaintingTool> = Object.fromEntries(
-  TOOLS.filter((entry): entry is typeof entry & { key: string; tool: PaintingTool } => entry.key !== undefined && entry.tool !== "pan").map(
-    (entry) => [entry.key, entry.tool],
-  ),
-);
+const TOOL_BY_KEY: Record<string, PaintingTool> = DRAWING_TOOL_BY_KEY;
 
 const BLANK_WIDTH = 1920;
 const BLANK_HEIGHT = 1080;
@@ -142,14 +146,14 @@ export function CaveWallView({ onOpenChat }: { onOpenChat: () => void }) {
   return (
     <div className="absolute bottom-0 left-[60px] right-0 top-0 overflow-auto">
       <div className="flex h-12 items-center gap-3 border-b border-[var(--glass-border)] px-6">
-        <PenLine size={14} className="text-[var(--accent-cyan)]" />
+        <PenLine size={14} className="text-[var(--mode-accent)]" />
         <span className="mono text-[12px] font-semibold uppercase tracking-[2px] text-[var(--text-primary)]">Cave Wall</span>
         <span className="mono text-[10px] text-[var(--text-muted)]">· Ctrl+Alt+P paints over the current screen</span>
         <span className="flex-1" />
         <button
           type="button"
           onClick={() => void createBlank()}
-          className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.12)] px-2.5 text-[10px] font-semibold uppercase text-[var(--accent-cyan)] transition hover:bg-[rgba(77,184,200,0.2)]"
+          className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] px-2.5 text-[10px] font-semibold uppercase text-[var(--mode-accent)] transition hover:bg-[rgba(var(--mode-accent-rgb),0.2)]"
         >
           <Plus size={12} />
           New painting
@@ -192,10 +196,10 @@ function PaintingCard({ summary, onOpen, onDeleted }: { summary: PaintingSummary
   return (
     <div
       data-painting-card={summary.id}
-      className="group cursor-pointer overflow-hidden rounded-[12px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.5)] transition hover:border-[rgba(77,184,200,0.4)]"
+      className="group cursor-pointer overflow-hidden rounded-[12px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.5)] transition hover:border-[rgba(var(--mode-accent-rgb),0.4)]"
       onClick={onOpen}
     >
-      <div className="flex h-[140px] items-center justify-center overflow-hidden bg-[#04080e]">
+      <div className="flex h-[140px] items-center justify-center overflow-hidden bg-[#0b0b0d]">
         {thumb ? (
           <img src={`data:image/png;base64,${thumb}`} alt={summary.title} className="h-full w-full object-cover object-top" />
         ) : (
@@ -247,16 +251,21 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
   const [busy, setBusy] = useState<null | "save" | "send">(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [imageAssets, setImageAssets] = useState<Record<string, ResolvedImageAsset>>({});
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const panLast = useRef<{ x: number; y: number } | null>(null);
   const spaceHeld = useRef(false);
   const panningNow = useRef(false);
+  const imageAssetsRef = useRef(imageAssets);
+  imageAssetsRef.current = imageAssets;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const canvas = usePaintingCanvas({
     objects: source.painting.objects,
     counters: source.painting.labelCounters,
     onDirty: () => setDirty(true),
     zoom: camera.zoom,
+    initialTool: "select", // matches wallTool's initial value — no sync effect
   });
   const { editingText } = canvas;
 
@@ -265,21 +274,93 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
   const frameHeight = source.painting.frame?.cssHeight ?? BLANK_HEIGHT;
   const dpr = source.painting.frame?.devicePixelRatio ?? 1;
 
-  // Keep the drawing tool in sync: "pan" is a wall-only mode; every other tool
-  // routes straight to the shared engine.
+  const resolveImageAsset = useCallback<ResolveImageAsset>(
+    (assetId) => imageAssets[assetId] ?? { status: "unavailable", reason: "missing" },
+    [imageAssets],
+  );
+
+  const resolveImageAssetAsync = useCallback(
+    async (assetId: string): Promise<ResolvedImageAsset> => {
+      const cached = imageAssetsRef.current[assetId];
+      if (cached?.status === "ready" || cached?.status === "unavailable") return cached;
+      try {
+        const base64 = await paintingReadAsset(source.id, assetId);
+        const dataUrl = imageAssetDataUrl(base64, "image/png");
+        const ready: ResolvedImageAsset = { status: "ready", dataUrl };
+        setImageAssets((prev) => ({ ...prev, [assetId]: ready }));
+        return ready;
+      } catch {
+        const unavailable: ResolvedImageAsset = { status: "unavailable", reason: "read-failed" };
+        setImageAssets((prev) => ({ ...prev, [assetId]: unavailable }));
+        return unavailable;
+      }
+    },
+    [source.id],
+  );
+
   useEffect(() => {
-    if (wallTool !== "pan") canvas.setTool(wallTool);
-  }, [wallTool, canvas]);
+    const ids = new Set<string>();
+    for (const object of canvas.objects) {
+      if (object.mark.kind === "image" && object.mark.assetId) ids.add(object.mark.assetId);
+    }
+    let cancelled = false;
+    for (const assetId of ids) {
+      const existing = imageAssetsRef.current[assetId];
+      if (existing?.status === "ready" || existing?.status === "unavailable") continue;
+      setImageAssets((prev) => {
+        if (prev[assetId]?.status === "ready" || prev[assetId]?.status === "unavailable" || prev[assetId]?.status === "loading") {
+          return prev;
+        }
+        return { ...prev, [assetId]: { status: "loading" } };
+      });
+      void paintingReadAsset(source.id, assetId)
+        .then((base64) => {
+          if (cancelled) return;
+          setImageAssets((prev) => ({
+            ...prev,
+            [assetId]: { status: "ready", dataUrl: imageAssetDataUrl(base64, "image/png") },
+          }));
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setImageAssets((prev) => ({
+            ...prev,
+            [assetId]: { status: "unavailable", reason: "read-failed" },
+          }));
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [canvas.objects, source.id]);
+
+  // Tool selection is imperative — never a render-coupled sync effect. The
+  // canvas object is a fresh identity every render, so an effect keyed on it
+  // would re-run canvas.setTool per render and wipe the in-progress
+  // interaction/marquee/selection mid-gesture (every tool appears dead).
+  // "pan" is a wall-only mode; every other tool routes to the shared engine,
+  // whose setTool already clears selection, marquee, and interaction.
+  const selectWallTool = useCallback(
+    (next: PaintingTool | "pan") => {
+      setWallTool(next);
+      if (next === "pan") canvas.setSelectedIds([]);
+      else canvas.setTool(next);
+    },
+    [canvas],
+  );
+
+  /** Live surface metrics: client* for logical size, bounding rect for UI-zoom-aware origin/scale. */
+  const readSurfaceMetrics = useCallback(() => surfaceMetricsFromElement(surfaceRef.current), []);
 
   const toFrame = useCallback(
     (clientX: number, clientY: number) => {
-      const rect = surfaceRef.current?.getBoundingClientRect();
-      return {
-        x: (clientX - (rect?.left ?? 0) - camera.x) / camera.zoom,
-        y: (clientY - (rect?.top ?? 0) - camera.y) / camera.zoom,
-      };
+      const metrics = readSurfaceMetrics();
+      if (!metrics) {
+        return { x: (clientX - camera.x) / camera.zoom, y: (clientY - camera.y) / camera.zoom };
+      }
+      return clientToFrame(clientX, clientY, metrics, camera);
     },
-    [camera],
+    [camera, readSurfaceMetrics],
   );
 
   useEffect(() => {
@@ -303,7 +384,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         canvas.finalizeMulti();
         return;
       }
-      if ((event.key === "Delete" || event.key === "Backspace") && canvas.selectedId) {
+      if ((event.key === "Delete" || event.key === "Backspace") && canvas.selectedIds.length > 0) {
         event.preventDefault();
         canvas.deleteSelected();
         return;
@@ -319,8 +400,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         return;
       }
       if (!event.ctrlKey && !event.altKey && TOOL_BY_KEY[event.key]) {
-        setWallTool(TOOL_BY_KEY[event.key]);
-        canvas.setSelectedId(null);
+        selectWallTool(TOOL_BY_KEY[event.key]);
       }
     };
     const onKeyUp = (event: KeyboardEvent) => {
@@ -332,7 +412,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [editingText, canvas]);
+  }, [editingText, canvas, selectWallTool]);
 
   const modifiers = (event: React.PointerEvent) => ({ ctrlKey: event.ctrlKey, altKey: event.altKey });
 
@@ -352,7 +432,11 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         const dx = event.clientX - panLast.current.x;
         const dy = event.clientY - panLast.current.y;
         panLast.current = { x: event.clientX, y: event.clientY };
-        setCamera((cam) => ({ ...cam, x: cam.x + dx, y: cam.y + dy }));
+        const metrics = readSurfaceMetrics();
+        const delta = metrics
+          ? renderedDeltaToLogical(dx, dy, metrics)
+          : { x: dx, y: dy };
+        setCamera((cam) => ({ ...cam, x: cam.x + delta.x, y: cam.y + delta.y }));
       }
       return;
     }
@@ -368,24 +452,81 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
     canvas.handlePointerUp(toFrame(event.clientX, event.clientY), modifiers(event));
   };
 
-  const zoomAt = useCallback((cursor: { x: number; y: number }, factor: number) => {
-    setCamera((cam) => {
-      const zoom = Math.min(3, Math.max(0.15, cam.zoom * factor));
-      const scale = zoom / cam.zoom;
-      return { zoom, x: cursor.x - (cursor.x - cam.x) * scale, y: cursor.y - (cursor.y - cam.y) * scale };
-    });
+  const zoomAtLogical = useCallback((cursorLogical: { x: number; y: number }, factor: number) => {
+    setCamera((cam) => zoomCameraAtLogicalCursor(cam, cursorLogical, factor));
   }, []);
 
   const onWheel = (event: React.WheelEvent<HTMLDivElement>) => {
-    const rect = surfaceRef.current?.getBoundingClientRect();
-    zoomAt({ x: event.clientX - (rect?.left ?? 0), y: event.clientY - (rect?.top ?? 0) }, event.deltaY < 0 ? 1.1 : 0.9);
+    const metrics = readSurfaceMetrics();
+    if (!metrics) return;
+    const cursor = clientToLogicalSurface(event.clientX, event.clientY, metrics);
+    zoomAtLogical(cursor, event.deltaY < 0 ? 1.1 : 0.9);
   };
 
-  /** Toolbar +/- zoom around the viewport center. */
+  /** Toolbar +/- zoom around the viewport center (logical client dimensions). */
   const zoomBy = (factor: number) => {
-    const rect = surfaceRef.current?.getBoundingClientRect();
-    zoomAt({ x: (rect?.width ?? 0) / 2, y: (rect?.height ?? 0) / 2 }, factor);
+    const metrics = readSurfaceMetrics();
+    if (!metrics) {
+      zoomAtLogical({ x: 0, y: 0 }, factor);
+      return;
+    }
+    zoomAtLogical(logicalSurfaceCenter(metrics), factor);
   };
+
+  /** Visible frame-space rect for centering imported images (logical client size). */
+  const currentViewportInFrame = useCallback(() => {
+    const metrics = readSurfaceMetrics();
+    return viewportInFrame(
+      metrics ?? { clientWidth: 800, clientHeight: 600 },
+      camera,
+    );
+  }, [camera, readSurfaceMetrics]);
+
+  /**
+   * Normalize raster → PNG asset via paintingSaveAsset → durable image mark
+   * via insertImageMark (history, labels, dirty, immediate selection).
+   */
+  const importImageFromBlob = useCallback(
+    async (blob: Blob, declaredMime?: string | null) => {
+      try {
+        const normalized = await normalizeRasterToPngBase64(blob, declaredMime);
+        const asset = await paintingSaveAsset(source.id, normalized.pngBase64);
+        const mark = buildInsertedImageMark({
+          assetId: asset.assetId,
+          naturalWidth: normalized.naturalWidth,
+          naturalHeight: normalized.naturalHeight,
+          viewport: currentViewportInFrame(),
+          mimeType: "image/png",
+        });
+        canvas.insertImageMark(mark);
+        setImageAssets((prev) => ({
+          ...prev,
+          [asset.assetId]: {
+            status: "ready",
+            dataUrl: imageAssetDataUrl(normalized.pngBase64, "image/png"),
+          },
+        }));
+        setNotice("Image imported");
+      } catch (err) {
+        setNotice(`Import failed: ${formatImageImportError(err)}`);
+      }
+    },
+    [canvas, currentViewportInFrame, source.id],
+  );
+
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA") return;
+      if (editingText) return;
+      const file = imageFileFromDataTransfer(event.clipboardData);
+      if (!file) return;
+      event.preventDefault();
+      void importImageFromBlob(file, file.type);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [editingText, importImageFromBlob]);
 
   const save = useCallback(async () => {
     if (busy) return;
@@ -408,6 +549,19 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         nextFrameAssetId = asset.assetId;
         nextFrame = baked;
       }
+      // Full composition thumbnail: frame + all marks with image asset resolution
+      // so imported images appear on the Cave Wall list card after save.
+      const thumbPng = await bakeToPng({
+        frameBase64: hasFrame ? nextFrame : null,
+        physicalWidth: Math.round(frameWidth * dpr),
+        physicalHeight: Math.round(frameHeight * dpr),
+        devicePixelRatio: dpr,
+        marks: objects.map((object) => object.mark),
+        containerLookup: canvas.lookup,
+        resolveImageAsset,
+        resolveImageAssetAsync,
+      });
+      const thumbAsset = await paintingSaveAsset(source.id, thumbPng);
       const editable = objects.filter((object) => object.mark.kind !== "redact");
       const next: Painting = {
         ...source.painting,
@@ -415,7 +569,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         objects: editable,
         labelCounters: canvas.counters,
         frame: source.painting.frame ? { ...source.painting.frame, assetId: nextFrameAssetId } : undefined,
-        thumbnailAssetId: nextFrameAssetId || source.painting.thumbnailAssetId,
+        thumbnailAssetId: thumbAsset.assetId,
         privacy: { ...source.painting.privacy, redactionsApplied: source.painting.privacy.redactionsApplied || redactions.length > 0 },
       };
       await paintingSave(source.id, { schemaVersion: 1, painting: next as unknown as Record<string, unknown> });
@@ -428,7 +582,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
     } finally {
       setBusy(null);
     }
-  }, [busy, canvas, frameBase64, frameWidth, frameHeight, dpr, source, title]);
+  }, [busy, canvas, frameBase64, frameWidth, frameHeight, dpr, source, title, hasFrame, resolveImageAsset, resolveImageAssetAsync]);
 
   const sendToAgent = useCallback(async () => {
     if (busy) return;
@@ -444,6 +598,8 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
         devicePixelRatio: dpr,
         marks: canvas.objects.map((object) => object.mark),
         containerLookup: canvas.lookup,
+        resolveImageAsset,
+        resolveImageAssetAsync,
       });
       await useChatHistoryStore.getState().addPaintingAttachment({
         manifest: buildPaintingManifest(painting),
@@ -465,103 +621,138 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
       setNotice(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       setBusy(null);
     }
-  }, [busy, canvas, frameBase64, hasFrame, frameWidth, frameHeight, dpr, source, title, onOpenChat]);
+  }, [busy, canvas, frameBase64, hasFrame, frameWidth, frameHeight, dpr, source, title, onOpenChat, resolveImageAsset, resolveImageAssetAsync]);
 
   return (
     <div className="absolute bottom-0 left-[60px] right-0 top-0 flex flex-col overflow-hidden">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-4">
-        <button type="button" title="Back to Cave Wall" onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
-          <ArrowLeft size={14} />
-        </button>
-        <input
-          value={title}
-          onChange={(event) => {
-            setTitle(event.target.value);
-            setDirty(true);
-          }}
-          className="mono min-w-0 flex-1 border-none bg-transparent text-[12px] font-semibold text-[var(--text-primary)] outline-none"
-        />
-        {dirty && <span className="mono text-[9px] uppercase tracking-[1px] text-[var(--accent-gold)]">unsaved</span>}
-        <button type="button" title="Undo (Ctrl+Z)" onClick={canvas.undo} className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-          <Undo2 size={13} />
-        </button>
-        <button type="button" title="Redo (Ctrl+Y)" onClick={canvas.redo} className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-          <Redo2 size={13} />
-        </button>
-        <button
-          type="button"
-          disabled={busy !== null}
-          onClick={() => void save()}
-          className="mono flex h-7 items-center gap-1.5 rounded-[7px] border border-[var(--glass-border)] px-2.5 text-[10px] font-semibold uppercase text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
-        >
-          <SaveIcon size={12} />
-          {busy === "save" ? "Saving…" : "Save"}
-        </button>
-        <button
-          type="button"
-          disabled={busy !== null}
-          onClick={() => void sendToAgent()}
-          className="mono flex h-7 items-center gap-1.5 rounded-[7px] bg-[rgba(77,184,200,0.16)] px-2.5 text-[10px] font-semibold uppercase text-[var(--accent-cyan)] transition disabled:opacity-50"
-        >
-          <Send size={12} />
-          {busy === "send" ? "Attaching…" : "Send to Agent"}
-        </button>
-      </div>
-
-      <div className="flex shrink-0 items-center gap-0.5 border-b border-[var(--glass-border)] px-4 py-1.5">
-        {TOOLS.map(({ tool: option, icon, label, key }) => (
-          <button
-            key={option}
-            type="button"
-            title={label}
-            onClick={() => {
-              setWallTool(option);
-              canvas.setSelectedId(null);
+      <PaintingToolbarShell
+        left={
+          <CaveWallTitleCluster
+            title={title}
+            dirty={dirty}
+            onTitleChange={(value) => {
+              setTitle(value);
+              setDirty(true);
             }}
-            className={`relative flex h-7 w-7 items-center justify-center rounded-[7px] transition ${
-              wallTool === option ? "bg-[rgba(77,184,200,0.18)] text-[var(--accent-cyan)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {icon}
-            {key && <span className="absolute bottom-0 right-0.5 text-[7px] text-[var(--text-muted)]">{key}</span>}
-          </button>
-        ))}
-        <button
-          type="button"
-          title={canvas.toolLocked ? "Tool stays active after drawing (click to release)" : "Keep tool active after drawing"}
-          onClick={() => canvas.setToolLocked(!canvas.toolLocked)}
-          className={`flex h-7 w-7 items-center justify-center rounded-[7px] transition ${
-            canvas.toolLocked ? "bg-[rgba(77,184,200,0.18)] text-[var(--accent-cyan)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          {canvas.toolLocked ? <Lock size={13} /> : <LockOpen size={13} />}
-        </button>
-        <span className="mx-1 h-5 w-px bg-[var(--glass-border)]" />
-        <button
-          type="button"
-          title="Zoom out"
-          onClick={() => zoomBy(1 / 1.2)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
-        >
-          <ZoomOut size={13} />
-        </button>
-        <button
-          type="button"
-          title="Zoom in"
-          onClick={() => zoomBy(1.2)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
-        >
-          <ZoomIn size={13} />
-        </button>
-        <span className="mono ml-3 text-[9.5px] text-[var(--text-muted)]">
-          {notice ?? `zoom ${(camera.zoom * 100).toFixed(0)}% · ${canvas.objects.length} mark(s) · arrow/line: click-click places bends · drag midpoint to bend · double-click to label`}
-        </span>
-      </div>
+            onBack={onClose}
+            backIcon={<ArrowLeft size={14} />}
+          />
+        }
+        hint={
+          notice ??
+          `zoom ${(camera.zoom * 100).toFixed(0)}% · ${canvas.objects.length} mark(s) · arrow/line: click-click places bends · drag midpoint to bend · double-click to label`
+        }
+        tray={
+          <>
+            <button
+              type="button"
+              title="Pan (or hold Space and drag; wheel zooms)"
+              data-toolbar-control="pan"
+              onClick={() => selectWallTool("pan")}
+              className={toolbarButtonClass(wallTool === "pan")}
+            >
+              <Hand size={15} />
+            </button>
+            <SharedDrawingToolButtons activeTool={wallTool} onSelect={selectWallTool} />
+            <button
+              type="button"
+              title={canvas.toolLocked ? "Tool stays active after drawing (click to release)" : "Keep tool active after drawing"}
+              data-toolbar-control="lock"
+              onClick={() => canvas.setToolLocked(!canvas.toolLocked)}
+              className={toolbarButtonClass(canvas.toolLocked)}
+            >
+              {canvas.toolLocked ? <Lock size={14} /> : <LockOpen size={14} />}
+            </button>
+            <button
+              type="button"
+              title="Import image (PNG, JPEG, WebP) — or Ctrl+V to paste"
+              data-toolbar-control="import-image"
+              onClick={() => fileInputRef.current?.click()}
+              className={toolbarButtonClass(false)}
+            >
+              <ImagePlus size={15} />
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept={IMPORT_IMAGE_ACCEPT}
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (!file) return;
+                void importImageFromBlob(file, file.type);
+              }}
+            />
+            <ToolbarSeparator />
+            <button
+              type="button"
+              title="Zoom out"
+              data-toolbar-control="zoom-out"
+              onClick={() => zoomBy(1 / 1.2)}
+              className={toolbarButtonClass(false)}
+            >
+              <ZoomOut size={15} />
+            </button>
+            <button
+              type="button"
+              title="Zoom in"
+              data-toolbar-control="zoom-in"
+              onClick={() => zoomBy(1.2)}
+              className={toolbarButtonClass(false)}
+            >
+              <ZoomIn size={15} />
+            </button>
+            <ToolbarSeparator />
+            <button
+              type="button"
+              title="Undo (Ctrl+Z)"
+              data-toolbar-control="undo"
+              onClick={canvas.undo}
+              className={toolbarButtonClass(false)}
+            >
+              <Undo2 size={15} />
+            </button>
+            <button
+              type="button"
+              title="Redo (Ctrl+Y)"
+              data-toolbar-control="redo"
+              onClick={canvas.redo}
+              className={toolbarButtonClass(false)}
+            >
+              <Redo2 size={15} />
+            </button>
+            <ToolbarSeparator />
+            <button
+              type="button"
+              title="Send annotations to the agent"
+              data-toolbar-control="send"
+              disabled={busy !== null}
+              onClick={() => void sendToAgent()}
+              className="flex h-8 items-center gap-1.5 rounded-[8px] bg-[rgba(var(--mode-accent-rgb),0.16)] px-2.5 text-[var(--mode-accent)] transition disabled:opacity-50"
+            >
+              <Send size={14} />
+              <span className="mono text-[10px] font-semibold uppercase tracking-[0.5px]">{busy === "send" ? "Attaching…" : "Send"}</span>
+            </button>
+            <button
+              type="button"
+              title="Save painting"
+              data-toolbar-control="save"
+              disabled={busy !== null}
+              onClick={() => void save()}
+              className="flex h-8 items-center gap-1.5 rounded-[8px] px-2.5 text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              <SaveIcon size={14} />
+              <span className="mono text-[10px] font-semibold uppercase tracking-[0.5px]">{busy === "save" ? "Saving…" : "Save"}</span>
+            </button>
+          </>
+        }
+      />
 
       <div className="relative min-h-0 flex-1">
         <div
           ref={surfaceRef}
-          className={`absolute inset-0 overflow-hidden bg-[#04080e] ${
+          className={`absolute inset-0 overflow-hidden bg-[#0b0b0d] ${
             wallTool === "pan" ? "cursor-grab active:cursor-grabbing" : wallTool === "select" ? "cursor-default" : "cursor-crosshair"
           }`}
           onPointerDown={onPointerDown}
@@ -601,15 +792,14 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
               <div className="mono absolute inset-0 flex items-center justify-center rounded-[6px] border border-dashed border-[var(--glass-border)] text-[11px] text-[var(--text-muted)]">
                 frame asset unavailable
               </div>
-            ) : (
-              <div className="pointer-events-none absolute inset-0 rounded-[6px] border border-dashed border-[rgba(77,184,200,0.18)]" />
-            )}
+            ) : null}
             <svg width={frameWidth} height={frameHeight} className="absolute inset-0 overflow-visible">
               <PaintingLayer
                 objects={canvas.objects}
                 draft={canvas.draft}
-                selectedId={canvas.selectedId}
+                selectedIds={canvas.selectedIds}
                 selectedMark={canvas.selectedMark}
+                marquee={canvas.marquee}
                 bindCandidateId={canvas.bindCandidateId}
                 zoom={camera.zoom}
                 editingLabel={
@@ -623,6 +813,7 @@ function WallEditor({ source, onClose, onOpenChat }: { source: OpenPainting; onC
                     : null
                 }
                 lookup={canvas.lookup}
+                resolveImageAsset={resolveImageAsset}
               />
             </svg>
             {editingText && (

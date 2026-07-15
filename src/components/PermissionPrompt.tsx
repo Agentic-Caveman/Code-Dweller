@@ -136,7 +136,7 @@ export function PermissionPromptCard({
                 <pre
                   key={`${entry.label}-${index}`}
                   data-permission-detail={entry.label}
-                  className="mono m-0 max-h-[96px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.48)] px-2 py-1.5 text-[10.5px] leading-[1.5] text-[var(--text-secondary)]"
+                  className="mono m-0 max-h-[96px] overflow-auto whitespace-pre-wrap break-words rounded-[6px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.48)] px-2 py-1.5 text-[10.5px] leading-[1.5] text-[var(--text-secondary)]"
                 >
                   {entry.value}
                 </pre>
@@ -179,7 +179,7 @@ export function PermissionPromptCard({
             placeholder="Why are you denying this? (optional, shared with the model)"
             data-permission-deny-context
             autoFocus
-            className="mb-4 min-h-[72px] w-full resize-none rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.46)] px-3 py-2 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            className="mb-4 min-h-[72px] w-full resize-none rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.46)] px-3 py-2 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
         )}
 
@@ -196,7 +196,7 @@ export function PermissionPromptCard({
             type="button"
             data-permission-allow-session
             onClick={() => void approveSession()}
-            className="rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+            className="rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
           >
             Allow for Session
           </button>
@@ -213,7 +213,7 @@ export function PermissionPromptCard({
               type="button"
               data-permission-deny-with-context
               onClick={() => setContextOpen(true)}
-              className="rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
+              className="rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-4 py-2 text-[12px] font-semibold text-[var(--text-secondary)]"
             >
               Deny with Context
             </button>

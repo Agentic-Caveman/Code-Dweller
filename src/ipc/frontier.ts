@@ -5,9 +5,10 @@ export const FRONTIER_COMMANDS = {
   connectProvider: "frontier_connect_provider",
   disconnectProvider: "frontier_disconnect_provider",
   setProviderEnabled: "frontier_set_provider_enabled",
+  refreshProviderModels: "frontier_refresh_provider_models",
 } as const;
 
-export type FrontierProviderId = "openai" | "chatgpt" | "anthropic" | "google" | "openrouter";
+export type FrontierProviderId = "openai" | "chatgpt" | "xai" | "anthropic" | "google" | "openrouter";
 export type FrontierProviderKind = "api-key" | "subscription";
 
 export interface FrontierPrice {
@@ -94,6 +95,21 @@ export async function disconnectFrontierProvider(provider: FrontierProviderId): 
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevFrontierJson<FrontierProviderCard>("/__codedweller/frontier-disconnect", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider }),
+    });
+  }
+}
+
+// Re-fetch a connected API-key provider's live model list, replacing the
+// connect-time cache.
+export async function refreshFrontierProviderModels(provider: FrontierProviderId): Promise<FrontierProviderCard> {
+  try {
+    return await invoke<FrontierProviderCard>(FRONTIER_COMMANDS.refreshProviderModels, { provider });
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    return fetchDevFrontierJson<FrontierProviderCard>("/__codedweller/frontier-refresh-models", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ provider }),

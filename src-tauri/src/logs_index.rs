@@ -1,23 +1,38 @@
+//! Runtime Logs index.
+//!
+//! Execution/provenance JSONL logs are ingested into an incremental SQLite
+//! index (`logs/index/runtime-logs.db`). Ingestion is resumable per file
+//! (byte-offset tail reads), runs automatically before every query, and never
+//! mutates the source logs. Session scoping uses the `sessionId` stamp written
+//! by `execution_stream` (LOGS-SESSION-001); for log lines that predate the
+//! stamp, correlation ids scraped from the saved session file are used as a
+//! legacy fallback. Categories and activity grouping are derived from the
+//! typed event names the app itself writes — no substring guessing.
+
 use crate::{
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
 };
-use chrono::Local;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 use tauri::State;
-use uuid::Uuid;
 
-const INDEX_VERSION: u32 = 1;
+const SCHEMA_VERSION: &str = "2";
 const PREVIEW_CAP_CHARS: usize = 512;
 const DETAIL_CAP_CHARS: usize = 4096;
+/// Upper bound on events materialized for activity derivation in one call.
+const ACTIVITY_EVENT_CAP: usize = 20_000;
+/// Upper bound on rows returned by the related-events query.
+const RELATED_EVENT_CAP: usize = 500;
+const WARNING_RESPONSE_CAP: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +108,8 @@ pub struct LogEventRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -135,17 +152,6 @@ pub struct LogIndexWarning {
     pub log_file_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_number: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LogsIndexFile {
-    pub version: u32,
-    pub built_at: String,
-    pub source_root: String,
-    pub source_files: Vec<String>,
-    pub events: Vec<LogEventRecord>,
-    pub warnings: Vec<LogIndexWarning>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +259,8 @@ pub struct RuntimeActivityItem {
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     pub title: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,6 +286,8 @@ pub struct LogsActivityFacets {
     pub categories: Vec<String>,
     pub statuses: Vec<String>,
     pub kinds: Vec<RuntimeActivityKind>,
+    #[serde(default)]
+    pub category_counts: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,41 +415,603 @@ pub async fn logs_get_activity_detail(
     })?
 }
 
-pub fn rebuild_logs_index_for_paths(paths: &CodeDwellerPaths) -> CommandResult<LogsRebuildReport> {
-    let files = source_log_files(paths)?;
-    let mut events = Vec::new();
-    let mut warnings = Vec::new();
-    for file in &files {
-        ingest_file(paths, file, &mut events, &mut warnings)?;
-    }
-    events.sort_by(compare_log_events);
-    let source_files = files
-        .iter()
-        .filter_map(|path| log_file_ref(paths, path).ok())
-        .collect::<Vec<_>>();
-    let index = LogsIndexFile {
-        version: INDEX_VERSION,
-        built_at: Local::now().to_rfc3339(),
-        source_root: paths.logs.to_string_lossy().to_string(),
-        source_files,
-        events,
-        warnings: warnings.clone(),
-    };
-    let index_path = index_path(paths);
-    if let Some(parent) = index_path.parent() {
+// ---------------------------------------------------------------------------
+// SQLite store
+// ---------------------------------------------------------------------------
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files(
+  log_file TEXT PRIMARY KEY,
+  byte_offset INTEGER NOT NULL,
+  line_number INTEGER NOT NULL,
+  file_size INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events(
+  event_id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  category TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  session_id TEXT,
+  request_id TEXT,
+  run_id TEXT,
+  tool_call_id TEXT,
+  candidate_id TEXT,
+  permission_id TEXT,
+  provenance_id TEXT,
+  status TEXT,
+  cause TEXT,
+  timestamp TEXT,
+  seq INTEGER,
+  summary TEXT NOT NULL,
+  raw_preview TEXT NOT NULL,
+  log_file TEXT NOT NULL,
+  line_number INTEGER NOT NULL,
+  byte_offset INTEGER NOT NULL,
+  record TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
+CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
+CREATE INDEX IF NOT EXISTS idx_events_tool_call ON events(tool_call_id);
+CREATE INDEX IF NOT EXISTS idx_events_request ON events(request_id);
+CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
+CREATE INDEX IF NOT EXISTS idx_events_file ON events(log_file, line_number);
+CREATE TABLE IF NOT EXISTS warnings(
+  warning_id TEXT PRIMARY KEY,
+  message TEXT NOT NULL,
+  log_file TEXT,
+  line_number INTEGER
+);
+CREATE TABLE IF NOT EXISTS session_corr(
+  session_id TEXT NOT NULL,
+  corr_id TEXT NOT NULL,
+  PRIMARY KEY(session_id, corr_id)
+);
+CREATE TABLE IF NOT EXISTS session_files(
+  session_id TEXT PRIMARY KEY,
+  file_size INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL
+);
+";
+
+fn db_path(paths: &CodeDwellerPaths) -> PathBuf {
+    paths.logs.join("index").join("runtime-logs.db")
+}
+
+fn db_error(context: &'static str) -> impl Fn(rusqlite::Error) -> CommandError {
+    move |error| CommandError::LogsFailed(format!("{context}: {error}"))
+}
+
+/// Serializes ingest so two concurrent queries cannot tail-read the same file
+/// into the index twice.
+fn ingest_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn open_db(paths: &CodeDwellerPaths) -> CommandResult<Connection> {
+    let path = db_path(paths);
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| CommandError::LogsFailed(format!("create logs index dir: {error}")))?;
     }
-    fs::write(
-        &index_path,
-        serde_json::to_vec_pretty(&index)
-            .map_err(|error| CommandError::SerializationFailed(error.to_string()))?,
+    let conn = Connection::open(&path).map_err(db_error("open logs index"))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(db_error("logs index busy timeout"))?;
+    let _: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(db_error("logs index WAL"))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(db_error("logs index synchronous"))?;
+    conn.execute_batch(SCHEMA_SQL)
+        .map_err(db_error("create logs index schema"))?;
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error("read logs index version"))?;
+    if version.as_deref() != Some(SCHEMA_VERSION) {
+        conn.execute_batch(
+            "DELETE FROM events; DELETE FROM files; DELETE FROM warnings;
+             DELETE FROM session_corr; DELETE FROM session_files;",
+        )
+        .map_err(db_error("reset logs index"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
+            params![SCHEMA_VERSION],
+        )
+        .map_err(db_error("write logs index version"))?;
+    }
+    Ok(conn)
+}
+
+/// Bring the index up to date with the source logs. Incremental: files are
+/// resumed from their last ingested byte offset; shrunk/rotated files are
+/// re-ingested from scratch; `force` re-ingests everything.
+fn refresh_index(
+    conn: &mut Connection,
+    paths: &CodeDwellerPaths,
+    force: bool,
+) -> CommandResult<()> {
+    let _guard = ingest_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let disk_files = source_log_files(paths)?;
+    let mut known: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    {
+        let mut statement = conn
+            .prepare("SELECT log_file, byte_offset, line_number, file_size FROM files")
+            .map_err(db_error("read indexed files"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, i64>(1)? as u64,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get::<_, i64>(3)? as u64,
+                    ),
+                ))
+            })
+            .map_err(db_error("read indexed files"))?;
+        for row in rows {
+            let (file, state) = row.map_err(db_error("read indexed files"))?;
+            known.insert(file, state);
+        }
+    }
+
+    for path in &disk_files {
+        let file_ref = log_file_ref(paths, path)?;
+        let file_size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let state = known.remove(&file_ref);
+        let (resume_offset, resume_line, reset) = match state {
+            None => (0, 0, false),
+            Some(_) if force => (0, 0, true),
+            Some((offset, line, size)) => {
+                if file_size < size || file_size < offset {
+                    (0, 0, true)
+                } else if file_size > offset {
+                    (offset, line, false)
+                } else {
+                    continue;
+                }
+            }
+        };
+        if reset {
+            forget_file(conn, &file_ref)?;
+        }
+        let (new_offset, new_line) =
+            ingest_file_from(conn, path, &file_ref, resume_offset, resume_line)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO files(log_file, byte_offset, line_number, file_size)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![
+                file_ref,
+                new_offset as i64,
+                new_line as i64,
+                file_size as i64
+            ],
+        )
+        .map_err(db_error("record ingested file"))?;
+    }
+
+    for stale_file in known.keys() {
+        forget_file(conn, stale_file)?;
+        conn.execute("DELETE FROM files WHERE log_file = ?1", params![stale_file])
+            .map_err(db_error("drop removed log file"))?;
+    }
+    Ok(())
+}
+
+fn forget_file(conn: &Connection, file_ref: &str) -> CommandResult<()> {
+    conn.execute("DELETE FROM events WHERE log_file = ?1", params![file_ref])
+        .map_err(db_error("drop file events"))?;
+    conn.execute(
+        "DELETE FROM warnings WHERE log_file = ?1",
+        params![file_ref],
     )
-    .map_err(|error| CommandError::LogsFailed(format!("write logs index: {error}")))?;
+    .map_err(db_error("drop file warnings"))?;
+    Ok(())
+}
+
+fn ingest_file_from(
+    conn: &mut Connection,
+    path: &Path,
+    file_ref: &str,
+    start_offset: u64,
+    start_line: u64,
+) -> CommandResult<(u64, u64)> {
+    let mut handle = File::open(path)
+        .map_err(|error| CommandError::LogsFailed(format!("open log file: {error}")))?;
+    handle
+        .seek(SeekFrom::Start(start_offset))
+        .map_err(|error| CommandError::LogsFailed(format!("seek log file: {error}")))?;
+    let mut reader = BufReader::new(handle);
+    let tx = conn
+        .transaction()
+        .map_err(db_error("begin ingest transaction"))?;
+    let mut line = String::new();
+    let mut line_number = start_line;
+    let mut byte_offset = start_offset;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| CommandError::LogsFailed(format!("read log line: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            // Partial trailing line: the writer is mid-append. Leave the offset
+            // before it so the next refresh re-reads the completed line.
+            break;
+        }
+        line_number += 1;
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(value) => {
+                    if is_indexable_log_value(&value) {
+                        let record = record_from_value(
+                            value,
+                            LogSourceRef {
+                                log_file_ref: file_ref.to_string(),
+                                line_number,
+                                byte_offset,
+                            },
+                        );
+                        insert_event(&tx, &record)?;
+                    }
+                }
+                Err(error) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO warnings(warning_id, message, log_file, line_number)
+                         VALUES(?1, ?2, ?3, ?4)",
+                        params![
+                            format!("logs-warning-{file_ref}-{line_number}"),
+                            format!("malformed JSONL line skipped: {error}"),
+                            file_ref,
+                            line_number as i64
+                        ],
+                    )
+                    .map_err(db_error("record ingest warning"))?;
+                }
+            }
+        }
+        byte_offset += read as u64;
+    }
+    tx.commit().map_err(db_error("commit ingest transaction"))?;
+    Ok((byte_offset, line_number))
+}
+
+fn insert_event(tx: &rusqlite::Transaction<'_>, record: &LogEventRecord) -> CommandResult<()> {
+    let category = storage_category(&record.event_type);
+    let severity = storage_severity(
+        &record.event_type,
+        record.status.as_deref(),
+        record.cause.as_deref(),
+    );
+    let serialized = serde_json::to_string(record)
+        .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO events(
+            event_id, event_type, category, severity, session_id, request_id, run_id,
+            tool_call_id, candidate_id, permission_id, provenance_id, status, cause,
+            timestamp, seq, summary, raw_preview, log_file, line_number, byte_offset, record
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+        params![
+            record.event_id,
+            record.event_type,
+            category,
+            severity,
+            record.session_id,
+            record.request_id,
+            record.run_id,
+            record.tool_call_id,
+            record.candidate_id,
+            record.permission_decision_id,
+            record.provenance_id,
+            record.status,
+            record.cause,
+            record.timestamp,
+            record.sequence.map(|value| value as i64),
+            record.summary,
+            record.raw_preview,
+            record.log_ref.log_file_ref,
+            record.log_ref.line_number as i64,
+            record.log_ref.byte_offset as i64,
+            serialized,
+        ],
+    )
+    .map_err(db_error("insert log event"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Typed category / severity mapping
+//
+// The app owns every event name it writes, so categories are decided here by
+// name — one place, no substring guessing over payload text.
+// ---------------------------------------------------------------------------
+
+fn storage_category(event_type: &str) -> &'static str {
+    let lower = event_type.to_ascii_lowercase();
+    match lower.as_str() {
+        "commandran"
+        | "codewritten"
+        | "malformedtoolcall"
+        | "structuredcorrection"
+        | "structuredfailure" => return "tools",
+        "assistantfinalized" | "runtimenormalized" => return "model_reasoning",
+        "erroroccurred" | "securitytamperdetected" | "securityrecovery" => return "errors",
+        "chatplaintextsecretapproved" | "chatsecretvaulted" => return "permissions",
+        _ => {}
+    }
+    if lower.starts_with("tool") || lower.starts_with("browser") || lower.starts_with("console") {
+        "tools"
+    } else if lower.starts_with("permission") {
+        "permissions"
+    } else if lower.starts_with("model")
+        || lower.starts_with("inference")
+        || lower.starts_with("compact")
+        || lower.starts_with("synthesis")
+        || lower.starts_with("segmentanchor")
+        || lower.starts_with("finalsynthesis")
+    {
+        "model_reasoning"
+    } else if lower.starts_with("plan")
+        || lower.starts_with("task")
+        || lower.starts_with("queue")
+        || lower.starts_with("intake")
+        || lower.starts_with("review")
+        || lower.starts_with("failurelane")
+        || lower.starts_with("subtask")
+        || lower.starts_with("subagent")
+        || lower.starts_with("phase")
+        || lower.starts_with("benchmark")
+        || lower.starts_with("autonomous")
+        || lower.starts_with("parentpending")
+        || lower.starts_with("agentic")
+    {
+        "planner"
+    } else {
+        "runtime"
+    }
+}
+
+fn storage_severity(event_type: &str, status: Option<&str>, cause: Option<&str>) -> &'static str {
+    let lower = event_type.to_ascii_lowercase();
+    if lower.ends_with("failed")
+        || lower.ends_with("error")
+        || lower.ends_with("rejected")
+        || lower.ends_with("timedout")
+        || lower.contains("denied")
+        || lower.contains("tamper")
+        || lower == "erroroccurred"
+        || lower == "taskfailed"
+        || lower == "planparseerror"
+        || lower == "malformedtoolcall"
+    {
+        return "error";
+    }
+    let context = format!(
+        "{} {}",
+        status.unwrap_or_default(),
+        cause.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    if context.contains("fail")
+        || context.contains("error")
+        || context.contains("panic")
+        || context.contains("timeout")
+        || context.contains("denied")
+        || context.contains("blocked")
+    {
+        "error"
+    } else if context.contains("warn")
+        || context.contains("pending")
+        || context.contains("requested")
+    {
+        "warning"
+    } else {
+        "info"
+    }
+}
+
+/// Translate a UI category filter into a SQL predicate over the typed columns.
+fn category_predicate(category: &str) -> Option<&'static str> {
+    match category {
+        "tools" | "tool_calls" => Some("category = 'tools'"),
+        "permissions" => Some("category = 'permissions'"),
+        "errors" => Some("severity = 'error'"),
+        "model_reasoning" | "model_inference" => Some("category = 'model_reasoning'"),
+        "planner_task_board" | "planner" => Some("category = 'planner'"),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query building
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SqlFilter {
+    clauses: Vec<String>,
+    params: Vec<String>,
+}
+
+impl SqlFilter {
+    fn push(&mut self, clause: &str, param: String) {
+        self.clauses.push(clause.to_string());
+        self.params.push(param);
+    }
+
+    fn push_static(&mut self, clause: &'static str) {
+        self.clauses.push(clause.to_string());
+    }
+
+    fn where_sql(&self) -> String {
+        if self.clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", self.clauses.join(" AND "))
+        }
+    }
+}
+
+fn push_optional(filter: &mut SqlFilter, column: &str, value: &Option<String>) {
+    if let Some(value) = value.as_ref().filter(|value| !value.trim().is_empty()) {
+        filter.push(&format!("{column} = ?"), value.clone());
+    }
+}
+
+fn escape_like(needle: &str) -> String {
+    needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn push_text_search(filter: &mut SqlFilter, text: &Option<String>, include_event_type: bool) {
+    if let Some(text) = text.as_ref().filter(|value| !value.trim().is_empty()) {
+        let needle = format!("%{}%", escape_like(text.trim()));
+        if include_event_type {
+            filter.clauses.push(
+                "(summary LIKE ? ESCAPE '\\' OR raw_preview LIKE ? ESCAPE '\\' OR event_type LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            filter.params.push(needle.clone());
+            filter.params.push(needle.clone());
+            filter.params.push(needle);
+        } else {
+            filter
+                .clauses
+                .push("(summary LIKE ? ESCAPE '\\' OR raw_preview LIKE ? ESCAPE '\\')".to_string());
+            filter.params.push(needle.clone());
+            filter.params.push(needle);
+        }
+    }
+}
+
+/// Session scoping: stamped `sessionId` first, correlation-id fallback for log
+/// lines that predate the stamp. Returns whether any legacy ids were found so
+/// callers can explain empty results for unlinkable sessions.
+fn push_session_filter(
+    filter: &mut SqlFilter,
+    conn: &Connection,
+    paths: &CodeDwellerPaths,
+    session_id: &Option<String>,
+) -> CommandResult<bool> {
+    let Some(session_id) = session_id.as_ref().filter(|value| !value.trim().is_empty()) else {
+        return Ok(true);
+    };
+    let corr_ids = session_correlation_ids(conn, paths, session_id)?;
+    if corr_ids.is_empty() {
+        filter.push("session_id = ?", session_id.clone());
+        let has_stamped: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1)",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error("check stamped session events"))?;
+        return Ok(has_stamped);
+    }
+    let placeholders = corr_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    filter.clauses.push(format!(
+        "(session_id = ? OR request_id IN ({placeholders}) OR run_id IN ({placeholders}) OR tool_call_id IN ({placeholders}))"
+    ));
+    filter.params.push(session_id.clone());
+    for _ in 0..3 {
+        filter.params.extend(corr_ids.iter().cloned());
+    }
+    Ok(true)
+}
+
+const EVENT_ORDER_SQL: &str =
+    " ORDER BY COALESCE(timestamp, ''), COALESCE(seq, 0), log_file, line_number";
+
+fn load_records(
+    conn: &Connection,
+    filter: &SqlFilter,
+    limit: Option<usize>,
+) -> CommandResult<Vec<LogEventRecord>> {
+    let mut sql = format!(
+        "SELECT record FROM events{}{}",
+        filter.where_sql(),
+        EVENT_ORDER_SQL
+    );
+    if let Some(limit) = limit {
+        sql.push_str(&format!(" LIMIT {limit}"));
+    }
+    let mut statement = conn.prepare(&sql).map_err(db_error("prepare logs query"))?;
+    let rows = statement
+        .query_map(params_from_iter(filter.params.iter()), |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(db_error("run logs query"))?;
+    let mut records = Vec::new();
+    for row in rows {
+        let serialized = row.map_err(db_error("read logs row"))?;
+        let record = serde_json::from_str::<LogEventRecord>(&serialized)
+            .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn load_warnings(conn: &Connection) -> CommandResult<Vec<LogIndexWarning>> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT warning_id, message, log_file, line_number FROM warnings LIMIT {WARNING_RESPONSE_CAP}"
+        ))
+        .map_err(db_error("prepare warnings query"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(LogIndexWarning {
+                warning_id: row.get(0)?,
+                message: row.get(1)?,
+                log_file_ref: row.get(2)?,
+                line_number: row.get::<_, Option<i64>>(3)?.map(|value| value as u64),
+            })
+        })
+        .map_err(db_error("run warnings query"))?;
+    let mut warnings = Vec::new();
+    for row in rows {
+        warnings.push(row.map_err(db_error("read warning row"))?);
+    }
+    Ok(warnings)
+}
+
+// ---------------------------------------------------------------------------
+// Public query entry points (used by commands and tests)
+// ---------------------------------------------------------------------------
+
+pub fn rebuild_logs_index_for_paths(paths: &CodeDwellerPaths) -> CommandResult<LogsRebuildReport> {
+    let mut conn = open_db(paths)?;
+    refresh_index(&mut conn, paths, true)?;
+    let indexed_records: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .map_err(db_error("count indexed events"))?;
+    let mut statement = conn
+        .prepare("SELECT log_file FROM files ORDER BY log_file")
+        .map_err(db_error("list indexed files"))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db_error("list indexed files"))?;
+    let mut source_files = Vec::new();
+    for row in rows {
+        source_files.push(row.map_err(db_error("read indexed file row"))?);
+    }
+    drop(statement);
+    let warnings = load_warnings(&conn)?;
     Ok(LogsRebuildReport {
-        index_path: index_path.to_string_lossy().to_string(),
-        indexed_records: index.events.len(),
-        source_files: index.source_files,
+        index_path: db_path(paths).to_string_lossy().to_string(),
+        indexed_records: indexed_records as usize,
+        source_files,
         warning_count: warnings.len(),
         warnings,
     })
@@ -450,62 +1022,61 @@ pub fn query_logs_index_for_paths(
     query: LogsQuery,
 ) -> CommandResult<LogsQueryResult> {
     validate_log_file_filter(&query.log_file)?;
-    let index = read_index(paths)?;
-    let session_ids = session_correlation_ids(paths, &query.session_id)?;
-    let text = query.text.as_ref().map(|value| value.to_ascii_lowercase());
-    let mut events = index
-        .events
-        .into_iter()
-        .filter(|event| matches_session(event, session_ids.as_ref()))
-        .filter(|event| matches_category(event, &query.category))
-        .filter(|event| matches_option(&event.request_id, &query.request_id))
-        .filter(|event| matches_option(&event.run_id, &query.run_id))
-        .filter(|event| matches_option(&event.tool_call_id, &query.tool_call_id))
-        .filter(|event| matches_option(&event.candidate_id, &query.candidate_id))
-        .filter(|event| {
-            matches_option(&event.permission_decision_id, &query.permission_decision_id)
-        })
-        .filter(|event| matches_option(&event.provenance_id, &query.provenance_id))
-        .filter(|event| matches_text(&event.event_type, &query.event_type))
-        .filter(|event| matches_option(&event.status, &query.status))
-        .filter(|event| matches_option(&event.cause, &query.cause))
-        .filter(|event| {
-            query
-                .date
-                .as_ref()
-                .map(|date| event.log_ref.log_file_ref.contains(date))
-                .unwrap_or(true)
-        })
-        .filter(|event| {
-            query
-                .log_file
-                .as_ref()
-                .map(|file| event.log_ref.log_file_ref == normalize_ref(file))
-                .unwrap_or(true)
-        })
-        .filter(|event| {
-            text.as_ref()
-                .map(|needle| {
-                    event.summary.to_ascii_lowercase().contains(needle)
-                        || event.raw_preview.to_ascii_lowercase().contains(needle)
-                })
-                .unwrap_or(true)
-        })
-        .collect::<Vec<_>>();
-    events.sort_by(compare_log_events);
-    if let Some(limit) = query.limit {
-        events.truncate(limit);
+    let mut conn = open_db(paths)?;
+    refresh_index(&mut conn, paths, false)?;
+
+    let mut filter = SqlFilter::default();
+    push_session_filter(&mut filter, &conn, paths, &query.session_id)?;
+    if let Some(category) = query
+        .category
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        if let Some(predicate) = category_predicate(category) {
+            filter.push_static(predicate);
+        }
     }
-    let warnings = index.warnings;
-    let events = events
+    push_optional(&mut filter, "request_id", &query.request_id);
+    push_optional(&mut filter, "run_id", &query.run_id);
+    push_optional(&mut filter, "tool_call_id", &query.tool_call_id);
+    push_optional(&mut filter, "candidate_id", &query.candidate_id);
+    push_optional(&mut filter, "permission_id", &query.permission_decision_id);
+    push_optional(&mut filter, "provenance_id", &query.provenance_id);
+    if let Some(event_type) = query
+        .event_type
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        filter.push("event_type = ? COLLATE NOCASE", event_type.to_string());
+    }
+    push_optional(&mut filter, "status", &query.status);
+    push_optional(&mut filter, "cause", &query.cause);
+    if let Some(date) = query.date.as_ref().filter(|value| !value.trim().is_empty()) {
+        filter.push(
+            "log_file LIKE ? ESCAPE '\\'",
+            format!("%{}%", escape_like(date)),
+        );
+    }
+    if let Some(log_file) = query
+        .log_file
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        filter.push("log_file = ?", normalize_ref(log_file));
+    }
+    push_text_search(&mut filter, &query.text, false);
+
+    let events = load_records(&conn, &filter, query.limit)?
         .into_iter()
         .map(row_without_detail)
         .collect::<Vec<_>>();
+    let warnings = load_warnings(&conn)?;
     Ok(LogsQueryResult {
         events,
         warnings,
         stale: false,
-        index_path: index_path(paths).to_string_lossy().to_string(),
+        index_path: db_path(paths).to_string_lossy().to_string(),
     })
 }
 
@@ -514,38 +1085,48 @@ pub fn list_log_facets_for_paths(
     query: LogsQuery,
 ) -> CommandResult<LogsFacetResult> {
     validate_log_file_filter(&query.log_file)?;
-    let index = read_index(paths)?;
-    let session_ids = session_correlation_ids(paths, &query.session_id)?;
-    let mut categories = HashSet::new();
-    let mut event_types = HashSet::new();
-    let mut statuses = HashSet::new();
-    let mut causes = HashSet::new();
-    let mut log_files = HashSet::new();
-
-    for event in index
-        .events
-        .iter()
-        .filter(|event| matches_session(event, session_ids.as_ref()))
+    let mut conn = open_db(paths)?;
+    refresh_index(&mut conn, paths, false)?;
+    let mut filter = SqlFilter::default();
+    push_session_filter(&mut filter, &conn, paths, &query.session_id)?;
+    if let Some(log_file) = query
+        .log_file
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
     {
-        categories.insert(category_for_event(event).to_string());
-        event_types.insert(event.event_type.clone());
-        if let Some(status) = &event.status {
-            statuses.insert(status.clone());
-        }
-        if let Some(cause) = &event.cause {
-            causes.insert(cause.clone());
-        }
-        log_files.insert(event.log_ref.log_file_ref.clone());
+        filter.push("log_file = ?", normalize_ref(log_file));
     }
-
+    let distinct = |column: &str| -> CommandResult<Vec<String>> {
+        let sql = format!(
+            "SELECT DISTINCT {column} FROM events{} ORDER BY {column}",
+            filter.where_sql()
+        );
+        let mut statement = conn
+            .prepare(&sql)
+            .map_err(db_error("prepare facet query"))?;
+        let rows = statement
+            .query_map(params_from_iter(filter.params.iter()), |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .map_err(db_error("run facet query"))?;
+        let mut values = Vec::new();
+        for row in rows {
+            if let Some(value) = row.map_err(db_error("read facet row"))? {
+                if !value.is_empty() {
+                    values.push(value);
+                }
+            }
+        }
+        Ok(values)
+    };
     Ok(LogsFacetResult {
-        categories: sorted_set(categories),
-        event_types: sorted_set(event_types),
-        statuses: sorted_set(statuses),
-        causes: sorted_set(causes),
-        log_files: sorted_set(log_files),
-        warnings: index.warnings,
-        index_path: index_path(paths).to_string_lossy().to_string(),
+        categories: distinct("category")?,
+        event_types: distinct("event_type")?,
+        statuses: distinct("status")?,
+        causes: distinct("cause")?,
+        log_files: distinct("log_file")?,
+        warnings: load_warnings(&conn)?,
+        index_path: db_path(paths).to_string_lossy().to_string(),
     })
 }
 
@@ -553,63 +1134,82 @@ pub fn get_log_event_detail_for_paths(
     paths: &CodeDwellerPaths,
     event_id: &str,
 ) -> CommandResult<Option<LogEventDetail>> {
-    let index = read_index(paths)?;
-    Ok(index
-        .events
-        .into_iter()
-        .find(|event| event.event_id == event_id)
-        .map(|event| {
-            let payload_preview = event.raw_preview.clone();
-            let provenance = event
-                .safe_detail
-                .get("provenance")
-                .cloned()
-                .unwrap_or_else(|| json!(null));
-            LogEventDetail {
-                safe_event_fields: event.safe_detail.clone(),
-                payload_preview,
-                provenance,
-                correlation_ids: event.correlation_ids.clone(),
-                source_log_ref: event.log_ref.clone(),
-                redaction_state: event.redaction_state.clone(),
-                warnings: event.warnings.clone(),
-                event,
-            }
-        }))
+    let mut conn = open_db(paths)?;
+    refresh_index(&mut conn, paths, false)?;
+    Ok(load_record_by_id(&conn, event_id)?.map(detail_from_record))
+}
+
+fn load_record_by_id(conn: &Connection, event_id: &str) -> CommandResult<Option<LogEventRecord>> {
+    let serialized: Option<String> = conn
+        .query_row(
+            "SELECT record FROM events WHERE event_id = ?1",
+            params![event_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error("load event detail"))?;
+    serialized
+        .map(|serialized| {
+            serde_json::from_str::<LogEventRecord>(&serialized)
+                .map_err(|error| CommandError::SerializationFailed(error.to_string()))
+        })
+        .transpose()
+}
+
+fn detail_from_record(event: LogEventRecord) -> LogEventDetail {
+    let payload_preview = event.raw_preview.clone();
+    let provenance = event
+        .safe_detail
+        .get("provenance")
+        .cloned()
+        .unwrap_or_else(|| json!(null));
+    LogEventDetail {
+        safe_event_fields: event.safe_detail.clone(),
+        payload_preview,
+        provenance,
+        correlation_ids: event.correlation_ids.clone(),
+        source_log_ref: event.log_ref.clone(),
+        redaction_state: event.redaction_state.clone(),
+        warnings: event.warnings.clone(),
+        event,
+    }
 }
 
 pub fn query_related_logs_for_paths(
     paths: &CodeDwellerPaths,
     event_id: &str,
 ) -> CommandResult<LogsQueryResult> {
-    let index = read_index(paths)?;
-    let Some(seed) = index
-        .events
-        .iter()
-        .find(|event| event.event_id == event_id)
-        .cloned()
-    else {
+    let mut conn = open_db(paths)?;
+    refresh_index(&mut conn, paths, false)?;
+    let Some(seed) = load_record_by_id(&conn, event_id)? else {
         return Ok(LogsQueryResult {
             events: Vec::new(),
-            warnings: index.warnings,
+            warnings: load_warnings(&conn)?,
             stale: false,
-            index_path: index_path(paths).to_string_lossy().to_string(),
+            index_path: db_path(paths).to_string_lossy().to_string(),
         });
     };
-    let mut events = index
-        .events
-        .into_iter()
-        .filter(|event| {
-            shares(&event.request_id, &seed.request_id)
-                || shares(&event.run_id, &seed.run_id)
-                || shares(&event.tool_call_id, &seed.tool_call_id)
-                || shares(&event.candidate_id, &seed.candidate_id)
-                || shares(&event.permission_decision_id, &seed.permission_decision_id)
-                || shares(&event.provenance_id, &seed.provenance_id)
-        })
-        .collect::<Vec<_>>();
-    events.sort_by(compare_log_events);
-    let events = events
+    let mut filter = SqlFilter::default();
+    let mut clauses = Vec::new();
+    for (column, value) in [
+        ("request_id", &seed.request_id),
+        ("run_id", &seed.run_id),
+        ("tool_call_id", &seed.tool_call_id),
+        ("candidate_id", &seed.candidate_id),
+        ("permission_id", &seed.permission_decision_id),
+        ("provenance_id", &seed.provenance_id),
+    ] {
+        if let Some(value) = value.as_ref().filter(|value| !value.trim().is_empty()) {
+            clauses.push(format!("{column} = ?"));
+            filter.params.push(value.clone());
+        }
+    }
+    if clauses.is_empty() {
+        filter.push("event_id = ?", seed.event_id.clone());
+    } else {
+        filter.clauses.push(format!("({})", clauses.join(" OR ")));
+    }
+    let events = load_records(&conn, &filter, Some(RELATED_EVENT_CAP))?
         .into_iter()
         .map(row_without_detail)
         .collect::<Vec<_>>();
@@ -617,7 +1217,7 @@ pub fn query_related_logs_for_paths(
         events,
         warnings: Vec::new(),
         stale: false,
-        index_path: index_path(paths).to_string_lossy().to_string(),
+        index_path: db_path(paths).to_string_lossy().to_string(),
     })
 }
 
@@ -626,33 +1226,21 @@ pub fn list_session_activity_for_paths(
     query: LogsActivityQuery,
 ) -> CommandResult<LogsActivityResponse> {
     validate_log_file_filter(&query.log_file)?;
-    let index = read_index(paths)?;
-    let session_ids = session_correlation_ids(paths, &query.session_id)?;
-    let text = query.text.as_ref().map(|value| value.to_ascii_lowercase());
-    let mut events = index
-        .events
-        .iter()
-        .filter(|event| matches_session(event, session_ids.as_ref()))
-        .filter(|event| {
-            query
-                .log_file
-                .as_ref()
-                .map(|file| event.log_ref.log_file_ref == normalize_ref(file))
-                .unwrap_or(true)
-        })
-        .filter(|event| {
-            text.as_ref()
-                .map(|needle| {
-                    event.summary.to_ascii_lowercase().contains(needle)
-                        || event.raw_preview.to_ascii_lowercase().contains(needle)
-                        || event.event_type.to_ascii_lowercase().contains(needle)
-                })
-                .unwrap_or(true)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    events.sort_by(compare_log_events);
+    let mut conn = open_db(paths)?;
+    refresh_index(&mut conn, paths, false)?;
 
+    let mut filter = SqlFilter::default();
+    let session_linkable = push_session_filter(&mut filter, &conn, paths, &query.session_id)?;
+    if let Some(log_file) = query
+        .log_file
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        filter.push("log_file = ?", normalize_ref(log_file));
+    }
+    push_text_search(&mut filter, &query.text, true);
+
+    let events = load_records(&conn, &filter, Some(ACTIVITY_EVENT_CAP))?;
     let session_id = query
         .session_id
         .as_ref()
@@ -666,22 +1254,36 @@ pub fn list_session_activity_for_paths(
         .filter(|value| !value.trim().is_empty())
     {
         items.retain(|item| matches_activity_category(item, category));
-    } else {
-        items.retain(|item| item.kind != RuntimeActivityKind::RawEvent);
     }
-    items.sort_by(compare_activity_items);
+    items.sort_by(|left, right| {
+        left.started_at
+            .cmp(&right.started_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
     let count = items.len();
     let limit = query.limit.unwrap_or(50).max(1);
     let has_more = count > limit;
     items.truncate(limit);
+    let mut warnings = load_warnings(&conn)?;
+    if count == 0 && !session_linkable {
+        warnings.push(LogIndexWarning {
+            warning_id: "logs-session-unlinkable".to_string(),
+            message: "No log lines are tagged with this session and no correlation ids could be \
+                      recovered from the saved session file. Sessions recorded before session \
+                      tagging shipped cannot be linked to runtime logs."
+                .to_string(),
+            log_file_ref: None,
+            line_number: None,
+        });
+    }
     Ok(LogsActivityResponse {
         items,
         count,
         limit,
         has_more,
         facets,
-        warnings: index.warnings,
-        index_path: index_path(paths).to_string_lossy().to_string(),
+        warnings,
+        index_path: db_path(paths).to_string_lossy().to_string(),
     })
 }
 
@@ -689,45 +1291,88 @@ pub fn get_activity_detail_for_paths(
     paths: &CodeDwellerPaths,
     activity_id: &str,
 ) -> CommandResult<Option<RuntimeActivityDetail>> {
-    let index = read_index(paths)?;
-    let mut events = index.events.clone();
-    events.sort_by(compare_log_events);
-    let items = derive_activity_items(&events, None);
-    let normalized_target = normalize_activity_session_part(activity_id);
-    let Some(activity) = items.into_iter().find(|item| {
-        item.id == activity_id || normalize_activity_session_part(&item.id) == normalized_target
-    }) else {
+    let Some((prefix, anchor_id)) = activity_id.split_once('|') else {
         return Ok(None);
     };
-    let raw_events = activity
-        .raw_event_refs
-        .iter()
-        .filter_map(|event_ref| {
-            let event_id = event_ref.event_id.as_ref()?;
-            index
-                .events
-                .iter()
-                .find(|event| &event.event_id == event_id)
-                .cloned()
-        })
-        .map(|event| {
-            let payload_preview = event.raw_preview.clone();
-            let provenance = event
-                .safe_detail
-                .get("provenance")
-                .cloned()
-                .unwrap_or_else(|| json!(null));
-            LogEventDetail {
-                safe_event_fields: event.safe_detail.clone(),
-                payload_preview,
-                provenance,
-                correlation_ids: event.correlation_ids.clone(),
-                source_log_ref: event.log_ref.clone(),
-                redaction_state: event.redaction_state.clone(),
-                warnings: event.warnings.clone(),
-                event,
+    let mut conn = open_db(paths)?;
+    refresh_index(&mut conn, paths, false)?;
+    let Some(anchor) = load_record_by_id(&conn, anchor_id)? else {
+        return Ok(None);
+    };
+
+    let group = match prefix {
+        "tool" => {
+            if let Some(key) = tool_group_key(&anchor) {
+                let mut filter = SqlFilter::default();
+                filter
+                    .clauses
+                    .push("(tool_call_id = ? OR candidate_id = ? OR candidate_id = ?)".to_string());
+                filter.params.push(key.clone());
+                filter.params.push(key.clone());
+                filter.params.push(format!("candidate-{key}"));
+                load_records(&conn, &filter, Some(RELATED_EVENT_CAP))?
+            } else {
+                vec![anchor.clone()]
             }
-        })
+        }
+        "permission" => {
+            if let Some(permission_id) = anchor
+                .permission_decision_id
+                .as_ref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                let mut filter = SqlFilter::default();
+                filter.push("permission_id = ?", permission_id.clone());
+                load_records(&conn, &filter, Some(RELATED_EVENT_CAP))?
+            } else {
+                vec![anchor.clone()]
+            }
+        }
+        _ => vec![anchor.clone()],
+    };
+    let group = if group.is_empty() {
+        vec![anchor.clone()]
+    } else {
+        group
+    };
+
+    let session_id = anchor.session_id.clone();
+    let activity = match prefix {
+        "tool" => tool_activity_from_events(&group, session_id),
+        "permission" => permission_activity_from_events(&group, session_id),
+        "final" => single_event_activity(
+            &anchor,
+            session_id,
+            RuntimeActivityKind::FinalAnswer,
+            "Overview",
+            "Final answer",
+        ),
+        "model" => single_event_activity(
+            &anchor,
+            session_id,
+            RuntimeActivityKind::ModelRun,
+            "Model / Reasoning",
+            "Model activity",
+        ),
+        "error" => single_event_activity(
+            &anchor,
+            session_id,
+            RuntimeActivityKind::Error,
+            "Errors",
+            "Error",
+        ),
+        _ => single_event_activity(
+            &anchor,
+            session_id,
+            RuntimeActivityKind::RawEvent,
+            "Raw Events",
+            &humanize_type(&anchor.event_type),
+        ),
+    };
+
+    let raw_events = group
+        .into_iter()
+        .map(detail_from_record)
         .collect::<Vec<_>>();
     Ok(Some(RuntimeActivityDetail {
         what_happened: activity.title.clone(),
@@ -739,55 +1384,220 @@ pub fn get_activity_detail_for_paths(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Session → correlation-id fallback (legacy logs without a sessionId stamp)
+// ---------------------------------------------------------------------------
+
+fn session_correlation_ids(
+    conn: &Connection,
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<Vec<String>> {
+    if session_id.contains('/') || session_id.contains('\\') || session_id.contains("..") {
+        return Err(CommandError::LogsFailed(
+            "session_id must be a saved session identifier".to_string(),
+        ));
+    }
+    let path = paths.sessions.join(format!("{session_id}.json"));
+    let Ok(metadata) = fs::metadata(&path) else {
+        conn.execute(
+            "DELETE FROM session_corr WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(db_error("clear session correlation cache"))?;
+        conn.execute(
+            "DELETE FROM session_files WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(db_error("clear session file cache"))?;
+        return Ok(Vec::new());
+    };
+    let file_size = metadata.len() as i64;
+    let mtime_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+
+    let cached: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT file_size, mtime_ms FROM session_files WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error("read session file cache"))?;
+    if cached == Some((file_size, mtime_ms)) {
+        let mut statement = conn
+            .prepare("SELECT corr_id FROM session_corr WHERE session_id = ?1")
+            .map_err(db_error("read session correlation cache"))?;
+        let rows = statement
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .map_err(db_error("read session correlation cache"))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(db_error("read session correlation row"))?);
+        }
+        return Ok(ids);
+    }
+
+    let ids = scan_session_correlation_ids(&path)?;
+    conn.execute(
+        "DELETE FROM session_corr WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(db_error("reset session correlation cache"))?;
+    for id in &ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO session_corr(session_id, corr_id) VALUES(?1, ?2)",
+            params![session_id, id],
+        )
+        .map_err(db_error("write session correlation cache"))?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO session_files(session_id, file_size, mtime_ms) VALUES(?1, ?2, ?3)",
+        params![session_id, file_size, mtime_ms],
+    )
+    .map_err(db_error("write session file cache"))?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Streaming textual scan for correlation-id keys. Session files can be tens
+/// of megabytes, so this never parses the whole JSON document — it reads in
+/// chunks with a small carry-over and extracts `"<key>" : "<value>"` pairs.
+fn scan_session_correlation_ids(path: &Path) -> CommandResult<HashSet<String>> {
+    const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    const CARRY_BYTES: usize = 512;
+    let mut handle = File::open(path)
+        .map_err(|error| CommandError::LogsFailed(format!("open session file: {error}")))?;
+    let mut ids = HashSet::new();
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buffer = vec![0_u8; CHUNK_BYTES];
+    loop {
+        let read = handle
+            .read(&mut buffer)
+            .map_err(|error| CommandError::LogsFailed(format!("read session file: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        let mut window = Vec::with_capacity(carry.len() + read);
+        window.extend_from_slice(&carry);
+        window.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&window);
+        scan_correlation_text(&text, &mut ids);
+        let keep = window.len().min(CARRY_BYTES);
+        carry = window[window.len() - keep..].to_vec();
+    }
+    Ok(ids)
+}
+
+fn scan_correlation_text(text: &str, ids: &mut HashSet<String>) {
+    for key in [
+        "\"requestId\"",
+        "\"runId\"",
+        "\"toolCallId\"",
+        "\"hostRequestId\"",
+    ] {
+        let mut cursor = 0;
+        while let Some(position) = text[cursor..].find(key) {
+            let after_key = cursor + position + key.len();
+            cursor = after_key;
+            let rest = text[after_key..].trim_start();
+            let Some(rest) = rest.strip_prefix(':') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end) = rest.find('"') else {
+                continue;
+            };
+            let value = &rest[..end];
+            if !value.is_empty() && value.len() <= 128 && !value.contains('\\') {
+                ids.insert(value.to_string());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Activity derivation (typed)
+// ---------------------------------------------------------------------------
+
+fn tool_group_key(event: &LogEventRecord) -> Option<String> {
+    event
+        .tool_call_id
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            event
+                .candidate_id
+                .as_ref()
+                .filter(|value| !value.trim().is_empty())
+                .map(|candidate| {
+                    candidate
+                        .strip_prefix("candidate-")
+                        .unwrap_or(candidate)
+                        .to_string()
+                })
+        })
+}
+
 fn derive_activity_items(
     events: &[LogEventRecord],
     session_id: Option<String>,
 ) -> Vec<RuntimeActivityItem> {
     let mut items = Vec::new();
     let mut consumed = HashSet::new();
-    let mut tool_groups: HashMap<String, Vec<LogEventRecord>> = HashMap::new();
 
-    for event in events.iter().filter(|event| is_tool_activity_event(event)) {
-        let key = event
-            .tool_call_id
-            .clone()
-            .or_else(|| event.request_id.clone())
-            .or_else(|| event.run_id.clone())
-            .unwrap_or_else(|| raw_position_key(event));
+    // Tool executions: every tool-category event that carries a call/candidate
+    // correlation joins one activity per tool call.
+    let mut tool_groups: BTreeMap<String, Vec<LogEventRecord>> = BTreeMap::new();
+    for event in events {
+        if storage_category(&event.event_type) != "tools" {
+            continue;
+        }
+        let Some(key) = tool_group_key(event) else {
+            continue;
+        };
+        consumed.insert(event.event_id.clone());
         tool_groups.entry(key).or_default().push(event.clone());
     }
+    for group in tool_groups.values() {
+        items.push(tool_activity_from_events(group, session_id.clone()));
+    }
 
-    for mut group in tool_groups.into_values() {
-        group.sort_by(compare_log_events);
-        for event in &group {
-            consumed.insert(event.event_id.clone());
+    // Permission decisions: request + resolution joined by permission id.
+    let mut permission_groups: BTreeMap<String, Vec<LogEventRecord>> = BTreeMap::new();
+    for event in events {
+        if consumed.contains(&event.event_id) {
+            continue;
         }
-        items.push(tool_activity_from_events(&group, session_id.clone()));
+        if storage_category(&event.event_type) != "permissions" {
+            continue;
+        }
+        consumed.insert(event.event_id.clone());
+        let key = event
+            .permission_decision_id
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| event.event_id.clone());
+        permission_groups
+            .entry(key)
+            .or_default()
+            .push(event.clone());
+    }
+    for group in permission_groups.values() {
+        items.push(permission_activity_from_events(group, session_id.clone()));
     }
 
     for event in events {
         if consumed.contains(&event.event_id) {
             continue;
         }
-        if is_permission_event(event) {
-            consumed.insert(event.event_id.clone());
-            items.push(single_event_activity(
-                event,
-                session_id.clone(),
-                RuntimeActivityKind::PermissionDecision,
-                "Permissions",
-                "Permission decision",
-            ));
-        } else if is_error_activity_event(event) {
-            consumed.insert(event.event_id.clone());
-            items.push(single_event_activity(
-                event,
-                session_id.clone(),
-                RuntimeActivityKind::Error,
-                "Errors",
-                "Error",
-            ));
-        } else if is_final_answer_event(event) {
+        if event.event_type.eq_ignore_ascii_case("assistantFinalized") {
             consumed.insert(event.event_id.clone());
             items.push(single_event_activity(
                 event,
@@ -796,7 +1606,21 @@ fn derive_activity_items(
                 "Overview",
                 "Final answer",
             ));
-        } else if is_model_event(event) {
+        } else if storage_severity(
+            &event.event_type,
+            event.status.as_deref(),
+            event.cause.as_deref(),
+        ) == "error"
+        {
+            consumed.insert(event.event_id.clone());
+            items.push(single_event_activity(
+                event,
+                session_id.clone(),
+                RuntimeActivityKind::Error,
+                "Errors",
+                "Error",
+            ));
+        } else if storage_category(&event.event_type) == "model_reasoning" {
             consumed.insert(event.event_id.clone());
             items.push(single_event_activity(
                 event,
@@ -806,16 +1630,6 @@ fn derive_activity_items(
                 "Model activity",
             ));
         }
-    }
-
-    for event in events {
-        items.push(single_event_activity(
-            event,
-            session_id.clone(),
-            RuntimeActivityKind::RawEvent,
-            "Raw Events",
-            &humanize_type(&event.event_type),
-        ));
     }
 
     items
@@ -831,12 +1645,10 @@ fn tool_activity_from_events(
         events,
         &[
             &["payload", "toolName"],
-            &["payload", "tool_name"],
-            &["payload", "tool"],
             &["payload", "name"],
+            &["payload", "tool"],
             &["toolName"],
             &["tool"],
-            &["name"],
         ],
     )
     .unwrap_or_else(|| "Tool execution".to_string());
@@ -856,11 +1668,24 @@ fn tool_activity_from_events(
             &["target"],
         ],
     )
-    .or_else(|| best_path_from_events(events));
+    .or_else(|| compact_arguments(events))
+    .or_else(|| target_view_summary(events));
     let permission = permission_status(events);
-    let status = activity_status(events).or_else(|| {
-        exit_code(events).map(|code| if code == 0 { "success" } else { "failed" }.to_string())
-    });
+    let runtime = first_activity_string(
+        events,
+        &[
+            &["payload", "runtime"],
+            &["runtime"],
+            &["payload", "output", "runtime"],
+        ],
+    );
+    // The result's ok flag is authoritative; textual status fields can be a
+    // stale "pending" from the started event.
+    let status = tool_ok_status(events)
+        .or_else(|| activity_status(events))
+        .or_else(|| {
+            exit_code(events).map(|code| if code == 0 { "success" } else { "failed" }.to_string())
+        });
     let result = activity_result(events)
         .or_else(|| exit_code(events).map(|code| format!("exited {code}")))
         .unwrap_or_else(|| "result not recorded".to_string());
@@ -875,22 +1700,20 @@ fn tool_activity_from_events(
         status.clone().unwrap_or_else(|| "recorded".to_string()),
         result
     );
+    let started_at = events.iter().find_map(|event| event.timestamp.clone());
+    let finished_at = events
+        .iter()
+        .rev()
+        .find_map(|event| event.timestamp.clone());
     RuntimeActivityItem {
-        id: stable_activity_id(
-            "tool_execution",
-            session_id.as_deref(),
-            first,
-            &first.tool_call_id,
-        ),
+        id: format!("tool|{}", first.event_id),
         kind: RuntimeActivityKind::ToolExecution,
         category: "Tools".to_string(),
         session_id,
         run_id: first.run_id.clone().or_else(|| last.run_id.clone()),
         request_id: first.request_id.clone().or_else(|| last.request_id.clone()),
-        tool_call_id: first
-            .tool_call_id
-            .clone()
-            .or_else(|| last.tool_call_id.clone()),
+        tool_call_id: tool_group_key(first).or_else(|| tool_group_key(last)),
+        runtime,
         title: if tool_name == "Tool execution" {
             "Tool execution".to_string()
         } else {
@@ -901,13 +1724,106 @@ fn tool_activity_from_events(
             .as_ref()
             .map(|status| severity_for_status(status).to_string()),
         status,
-        started_at: first.timestamp.clone(),
-        finished_at: last.timestamp.clone(),
-        duration_ms: duration_ms(first.timestamp.as_deref(), last.timestamp.as_deref()),
+        duration_ms: duration_ms(started_at.as_deref(), finished_at.as_deref()),
+        started_at,
+        finished_at,
         primary_label: primary_value.as_ref().map(|_| "Command".to_string()),
         primary_value,
         raw_event_refs: events.iter().map(raw_event_ref).collect(),
     }
+}
+
+fn permission_activity_from_events(
+    events: &[LogEventRecord],
+    session_id: Option<String>,
+) -> RuntimeActivityItem {
+    let first = &events[0];
+    let last = events.last().unwrap_or(first);
+    let action = first_activity_string(
+        events,
+        &[
+            &["payload", "toolName"],
+            &["toolName"],
+            &["payload", "actionType"],
+            &["actionType"],
+            &["payload", "description"],
+            &["description"],
+        ],
+    )
+    .unwrap_or_else(|| clean_event_title(first));
+    let decision = first_activity_string(
+        events,
+        &[
+            &["payload", "decision"],
+            &["decision"],
+            &["payload", "permissionDecision"],
+        ],
+    )
+    .or_else(|| decision_from_event_types(events));
+    let reason = first_activity_string(
+        events,
+        &[
+            &["payload", "appAssessmentText"],
+            &["appAssessmentText"],
+            &["payload", "reason"],
+            &["reason"],
+        ],
+    );
+    let summary = format!(
+        "{} · Decision: {}{}",
+        action,
+        decision.clone().unwrap_or_else(|| "recorded".to_string()),
+        reason
+            .map(|reason| format!(" · {}", capped(&reason, 160)))
+            .unwrap_or_default(),
+    );
+    let started_at = events.iter().find_map(|event| event.timestamp.clone());
+    let finished_at = events
+        .iter()
+        .rev()
+        .find_map(|event| event.timestamp.clone());
+    RuntimeActivityItem {
+        id: format!("permission|{}", first.event_id),
+        kind: RuntimeActivityKind::PermissionDecision,
+        category: "Permissions".to_string(),
+        session_id,
+        run_id: first.run_id.clone().or_else(|| last.run_id.clone()),
+        request_id: first.request_id.clone().or_else(|| last.request_id.clone()),
+        tool_call_id: first
+            .tool_call_id
+            .clone()
+            .or_else(|| last.tool_call_id.clone()),
+        runtime: None,
+        title: format!("Permission: {action}"),
+        summary,
+        severity: decision
+            .as_ref()
+            .map(|decision| severity_for_status(decision).to_string()),
+        status: decision,
+        duration_ms: duration_ms(started_at.as_deref(), finished_at.as_deref()),
+        started_at,
+        finished_at,
+        primary_label: Some("Action".to_string()),
+        primary_value: Some(action),
+        raw_event_refs: events.iter().map(raw_event_ref).collect(),
+    }
+}
+
+fn decision_from_event_types(events: &[LogEventRecord]) -> Option<String> {
+    events.iter().rev().find_map(|event| {
+        let lower = event.event_type.to_ascii_lowercase();
+        if lower.contains("granted") {
+            Some("allowed".to_string())
+        } else if lower.contains("denied") {
+            Some("denied".to_string())
+        } else if lower.contains("timedout") {
+            Some("timed out".to_string())
+        } else if lower.contains("resolved") {
+            Some("resolved".to_string())
+        } else {
+            None
+        }
+    })
 }
 
 fn single_event_activity(
@@ -921,23 +1837,27 @@ fn single_event_activity(
         RuntimeActivityKind::RawEvent => title_prefix.to_string(),
         _ => format!("{title_prefix}: {}", clean_event_title(event)),
     };
+    let prefix = kind_prefix(&kind);
     RuntimeActivityItem {
-        id: stable_activity_id(
-            &format!("{kind:?}").to_ascii_lowercase(),
-            session_id.as_deref(),
-            event,
-            &event.request_id,
-        ),
+        id: format!("{prefix}|{}", event.event_id),
         kind,
         category: category.to_string(),
         session_id,
         run_id: event.run_id.clone(),
         request_id: event.request_id.clone(),
         tool_call_id: event.tool_call_id.clone(),
+        runtime: None,
         title,
         summary: clean_event_title(event),
         status: event.status.clone(),
-        severity: Some(severity_for_log_event(event).to_string()),
+        severity: Some(
+            storage_severity(
+                &event.event_type,
+                event.status.as_deref(),
+                event.cause.as_deref(),
+            )
+            .to_string(),
+        ),
         started_at: event.timestamp.clone(),
         finished_at: event.timestamp.clone(),
         duration_ms: None,
@@ -947,12 +1867,25 @@ fn single_event_activity(
     }
 }
 
+fn kind_prefix(kind: &RuntimeActivityKind) -> &'static str {
+    match kind {
+        RuntimeActivityKind::ToolExecution => "tool",
+        RuntimeActivityKind::PermissionDecision => "permission",
+        RuntimeActivityKind::Error => "error",
+        RuntimeActivityKind::ModelRun => "model",
+        RuntimeActivityKind::FinalAnswer => "final",
+        RuntimeActivityKind::RawEvent => "raw",
+    }
+}
+
 fn activity_facets(items: &[RuntimeActivityItem]) -> LogsActivityFacets {
     let mut categories = HashSet::new();
     let mut statuses = HashSet::new();
     let mut kinds = HashSet::new();
+    let mut category_counts: HashMap<String, usize> = HashMap::new();
     for item in items {
         categories.insert(item.category.clone());
+        *category_counts.entry(item.category.clone()).or_default() += 1;
         if let Some(status) = &item.status {
             statuses.insert(status.clone());
         }
@@ -962,74 +1895,26 @@ fn activity_facets(items: &[RuntimeActivityItem]) -> LogsActivityFacets {
         categories: sorted_set(categories),
         statuses: sorted_set(statuses),
         kinds: kinds.into_iter().collect(),
+        category_counts,
     }
 }
 
 fn matches_activity_category(item: &RuntimeActivityItem, category: &str) -> bool {
     match category {
-        "overview" => item.kind != RuntimeActivityKind::RawEvent,
+        "overview" => true,
         "tools" | "tool_calls" => item.kind == RuntimeActivityKind::ToolExecution,
         "permissions" => item.kind == RuntimeActivityKind::PermissionDecision,
         "errors" => {
             item.kind == RuntimeActivityKind::Error || item.severity.as_deref() == Some("error")
         }
         "model_reasoning" | "model_inference" => item.kind == RuntimeActivityKind::ModelRun,
-        "raw_events" => item.kind == RuntimeActivityKind::RawEvent,
-        _ => item.kind != RuntimeActivityKind::RawEvent,
+        _ => true,
     }
 }
 
-fn compare_activity_items(left: &RuntimeActivityItem, right: &RuntimeActivityItem) -> Ordering {
-    left.started_at
-        .cmp(&right.started_at)
-        .then_with(|| left.id.cmp(&right.id))
-}
-
-fn is_tool_activity_event(event: &LogEventRecord) -> bool {
-    let text = activity_haystack(event);
-    event.tool_call_id.is_some()
-        || text.contains("tool")
-        || text.contains("permission_broker")
-        || text.contains("run_command")
-        || text.contains("read_file")
-}
-
-fn is_permission_event(event: &LogEventRecord) -> bool {
-    activity_haystack(event).contains("permission")
-}
-
-fn is_error_activity_event(event: &LogEventRecord) -> bool {
-    let text = activity_haystack(event);
-    text.contains("error")
-        || text.contains("fail")
-        || text.contains("failed")
-        || text.contains("panic")
-        || text.contains("timeout")
-        || text.contains("denied")
-        || text.contains("blocked")
-}
-
-fn is_model_event(event: &LogEventRecord) -> bool {
-    let text = activity_haystack(event);
-    text.contains("model") || text.contains("inference") || text.contains("reasoning")
-}
-
-fn is_final_answer_event(event: &LogEventRecord) -> bool {
-    let text = activity_haystack(event);
-    text.contains("finalanswer") || text.contains("final answer") || text.contains("assistantfinal")
-}
-
-fn activity_haystack(event: &LogEventRecord) -> String {
-    format!(
-        "{} {} {} {} {}",
-        event.event_type,
-        event.status.as_deref().unwrap_or_default(),
-        event.cause.as_deref().unwrap_or_default(),
-        event.summary,
-        event.raw_preview
-    )
-    .to_ascii_lowercase()
-}
+// ---------------------------------------------------------------------------
+// Activity field extraction (over safe_detail written by this app)
+// ---------------------------------------------------------------------------
 
 fn first_activity_string(events: &[LogEventRecord], paths: &[&[&str]]) -> Option<String> {
     events.iter().find_map(|event| {
@@ -1049,10 +1934,23 @@ fn activity_status(events: &[LogEventRecord]) -> Option<String> {
     })
 }
 
+/// `toolResult` reports success as `payload.ok: bool`.
+fn tool_ok_status(events: &[LogEventRecord]) -> Option<String> {
+    events.iter().rev().find_map(|event| {
+        event
+            .safe_detail
+            .get("payload")
+            .and_then(|payload| payload.get("ok"))
+            .and_then(Value::as_bool)
+            .map(|ok| if ok { "success" } else { "failed" }.to_string())
+    })
+}
+
 fn activity_result(events: &[LogEventRecord]) -> Option<String> {
     first_activity_string(
         events,
         &[
+            &["payload", "outputPreview"],
             &["payload", "result"],
             &["payload", "summary"],
             &["payload", "message"],
@@ -1062,6 +1960,30 @@ fn activity_result(events: &[LogEventRecord]) -> Option<String> {
         ],
     )
     .map(|value| capped(&redact_text(&value), 180))
+}
+
+/// Compact single-line rendering of `payload.arguments` for the tool card.
+fn compact_arguments(events: &[LogEventRecord]) -> Option<String> {
+    events.iter().find_map(|event| {
+        event
+            .safe_detail
+            .get("payload")
+            .and_then(|payload| payload.get("arguments"))
+            .filter(|arguments| !arguments.is_null())
+            .map(|arguments| capped(&arguments.to_string(), 160))
+    })
+}
+
+fn target_view_summary(events: &[LogEventRecord]) -> Option<String> {
+    first_activity_string(
+        events,
+        &[
+            &["targetView", "summary"],
+            &["targetView", "query"],
+            &["payload", "targetView", "summary"],
+        ],
+    )
+    .map(|value| capped(&value, 160))
 }
 
 fn permission_status(events: &[LogEventRecord]) -> Option<String> {
@@ -1074,17 +1996,6 @@ fn permission_status(events: &[LogEventRecord]) -> Option<String> {
             &["payload", "permissionDecision"],
         ],
     )
-    .or_else(|| {
-        let text = events
-            .iter()
-            .map(activity_haystack)
-            .collect::<Vec<_>>()
-            .join(" ");
-        ["denied", "blocked", "allowed", "approved", "requested"]
-            .iter()
-            .find(|needle| text.contains(**needle))
-            .map(|value| (*value).to_string())
-    })
 }
 
 fn exit_code(events: &[LogEventRecord]) -> Option<i64> {
@@ -1097,22 +2008,6 @@ fn exit_code(events: &[LogEventRecord]) -> Option<i64> {
     })
 }
 
-fn best_path_from_events(events: &[LogEventRecord]) -> Option<String> {
-    events.iter().find_map(|event| {
-        let text = format!("{} {}", event.summary, event.raw_preview);
-        text.match_indices("src\\")
-            .next()
-            .map(|(index, _)| {
-                text[index..]
-                    .split(['"', '\'', ',', '}', ' '])
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            })
-            .filter(|value| !value.is_empty())
-    })
-}
-
 fn raw_event_ref(event: &LogEventRecord) -> RuntimeRawEventRef {
     RuntimeRawEventRef {
         event_id: Some(event.event_id.clone()),
@@ -1120,61 +2015,6 @@ fn raw_event_ref(event: &LogEventRecord) -> RuntimeRawEventRef {
         line_number: Some(event.log_ref.line_number),
         byte_offset: Some(event.log_ref.byte_offset),
     }
-}
-
-fn stable_activity_id(
-    prefix: &str,
-    session_id: Option<&str>,
-    event: &LogEventRecord,
-    correlation: &Option<String>,
-) -> String {
-    [
-        prefix.to_string(),
-        session_id.unwrap_or("no-session").to_string(),
-        event
-            .run_id
-            .as_deref()
-            .or(event.request_id.as_deref())
-            .unwrap_or("no-run")
-            .to_string(),
-        correlation
-            .as_deref()
-            .unwrap_or("no-correlation")
-            .to_string(),
-        raw_position_key(event),
-    ]
-    .into_iter()
-    .map(|part| sanitize_id_part(&part))
-    .collect::<Vec<_>>()
-    .join(":")
-}
-
-fn raw_position_key(event: &LogEventRecord) -> String {
-    format!(
-        "{}:{}:{}",
-        event.log_ref.log_file_ref, event.log_ref.line_number, event.log_ref.byte_offset
-    )
-}
-
-fn sanitize_id_part(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn normalize_activity_session_part(activity_id: &str) -> String {
-    let mut parts = activity_id.split(':').collect::<Vec<_>>();
-    if parts.len() > 1 {
-        parts[1] = "no-session";
-    }
-    parts.join(":")
 }
 
 fn clean_event_title(event: &LogEventRecord) -> String {
@@ -1228,21 +2068,6 @@ fn severity_for_status(status: &str) -> &'static str {
     }
 }
 
-fn severity_for_log_event(event: &LogEventRecord) -> &'static str {
-    if is_error_activity_event(event) {
-        "error"
-    } else if event
-        .status
-        .as_deref()
-        .map(|status| severity_for_status(status) == "warning")
-        .unwrap_or(false)
-    {
-        "warning"
-    } else {
-        "info"
-    }
-}
-
 fn duration_ms(started_at: Option<&str>, finished_at: Option<&str>) -> Option<u64> {
     let start = chrono::DateTime::parse_from_rfc3339(started_at?).ok()?;
     let finish = chrono::DateTime::parse_from_rfc3339(finished_at?).ok()?;
@@ -1287,13 +2112,9 @@ fn activity_timeline_lines(
     activity: &RuntimeActivityItem,
     raw_events: &[LogEventDetail],
 ) -> Vec<String> {
-    let reasoning_count = raw_events
-        .iter()
-        .filter(|detail| activity_haystack(&detail.event).contains("reasoning"))
-        .count();
     let tool_event_count = raw_events
         .iter()
-        .filter(|detail| is_tool_activity_event(&detail.event))
+        .filter(|detail| storage_category(&detail.event.event_type) == "tools")
         .count();
     let mut lines = Vec::new();
     if let Some(started_at) = &activity.started_at {
@@ -1302,8 +2123,8 @@ fn activity_timeline_lines(
     if let Some(finished_at) = &activity.finished_at {
         lines.push(format!("Finished: {finished_at}"));
     }
-    if reasoning_count > 0 {
-        lines.push(format!("Reasoning: {reasoning_count} steps recorded"));
+    if let Some(duration) = activity.duration_ms {
+        lines.push(format!("Duration: {duration} ms"));
     }
     if tool_event_count > 0 {
         lines.push(format!("Tool events: {tool_event_count} raw events"));
@@ -1315,7 +2136,7 @@ fn activity_timeline_lines(
 }
 
 fn activity_technical_lines(activity: &RuntimeActivityItem) -> Vec<String> {
-    vec![
+    let mut lines = vec![
         format!("Activity id: {}", activity.id),
         format!("Kind: {:?}", activity.kind),
         format!(
@@ -1323,148 +2144,16 @@ fn activity_technical_lines(activity: &RuntimeActivityItem) -> Vec<String> {
             activity.status.as_deref().unwrap_or("not recorded")
         ),
         format!("Raw events: {}", activity.raw_event_refs.len()),
-    ]
+    ];
+    if let Some(runtime) = &activity.runtime {
+        lines.insert(2, format!("Runtime: {runtime}"));
+    }
+    lines
 }
 
 fn row_without_detail(mut event: LogEventRecord) -> LogEventRecord {
     event.safe_detail = Value::Null;
     event
-}
-
-fn session_correlation_ids(
-    paths: &CodeDwellerPaths,
-    session_id: &Option<String>,
-) -> CommandResult<Option<HashSet<String>>> {
-    let Some(session_id) = session_id.as_ref().filter(|value| !value.trim().is_empty()) else {
-        return Ok(None);
-    };
-    if session_id.contains('/') || session_id.contains('\\') || session_id.contains("..") {
-        return Err(CommandError::LogsFailed(
-            "session_id must be a saved session identifier".to_string(),
-        ));
-    }
-    let path = paths.sessions.join(format!("{session_id}.json"));
-    if !path.exists() {
-        return Ok(Some(HashSet::new()));
-    }
-    let value = serde_json::from_slice::<Value>(
-        &fs::read(&path)
-            .map_err(|error| CommandError::LogsFailed(format!("read session: {error}")))?,
-    )
-    .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
-    let mut ids = HashSet::new();
-    collect_session_correlation_ids(&value, &mut ids);
-    Ok(Some(ids))
-}
-
-fn collect_session_correlation_ids(value: &Value, ids: &mut HashSet<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, value) in map {
-                if matches!(key.as_str(), "requestId" | "runId" | "toolCallId") {
-                    if let Some(text) = value.as_str().filter(|text| !text.trim().is_empty()) {
-                        ids.insert(text.to_string());
-                    }
-                }
-                collect_session_correlation_ids(value, ids);
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                collect_session_correlation_ids(value, ids);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn matches_session(event: &LogEventRecord, ids: Option<&HashSet<String>>) -> bool {
-    let Some(ids) = ids else {
-        return true;
-    };
-    if ids.is_empty() {
-        return false;
-    }
-    [&event.request_id, &event.run_id, &event.tool_call_id]
-        .into_iter()
-        .any(|value| {
-            value
-                .as_ref()
-                .map(|value| ids.contains(value))
-                .unwrap_or(false)
-        })
-}
-
-fn matches_category(event: &LogEventRecord, category: &Option<String>) -> bool {
-    let Some(category) = category.as_ref().filter(|value| !value.trim().is_empty()) else {
-        return true;
-    };
-    let haystack = format!(
-        "{} {} {} {}",
-        event.event_type,
-        event.status.as_deref().unwrap_or_default(),
-        event.cause.as_deref().unwrap_or_default(),
-        event.summary
-    )
-    .to_ascii_lowercase();
-    match category.as_str() {
-        "errors" => {
-            haystack.contains("error")
-                || haystack.contains("fail")
-                || haystack.contains("panic")
-                || haystack.contains("timeout")
-        }
-        "tools" | "tool_calls" => haystack.contains("tool"),
-        "permissions" => haystack.contains("permission"),
-        "model_reasoning" | "model_inference" => {
-            haystack.contains("model")
-                || haystack.contains("inference")
-                || haystack.contains("llama")
-        }
-        "planner_task_board" => {
-            haystack.contains("plan")
-                || haystack.contains("planner")
-                || haystack.contains("taskboard")
-                || haystack.contains("task board")
-        }
-        "raw_events" => true,
-        _ => true,
-    }
-}
-
-fn category_for_event(event: &LogEventRecord) -> &'static str {
-    let haystack = format!(
-        "{} {} {} {}",
-        event.event_type,
-        event.status.as_deref().unwrap_or_default(),
-        event.cause.as_deref().unwrap_or_default(),
-        event.summary
-    )
-    .to_ascii_lowercase();
-    if haystack.contains("permission") {
-        "Permissions"
-    } else if haystack.contains("model")
-        || haystack.contains("inference")
-        || haystack.contains("llama")
-    {
-        "Model / inference"
-    } else if haystack.contains("plan")
-        || haystack.contains("planner")
-        || haystack.contains("taskboard")
-        || haystack.contains("task board")
-    {
-        "Planner / Task Board"
-    } else if haystack.contains("error")
-        || haystack.contains("fail")
-        || haystack.contains("panic")
-        || haystack.contains("timeout")
-    {
-        "Errors"
-    } else if haystack.contains("tool") {
-        "Tool calls"
-    } else {
-        "Raw events"
-    }
 }
 
 fn sorted_set(values: HashSet<String>) -> Vec<String> {
@@ -1473,7 +2162,11 @@ fn sorted_set(values: HashSet<String>) -> Vec<String> {
     values
 }
 
-fn list_log_files_for_paths(paths: &CodeDwellerPaths) -> CommandResult<LogsFileList> {
+// ---------------------------------------------------------------------------
+// Source log discovery and line parsing
+// ---------------------------------------------------------------------------
+
+pub fn list_log_files_for_paths(paths: &CodeDwellerPaths) -> CommandResult<LogsFileList> {
     let files = source_log_files(paths)?;
     let mut refs = files
         .iter()
@@ -1503,58 +2196,8 @@ fn list_log_files_for_paths(paths: &CodeDwellerPaths) -> CommandResult<LogsFileL
     Ok(LogsFileList {
         days,
         files: refs,
-        index_path: index_path(paths).to_string_lossy().to_string(),
+        index_path: db_path(paths).to_string_lossy().to_string(),
     })
-}
-
-fn ingest_file(
-    paths: &CodeDwellerPaths,
-    file: &Path,
-    events: &mut Vec<LogEventRecord>,
-    warnings: &mut Vec<LogIndexWarning>,
-) -> CommandResult<()> {
-    let handle = File::open(file)
-        .map_err(|error| CommandError::LogsFailed(format!("open log file: {error}")))?;
-    let mut reader = BufReader::new(handle);
-    let mut line = String::new();
-    let mut line_number = 0_u64;
-    let mut byte_offset = 0_u64;
-    let file_ref = log_file_ref(paths, file)?;
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| CommandError::LogsFailed(format!("read log line: {error}")))?;
-        if read == 0 {
-            break;
-        }
-        line_number += 1;
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            match serde_json::from_str::<Value>(trimmed) {
-                Ok(value) => {
-                    if is_indexable_log_value(&value) {
-                        events.push(record_from_value(
-                            value,
-                            LogSourceRef {
-                                log_file_ref: file_ref.clone(),
-                                line_number,
-                                byte_offset,
-                            },
-                        ));
-                    }
-                }
-                Err(error) => warnings.push(LogIndexWarning {
-                    warning_id: format!("logs-warning-{}", Uuid::new_v4()),
-                    message: format!("malformed JSONL line skipped: {error}"),
-                    log_file_ref: Some(file_ref.clone()),
-                    line_number: Some(line_number),
-                }),
-            }
-        }
-        byte_offset += read as u64;
-    }
-    Ok(())
 }
 
 fn is_indexable_log_value(value: &Value) -> bool {
@@ -1583,8 +2226,13 @@ fn record_from_value(value: Value, log_ref: LogSourceRef) -> LogEventRecord {
     let payload = value.get("payload").unwrap_or(&value);
     let correlation = value
         .get("correlation")
-        .or_else(|| payload.get("correlation"));
+        .or_else(|| payload.get("correlation"))
+        .or_else(|| value.get("correlationIds"));
     let provenance_correlation = provenance.get("correlationIds");
+    // Session identity comes only from the top-level stamp written by
+    // execution_stream — payload fields named `sessionId` belong to tools
+    // (e.g. knowledge-graph arguments) and must not be trusted here.
+    let session_id = string_at(&value, &["sessionId"]);
     let request_id = first_string(&[
         string_at(&value, &["requestId"]),
         string_at(payload, &["requestId"]),
@@ -1617,6 +2265,7 @@ fn record_from_value(value: Value, log_ref: LogSourceRef) -> LogEventRecord {
     let permission_decision_id = first_string(&[
         string_at(&value, &["permissionDecisionId"]),
         string_at(payload, &["permissionDecisionId"]),
+        string_at(&value, &["permissionId"]),
         string_at(payload, &["permissionId"]),
         correlation.and_then(|v| string_at(v, &["permissionDecisionId"])),
         correlation.and_then(|v| string_at(v, &["permissionId"])),
@@ -1659,6 +2308,7 @@ fn record_from_value(value: Value, log_ref: LogSourceRef) -> LogEventRecord {
         }),
         event_type,
         timestamp: string_at(&value, &["timestamp"]),
+        session_id,
         request_id,
         run_id,
         sequence,
@@ -1795,54 +2445,6 @@ fn string_at(value: &Value, path: &[&str]) -> Option<String> {
     current.as_str().map(str::to_string)
 }
 
-fn matches_option(actual: &Option<String>, expected: &Option<String>) -> bool {
-    expected
-        .as_ref()
-        .map(|expected| actual.as_deref() == Some(expected.as_str()))
-        .unwrap_or(true)
-}
-
-fn matches_text(actual: &str, expected: &Option<String>) -> bool {
-    expected
-        .as_ref()
-        .map(|expected| actual.eq_ignore_ascii_case(expected))
-        .unwrap_or(true)
-}
-
-fn shares(left: &Option<String>, right: &Option<String>) -> bool {
-    left.is_some() && left == right
-}
-
-fn compare_log_events(left: &LogEventRecord, right: &LogEventRecord) -> Ordering {
-    left.timestamp
-        .cmp(&right.timestamp)
-        .then_with(|| left.sequence.cmp(&right.sequence))
-        .then_with(|| left.log_ref.log_file_ref.cmp(&right.log_ref.log_file_ref))
-        .then_with(|| left.log_ref.line_number.cmp(&right.log_ref.line_number))
-}
-
-fn index_path(paths: &CodeDwellerPaths) -> PathBuf {
-    paths.logs.join("index").join("runtime-log-index.json")
-}
-
-fn read_index(paths: &CodeDwellerPaths) -> CommandResult<LogsIndexFile> {
-    let path = index_path(paths);
-    if !path.exists() {
-        return Ok(LogsIndexFile {
-            version: INDEX_VERSION,
-            built_at: Local::now().to_rfc3339(),
-            source_root: paths.logs.to_string_lossy().to_string(),
-            source_files: Vec::new(),
-            events: Vec::new(),
-            warnings: Vec::new(),
-        });
-    }
-    let bytes = fs::read(&path)
-        .map_err(|error| CommandError::LogsFailed(format!("read logs index: {error}")))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| CommandError::LogsFailed(format!("parse logs index: {error}")))
-}
-
 fn source_log_files(paths: &CodeDwellerPaths) -> CommandResult<Vec<PathBuf>> {
     if !paths.logs.exists() {
         return Ok(Vec::new());
@@ -1955,6 +2557,14 @@ mod tests {
         fs::write(path, format!("{body}\n")).unwrap();
     }
 
+    fn append_jsonl(path: &Path, values: &[serde_json::Value]) {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        for value in values {
+            writeln!(file, "{value}").unwrap();
+        }
+    }
+
     fn sample_runtime_event(event_id: &str, event_type: &str) -> serde_json::Value {
         json!({
             "schemaVersion": 1,
@@ -2012,6 +2622,47 @@ mod tests {
         assert_eq!(results.events[0].event_id, "event-a");
         assert_eq!(results.events[0].event_type, "ToolResult");
         assert!(results.events[0].summary.contains("tool failed"));
+    }
+
+    #[test]
+    fn query_ingests_incrementally_without_manual_rebuild() {
+        let paths = temp_paths("incremental");
+        let log = paths.logs.join("execution-2026-06-26.log");
+        write_jsonl(&log, &[sample_runtime_event("event-a", "ToolResult")]);
+
+        // No rebuild call: the first query must self-index.
+        let first = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(first.events.len(), 1);
+
+        // Appended lines are picked up by the next query via tail ingest.
+        append_jsonl(&log, &[sample_runtime_event("event-b", "ToolResult")]);
+        let second = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        assert_eq!(second.events.len(), 2);
+    }
+
+    #[test]
+    fn session_stamped_events_are_returned_without_a_session_file() {
+        let paths = temp_paths("session-stamp");
+        let mut stamped = sample_runtime_event("event-stamped", "ToolResult");
+        stamped["sessionId"] = json!("sess-123");
+        let other = sample_runtime_event("event-other", "ToolResult");
+        write_jsonl(
+            &paths.logs.join("execution-2026-06-26.log"),
+            &[stamped, other],
+        );
+
+        let results = query_logs_index_for_paths(
+            &paths,
+            LogsQuery {
+                session_id: Some("sess-123".to_string()),
+                ..LogsQuery::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(results.events.len(), 1);
+        assert_eq!(results.events[0].event_id, "event-stamped");
+        assert_eq!(results.events[0].session_id.as_deref(), Some("sess-123"));
     }
 
     #[test]
@@ -2074,54 +2725,6 @@ mod tests {
         assert!(!event_types.contains(&"reasoningStep"));
         assert!(event_types.contains(&"PermissionRequired"));
         assert!(event_types.contains(&"ToolResult"));
-    }
-
-    #[test]
-    fn logs_search_finds_action_log_records() {
-        let paths = temp_paths("action-search");
-        write_jsonl(
-            &paths.logs.join("action-log.jsonl"),
-            &[json!({
-                "type": "autonomousActionLogged",
-                "timestamp": "2026-06-26T12:00:00Z",
-                "requestId": "request-action",
-                "summary": "permission broker allowed knowledge lookup"
-            })],
-        );
-        rebuild_logs_index_for_paths(&paths).unwrap();
-
-        let results = query_logs_index_for_paths(
-            &paths,
-            LogsQuery {
-                text: Some("knowledge lookup".to_string()),
-                ..LogsQuery::default()
-            },
-        )
-        .unwrap();
-
-        assert_eq!(results.events.len(), 1);
-    }
-
-    #[test]
-    fn logs_search_finds_structured_failure_records() {
-        let paths = temp_paths("structured-failure");
-        write_jsonl(
-            &paths.logs.join("execution-2026-06-26.log"),
-            &[sample_runtime_event("event-failure", "StructuredFailure")],
-        );
-        rebuild_logs_index_for_paths(&paths).unwrap();
-
-        let results = query_logs_index_for_paths(
-            &paths,
-            LogsQuery {
-                text: Some("feedback_barrier".to_string()),
-                ..LogsQuery::default()
-            },
-        )
-        .unwrap();
-
-        assert_eq!(results.events.len(), 1);
-        assert_eq!(results.events[0].event_type, "StructuredFailure");
     }
 
     #[test]
@@ -2445,6 +3048,133 @@ mod tests {
     }
 
     #[test]
+    fn production_shaped_tool_events_pair_started_and_result() {
+        let paths = temp_paths("prod-shape");
+        // Flat toolCallStarted (permission-broker family) + enveloped toolResult,
+        // exactly as production writes them.
+        let started = json!({
+            "type": "toolCallStarted",
+            "timestamp": "2026-07-06T10:00:00-04:00",
+            "requestId": "chat-req-1",
+            "toolCallId": "call-1",
+            "toolName": "knowledge_query",
+            "status": "pending",
+            "origin": "agent-subprocess",
+            "seq": 1
+        });
+        let result = json!({
+            "eventId": "event-result-1",
+            "eventType": "toolResult",
+            "timestamp": "2026-07-06T10:00:03-04:00",
+            "requestId": "chat-req-1",
+            "runId": "chat-req-1",
+            "seq": 5,
+            "payload": {
+                "ok": true,
+                "toolCallId": "call-1",
+                "toolName": "knowledge_query",
+                "outputPreview": "output: hits found",
+                "permission": "allowed"
+            },
+            "provenance": { "kind": "not_app_intervention", "reason": "pass_through" }
+        });
+        write_jsonl(
+            &paths.logs.join("execution-2026-07-06.log"),
+            &[started, result],
+        );
+
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                category: Some("tools".to_string()),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(response.items.len(), 1);
+        let item = &response.items[0];
+        assert_eq!(item.title, "Tool executed: knowledge_query");
+        // payload.ok on the result wins over the started event's "pending".
+        assert_eq!(item.status.as_deref(), Some("success"));
+        assert!(item.summary.contains("Permission: allowed"));
+        assert_eq!(item.raw_event_refs.len(), 2);
+        assert_eq!(item.duration_ms, Some(3000));
+    }
+
+    #[test]
+    fn flint_runtime_is_carried_into_readable_tool_activity() {
+        let paths = temp_paths("flint-runtime");
+        let executed = json!({
+            "eventId": "event-flint-1",
+            "eventType": "toolExecuted",
+            "timestamp": "2026-07-13T10:00:00-04:00",
+            "requestId": "chat-req-flint",
+            "payload": {
+                "ok": true,
+                "toolCallId": "call-flint-1",
+                "toolName": "run_command",
+                "runtime": "flint",
+                "status": "success",
+                "targetView": { "summary": "bun test" },
+                "output": {
+                    "runtime": "flint",
+                    "command": "bun test",
+                    "exitCode": 0
+                }
+            }
+        });
+        write_jsonl(
+            &paths.logs.join("execution-2026-07-13.log"),
+            &[executed],
+        );
+
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                category: Some("tools".to_string()),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(response.items.len(), 1);
+        assert_eq!(response.items[0].runtime.as_deref(), Some("flint"));
+        assert_eq!(response.items[0].primary_value.as_deref(), Some("bun test"));
+    }
+
+    #[test]
+    fn activity_detail_roundtrips_from_listed_id() {
+        let paths = temp_paths("activity-detail");
+        let started = json!({
+            "type": "toolCallStarted",
+            "timestamp": "2026-07-06T10:00:00-04:00",
+            "requestId": "chat-req-1",
+            "toolCallId": "call-1",
+            "toolName": "read_file",
+            "seq": 1
+        });
+        write_jsonl(&paths.logs.join("execution-2026-07-06.log"), &[started]);
+
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                category: Some("tools".to_string()),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(response.items.len(), 1);
+
+        let detail = get_activity_detail_for_paths(&paths, &response.items[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.activity.kind, RuntimeActivityKind::ToolExecution);
+        assert_eq!(detail.raw_events.len(), 1);
+        assert!(!detail.where_it_happened.is_empty());
+    }
+
+    #[test]
     fn selected_session_returns_only_events_matching_persisted_request_ids() {
         let paths = temp_paths("session-filter");
         let mut session_event = sample_runtime_event("event-session", "ToolResult");
@@ -2489,6 +3219,30 @@ mod tests {
 
         assert_eq!(results.events.len(), 1);
         assert_eq!(results.events[0].event_id, "event-session");
+    }
+
+    #[test]
+    fn unlinkable_session_reports_explanatory_warning() {
+        let paths = temp_paths("session-unlinkable");
+        write_jsonl(
+            &paths.logs.join("execution-2026-06-26.log"),
+            &[sample_runtime_event("event-a", "ToolResult")],
+        );
+        // No session file on disk and no stamped events for this id.
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-missing".to_string()),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+
+        assert!(response.items.is_empty());
+        assert!(response
+            .warnings
+            .iter()
+            .any(|warning| warning.warning_id == "logs-session-unlinkable"));
     }
 
     #[test]
@@ -2715,5 +3469,91 @@ mod tests {
 
         assert_eq!(results.events.len(), 1);
         assert_eq!(results.events[0].event_type, "ToolResult");
+    }
+
+    #[test]
+    #[ignore = "manual probe against the local production data root"]
+    fn real_data_probe() {
+        let root = std::path::PathBuf::from("C:/Users/munii/.codedweller");
+        if !root.exists() {
+            return;
+        }
+        let paths =
+            CodeDwellerPaths::from_roots(root.clone(), "probe".to_string(), root.join("project"));
+        let start = std::time::Instant::now();
+        let report = rebuild_logs_index_for_paths(&paths).unwrap();
+        eprintln!(
+            "rebuild: {} events from {} files in {:?} ({} warnings)",
+            report.indexed_records,
+            report.source_files.len(),
+            start.elapsed(),
+            report.warning_count
+        );
+
+        let start = std::time::Instant::now();
+        let response = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                session_id: Some("sess-1783144413046032300".to_string()),
+                category: Some("tools".to_string()),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+        eprintln!(
+            "session tools query: {} items (count {}) in {:?}",
+            response.items.len(),
+            response.count,
+            start.elapsed()
+        );
+        for item in response.items.iter().take(5) {
+            eprintln!("  - {} | {} | {:?}", item.title, item.summary, item.status);
+        }
+
+        let start = std::time::Instant::now();
+        let all = list_session_activity_for_paths(
+            &paths,
+            LogsActivityQuery {
+                category: Some("overview".to_string()),
+                limit: Some(50),
+                ..LogsActivityQuery::default()
+            },
+        )
+        .unwrap();
+        eprintln!(
+            "all-session overview: {} of {} in {:?}; category counts {:?}",
+            all.items.len(),
+            all.count,
+            start.elapsed(),
+            all.facets.category_counts
+        );
+
+        // Incremental follow-up query should be near-instant.
+        let start = std::time::Instant::now();
+        let _ = query_logs_index_for_paths(&paths, LogsQuery::default()).unwrap();
+        eprintln!("warm re-query in {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn category_mapping_is_typed_not_substring_based() {
+        // A planner event whose *summary text* mentions tools must not land in
+        // the tools category — the event name decides.
+        assert_eq!(storage_category("taskBoardUpdated"), "planner");
+        assert_eq!(storage_category("toolCallStarted"), "tools");
+        assert_eq!(storage_category("permissionGranted"), "permissions");
+        assert_eq!(storage_category("modelRequestPrepared"), "model_reasoning");
+        assert_eq!(storage_category("assistantFinalized"), "model_reasoning");
+        assert_eq!(storage_category("errorOccurred"), "errors");
+        assert_eq!(storage_category("runStatusChanged"), "runtime");
+        assert_eq!(storage_category("browserNavigated"), "tools");
+        assert_eq!(
+            storage_severity("toolCriterionDeclarationFailed", None, None),
+            "error"
+        );
+        assert_eq!(
+            storage_severity("toolResult", Some("failed"), None),
+            "error"
+        );
+        assert_eq!(storage_severity("toolResult", None, None), "info");
     }
 }

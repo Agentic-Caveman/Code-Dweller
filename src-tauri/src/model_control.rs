@@ -275,17 +275,6 @@ pub async fn model_control_search_huggingface(
 }
 
 #[tauri::command]
-pub fn model_control_get_recommended(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<Vec<HuggingFaceExplorerResult>> {
-    let total_vram_gb = runtime_lanes::detection_hardware_summary(&app, paths.inner())
-        .map(|runtime| (hardware_from_runtime(&runtime).total_vram_mb as f64) / 1024.0)
-        .unwrap_or(0.0);
-    Ok(curated_explorer_results(total_vram_gb))
-}
-
-#[tauri::command]
 pub async fn model_control_list_gguf_files(
     hf_repo: String,
 ) -> CommandResult<Vec<ExplorerGgufFile>> {
@@ -311,6 +300,57 @@ pub async fn model_control_get_logo(
 ) -> CommandResult<Option<String>> {
     let paths = paths.inner().clone();
     Ok(fetch_provider_logo(&paths, &org, provider.as_deref(), family.as_deref()).await)
+}
+
+/// Permanently delete a local GGUF model file (and optionally its associated
+/// mmproj projector file). Ported from the Electron `modelsDelete` handler.
+/// Refuses while the model is loaded so the sidecar never loses its file
+/// out from under it; the frontend unloads first.
+#[tauri::command]
+pub fn model_control_delete_model(
+    paths: State<'_, CodeDwellerPaths>,
+    sidecar: State<'_, LlamaSidecarState>,
+    model_id: String,
+    delete_mmproj: Option<bool>,
+    mmproj_id: Option<String>,
+) -> CommandResult<Vec<String>> {
+    let paths = paths.inner();
+    let status = crate::sidecar::sidecar_status_snapshot(sidecar.inner());
+    if status.loaded && status.model_id == model_id {
+        return Err(CommandError::ModelControlFailed(
+            "Model is currently loaded — unload it before deleting.".to_string(),
+        ));
+    }
+    let mut deleted = Vec::new();
+    delete_local_model_file(paths, &model_id, &mut deleted)?;
+    if delete_mmproj.unwrap_or(false) {
+        if let Some(mmproj) = mmproj_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            delete_local_model_file(paths, mmproj, &mut deleted)?;
+        }
+    }
+    Ok(deleted)
+}
+
+fn delete_local_model_file(
+    paths: &CodeDwellerPaths,
+    model_id: &str,
+    deleted: &mut Vec<String>,
+) -> CommandResult<()> {
+    let target = paths.models.join(model_id);
+    if !crate::path_safety::contains(&paths.models, &target) {
+        return Err(CommandError::ModelControlFailed(format!(
+            "refusing to delete outside the models directory: {model_id}"
+        )));
+    }
+    if !target.is_file() {
+        return Err(CommandError::ModelControlFailed(format!(
+            "model file not found: {model_id}"
+        )));
+    }
+    fs::remove_file(&target)
+        .map_err(|error| CommandError::ModelControlFailed(format!("delete {model_id}: {error}")))?;
+    deleted.push(model_id.to_string());
+    Ok(())
 }
 
 #[tauri::command]
@@ -1422,6 +1462,8 @@ fn bundled_provider_logo(name: &str) -> Option<&'static [u8]> {
         "openai" | "chatgpt" => Some(include_bytes!("../resources/logos/openai.png")),
         "googleai" => Some(include_bytes!("../resources/logos/google-color.png")),
         "openrouter" => Some(include_bytes!("../resources/logos/openrouter.png")),
+        // The Grok Subscription card uses the xAI/Grok logo.
+        "xai" | "grok" => Some(include_bytes!("../resources/logos/grok.png")),
         _ => None,
     }
 }
@@ -1462,6 +1504,7 @@ fn provider_logo_url(name: &str) -> Option<&'static str> {
         "openrouter" => {
             Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/openrouter.png")
         }
+        "xai" | "grok" => Some("https://unpkg.com/@lobehub/icons-static-png@latest/dark/grok.png"),
         _ => None,
     }
 }

@@ -2,6 +2,7 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const SIDECAR_COMMANDS = {
   loadModel: "load_model",
+  cancelModelLoad: "cancel_model_load",
   unloadModel: "unload_model",
   getStatus: "sidecar_get_status",
   loadEmbeddingModel: "load_embedding_model",
@@ -13,8 +14,9 @@ export interface ModelProfile {
   tensorSplit?: number[] | null;
   ctxSize?: number;
   threads?: number;
+  /** Projector GGUF id; null/undefined = auto-match a sibling mmproj file in the model's folder at load time. */
   mmproj?: string | null;
-  /** Explicit model vision capability (native multimodal); null/undefined = unknown. */
+  /** Explicit model vision capability (native multimodal); null/undefined = unknown (backend fills it from the loaded server's reported modalities); false also disables mmproj auto-attach. */
   vision?: boolean | null;
   embeddingModelId?: string | null;
   embeddingMode?: boolean;
@@ -49,8 +51,10 @@ export interface SidecarStatus {
   recommendedParallel: number;
   chatTemplate?: string | null;
   chatTemplateCaps?: unknown;
-  /** Explicit vision capability from the loaded profile; null/undefined = unknown. */
+  /** Vision capability: explicit profile value, else the loaded server's self-reported modalities; null/undefined = unknown. */
   vision?: boolean | null;
+  /** Role the loaded model serves ("caveman" | "subagent" | "both"). */
+  role?: string | null;
 }
 
 export interface UnloadResult {
@@ -66,6 +70,12 @@ export interface UnloadResult {
 
 export async function loadModel(modelId: string, profile: ModelProfile): Promise<SidecarStatus> {
   return invoke<SidecarStatus>(SIDECAR_COMMANDS.loadModel, { modelId, profile });
+}
+
+// Abort an in-flight load: non-blocking (the load holds the lifecycle lock),
+// kills the launching llama-server process.
+export async function cancelModelLoad(): Promise<void> {
+  await invoke(SIDECAR_COMMANDS.cancelModelLoad);
 }
 
 export async function unloadModel(): Promise<UnloadResult> {

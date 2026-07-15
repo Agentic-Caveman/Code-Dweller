@@ -1,27 +1,38 @@
 @import "./spec-fonts.css";
 @import "tailwindcss";
 
+select {
+  color-scheme: dark;
+}
+
+select option {
+  background-color: #1a1a1c;
+  color: var(--text-primary);
+}
+
 :root {
-  --bg-base: #060d1a;
-  --bg-elevated: #0d1b2e;
-  --bg-surface: #142236;
-  --bg-hover: #1a2d45;
-  --border: #1e3352;
-  --border-active: #2a4a7f;
-  --accent-blue: #3a7bd5;
-  --accent-cyan: #4db8c8;
+  --bg-base: #101012;
+  --bg-elevated: #161619;
+  --bg-surface: #1c1c20;
+  --bg-hover: #252529;
+  --border: #2b2b30;
+  --border-active: #524a3a;
+  --accent-blue: #4f9dd9;
+  --accent-orange: #e8863c;
   --accent-gold: #c9a84c;
-  --text-primary: #d4e4f7;
-  --text-secondary: #7a9bbf;
-  --text-muted: #5a7fa7;
+  --accent-purple: #9b6bcf;
+  --accent-green: #3fae6a;
+  --text-primary: #e7e5e0;
+  --text-secondary: #a6a29a;
+  --text-muted: #7b7871;
   --status-green: #3dba6e;
   --status-red: #d95555;
-  --status-amber: #e08230;
-  --glass-bg: rgba(20, 34, 54, 0.55);
-  --glass-bg-strong: rgba(13, 27, 46, 0.72);
-  --glass-bg-faint: rgba(13, 27, 46, 0.30);
-  --glass-border: rgba(77, 184, 200, 0.12);
-  --glass-border-hi: rgba(77, 184, 200, 0.25);
+  --status-amber: #d9a53a;
+  --glass-bg: rgba(28, 28, 32, 0.55);
+  --glass-bg-strong: rgba(22, 22, 25, 0.72);
+  --glass-bg-faint: rgba(22, 22, 25, 0.30);
+  --glass-border: rgba(231, 229, 224, 0.12);
+  --glass-border-hi: rgba(var(--mode-accent-rgb), 0.25);
   --r-sm: 7px;
   --r-md: 12px;
   --r-lg: 20px;
@@ -29,8 +40,8 @@
   --font-body: 14px;
   --font-ui: 12px;
   --font-label: 10.5px;
-  --mode-accent: var(--accent-cyan);
-  --mode-accent-rgb: 77, 184, 200;
+  --mode-accent: var(--accent-orange);
+  --mode-accent-rgb: 232, 134, 60;
 
   font-family: Inter, sans-serif;
   color: var(--text-primary);
@@ -39,6 +50,57 @@
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+:root[data-theme="light"] {
+  --bg-base: #edf3fa;
+  --bg-elevated: #ffffff;
+  --bg-surface: #dfeaf5;
+  --bg-hover: #cfdeee;
+  --border: #b8cbe0;
+  --border-active: #7fa4cc;
+  --text-primary: #152235;
+  --text-secondary: #47627f;
+  --text-muted: #7890aa;
+  --status-green: #16834a;
+  --status-red: #c43d3d;
+  --status-amber: #ad6c15;
+  --glass-bg: rgba(223, 234, 245, 0.65);
+  --glass-bg-strong: rgba(255, 255, 255, 0.78);
+  --glass-bg-faint: rgba(255, 255, 255, 0.35);
+  --glass-border: rgba(21, 34, 53, 0.12);
+  color-scheme: light;
+}
+
+:root[data-theme="light"] select option {
+  background-color: #ffffff;
+  color: var(--text-primary);
+}
+
+:root[data-accent="blue"] {
+  --mode-accent: var(--accent-blue);
+  --mode-accent-rgb: 79, 157, 217;
+}
+
+:root[data-accent="purple"] {
+  --mode-accent: var(--accent-purple);
+  --mode-accent-rgb: 155, 107, 207;
+}
+
+:root[data-accent="green"] {
+  --mode-accent: var(--accent-green);
+  --mode-accent-rgb: 63, 174, 106;
+}
+
+:root[data-accent="gold"] {
+  --mode-accent: var(--accent-gold);
+  --mode-accent-rgb: 201, 168, 76;
+}
+
+:root[data-density="compact"] {
+  --font-body: 13px;
+  --font-ui: 11px;
+  --font-label: 9.5px;
 }
 
 *,
@@ -79,7 +141,7 @@ select:focus-visible,
 [role="menuitem"]:focus-visible,
 [role="menuitemradio"]:focus-visible,
 [tabindex]:not([tabindex="-1"]):focus-visible {
-  outline: 2px solid var(--accent-cyan);
+  outline: 2px solid var(--mode-accent);
   outline-offset: 2px;
 }
 
@@ -110,12 +172,12 @@ button[aria-disabled="true"] {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(77, 184, 200, 0.18);
+  background: rgba(231, 229, 224, 0.16);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(77, 184, 200, 0.35);
+  background: rgba(var(--mode-accent-rgb), 0.45);
 }
 
 .rail-scroll {
@@ -144,10 +206,10 @@ button[aria-disabled="true"] {
 @keyframes pulse-glow {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(77, 184, 200, 0.45);
+    box-shadow: 0 0 0 0 rgba(var(--mode-accent-rgb), 0.45);
   }
   50% {
-    box-shadow: 0 0 0 6px rgba(77, 184, 200, 0);
+    box-shadow: 0 0 0 6px rgba(var(--mode-accent-rgb), 0);
   }
 }
 
@@ -232,7 +294,7 @@ button[aria-disabled="true"] {
     --glass-bg-faint: Canvas;
     --glass-border: CanvasText;
     --glass-border-hi: CanvasText;
-    --accent-cyan: Highlight;
+    --accent-orange: Highlight;
     --accent-blue: Highlight;
     --accent-gold: ButtonText;
     --status-green: CanvasText;

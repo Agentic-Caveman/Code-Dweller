@@ -26,7 +26,7 @@ tauri-plugin-dialog = "2"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "blocking"] }
 tokio = { version = "1", features = ["macros", "process", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 tauri-plugin-store = "2.4.3"
 keyring = "3"
@@ -34,16 +34,32 @@ hmac = "0.12"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
+# Artifact preview: percent-encode/decode the html path carried in the
+# artifactpreview:// query string (already in-tree transitively via url).
+percent-encoding = "2"
 chromiumoxide = "0.9.1"
 futures-util = "0.3"
 portable-pty = "0.9.0"
 notify-debouncer-mini = "0.4"
 ignore = "0.4"
+regex = "1"
+# Runtime Logs index: incremental on-disk event store queried by the Logs workspace.
+rusqlite = { version = "0.32", features = ["bundled"] }
+# Voice engines: sherpa-onnx bindings (Parakeet STT, Kokoro TTS, Silero VAD),
+# audio playback, realtime cloud voice, and model-bundle unpacking.
+sherpa-rs = { version = "0.6", default-features = false, features = ["download-binaries", "tts"] }
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tar = "0.4"
+bzip2 = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+# MCP server spawning re-reads Path from the registry so a runtime installed
+# mid-session (winget Node/uv) is visible without an app relaunch.
+winreg = "0.55"
 # Pinned to the versions tauri 2.11's wry already links, so the WebView2
 # capture path shares the same COM bindings instead of duplicating them.
 webview2-com = "0.38"
@@ -51,6 +67,7 @@ windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
+  "Win32_Security_Cryptography",
 ] }
 keyring-core = "1"
 windows-native-keyring-store = { version = "1", default-features = false }
@@ -66,4 +83,5 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
 ] }

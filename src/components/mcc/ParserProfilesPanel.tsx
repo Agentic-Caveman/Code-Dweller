@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { RefreshCw, RotateCcw, SlidersHorizontal } from "lucide-react";
 import type { ParserHintState, ParserNamedHint, ParserProfile, ParserReasoningTagHint } from "../../ipc/parserProfiles";
 import { useParserProfilesStore } from "../../stores/parserProfilesStore";
+import { Dropdown } from "../ui/Dropdown";
 
 const OBS_LABELS: Record<string, string> = {
   ReasoningTagSeen: "Reasoning tag seen",
@@ -17,7 +18,7 @@ const OBS_LABELS: Record<string, string> = {
 };
 
 const STATE_COLOR: Record<ParserHintState, string> = {
-  promoted: "var(--accent-cyan)",
+  promoted: "var(--mode-accent)",
   candidate: "var(--status-amber)",
   observed: "var(--text-muted)",
   disabled: "var(--status-red)",
@@ -75,27 +76,26 @@ export function ParserProfilesPanel() {
         <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-4">
           <div className="rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-4">
             <div className="mb-4 flex items-center gap-2 text-[15px] font-semibold text-[var(--text-primary)]">
-              <SlidersHorizontal size={15} className="text-[var(--accent-cyan)]" />
+              <SlidersHorizontal size={15} className="text-[var(--mode-accent)]" />
               <span>Parser Profiles</span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <Dropdown
+                className="min-w-[280px] flex-1"
                 value={selectedValue}
-                onChange={(event) => void select(event.currentTarget.value || null)}
-                className="h-9 min-w-[280px] flex-1 rounded-[7px] border border-[var(--border)] bg-[var(--bg-base)] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none"
-              >
-                <option value="">{profiles.length ? "Select a parser profile" : "No profiles"}</option>
-                {profiles.map((profile) => (
-                  <option key={profile.profileKey} value={profile.profileKey}>
-                    {profile.provider} / {profile.modelId}
-                  </option>
-                ))}
-              </select>
+                onChange={(value) => void select(value || null)}
+                placeholder={profiles.length ? "Select a parser profile" : "No profiles"}
+                triggerClassName="h-9 rounded-[7px] px-3 text-[12px]"
+                options={profiles.map((profile) => ({
+                  value: profile.profileKey,
+                  label: `${profile.provider} / ${profile.modelId}`,
+                }))}
+              />
               <button
                 type="button"
                 onClick={() => void load()}
-                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-base)] px-3 text-[12px] font-semibold text-[var(--accent-cyan)]"
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[var(--bg-base)] px-3 text-[12px] font-semibold text-[var(--mode-accent)]"
               >
                 <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
                 Refresh
@@ -185,7 +185,7 @@ function ProfileHeader({
         <button
           type="button"
           onClick={onToggleEnabled}
-          className="rounded-[7px] border border-[var(--border)] bg-[var(--glass-bg-faint)] px-3 py-1.5 text-[11px] font-semibold text-[var(--accent-cyan)]"
+          className="rounded-[7px] border border-[var(--border)] bg-[var(--glass-bg-faint)] px-3 py-1.5 text-[11px] font-semibold text-[var(--mode-accent)]"
         >
           {profile.enabled ? "Disable" : "Enable"}
         </button>
@@ -238,7 +238,7 @@ function HintsSection<T extends ParserReasoningTagHint | ParserNamedHint>({
 function HintCard({ hint, label }: { hint: ParserReasoningTagHint | ParserNamedHint; label: string }) {
   const fillColor =
     hint.state === "promoted"
-      ? "var(--accent-cyan)"
+      ? "var(--mode-accent)"
       : hint.state === "candidate"
         ? "var(--status-amber)"
         : "var(--text-muted)";

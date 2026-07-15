@@ -8,18 +8,18 @@ import type { MarkStyle } from "../../lib/paintingGeometry";
  */
 
 const STROKE_COLORS: Array<{ value: string; label: string }> = [
-  { value: "#ff5c38", label: "Ink" },
-  { value: "#4db8c8", label: "Cyan" },
-  { value: "#e8c268", label: "Gold" },
-  { value: "#69c46f", label: "Green" },
-  { value: "#e05f5f", label: "Red" },
   { value: "#e8ecf1", label: "White" },
+  { value: "#9b6bcf", label: "Purple" },
+  { value: "#4f9dd9", label: "Blue" },
+  { value: "#3dba6e", label: "Green" },
+  { value: "#e8863c", label: "Orange" },
+  { value: "#e05f5f", label: "Red" },
 ];
 
 const BACKGROUND_COLORS: Array<{ value: string; label: string }> = [
   { value: "transparent", label: "None" },
   { value: "#ff5c3833", label: "Ink" },
-  { value: "#4db8c833", label: "Cyan" },
+  { value: "#e8863c33", label: "Orange" },
   { value: "#e8c26833", label: "Gold" },
   { value: "#69c46f33", label: "Green" },
   { value: "#e05f5f33", label: "Red" },
@@ -52,7 +52,7 @@ function Chip({
       onClick={onClick}
       className={`mono flex h-6 min-w-6 items-center justify-center rounded-[6px] border px-1 text-[9.5px] transition ${
         active
-          ? "border-[rgba(77,184,200,0.6)] bg-[rgba(77,184,200,0.16)] text-[var(--accent-cyan)]"
+          ? "border-[rgba(var(--mode-accent-rgb),0.6)] bg-[rgba(var(--mode-accent-rgb),0.16)] text-[var(--mode-accent)]"
           : "border-[var(--glass-border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
       }`}
     >
@@ -79,7 +79,7 @@ function Swatch({
       title={title}
       onClick={onClick}
       className={`h-6 w-6 rounded-[6px] border transition ${
-        active ? "border-[rgba(77,184,200,0.9)]" : "border-[var(--glass-border)] hover:border-[rgba(77,184,200,0.4)]"
+        active ? "border-[rgba(var(--mode-accent-rgb),0.9)]" : "border-[var(--glass-border)] hover:border-[rgba(var(--mode-accent-rgb),0.4)]"
       }`}
       style={
         none
@@ -92,7 +92,7 @@ function Swatch({
 
 export function StylePanel({ style, onChange }: { style: MarkStyle; onChange: (patch: Partial<MarkStyle>) => void }) {
   return (
-    <div className="w-[168px] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.94)] p-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.5)]">
+    <div className="w-[192px] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.94)] p-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.5)]">
       <Row label="Stroke">
         {STROKE_COLORS.map((entry) => (
           <Swatch
@@ -188,7 +188,7 @@ export function StylePanel({ style, onChange }: { style: MarkStyle; onChange: (p
           step={10}
           value={style.opacity}
           onChange={(event) => onChange({ opacity: Number(event.target.value) })}
-          className="w-full accent-[var(--accent-cyan)]"
+          className="w-full accent-[var(--mode-accent)]"
         />
       </Row>
     </div>

@@ -40,6 +40,7 @@ describe("buildLiveDiffRenderState", () => {
 
     expect(state.kind).toBe("git");
     expect(state.kind === "git" && state.lines.map((line) => line.type)).toContain("add");
+    expect(state.kind === "git" && state.files.map((file) => file.path)).toEqual(["src/App.tsx"]);
     expect(state.kind === "git" && state.scopeLabel).toBe("src/App.tsx");
   });
 
@@ -91,5 +92,26 @@ describe("buildLiveDiffRenderState", () => {
 
     expect(state.kind).toBe("pending");
     expect(state.kind === "pending" && state.scopedDiffs.map((diff) => diff.path)).toEqual(["src/App.tsx"]);
+  });
+
+  test("keeps the last valid git snapshot visible while a refresh is in flight or reports an error", () => {
+    const refreshing = buildLiveDiffRenderState({
+      pendingDiffs: [],
+      scope: null,
+      gitDiff: gitDiff("all", null),
+      gitDiffLoading: true,
+      gitDiffError: null,
+    });
+    const failedRefresh = buildLiveDiffRenderState({
+      pendingDiffs: [],
+      scope: null,
+      gitDiff: gitDiff("all", null),
+      gitDiffLoading: false,
+      gitDiffError: "refresh failed",
+    });
+
+    expect(refreshing.kind).toBe("git");
+    expect(refreshing.kind === "git" && refreshing.refreshing).toBe(true);
+    expect(failedRefresh.kind).toBe("git");
   });
 });

@@ -1,4 +1,4 @@
-use crate::{boot, paths::CodeDwellerPaths};
+use crate::paths::CodeDwellerPaths;
 use chrono::Local;
 use serde::Serialize;
 use std::{fs, io};
@@ -25,8 +25,10 @@ pub enum CommandError {
     InferenceFailed(String),
     ModelProfileFailed(String),
     EmbeddingFailed(String),
-    ChatFailed(String),
     TaskBoardFailed(String),
+    /// User-direct (or equivalent) create rejected because sub-agent execution
+    /// is unavailable. Wire code: SUBAGENT_EXECUTION_UNAVAILABLE.
+    SubagentExecutionUnavailable(String),
     CompactFailed(String),
     SessionFailed(String),
     SlashCommandFailed(String),
@@ -44,6 +46,9 @@ pub enum CommandError {
     SecretSessionFailed(String),
     LogsFailed(String),
     ParserProfileFailed(String),
+    SoulRegistryFailed(String),
+    SkillFailed(String),
+    McpFailed(String),
 }
 
 impl From<io::Error> for CommandError {
@@ -75,16 +80,6 @@ pub struct PanelRuntimePaths {
     panel_store_path: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CavemanPrompt {
-    content: String,
-    path: String,
-    data_root: String,
-    exists: bool,
-    timestamp: String,
-}
-
 /// Tauri invoke template for V3 commands:
 /// 1. Renderer calls a typed wrapper around `invoke()` from @tauri-apps/api/core.
 /// 2. Rust command accepts typed inputs and returns `CommandResult<T>`.
@@ -106,19 +101,6 @@ pub fn panel_get_runtime_paths(paths: State<'_, CodeDwellerPaths>) -> PanelRunti
             .to_string_lossy()
             .to_string(),
     }
-}
-
-#[tauri::command]
-pub fn chat_read_caveman(paths: State<'_, CodeDwellerPaths>) -> CommandResult<CavemanPrompt> {
-    let context = boot::boot_context_for_paths(paths.inner(), None, None)
-        .map_err(|error| CommandError::ChatFailed(format!("boot context failed: {error:?}")))?;
-    Ok(CavemanPrompt {
-        exists: context.exists,
-        content: context.content,
-        path: context.caveman_path,
-        data_root: context.data_root,
-        timestamp: context.timestamp,
-    })
 }
 
 fn write_verification_state(

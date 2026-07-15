@@ -11,7 +11,7 @@ use std::{
     process::Command,
     time::Instant,
 };
-use tauri::{AppHandle, State};
+use tauri::AppHandle;
 use tauri_plugin_store::StoreExt;
 
 const DEFAULT_MODEL_ESTIMATE_MB: u64 = 4096;
@@ -148,14 +148,6 @@ pub struct RuntimeLaunchResolution {
     pub cuda_visible_devices: Option<String>,
     pub nvidia_smi_status: String,
     pub detected_gpu_count: usize,
-}
-
-#[tauri::command]
-pub fn runtime_lane_get_state(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<RuntimeLaneState> {
-    runtime_lane_state(app, paths.inner(), DEFAULT_MODEL_ESTIMATE_MB)
 }
 
 pub fn initialize_runtime_lane(app: &AppHandle, paths: &CodeDwellerPaths) -> CommandResult<()> {

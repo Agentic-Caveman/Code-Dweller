@@ -70,13 +70,6 @@ const ERROR_META: Record<string, ErrorMeta> = {
 };
 
 function resolveErrorMeta(code: string, rawMessage: string): ErrorMeta {
-  if (code.startsWith("T03_RAPID_ERROR_")) {
-    return {
-      message: "Rapid-fire error test surfaced correctly.",
-      recovery: "No action needed; this is a T-03 verification event.",
-    };
-  }
-
   const cleanMessage = cleanErrorMessage(rawMessage);
   const meta = ERROR_META[code];
   if (!meta) return { message: cleanMessage || ERROR_META.UNKNOWN.message, recovery: null };
@@ -171,7 +164,7 @@ export function ErrorNotification() {
           data-error-module={notification.module}
           data-auto-dismiss-ms={DISMISS_AFTER_MS}
           role="alert"
-          className="overflow-hidden rounded-[8px] border border-[rgba(217,85,85,0.38)] bg-[rgba(20,18,28,0.94)] text-[var(--text-primary)] shadow-[0_16px_38px_rgba(0,0,0,0.45)] backdrop-blur-[20px]"
+          className="overflow-hidden rounded-[8px] border border-[rgba(217,85,85,0.38)] bg-[rgba(22,22,25,0.94)] text-[var(--text-primary)] shadow-[0_16px_38px_rgba(0,0,0,0.45)] backdrop-blur-[20px]"
         >
           <div className="flex items-start gap-3 px-3.5 py-3">
             <span className="mono mt-0.5 rounded-[5px] bg-[rgba(217,85,85,0.16)] px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.6px] text-[var(--status-red)]">

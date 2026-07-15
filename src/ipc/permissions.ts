@@ -2,7 +2,6 @@ import { invoke } from "../diagnostics/transitionInstrumentation";
 
 export const PERMISSION_COMMANDS = {
   getState: "permission_get_state",
-  request: "permission_request",
   respond: "permission_respond",
   revokeStanding: "permission_revoke_standing",
   acknowledgeTamper: "permission_acknowledge_tamper",
@@ -19,14 +18,6 @@ export type BrokerMode = "healthy" | "degraded" | "uninitialized";
 export interface PermissionRequestInput {
   actionType: string;
   description: string;
-}
-
-export interface PermissionRequestOutcome {
-  requestId: string;
-  actionType: string;
-  decision?: string | null;
-  prompted: boolean;
-  standing: boolean;
 }
 
 export interface PermissionRespondInput {
@@ -116,6 +107,7 @@ const DEFAULT_PROTECTED_POLICY_STATE: ProtectedPolicyStateView = {
     { key: "soul_boot", label: "Soul/boot files", policy: "prompt" },
     { key: "session_log", label: "Session/log app state", policy: "prompt" },
     { key: "secret", label: "Secret or credential state", policy: "prompt" },
+    { key: "messaging_bridge", label: "Messaging bridges (WhatsApp / Telegram / Discord)", policy: "prompt" },
     { key: "host_persistence", label: "Host persistence", policy: "prompt" },
     { key: "os_destructive", label: "OS-destructive operations", policy: "prompt" },
     { key: "unknown_command", label: "Unknown shell command", policy: "prompt" },
@@ -142,10 +134,6 @@ export async function permissionGetState(): Promise<PermissionStateSnapshot> {
       pending: [],
     };
   }
-}
-
-export async function permissionRequest(request: PermissionRequestInput): Promise<PermissionRequestOutcome> {
-  return invoke<PermissionRequestOutcome>(PERMISSION_COMMANDS.request, { request });
 }
 
 export async function permissionRespond(response: PermissionRespondInput): Promise<PermissionRespondResult> {

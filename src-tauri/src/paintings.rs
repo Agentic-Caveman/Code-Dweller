@@ -79,17 +79,28 @@ fn painting_file(paths: &CodeDwellerPaths, id: &str) -> Result<PathBuf, String> 
 
 fn read_document(path: &PathBuf) -> Result<PaintingDocument, String> {
     let raw = std::fs::read_to_string(path).map_err(|error| format!("read painting: {error}"))?;
-    serde_json::from_str::<PaintingDocument>(&raw).map_err(|error| format!("parse painting: {error}"))
+    serde_json::from_str::<PaintingDocument>(&raw)
+        .map_err(|error| format!("parse painting: {error}"))
 }
 
 fn summary_from(document: &PaintingDocument, id: &str) -> PaintingSummary {
     let painting = &document.painting;
-    let text = |key: &str| painting.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let text = |key: &str| {
+        painting
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     PaintingSummary {
         id: id.to_string(),
         title: {
             let title = text("title");
-            if title.is_empty() { "Untitled painting".to_string() } else { title }
+            if title.is_empty() {
+                "Untitled painting".to_string()
+            } else {
+                title
+            }
         },
         created_at: text("createdAt"),
         updated_at: text("updatedAt"),
@@ -142,9 +153,10 @@ pub fn painting_save(
     }
 
     let dir = painting_dir(&paths, &id)?;
-    std::fs::create_dir_all(dir.join("assets")).map_err(|error| format!("create painting dir: {error}"))?;
-    let serialized =
-        serde_json::to_string_pretty(&document).map_err(|error| format!("serialize painting: {error}"))?;
+    std::fs::create_dir_all(dir.join("assets"))
+        .map_err(|error| format!("create painting dir: {error}"))?;
+    let serialized = serde_json::to_string_pretty(&document)
+        .map_err(|error| format!("serialize painting: {error}"))?;
     std::fs::write(painting_file(&paths, &id)?, serialized)
         .map_err(|error| format!("write painting: {error}"))?;
     Ok(summary_from(&document, &id))
@@ -224,7 +236,9 @@ pub fn painting_read_asset(
 ) -> Result<String, String> {
     use base64::Engine;
     validate_id(&asset_id)?;
-    let file_path = painting_dir(&paths, &id)?.join("assets").join(format!("{asset_id}.png"));
+    let file_path = painting_dir(&paths, &id)?
+        .join("assets")
+        .join(format!("{asset_id}.png"));
     let bytes = std::fs::read(&file_path).map_err(|error| format!("read asset: {error}"))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
@@ -234,11 +248,7 @@ mod tests {
     use super::*;
 
     fn test_paths(dir: &std::path::Path) -> CodeDwellerPaths {
-        CodeDwellerPaths::from_roots(
-            dir.to_path_buf(),
-            "test".to_string(),
-            dir.to_path_buf(),
-        )
+        CodeDwellerPaths::from_roots(dir.to_path_buf(), "test".to_string(), dir.to_path_buf())
     }
 
     fn document(title: &str) -> PaintingDocument {
@@ -263,7 +273,10 @@ mod tests {
         assert_eq!(opened.painting["title"], "Round trip");
         assert_eq!(opened.painting["objects"][0]["kind"], "pen");
         assert_eq!(opened.painting["labelCounters"]["note"], 3);
-        assert_eq!(opened.painting["id"], serde_json::Value::String(saved.id.clone()));
+        assert_eq!(
+            opened.painting["id"],
+            serde_json::Value::String(saved.id.clone())
+        );
         assert!(opened.painting["createdAt"].as_str().unwrap().len() > 10);
     }
 
@@ -318,21 +331,36 @@ mod tests {
     }
 
     // Thin non-State wrappers so tests exercise the same logic the commands use.
-    fn save(paths: &CodeDwellerPaths, id: Option<String>, mut document: PaintingDocument) -> Result<PaintingSummary, String> {
+    fn save(
+        paths: &CodeDwellerPaths,
+        id: Option<String>,
+        mut document: PaintingDocument,
+    ) -> Result<PaintingSummary, String> {
         let id = match id {
-            Some(existing) => { validate_id(&existing)?; existing }
+            Some(existing) => {
+                validate_id(&existing)?;
+                existing
+            }
             None => uuid::Uuid::new_v4().to_string(),
         };
         document.schema_version = SCHEMA_VERSION;
-        let painting = document.painting.as_object_mut().ok_or("painting must be a JSON object")?;
+        let painting = document
+            .painting
+            .as_object_mut()
+            .ok_or("painting must be a JSON object")?;
         let now = chrono::Utc::now().to_rfc3339();
         painting.insert("id".to_string(), serde_json::Value::String(id.clone()));
-        painting.entry("createdAt".to_string()).or_insert_with(|| serde_json::Value::String(now.clone()));
+        painting
+            .entry("createdAt".to_string())
+            .or_insert_with(|| serde_json::Value::String(now.clone()));
         painting.insert("updatedAt".to_string(), serde_json::Value::String(now));
         let dir = painting_dir(paths, &id)?;
         std::fs::create_dir_all(dir.join("assets")).map_err(|e| e.to_string())?;
-        std::fs::write(painting_file(paths, &id)?, serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            painting_file(paths, &id)?,
+            serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(summary_from(&document, &id))
     }
 
@@ -342,9 +370,14 @@ mod tests {
 
     fn list(paths: &CodeDwellerPaths) -> Result<Vec<PaintingSummary>, String> {
         let mut summaries = Vec::new();
-        for entry in std::fs::read_dir(paintings_root(paths)).map_err(|e| e.to_string())?.flatten() {
+        for entry in std::fs::read_dir(paintings_root(paths))
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
             let id = entry.file_name().to_string_lossy().to_string();
-            if validate_id(&id).is_err() { continue; }
+            if validate_id(&id).is_err() {
+                continue;
+            }
             if let Ok(doc) = read_document(&entry.path().join("painting.json")) {
                 summaries.push(summary_from(&doc, &id));
             }
@@ -353,22 +386,35 @@ mod tests {
         Ok(summaries)
     }
 
-    fn save_asset(paths: &CodeDwellerPaths, id: &str, png_base64: &str) -> Result<PaintingAssetRef, String> {
+    fn save_asset(
+        paths: &CodeDwellerPaths,
+        id: &str,
+        png_base64: &str,
+    ) -> Result<PaintingAssetRef, String> {
         use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(png_base64.as_bytes()).map_err(|e| e.to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(png_base64.as_bytes())
+            .map_err(|e| e.to_string())?;
         let dir = painting_dir(paths, id)?.join("assets");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let asset_id = uuid::Uuid::new_v4().to_string();
         let file_path = dir.join(format!("{asset_id}.png"));
         std::fs::write(&file_path, &bytes).map_err(|e| e.to_string())?;
-        Ok(PaintingAssetRef { asset_id, file_path: file_path.to_string_lossy().to_string(), bytes: bytes.len() })
+        Ok(PaintingAssetRef {
+            asset_id,
+            file_path: file_path.to_string_lossy().to_string(),
+            bytes: bytes.len(),
+        })
     }
 
     fn read_asset(paths: &CodeDwellerPaths, id: &str, asset_id: &str) -> Result<String, String> {
         use base64::Engine;
         validate_id(asset_id)?;
-        let file_path = painting_dir(paths, id)?.join("assets").join(format!("{asset_id}.png"));
-        Ok(base64::engine::general_purpose::STANDARD.encode(std::fs::read(&file_path).map_err(|e| e.to_string())?))
+        let file_path = painting_dir(paths, id)?
+            .join("assets")
+            .join(format!("{asset_id}.png"));
+        Ok(base64::engine::general_purpose::STANDARD
+            .encode(std::fs::read(&file_path).map_err(|e| e.to_string())?))
     }
 
     fn base64_of(bytes: &[u8]) -> String {

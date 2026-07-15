@@ -18,6 +18,7 @@ const ALL_STATUSES: TaskStatus[] = [
   "needs_planning_review",
   "pending_agent_review",
   "failed_pending_review",
+  "awaiting_user_review",
   "pending_user_review",
   "blocked_pending_external_read_grant",
   "completed",
@@ -54,7 +55,10 @@ describe("taskStatusMeta", () => {
   test("severe red tone is reserved for failure/blocking states", () => {
     for (const status of ALL_STATUSES) {
       const severe = taskStatusMeta[status].cardClass.includes("217,85,85");
-      const isFailureState = status === "failed" || status === "failed_pending_review";
+      const isFailureState =
+        status === "failed" ||
+        status === "failed_pending_review" ||
+        status === "awaiting_user_review";
       expect(severe).toBe(isFailureState);
     }
   });
@@ -125,15 +129,26 @@ describe("taskCardControls", () => {
     expect(controls.archive).toBe(true);
   });
 
-  test("failed pending review exposes real failure-lane decisions", () => {
+  test("failure triage is lane-owned: no user decisions while the lane is deciding (spec I1)", () => {
     const controls = taskCardControls({ status: "failed_pending_review" });
+    expect(controls.retryFailure).toBe(false);
+    expect(controls.acceptPartialFailure).toBe(false);
+    expect(controls.abandonFailure).toBe(false);
+    expect(controls.insertPrerequisite).toBe(false);
+    expect(controls.verify).toBe(false);
+    expect(controls.rejectWithNotes).toBe(false);
+    expect(controls.archive).toBe(true);
+  });
+
+  test("awaiting user review exposes the real failure-lane decisions (spec I1)", () => {
+    const controls = taskCardControls({ status: "awaiting_user_review" });
     expect(controls.retryFailure).toBe(true);
     expect(controls.acceptPartialFailure).toBe(true);
     expect(controls.abandonFailure).toBe(true);
     expect(controls.insertPrerequisite).toBe(true);
     expect(controls.verify).toBe(false);
     expect(controls.rejectWithNotes).toBe(false);
-    expect(controls.archive).toBe(false);
+    expect(controls.archive).toBe(true);
   });
 
   test("terminal states expose safe archive only", () => {
@@ -157,7 +172,7 @@ describe("taskCardControls", () => {
     expect(controls.verify).toBe(false);
     expect(controls.rejectWithNotes).toBe(false);
     expect(controls.cancel).toBe(false);
-    expect(controls.archive).toBe(false);
+    expect(controls.archive).toBe(true);
     expect(controls.details).toBe(true);
   });
 

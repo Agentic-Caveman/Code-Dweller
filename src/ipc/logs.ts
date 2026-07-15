@@ -63,6 +63,7 @@ export interface LogEventRecord {
   eventId: string;
   eventType: string;
   timestamp?: string | null;
+  sessionId?: string | null;
   requestId?: string | null;
   runId?: string | null;
   sequence?: number | null;
@@ -148,6 +149,7 @@ export interface RuntimeActivityItem {
   runId?: string | null;
   requestId?: string | null;
   toolCallId?: string | null;
+  runtime?: string | null;
   title: string;
   summary: string;
   status?: string | null;
@@ -164,6 +166,7 @@ export interface LogsActivityFacets {
   categories: string[];
   statuses: string[];
   kinds: RuntimeActivityKind[];
+  categoryCounts?: Record<string, number>;
 }
 
 export interface LogsActivityResponse {

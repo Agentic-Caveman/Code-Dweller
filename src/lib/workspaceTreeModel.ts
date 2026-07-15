@@ -1,4 +1,4 @@
-import type { PendingDiff, WorkspaceFileEntry } from "../ipc/codeMode";
+import type { PendingDiff, WorkspaceDirectoryStat, WorkspaceFileEntry } from "../ipc/codeMode";
 
 export interface WorkspaceTreeFileNode {
   kind: "file";
@@ -42,20 +42,24 @@ function newFolder(name: string, path: string): MutableFolder {
   return { name, path, folders: new Map(), files: [] };
 }
 
-function finalizeFolder(folder: MutableFolder): WorkspaceTreeFolderNode {
+function finalizeFolder(
+  folder: MutableFolder,
+  directoryStats: ReadonlyMap<string, WorkspaceDirectoryStat>,
+): WorkspaceTreeFolderNode {
   const childFolders = [...folder.folders.values()]
-    .map(finalizeFolder)
+    .map((child) => finalizeFolder(child, directoryStats))
     .sort((left, right) => left.name.localeCompare(right.name));
   const childFiles = [...folder.files].sort((left, right) => left.name.localeCompare(right.name));
   const children: WorkspaceTreeNode[] = [...childFolders, ...childFiles];
+  const fullStat = directoryStats.get(folder.path);
   return {
     kind: "folder",
     name: folder.name,
     path: folder.path,
     children,
-    added: children.reduce((sum, child) => sum + child.added, 0),
-    removed: children.reduce((sum, child) => sum + child.removed, 0),
-    pending: children.some((child) => child.pending),
+    added: fullStat?.added ?? children.reduce((sum, child) => sum + child.added, 0),
+    removed: fullStat?.removed ?? children.reduce((sum, child) => sum + child.removed, 0),
+    pending: fullStat?.pending ?? children.some((child) => child.pending),
   };
 }
 
@@ -64,8 +68,24 @@ function finalizeFolder(folder: MutableFolder): WorkspaceTreeFolderNode {
  * (paths are root-relative with "/" separators). Folders sort before files;
  * both sort alphabetically within a level.
  */
-export function buildWorkspaceTreeNodes(files: WorkspaceFileEntry[]): WorkspaceTreeNode[] {
+export function buildWorkspaceTreeNodes(
+  files: WorkspaceFileEntry[],
+  directoryStats: WorkspaceDirectoryStat[] = [],
+): WorkspaceTreeNode[] {
   const root = newFolder("", "");
+  for (const stat of directoryStats) {
+    const segments = stat.path.split("/").filter(Boolean);
+    let cursor = root;
+    for (const segment of segments) {
+      const path = cursor.path ? `${cursor.path}/${segment}` : segment;
+      let next = cursor.folders.get(segment);
+      if (!next) {
+        next = newFolder(segment, path);
+        cursor.folders.set(segment, next);
+      }
+      cursor = next;
+    }
+  }
   for (const file of files) {
     const segments = file.path.split("/").filter(Boolean);
     if (segments.length === 0) continue;
@@ -90,7 +110,8 @@ export function buildWorkspaceTreeNodes(files: WorkspaceFileEntry[]): WorkspaceT
       modified: file.modified,
     });
   }
-  return finalizeFolder(root).children;
+  const statsByPath = new Map(directoryStats.map((stat) => [stat.path, stat]));
+  return finalizeFolder(root, statsByPath).children;
 }
 
 /** Files with pending or committed-but-unstaged changes, i.e. "touched" files. */

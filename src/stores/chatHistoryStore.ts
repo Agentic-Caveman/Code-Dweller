@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StoreApi, type UseBoundStore } from "zustand";
 import {
   loadGenerationConfig,
   saveGenerationConfig,
@@ -25,6 +25,7 @@ import {
   createSession as createSessionCommand,
   deleteAllSessions as deleteAllSessionsCommand,
   deleteSession as deleteSessionCommand,
+  inferSessionTitle as inferSessionTitleCommand,
   listSessions as listSessionsCommand,
   loadSession as loadSessionCommand,
   saveSession as saveSessionCommand,
@@ -34,13 +35,18 @@ import {
   type SessionMetadata } from "../ipc/sessions";
 
 import { agenticPlanIntake, describePlanResponse } from "../ipc/agenticPlanner";
-import { buildTaskStateContext, looksLikeTaskStateFollowUp, shouldUseAgenticPlanning } from "../lib/agenticTrigger";
+import { buildTaskStateContext, looksLikeTaskStateFollowUp, shouldRunPlanDirectClassifier, shouldUseAgenticPlanning } from "../lib/agenticTrigger";
 import {
-  AGENTIC_PLAN_JSON_GRAMMAR,
+  isSubagentExecutionAvailableFromInferenceStatus,
+  SUBAGENT_EXECUTION_UNAVAILABLE_NOTICE,
+} from "../lib/subagentExecutionAvailability";
+import { AGENTIC_PLANNING_SKILL_ID } from "../lib/slashCommands";
+import {
   buildPlanOnlyInstruction,
   routePlannerResponseWithReasoningRecovery,
 } from "../lib/agenticPlanParser";
 import { isModeNoticeText, modeNoticeText } from "../lib/modeTheme";
+import { acquireChatExecutionSlot } from "../lib/chatExecutionGate";
 
 import {
   compactRun,
@@ -49,13 +55,90 @@ import { formatError, useInferenceStreamStore, type InferenceStreamRun } from ".
 import { usePreferencesStore } from "./preferencesStore";
 import { useSessionUiStore } from "./sessionUiStore";
 import { useTaskBoardStore } from "./taskBoardStore";
-import { ttsSpeak } from "../ipc/tts";
+import { ttsStreamBegin, ttsStreamFeed, ttsStreamEnd, ttsStop } from "../ipc/tts";
+import { markTtsSpeaking, useTtsPlaybackStore } from "./ttsPlaybackStore";
+import { getSpokenText } from "../lib/speechRewrite";
+import { usePlanArtifactStore } from "./planArtifactStore";
+import {
+  createSpokenSentinelRouter,
+  stripSpokenBlocks,
+  type SpokenSentinelRouter,
+} from "../lib/spokenSentinel";
+
+// --- Streaming chat TTS -----------------------------------------------------
+// While an assistant reply streams, content deltas are fed to the backend
+// sentence chunker so audio starts after the first sentence instead of after
+// the whole reply. All IPC goes through one serialized queue (order matters),
+// and deltas are batched (~250 ms) so we don't invoke per token. The backend
+// gates on the chat-TTS toggle: when begin reports inactive, feeding stops.
+let ttsStreamActive = false;
+let ttsPendingDelta = "";
+let ttsFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let ttsIpcQueue: Promise<unknown> = Promise.resolve();
+
+const ttsEnqueueIpc = (op: () => Promise<unknown>) => {
+  ttsIpcQueue = ttsIpcQueue.then(op).catch(() => {
+    ttsStreamActive = false;
+  });
+};
+
+const ttsFlushPending = () => {
+  if (ttsFlushTimer) {
+    clearTimeout(ttsFlushTimer);
+    ttsFlushTimer = null;
+  }
+  if (!ttsPendingDelta) return;
+  const delta = ttsPendingDelta;
+  ttsPendingDelta = "";
+  ttsEnqueueIpc(() => ttsStreamFeed(delta));
+};
+
+const chatTtsStreamStart = () => {
+  ttsPendingDelta = "";
+  ttsStreamActive = true;
+  markTtsSpeaking(true);
+  ttsEnqueueIpc(async () => {
+    const status = await ttsStreamBegin();
+    if (!status.active) {
+      ttsStreamActive = false;
+      markTtsSpeaking(false);
+    }
+  });
+};
+
+const chatTtsStreamDelta = (delta: string) => {
+  if (!ttsStreamActive || !delta) return;
+  ttsPendingDelta += delta;
+  if (!ttsFlushTimer) ttsFlushTimer = setTimeout(ttsFlushPending, 250);
+};
+
+const chatTtsStreamFinish = () => {
+  if (!ttsStreamActive) return;
+  ttsFlushPending();
+  ttsStreamActive = false;
+  // Do NOT clear the speaking flag here: at stream-end the queued audio is still
+  // playing out. The backend `tts-playback-finished` event clears it when the
+  // speaker actually falls silent (see ttsPlaybackStore).
+  ttsEnqueueIpc(() => ttsStreamEnd());
+};
+
+const chatTtsStreamAbort = () => {
+  if (ttsFlushTimer) {
+    clearTimeout(ttsFlushTimer);
+    ttsFlushTimer = null;
+  }
+  ttsPendingDelta = "";
+  ttsStreamActive = false;
+  markTtsSpeaking(false);
+  ttsEnqueueIpc(() => ttsStop());
+};
 import { useStreamingMessageStore, finalAssistantContent, notifyStreamingMessage } from "./streamingMessageStore";
 import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
 import { createGenerationMetricsTracker } from "../lib/chatGenerationMetrics";
 import { normalizeToolTimeline, type ToolTimeline } from "../lib/toolTimeline";
 import { flushTimelineRun, submitOrdered } from "../lib/timelineSequencer";
 import type { EditPolicy } from "../ipc/codeMode";
+import { appendAgenticCompletionMessage } from "../lib/agenticCompletionModel";
 
 export type ChatRole = "user" | "assistant";
 export type ChatMessageStatus = "ready" | "streaming" | "stopped" | "error" | "notice";
@@ -242,6 +325,9 @@ export interface ChatTimelineMessage {
   reasoningContent?: string;
   previousResponse?: string;
   status: ChatMessageStatus;
+  /** Notice presentation: "chip" (centered pill, one-line status like mode
+   *  switches) vs "panel" (left-aligned markdown block for command output). */
+  noticeVariant?: "chip" | "panel";
   requestId?: string;
   noModel?: boolean;
   error?: string;
@@ -288,9 +374,15 @@ interface ChatSendOptions {
   persist?: boolean;
   /** User pressed "Send Anyway" on the vision warning — skip re-asking. */
   acceptVisionWarning?: boolean;
+  /**
+   * AGENTIC-PLAN-ENTRY-001: /agentic-planning forces the planning pipeline
+   * (hidden plan stream + backend intake) — no promotion gate, no classifier.
+   * Only honored in agentic/code modes.
+   */
+  forceAgenticPlanning?: boolean;
 }
 
-interface ChatHistoryStore {
+export interface ChatHistoryStore {
   sessionId: string | null;
   sessionCreatedAt: string | null;
   sessionUpdatedAt: string | null;
@@ -301,6 +393,10 @@ interface ChatHistoryStore {
   interactionMode: InteractionMode;
   workspaceRoot: string | null;
   editPolicy: EditPolicy;
+  /** /goal: session-scoped objective injected as a stable system-prompt block. */
+  sessionGoal: string | null;
+  /** PLAN-GATE-001: /plan armed — the next caveman send runs the plan-first workflow. */
+  planFirstArmed: boolean;
   modeEventSequence: number;
   messages: ChatTimelineMessage[];
   activeRequestId: string | null;
@@ -345,8 +441,21 @@ interface ChatHistoryStore {
   listSessions: () => Promise<SessionMetadata[]>;
   deleteSessionById: (sessionId: string) => Promise<DeleteSessionResult>;
   deleteAllSessions: () => Promise<DeleteAllSessionsResult>;
-  insertAssistantNotice: (content: string) => string;
+  insertAssistantNotice: (content: string, options?: { variant?: "chip" | "panel" }) => string;
+  appendAgenticCompletion: (
+    taskId: string,
+    hostMessageId: string | null,
+    content: string,
+  ) => Promise<string | null>;
+  setSessionGoal: (goal: string | null) => Promise<void>;
+  /** /plan: force the plan-first workflow on the next caveman message. */
+  armPlanFirst: () => void;
+  /** /skill: send a model turn carrying the skill body as an attachment chip. */
+  sendSkillMessage: (skill: { id: string; name: string; content: string }, args: string) => Promise<ChatSendResult>;
   stopActive: () => Promise<boolean>;
+  /** STEER-001: inject a user message into the running turn without stopping
+   *  it. Returns false when nothing is streaming. */
+  steerActive: (text: string) => Promise<boolean>;
   clearMessages: () => void;
   setIncognito: (active: boolean) => boolean;
   toggleIncognito: () => boolean;
@@ -507,8 +616,38 @@ function createSmartPasteAttachment(
     createdAt: Date.now() };
 }
 
-function buildSystemPrompt(cavemanPrompt: string, incognito: boolean): string {
-  return [cavemanPrompt.trim(), incognito ? INCOGNITO_SYSTEM_MESSAGE : ""]
+// Directive appended (only while read-aloud is on) so the model emits a
+// TTS-friendly rendering of its answer *before* the written answer, wrapped in
+// markers the frontend streams to the voice engine and strips from the visible
+// transcript. Stable across turns while the toggle stays on (mode flag, not
+// per-turn content), mirroring the incognito block.
+const SPOKEN_FIRST_SYSTEM_MESSAGE = [
+  "# Spoken Answer (read-aloud is on)",
+  "Begin every final answer with a spoken version wrapped exactly in ⟦SPOKEN⟧ and ⟦/SPOKEN⟧, then your normal written answer.",
+  "- The ⟦SPOKEN⟧ block comes FIRST, before any other text of your final answer.",
+  "- Inside it write natural, conversational prose meant to be heard: no markdown, no code, no lists, no tables, no URLs, no symbols. Describe code or data in a sentence instead of reproducing it. Keep it concise.",
+  "- After ⟦/SPOKEN⟧ write your full normal answer as usual (markdown is fine). Do not use the markers anywhere else.",
+  "- The markers and the spoken text are removed from what the reader sees; they only drive the voice. Do not mention them.",
+].join("\n");
+
+function buildSystemPrompt(
+  cavemanPrompt: string,
+  incognito: boolean,
+  sessionGoal: string | null = null,
+  autoReadAloud = false,
+): string {
+  // The goal is a single stable block: set once via /goal, identical on every
+  // turn until changed. Never per-turn content (that pattern sank the first
+  // skills attempt by mutating the system prompt continuously).
+  const goalBlock = sessionGoal?.trim()
+    ? `# Session Goal\n${sessionGoal.trim()}\nKeep every response aligned with this goal until the user changes or clears it.`
+    : "";
+  return [
+    cavemanPrompt.trim(),
+    incognito ? INCOGNITO_SYSTEM_MESSAGE : "",
+    autoReadAloud ? SPOKEN_FIRST_SYSTEM_MESSAGE : "",
+    goalBlock,
+  ]
     .filter(Boolean)
     .join("\n\n");
 }
@@ -835,6 +974,7 @@ export function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelin
     reasoningContent: message.reasoningContent,
     previousResponse: message.previousResponse,
     status: message.status === "streaming" ? "ready" : message.status || "ready",
+    noticeVariant: message.noticeVariant === "panel" ? "panel" : undefined,
     error: message.error,
     attachments: Array.isArray(message.attachments) ? message.attachments : undefined,
     // Rust validates on load; the frontend also normalizes legacy in-memory
@@ -875,7 +1015,57 @@ function nextEventSequence(state: ChatHistoryStore): number {
   return state.verificationSequence + 1;
 }
 
-export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
+/** TITLE-GEN-001: upgrade the derived first-message title to a model-generated
+ * one. Fired once, after the session's first exchange completes, as a
+ * fire-and-forget background generation the backend keeps out of the chat's
+ * context accounting. Any failure (model unloaded, unusable output, session
+ * switched away mid-flight) silently keeps the derived title. */
+async function upgradeSessionTitleInBackground(
+  store: StoreApi<ChatHistoryStore>,
+  sessionId: string,
+  userText: string,
+  assistantText: string,
+): Promise<void> {
+  const state = store.getState();
+  if (state.incognito || state.titleInferenceCalls > 0) return;
+  if (!userText.trim() || !assistantText.trim()) return;
+  store.setState((current) => ({ titleInferenceCalls: current.titleInferenceCalls + 1 }));
+  let title: string;
+  try {
+    ({ title } = await inferSessionTitleCommand(userText, assistantText));
+  } catch (error) {
+    console.warn("[chatHistory] session title inference failed; keeping derived title:", error);
+    return;
+  }
+  const current = store.getState();
+  // The user may have switched or deleted the session while the model ran.
+  if (current.sessionId !== sessionId || !title.trim()) return;
+  store.setState((state) => {
+    const sequence = nextEventSequence(state);
+    return {
+      sessionTitle: title,
+      titleEventSequence: sequence,
+      verificationSequence: sequence };
+  });
+  // Persist now unless a newer turn is streaming — its own end-of-turn save
+  // will carry the title (and saving mid-stream would serialize a partial
+  // assistant bubble).
+  if (!store.getState().isStreaming) {
+    await store.getState().saveCurrentSession().catch((error) => {
+      console.warn("[chatHistory] session title save failed:", error);
+      return undefined;
+    });
+  }
+}
+
+export type ChatHistoryStoreHook = UseBoundStore<StoreApi<ChatHistoryStore>>;
+
+/** Create an isolated chat-session runtime. The desktop uses the singleton
+ * below; messaging bridges use separate instances so background conversations
+ * never replace the session visible in the desktop UI. */
+export function createChatHistoryStore(): ChatHistoryStoreHook {
+  let store!: ChatHistoryStoreHook;
+  store = create<ChatHistoryStore>((set, get) => ({
   sessionId: null,
   sessionCreatedAt: null,
   sessionUpdatedAt: null,
@@ -886,6 +1076,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   interactionMode: "caveman",
   workspaceRoot: null,
   editPolicy: "ledger",
+  sessionGoal: null,
+  planFirstArmed: false,
   modeEventSequence: 0,
   messages: [],
   activeRequestId: null,
@@ -962,6 +1154,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       interactionMode: normalizeInteractionMode(session.interactionMode),
       workspaceRoot: session.workspaceRoot ?? null,
       editPolicy: normalizeEditPolicy(session.editPolicy),
+      sessionGoal: null,
       modeEventSequence: 0,
       messages: [],
       activeRequestId: null,
@@ -972,6 +1165,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       lastError: null,
       lastAgenticTaskId: null,
       sessionTitle: "",
+      titleInferenceCalls: 0,
       incognito: false,
       memoryBlocked: false,
       smartPasteModal: null,
@@ -1013,7 +1207,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       title: sessionTitleForSave(freshState),
       interactionMode: freshState.interactionMode,
       workspaceRoot: freshState.workspaceRoot,
-      editPolicy: freshState.editPolicy });
+      editPolicy: freshState.editPolicy,
+      sessionGoal: freshState.sessionGoal });
     set((current) => ({
       sessionId: saved.sessionId,
       sessionCreatedAt: saved.createdAt,
@@ -1041,6 +1236,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       interactionMode: normalizeInteractionMode(session.interactionMode),
       workspaceRoot: session.workspaceRoot ?? null,
       editPolicy: normalizeEditPolicy(session.editPolicy),
+      sessionGoal: session.sessionGoal ?? null,
       messages: session.messages.map(restoreSessionMessage).filter((message) => !isModeSwitchNotice(message)),
       activeRequestId: null,
       activeAssistantMessageId: null,
@@ -1050,6 +1246,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       lastError: null,
       lastAgenticTaskId: null,
       sessionTitle: displaySessionTitle(session.title),
+      titleInferenceCalls: 0,
       incognito: false,
       memoryBlocked: false,
       smartPasteModal: null,
@@ -1112,6 +1309,50 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     }
   },
 
+  armPlanFirst: () => set({ planFirstArmed: true }),
+  setSessionGoal: async (goal) => {
+    const normalized = goal?.trim() || null;
+    set({ sessionGoal: normalized });
+    // The goal is persisted with the session so it survives reload and rides
+    // every subsequent turn's system prompt (buildSystemPrompt reads it). Save
+    // is data-loss-bearing: surface failures rather than swallow.
+    await get().saveCurrentSession().catch((error) => {
+      console.error("[chatHistory] session save failed:", error);
+      return undefined;
+    });
+  },
+
+  sendSkillMessage: async (skill, args) => {
+    // AGENTIC-PLAN-ENTRY-001: the agentic planning skill is not a context
+    // attachment — its invocation IS a planning request. Route it through the
+    // same hidden plan stream + agenticPlanIntake the automatic promoter uses,
+    // so the plan lands on the Task Board instead of rendering planner JSON as
+    // the answer. The slash layer guards empty requests and caveman mode.
+    if (skill.id === AGENTIC_PLANNING_SKILL_ID && args.trim() && get().interactionMode !== "caveman") {
+      return get().sendMessage(args.trim(), { forceAgenticPlanning: true });
+    }
+    // A skill invocation renders as a compact chip in the transcript, not a
+    // 4KB markdown dump: the body rides as a context attachment (full text, no
+    // RAG — leaving rag undefined means prepareAttachmentsForSend passes it
+    // through and attachmentModelContext emits the whole body). The visible
+    // bubble is just the user's freeform args (or a short default). Cost is
+    // paid exactly once, on this turn — no system-prompt mutation, no pin
+    // state (the lesson from the previous slash/skills attempt).
+    const attachment: SmartPasteAttachment = {
+      id: createChatMessageId("skill-attachment"),
+      filename: `skill:${skill.id}`,
+      text: skill.content,
+      characterCount: skill.content.length,
+      mode: "context",
+      createdAt: Date.now(),
+      kind: "document",
+      displayLabel: `▶ skill: ${skill.name}`,
+    };
+    const trimmedArgs = args.trim();
+    const visible = trimmedArgs || `Apply the "${skill.name}" skill.`;
+    return get().sendMessage(visible, { attachments: [attachment] });
+  },
+
   listSessions: () => listSessionsCommand(),
 
   deleteSessionById: async (sessionId) => {
@@ -1140,6 +1381,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         lastError: null,
         lastAgenticTaskId: null,
         sessionTitle: "",
+        titleInferenceCalls: 0,
         smartPasteModal: null,
         smartPasteAttachments: [],
         smartPasteError: null,
@@ -1175,6 +1417,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       lastError: null,
       lastAgenticTaskId: null,
       sessionTitle: "",
+      titleInferenceCalls: 0,
       smartPasteModal: null,
       smartPasteAttachments: [],
       smartPasteError: null,
@@ -1183,16 +1426,43 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   },
 
 
-  insertAssistantNotice: (content) => {
+  insertAssistantNotice: (content, options) => {
     const messageId = createChatMessageId("assistant");
     const message: ChatTimelineMessage = {
       id: messageId,
       role: "assistant",
       content,
       status: "notice",
+      noticeVariant: options?.variant,
       createdAt: Date.now() };
     set((state) => ({
       messages: [...state.messages, message] }));
+    return messageId;
+  },
+
+  appendAgenticCompletion: async (taskId, hostMessageId, content) => {
+    const normalizedTaskId = taskId.trim();
+    let messageId: string | null = null;
+    set((state) => {
+      const appended = appendAgenticCompletionMessage(state.messages, {
+        taskId: normalizedTaskId,
+        hostMessageId,
+        content,
+        createId: () => createChatMessageId("assistant"),
+      });
+      messageId = appended.messageId;
+      if (!messageId) return state;
+      return {
+        messages: appended.messages,
+        lastAgenticTaskId: normalizedTaskId,
+      };
+    });
+    if (messageId) {
+      await get().saveCurrentSession().catch((error) => {
+        console.error("[chatHistory] agentic completion save failed:", error);
+        return undefined;
+      });
+    }
     return messageId;
   },
 
@@ -1250,6 +1520,8 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   },
 
   sendMessage: async (content, options = {}) => {
+    const releaseExecutionSlot = await acquireChatExecutionSlot();
+    try {
     const trimmed = content.trim();
     const pendingAttachments = options.attachments ?? get().smartPasteAttachments;
     const userContent = trimmed || (pendingAttachments.length > 0 ? "Attached context." : "");
@@ -1259,6 +1531,14 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     if (get().isStreaming) {
       throw new Error("A chat response is already streaming.");
     }
+
+    // NEW-SESSION-LIVE-001: establish the desktop session before the inference
+    // run starts. Previously a send from the welcome screen stayed sessionless
+    // until the end-of-turn save, so live tool/permission events had no session
+    // identity and the UI could remain on the empty state until the final
+    // answer. Incognito deliberately remains ephemeral and creates no saved
+    // session solely because a message was sent.
+    if (!get().incognito) await get().ensureSession();
 
     const baseMessages = options.baseMessages ?? get().messages;
     const firstUserInBase = baseMessages.some((message) => message.role === "user");
@@ -1297,10 +1577,71 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
     // run a hidden classifier. The classifier then chooses plan vs direct with a
     // single forced function call, so the real chat turn never carries both the
     // plan format and the full live tool registry at once.
+    const planFirstArmedNow = get().planFirstArmed;
+    // Sub-agent execution availability: role "both" OR complete separate route
+    // (non-empty subagentModelId + subagentRoute). subagentModelId alone is not enough.
+    const subagentExecutionAvailable = isSubagentExecutionAvailableFromInferenceStatus(status);
+    // AGENTIC-PLAN-ENTRY-001: /agentic-planning invocations force the planning
+    // pipeline directly — no promotion gate, no classifier, no plan-first gate.
+    // Without sub-agent availability, append the exact notice, persist, and stop.
+    const forcePlanning =
+      options.forceAgenticPlanning === true && (mode === "agentic" || mode === "code");
     const promotePlanning =
       (mode === "agentic" || mode === "code") &&
       status.loaded &&
+      !forcePlanning &&
+      !planFirstArmedNow &&
+      subagentExecutionAvailable &&
       shouldUseAgenticPlanning({ mode, message: userContent, tasks: useTaskBoardStore.getState().tasks });
+    const classifyCavemanPlanDirect =
+      mode === "caveman" &&
+      status.loaded &&
+      !planFirstArmedNow &&
+      shouldRunPlanDirectClassifier({ mode, message: userContent });
+    // PLAN-GATE-001: /plan arms the backend plan-first workflow for the next
+    // send in every interaction mode; automatic work signals must classify
+    // first. The armed flag is consumed only when a model is loaded, so /plan
+    // survives a no-model turn instead of being silently discarded.
+    // When automatic promotion is unavailable, continue through plan-first CAVEMAN
+    // behavior (planFirstArmed still honored; classifier/agentic planning skipped).
+    let planFirstRequested = status.loaded && !forcePlanning && planFirstArmedNow;
+    if (planFirstArmedNow && status.loaded) set({ planFirstArmed: false });
+
+    if (forcePlanning && !subagentExecutionAvailable) {
+      const assistantMessage: ChatTimelineMessage = {
+        id: createChatMessageId("assistant"),
+        role: "assistant",
+        content: SUBAGENT_EXECUTION_UNAVAILABLE_NOTICE,
+        status: "notice",
+        noticeVariant: "panel",
+        previousResponse: options.assistantPreviousResponse,
+        createdAt: Date.now() };
+      set({
+        messages: [...baseMessages, userMessage, assistantMessage],
+        smartPasteAttachments: [],
+        smartPasteError: null,
+        lastError: null,
+        lastPayloadMessages: [],
+        lastCavemanPrompt: null });
+      if (options.persist !== false) {
+        await get().saveCurrentSession().catch((error) => {
+        // Session save is data-loss-bearing: surface rather than swallow.
+        console.error("[chatHistory] session save failed:", error);
+        return undefined;
+      });
+      }
+      return {
+        kind: "error",
+        requestId: null,
+        assistantMessageId: assistantMessage.id,
+        payloadMessages: [],
+        cavemanPrompt: null,
+        run: null,
+        stopped: false,
+        contentLength: 0,
+        reasoningLength: 0,
+        noModelMessage: SUBAGENT_EXECUTION_UNAVAILABLE_NOTICE };
+    }
 
     if (!status.loaded) {
       const assistantMessage: ChatTimelineMessage = {
@@ -1367,13 +1708,17 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       requestId,
       status,
     });
-    let planningMode: "plan" | "direct" = "direct";
-    if (promotePlanning) {
+    let planningMode: "plan" | "direct" = forcePlanning ? "plan" : "direct";
+    if (promotePlanning || classifyCavemanPlanDirect) {
       try {
         planningMode = await classifyAgenticPlanningMode(userContent);
       } catch (error) {
         set({ lastError: formatError(error) });
       }
+    }
+    if (classifyCavemanPlanDirect && planningMode === "plan") {
+      planFirstRequested = true;
+      planningMode = "direct";
     }
     const assistantMessage: ChatTimelineMessage = {
       id: createChatMessageId("assistant"),
@@ -1386,8 +1731,9 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       answerStarted: false,
       createdAt: Date.now() };
     const nextMessages = [...baseMessages, userMessage, assistantMessage];
+    const autoReadAloud = useTtsPlaybackStore.getState().autoReadAloud;
     let payloadMessages = buildPayloadMessages(
-      buildSystemPrompt(cavemanPrompt.content, get().incognito),
+      buildSystemPrompt(cavemanPrompt.content, get().incognito, get().sessionGoal, autoReadAloud),
       nextMessages,
       status.supportsVision === true,
     );
@@ -1423,6 +1769,11 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
 
     let streamingContentRef = "";
     let streamingReasoningRef = "";
+    // Spoken-first read-aloud: when set, content tokens are routed through the
+    // sentinel splitter so the ⟦SPOKEN⟧ block streams to the voice engine while
+    // its text is kept out of the visible transcript. Assigned before the final
+    // answer stream (not the hidden planner stream) only when read-aloud is on.
+    let spokenRouter: SpokenSentinelRouter | null = null;
     const appendToken = (payload: InferenceTokenPayload) => {
       const token = payload.token;
       // Apply tokens in backend per-run seq order (TIMELINE-ORDER-001) through
@@ -1435,7 +1786,13 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         if (payload.kind === "reasoning") {
           streamingReasoningRef += token;
         } else if (payload.kind !== "toolCall") {
-          streamingContentRef += token;
+          if (spokenRouter) {
+            // The router appends visible prose to streamingContentRef via its
+            // onVisible sink and feeds the spoken block to the voice engine.
+            spokenRouter.push(token);
+          } else {
+            streamingContentRef += token;
+          }
         }
         notifyStreamingMessage(assistantMessage.id, streamingContentRef, streamingReasoningRef);
       });
@@ -1451,6 +1808,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         maxTokens: (!rawParams.maxTokens || rawParams.maxTokens <= 0)
           ? (status.contextMax > 0 ? status.contextMax : undefined)
           : rawParams.maxTokens,
+        planFirst: planFirstRequested || undefined,
       };
       if (planningMode === "plan") {
         const plannerRequestId = createInferenceRequestId("agentic-plan-stage");
@@ -1463,7 +1821,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
             ...resolvedParams,
             temperature: 0.2,
             enableTools: false,
-            grammar: AGENTIC_PLAN_JSON_GRAMMAR,
+            agenticPlan: true,
             maxTokens: resolvedParams.maxTokens,
           },
           plannerRequestId,
@@ -1547,6 +1905,14 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
             return undefined;
           });
           await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
+          // TITLE-GEN-001: planning turns complete here, so the first-exchange
+          // title upgrade fires from this path too.
+          if (!firstUserInBase) {
+            const titleSessionId = get().sessionId;
+            if (titleSessionId) {
+              void upgradeSessionTitleInBackground(store, titleSessionId, userContent, summary);
+            }
+          }
         }
         return {
           kind: "streamed",
@@ -1558,6 +1924,22 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           stopped: false,
           contentLength: summary.length,
           reasoningLength: planRun.reasoningContent.length };
+      }
+      // Spoken-first read-aloud: when the toggle is on, route the final answer's
+      // tokens through the sentinel splitter. The model emits a ⟦SPOKEN⟧ block
+      // first; the router streams that block's text to the voice engine (audio
+      // starts while the prose is still arriving) and keeps it out of the visible
+      // transcript. If the model omits the block, nothing is spoken here and the
+      // post-turn rewrite fallback below covers it.
+      if (autoReadAloud) {
+        spokenRouter = createSpokenSentinelRouter({
+          onVisible: (text) => {
+            streamingContentRef += text;
+          },
+          onSpokenStart: () => chatTtsStreamStart(),
+          onSpokenDelta: (text) => chatTtsStreamDelta(text),
+          onSpokenEnd: () => chatTtsStreamFinish(),
+        });
       }
       const run = await useInferenceStreamStore
         .getState()
@@ -1573,6 +1955,9 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
           interactionMode: mode });
       flushTimelineRun(requestId);
       const stopped = run.done?.finishReason === "abort";
+      // Flush any spoken text the router was holding and close an open ⟦SPOKEN⟧
+      // block so the tail audio plays out (skipped on abort — that path stops).
+      if (!stopped) spokenRouter?.finish();
       const generationMetrics = generationMetricsTracker.complete(Date.now());
       const streaming = useStreamingMessageStore.getState();
       // Model-facing content is the post-flush slice only: any pre-tool prose was
@@ -1590,7 +1975,10 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       // mode returned above after hidden plan generation and backend intake.
       const finalToolTimelineItems =
         get().messages.find((message) => message.id === assistantMessage.id)?.toolTimeline?.items.length ?? 0;
-      const strippedContent = finalStreamContent;
+      // Belt-and-suspenders: remove any ⟦SPOKEN⟧ block from the saved answer. The
+      // live router already hides it from the display, but the final content is
+      // reconstructed from raw model output, which still carries the markers.
+      const strippedContent = stripSpokenBlocks(finalStreamContent);
       const finalizedContent = finalizeVisibleAssistantContent({
         visibleContent: strippedContent,
         reasoningContent: finalStreamReasoning,
@@ -1609,8 +1997,35 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         activeAssistantMessageId: null,
         isStreaming: false }));
       const finalMessage = get().messages.find((message) => message.id === assistantMessage.id);
+      if (stopped) {
+        chatTtsStreamAbort();
+      } else if (ttsStreamActive) {
+        // Safety: the router normally closes the stream via onSpokenEnd already.
+        chatTtsStreamFinish();
+      } else if (
+        autoReadAloud &&
+        !(spokenRouter?.sawSpokenBlock() ?? false) &&
+        finalMessage?.content
+      ) {
+        // The model didn't emit a ⟦SPOKEN⟧ block (older model, or it ignored the
+        // instruction), so fall back to the post-turn spoken-rewrite pass. The
+        // spoken-first path already streamed audio during the answer; this only
+        // runs when that didn't happen. Fire-and-forget so save / auto-compact
+        // aren't blocked; getSpokenText falls back to the client-side sanitizer.
+        const spokenSource = finalMessage.content;
+        const spokenMessageId = finalMessage.id;
+        void getSpokenText(spokenSource).then((spoken) => {
+          if (spoken.trim()) void useTtsPlaybackStore.getState().speakText(spoken, spokenMessageId);
+        });
+      }
+      // Answer-content artifact recognition (all modes, direct or agentic). This
+      // is the non-planning path — agentic-planning turns returned earlier and
+      // surface deliverables via the richer implementationSummaryCreated event,
+      // so this never runs for them. Additive/deduped in the store, so a direct
+      // chat that writes a file into the run output roots gets an Artifacts card
+      // and auto-opens the tab, exactly like an agentic run.
       if (!stopped && finalMessage?.content) {
-        void ttsSpeak(finalMessage.content, "chat").catch(() => undefined);
+        usePlanArtifactStore.getState().recognizeAnswerDeliverables(finalMessage.content);
       }
       if (options.persist !== false) {
         await get().saveCurrentSession().catch((error) => {
@@ -1620,6 +2035,19 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
       });
         if (!stopped) {
           await maybeRunAutoCompactAt75(() => get().runCompact("auto"), get().contextSize).catch(() => undefined);
+        }
+        // TITLE-GEN-001: the session's first completed exchange upgrades the
+        // derived title with a background model-generated one.
+        if (!firstUserInBase && !stopped) {
+          const titleSessionId = get().sessionId;
+          if (titleSessionId) {
+            void upgradeSessionTitleInBackground(
+              store,
+              titleSessionId,
+              userContent,
+              finalMessage?.content ?? run.content,
+            );
+          }
         }
       }
       return {
@@ -1663,10 +2091,39 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
         contentLength: 0,
         reasoningLength: 0 };
     }
+    } finally {
+      releaseExecutionSlot();
+    }
+  },
+
+  steerActive: async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    const accepted = await useInferenceStreamStore.getState().steerActive(trimmed);
+    if (!accepted) return false;
+    // Mirror what the backend injected: a plain user message, placed before
+    // the streaming assistant bubble so the transcript order matches what the
+    // model actually saw (steer arrived before the final answer).
+    const steerMessage: ChatTimelineMessage = {
+      id: createChatMessageId("user"),
+      role: "user",
+      content: trimmed,
+      status: "ready",
+      createdAt: Date.now() };
+    set((state) => {
+      const activeId = state.activeAssistantMessageId;
+      const index = activeId ? state.messages.findIndex((message) => message.id === activeId) : -1;
+      if (index < 0) return { messages: [...state.messages, steerMessage] };
+      const messages = [...state.messages];
+      messages.splice(index, 0, steerMessage);
+      return { messages };
+    });
+    return true;
   },
 
   stopActive: async () => {
     const assistantMessageId = get().activeAssistantMessageId;
+    chatTtsStreamAbort();
     const cancelled = await useInferenceStreamStore.getState().cancelActive();
     if (cancelled && assistantMessageId) {
       set((state) => ({
@@ -1940,3 +2397,7 @@ export const useChatHistoryStore = create<ChatHistoryStore>((set, get) => ({
   clearPendingAnchor: () => {
     set({ pendingAnchorUserMessageId: null });
   } }));
+  return store;
+}
+
+export const useChatHistoryStore = createChatHistoryStore();

@@ -90,6 +90,7 @@ fn seed_default_files(
     // Upgrade any exact probe-placeholder worker prompts left by the old
     // sub-agent probe to the real defaults before seeding fills the rest.
     let _migrated = migrate_probe_placeholder_prompts(paths)?;
+    let _upgraded = migrate_superseded_default_prompts(paths)?;
     let seeded_cavemen = seed_cavemen_prompts(paths)?;
     // Soul manifests come after the worker prompts so the default markdown
     // exists; the orphan-manifest pass then skips ids that already have one.
@@ -147,8 +148,13 @@ fn seed_knowledge_store(
 }
 
 /// Read a string preference from config/app.json, falling back when missing or
-/// invalid. Used to seed identity nodes with the current names.
-fn read_preference_string(paths: &CodeDwellerPaths, key: &str, fallback: &str) -> String {
+/// invalid. Used to seed identity nodes with the current names and by
+/// messaging to render the agent's display name in user-facing copy.
+pub(crate) fn read_preference_string(
+    paths: &CodeDwellerPaths,
+    key: &str,
+    fallback: &str,
+) -> String {
     fs::read(paths.config.join("app.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -171,7 +177,7 @@ fn seed_preferences(app_version: &str, paths: &CodeDwellerPaths) -> CommandResul
     let preferences = json!({
         "agentName": "Agent",
         "userName": "User",
-        "accentColor": "cyan",
+        "accentColor": "orange",
         "density": "balanced",
         "viewportDefaultOpen": false,
         "viewportOpen": false,
@@ -186,6 +192,7 @@ fn seed_preferences(app_version: &str, paths: &CodeDwellerPaths) -> CommandResul
         "autoCompactEnabled": true,
         "knowledgeBookmarkThreshold": 5,
         "chatgptSubscriptionReasoningEffort": "medium",
+        "xaiSubscriptionReasoningEffort": "medium",
         "lastSessionId": null,
         "theme": "dark",
         "firstRun": true,
@@ -258,6 +265,37 @@ const PROBE_PLACEHOLDER_PROMPTS: &[(&str, &str)] = &[
     ),
 ];
 
+// Superseded default prompt bodies (spec H5): earlier shipped defaults whose
+// on-disk copies should be upgraded to the current default. Exact byte match
+// only — a user-edited prompt never matches and is never touched.
+const SUPERSEDED_DEFAULT_PROMPTS: &[(&str, &str)] =
+    &[("REVIEWER.md", soul_defaults::SUPERSEDED_REVIEWER_MD_V1)];
+
+/// Upgrade any worker prompt whose on-disk body byte-matches a superseded
+/// shipped default to the current default (spec H5). Without this, prompt
+/// fixes silently never reach existing installs — seeding never overwrites.
+fn migrate_superseded_default_prompts(paths: &CodeDwellerPaths) -> CommandResult<Vec<String>> {
+    let mut migrated = Vec::new();
+    for (file_name, superseded) in SUPERSEDED_DEFAULT_PROMPTS {
+        let path = paths.cavemen.join(file_name);
+        let Ok(existing) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if existing != *superseded {
+            continue;
+        }
+        let Some((_, real_body)) = soul_defaults::DEFAULT_CAVEMEN_FILES
+            .iter()
+            .find(|(name, _)| name == file_name)
+        else {
+            continue;
+        };
+        atomic_overwrite(&path, real_body.as_bytes())?;
+        migrated.push((*file_name).to_string());
+    }
+    Ok(migrated)
+}
+
 /// Replace any exact probe-placeholder worker prompt with its real default.
 /// Only bodies that byte-match a known placeholder are replaced; user-modified
 /// prompts are left untouched (BOOTSTRAP_PARITY_PLAN.md §6).
@@ -289,13 +327,126 @@ fn migrate_probe_placeholder_prompts(paths: &CodeDwellerPaths) -> CommandResult<
 // ---------------------------------------------------------------------------
 
 fn seed_agentic_planning_skill(paths: &CodeDwellerPaths) -> CommandResult<bool> {
-    seed_file_if_missing(
-        &paths.skills.join("agentic-planning-skill.md"),
-        AGENTIC_PLANNING_SKILL_SEED.as_bytes(),
-    )
+    let path = paths.skills.join("agentic-planning-skill.md");
+    if seed_file_if_missing(&path, AGENTIC_PLANNING_SKILL_SEED.as_bytes())? {
+        return Ok(true);
+    }
+    // Spec-H5-style migration (same rule as SUPERSEDED_DEFAULT_PROMPTS): an
+    // on-disk copy that byte-matches a superseded shipped seed is upgraded to
+    // the current seed; any other content is user-authored and never touched.
+    // Without this, the G3 removal of plan-task souls would never reach
+    // existing installs — seeding never overwrites.
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    if existing == SUPERSEDED_AGENTIC_PLANNING_SKILL_V1 {
+        atomic_overwrite(&path, AGENTIC_PLANNING_SKILL_SEED.as_bytes())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 const AGENTIC_PLANNING_SKILL_SEED: &str = r#"# Agentic Planning Skill
+
+## What this is
+When you are in agentic mode, your response must include a structured execution plan. This skill guides you on how to produce one that works.
+
+## The required structure
+Your response must contain a JSON block with this shape:
+
+```json
+{
+  "phases": [
+    {
+      "id": "phase_unique_id",
+      "description": "What this phase accomplishes",
+      "dependsOn": null,
+      "tasks": [
+        {
+          "description": "Specific task description",
+          "completionCriteria": "Specific, measurable definition of done",
+          "inputs": [
+            { "kind": "file_read", "path": "src-tauri/src/example.rs" },
+            { "kind": "codebase_search", "query": "auth OR login OR token" },
+            { "kind": "web_search", "query": "current release notes" },
+            { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
+            { "kind": "external_read", "path": "E:\\outside-root\\context.txt", "grantRequired": true }
+          ],
+          "output": {
+            "kind": "the_cave",
+            "path": "audits/example",
+            "deliverables": ["findings.md"]
+          },
+          "evidenceRequirements": [
+            { "id": "findings", "checks": "findings.md exists with cited sources", "kind": "file_artifact" }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+## Input kinds (use exactly these kind values)
+- `file_read` — read a specific file by path (must be inside the source root)
+- `codebase_search` — search the codebase with a query string: `{ "kind": "codebase_search", "query": "auth OR login OR token" }`
+- `web_search` — search the web: `{ "kind": "web_search", "query": "current release notes" }` (requires a `web_citation` evidence requirement on the same task)
+- `dependency` — consume a deliverable from a prior phase: `{ "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" }`
+- `external_read` — read a path outside approved roots: `{ "kind": "external_read", "path": "E:\\outside-root\\context.txt", "grantRequired": true }`
+
+Do NOT use `sourceInputs` — that field name is deprecated. Use `inputs`.
+
+## Output kinds (use exactly these kind values)
+- `the_cave` — write artifacts to the cave directory (default for most tasks)
+- `source_root_write` — edit source files directly (only for tasks that must change code)
+- `none` — task produces no file artifact (coordination-only and browser-observation tasks)
+
+Complete output examples:
+```json
+{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }
+{ "kind": "source_root_write", "path": "src/main.rs" }
+{ "kind": "none", "reason": "coordination only" }
+```
+
+Do NOT use `outputRoot` — that field name is deprecated. Use `output`.
+
+## Evidence kinds (the worker is derived from these)
+Do NOT assign a soul or worker to any task — a plan that assigns a worker is invalid. The backend derives each task's worker from the union of its declared evidence kinds and its output kind.
+
+Every task must declare an `evidenceRequirements` array, and every entry must declare a `kind` from exactly these values:
+- `file_artifact` — the proof is a file the worker writes (report, findings doc, code artifact)
+- `command_output` — the proof is the output of a shell command the worker runs
+- `browser_observation` — the proof comes from a live page: navigation, clicks, screenshots, DOM/console/network inspection
+- `web_citation` — the proof is a cited web search result
+- `inline_analysis` — the proof is read/search-based analysis reported inline
+
+Declare only kind combinations one worker can serve (see the worker capabilities digest provided with the planning request). In particular, no worker serves `browser_observation` together with `file_artifact` or `command_output` — split such work into dependent tasks; a later task can consume the earlier task's deliverable through a `dependency` input. Browser-observation tasks produce no files: give them output `{ "kind": "none" }`.
+
+## Rules you must follow
+- Every task must have completionCriteria. A task without criteria will be rejected.
+- Every task must have an `inputs` array and an `output` object.
+- Every task must have an `evidenceRequirements` array, and every entry must declare a `kind`. A task without declared evidence kinds will be rejected.
+- Never include a `soul` field on any task. A plan that assigns a worker is rejected.
+- Phases that depend on earlier phase outputs should have an empty tasks array and a dependsOn field pointing to the phase they need. You will be asked to fill them in after that phase completes.
+- Phase IDs must be unique within the plan.
+- completionCriteria should be specific enough that the assigned agent knows exactly when the work is finished without asking.
+
+## What good completionCriteria looks like
+Bad: "Research the topic"
+Good: "Returns market size estimate, top 3 competitors with their positioning, and build complexity assessment. All claims cited to sources. Confidence score included."
+
+Bad: "Write the code"
+Good: "Function accepts input X, returns Y, handles Z edge case, passes the existing test suite, and includes inline comments explaining non-obvious logic."
+
+## Phase decomposition guidance
+- Split phases when a later phase needs to make judgments based on earlier phase outputs
+- Keep phases together when tasks are independent and can run in parallel
+- A phase with dependsOn should never have tasks at planning time — those get created after the dependency resolves
+"#;
+
+// The v1 seed exactly as previously shipped (task-level `soul` assignment).
+// Eligible for automatic upgrade to the current seed on exact byte match only.
+const SUPERSEDED_AGENTIC_PLANNING_SKILL_V1: &str = r#"# Agentic Planning Skill
 
 ## What this is
 When you are in agentic mode, your response must include a structured execution plan. This skill guides you on how to produce one that works.
@@ -517,6 +668,7 @@ mod tests {
         assert_eq!(prefs["agentName"], "Agent");
         assert_eq!(prefs["knowledgeBookmarkThreshold"], 5);
         assert_eq!(prefs["chatgptSubscriptionReasoningEffort"], "medium");
+        assert_eq!(prefs["xaiSubscriptionReasoningEffort"], "medium");
 
         assert!(seed_feature_flags(&paths).unwrap());
         assert!(!seed_feature_flags(&paths).unwrap());
@@ -626,10 +778,10 @@ mod tests {
             let prompt_file = value["promptFile"].as_str().unwrap();
             assert!(paths.cavemen.join(prompt_file).is_file());
         }
-        // BROWSER ships disabled.
+        // BROWSER ships enabled — its browser + CDP debug tooling is wired.
         let browser: serde_json::Value =
             serde_json::from_slice(&fs::read(paths.souls.join("BROWSER.json")).unwrap()).unwrap();
-        assert_eq!(browser["enabled"], false);
+        assert_eq!(browser["enabled"], true);
         assert!(paths.cavemen.join("BROWSER.md").is_file());
 
         // Idempotent: a second pass seeds nothing new.
@@ -733,7 +885,7 @@ mod tests {
         assert_eq!(migrated, vec!["RESEARCH.md".to_string()]);
 
         let research = fs::read_to_string(paths.cavemen.join("RESEARCH.md")).unwrap();
-        assert!(research.contains("# RESEARCH.md — Lead Research Assistant"));
+        assert!(research.contains("# RESEARCH.md — Research Worker"));
         assert_eq!(
             fs::read_to_string(paths.cavemen.join("CODING.md")).unwrap(),
             "# my own coding soul"
@@ -945,7 +1097,7 @@ mod tests {
         // Boot prompts.
         assert!(paths.boot.join("BOOT.md").is_file());
         assert!(paths.boot.join("CAVEMAN.md").is_file());
-        // Worker prompts + BROWSER stub.
+        // Worker prompts + BROWSER prompt.
         for prompt in [
             "GENERALIST.md",
             "CODING.md",

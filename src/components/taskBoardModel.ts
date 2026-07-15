@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import type { AttemptLedgerEntry, TaskBoardTask, TaskStatus } from "../ipc/taskBoard";
 
-export type TaskTone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
+export type TaskTone = "accent" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
 
 export interface TaskStatusMeta {
   label: string;
@@ -43,22 +43,22 @@ export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
     label: "QUEUED",
     tone: "blue",
     icon: Clock,
-    cardClass: "border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)]",
+    cardClass: "border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)]",
     accentClass: "text-[var(--text-secondary)]",
   },
   active: {
     label: "ACTIVE",
     tone: "green",
     icon: Play,
-    cardClass: "border-[rgba(58,123,213,0.38)] bg-[rgba(58,123,213,0.12)]",
+    cardClass: "border-[rgba(79,157,217,0.38)] bg-[rgba(79,157,217,0.12)]",
     accentClass: "text-[var(--accent-blue)]",
   },
   delegated: {
     label: "DELEGATED",
-    tone: "cyan",
+    tone: "accent",
     icon: Bot,
-    cardClass: "border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.1)]",
-    accentClass: "text-[var(--accent-cyan)]",
+    cardClass: "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.11)]",
+    accentClass: "text-[var(--mode-accent)]",
   },
   needs_planning_review: {
     label: "PLANNING REVIEW",
@@ -74,15 +74,26 @@ export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
     cardClass: "border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.07)]",
     accentClass: "text-[var(--accent-gold)]",
   },
+  // Spec I1/I2: `failed_pending_review` belongs to the automated failure lane
+  // (it is triaging; no user action is possible yet), so it reads as activity,
+  // not alarm. When the lane exhausts its options the task moves to
+  // `awaiting_user_review` — the only failure state that asks the user anything.
   failed_pending_review: {
-    label: "FAILURE REVIEW",
+    label: "FAILURE TRIAGE",
+    tone: "red",
+    icon: AlertTriangle,
+    cardClass: "border-[rgba(217,85,85,0.24)] bg-[rgba(217,85,85,0.05)]",
+    accentClass: "text-[var(--status-red)]",
+  },
+  awaiting_user_review: {
+    label: "INCOMPLETE · PENDING USER REVIEW",
     tone: "red",
     icon: AlertTriangle,
     cardClass: "border-[rgba(217,85,85,0.34)] bg-[rgba(217,85,85,0.08)]",
     accentClass: "text-[var(--status-red)]",
   },
   pending_user_review: {
-    label: "USER REVIEW",
+    label: "COMPLETED · PENDING USER REVIEW",
     tone: "amber",
     icon: UserCheck,
     cardClass: "border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)]",
@@ -116,13 +127,20 @@ export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
     label: "CANCELLED",
     tone: "muted",
     icon: Ban,
-    cardClass: "border-[var(--glass-border)] bg-[rgba(8,14,24,0.3)] opacity-75",
+    cardClass: "border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] opacity-75",
     accentClass: "text-[var(--text-muted)]",
   },
 };
 
 export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+/** A queued task whose blocker has persisted past the backend stall threshold.
+ *  Projected into the board's STALLED section so it can't camouflage as
+ *  patiently queued. Derived from persisted fields — no extra status. */
+export function isStalledTask(task: { status: TaskStatus; agentic?: { stalled?: boolean | null } | null }): boolean {
+  return task.status === "queued" && task.agentic?.stalled === true;
 }
 
 /** The subset of an `AgenticPlanResponse` a repair needs to decide card removal. */
@@ -173,6 +191,7 @@ export function taskStatusOrder(status: TaskStatus): number {
     "needs_planning_review",
     "pending_agent_review",
     "failed_pending_review",
+    "awaiting_user_review",
     "pending_user_review",
     "blocked_pending_external_read_grant",
     "completed",
@@ -183,6 +202,8 @@ export function taskStatusOrder(status: TaskStatus): number {
 
 /** Which controls a card exposes, all backed by typed task-board commands. */
 export interface TaskCardControls {
+  /** taskBoardStartTask — queued manual-activation work only. */
+  start: boolean;
   /** taskBoardSetStatus(taskId, "cancelled") — live/queued work only. */
   cancel: boolean;
   /** taskBoardVerifyTask — pending user review only. */
@@ -210,22 +231,27 @@ export interface TaskCardControls {
 }
 
 export function taskCardControls(
-  task: Pick<TaskBoardTask, "status"> & Partial<Pick<TaskBoardTask, "agentic">>,
+  task: Pick<TaskBoardTask, "status"> & Partial<Pick<TaskBoardTask, "agentic" | "activationPolicy">>,
 ): TaskCardControls {
   const status = task.status;
   return {
+    start: status === "queued" && task.activationPolicy === "manual",
     cancel: status === "queued" || status === "active" || status === "delegated",
     verify: status === "pending_user_review",
     rejectWithNotes: status === "pending_user_review",
-    retryFailure: status === "failed_pending_review",
-    acceptPartialFailure: status === "failed_pending_review",
-    abandonFailure: status === "failed_pending_review",
-    insertPrerequisite: status === "failed_pending_review",
+    // Spec I1: failure decisions surface ONLY when the automated lane is done
+    // and the task is genuinely the user's to decide. While the lane is
+    // triaging (`failed_pending_review`) the card shows state, not controls —
+    // the old arrangement made the user race the lane for the same buttons.
+    retryFailure: status === "awaiting_user_review",
+    acceptPartialFailure: status === "awaiting_user_review",
+    abandonFailure: status === "awaiting_user_review",
+    insertPrerequisite: status === "awaiting_user_review",
     repairPlan: status === "needs_planning_review" && Boolean(task.agentic?.planningRepairContext),
-    archive:
-      isTerminalTaskStatus(status) ||
-      status === "needs_planning_review" ||
-      status === "pending_agent_review",
+    // Every status must expose either cancel or archive — no card may be
+    // stuck without an exit. Live/queued work gets cancel; everything else
+    // (terminal, review, triage, blocked) gets archive.
+    archive: !(status === "queued" || status === "active" || status === "delegated"),
     grantExternalRead: status === "blocked_pending_external_read_grant",
     denyExternalRead: status === "blocked_pending_external_read_grant",
     details: true,

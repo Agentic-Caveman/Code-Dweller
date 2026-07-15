@@ -22,18 +22,6 @@
 export const PLAN_START = "%%PLAN_START%%";
 export const PLAN_END = "%%PLAN_END%%";
 
-export const AGENTIC_PLAN_JSON_GRAMMAR = String.raw`
-root ::= object
-object ::= "{" ws (member (ws "," ws member)*)? ws "}"
-member ::= string ws ":" ws value
-array ::= "[" ws (value (ws "," ws value)*)? ws "]"
-value ::= object | array | string | number | "true" | "false" | "null"
-string ::= "\"" chars "\""
-chars ::= ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))*
-number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
-hex ::= [0-9a-fA-F]
-ws ::= [ \t\n\r]*
-`;
 
 export type PlannerRouteSource = "visible" | "reasoning_recovery" | "none";
 
@@ -73,20 +61,18 @@ export function buildPromotionAttachment(): string {
     "",
     PLAN_START,
     "{",
-    '"goal": "one sentence",',
     '"phases": [',
     "{",
-    '"phase": 1,',
-    '"label": "short label",',
+    '"id": "phase_1",',
+    '"description": "short phase description",',
+    '"dependsOn": null,',
     '"tasks": [',
     "{",
-    '"id": "t1",',
     '"description": "what the worker does",',
-    '"soul": "CODING | RESEARCH | WRITER | GENERALIST",',
     '"completionCriteria": "specific, measurable definition of done",',
     '"inputs": [],',
     '"output": { "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] },',
-    '"dependsOn": []',
+    '"evidenceRequirements": [ { "id": "e1", "kind": "file_artifact", "checks": "what must be verifiably true" } ]',
     "}",
     "]",
     "}",
@@ -117,6 +103,9 @@ export function buildPromotionAttachment(): string {
     '{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }',
     '{ "kind": "source_root_write", "path": "src/main.rs" }',
     '{ "kind": "none", "reason": "coordination only" }',
+    "",
+    "Every task must declare an evidenceRequirements array; every entry must declare a kind from: file_artifact, command_output, browser_observation, web_citation, inline_analysis.",
+    "Never include a soul or worker field on any task — the backend derives the worker from the declared evidence kinds and output kind. If one task would need evidence kinds no single worker serves, split it into dependent tasks.",
   ].join("\n");
 }
 
@@ -130,20 +119,18 @@ export function buildPlanOnlyInstruction(userName: string): string {
     "Decompose it and produce a task-board plan as one JSON object.",
     "",
     "{",
-    '"goal": "one sentence",',
     '"phases": [',
     "{",
-    '"phase": 1,',
-    '"label": "short label",',
+    '"id": "phase_1",',
+    '"description": "short phase description",',
+    '"dependsOn": null,',
     '"tasks": [',
     "{",
-    '"id": "t1",',
     '"description": "what the worker does",',
-    '"soul": "CODING | RESEARCH | WRITER | GENERALIST",',
     '"completionCriteria": "specific, measurable definition of done",',
     '"inputs": [],',
     '"output": { "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] },',
-    '"dependsOn": []',
+    '"evidenceRequirements": [ { "id": "e1", "kind": "file_artifact", "checks": "what must be verifiably true" } ]',
     "}",
     "]",
     "}",
@@ -173,6 +160,9 @@ export function buildPlanOnlyInstruction(userName: string): string {
     '{ "kind": "the_cave", "path": "task-folder", "deliverables": ["artifact.md"] }',
     '{ "kind": "source_root_write", "path": "src/main.rs" }',
     '{ "kind": "none", "reason": "coordination only" }',
+    "",
+    "Every task must declare an evidenceRequirements array; every entry must declare a kind from: file_artifact, command_output, browser_observation, web_citation, inline_analysis.",
+    "Never include a soul or worker field on any task — the backend derives the worker from the declared evidence kinds and output kind. If one task would need evidence kinds no single worker serves, split it into dependent tasks.",
   ].join("\n");
 }
 

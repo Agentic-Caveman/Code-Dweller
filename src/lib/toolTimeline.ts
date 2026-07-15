@@ -83,6 +83,8 @@ export interface ToolTargetView {
   url?: string;
   query?: string;
   summary: string;
+  /** Model-stated intent, when supplied — detail row only, never the summary line. */
+  agentIntent?: string;
 }
 
 export interface PermissionDetail {
@@ -106,6 +108,43 @@ export interface ToolOutputView {
   instruction?: string;
 }
 
+/** Semantic evidence for one applied file edit — the backend computes counts
+ *  and a bounded, sanitized unified-diff body at the operation source. */
+export interface ToolFileEditView {
+  kind: "fileEdit";
+  path: string;
+  op: "created" | "modified";
+  added: number;
+  removed: number;
+  diff?: string;
+  truncated?: boolean;
+}
+
+export interface ToolCommandNodeView {
+  nodeId: number;
+  pipelineId: number;
+  command: string;
+  argv: string[];
+  shellExitCode: number;
+  nativeExitCode?: number;
+  durationMs: number;
+  stdoutBytes: number;
+  stderrBytes: number;
+  gateDecision: string;
+  capability: string;
+}
+
+export interface ToolCommandExecutionView {
+  kind: "commandExecution";
+  runtime: "flint" | string;
+  commands: ToolCommandNodeView[];
+}
+
+/** Kind-tagged per-operation semantic evidence. Today only file edits; Flint's
+ *  per-command evidence (argv, exit codes, AST node/pipeline IDs) joins as new
+ *  variants without a schema break. */
+export type ToolSemanticsView = ToolFileEditView | ToolCommandExecutionView;
+
 export interface ToolCall {
   toolCallId: string;
   toolName: string;
@@ -114,6 +153,7 @@ export interface ToolCall {
   correlation: ToolCorrelation;
   runtime?: string;
   output?: ToolOutputView;
+  semantics?: ToolSemanticsView;
   error?: string;
   permission?: PermissionDetail;
   origin?: string;
@@ -162,10 +202,22 @@ const DIFF_CARD_LIFECYCLES: ReadonlySet<DiffCardLifecycle> = new Set([
   "rejected",
 ]);
 
+// A compact, clickable reference to an artifact rendered elsewhere (the
+// Viewport → Artifacts tab). Replaces dumping a full artifact blob (e.g. the
+// accepted implementation plan markdown) into Task Work as progress prose.
+export type ArtifactLinkType = "implementation_plan";
+
 export type ToolTimelineItem =
   | { kind: "progress"; id: string; content: string }
   | { kind: "toolGroup"; id: string; title: string; tools: ToolCall[] }
   | { kind: "checkpoint"; id: string; checkpoint: ToolWorkspaceCheckpoint }
+  | {
+      kind: "artifactLink";
+      id: string;
+      artifactType: ArtifactLinkType;
+      label: string;
+      planId?: string;
+    }
   | {
       kind: "diffCard";
       id: string;
@@ -191,6 +243,12 @@ export function normalizeToolTimeline(timeline: unknown): ToolTimeline | undefin
     const entry = item as ToolTimelineItem;
     if (entry.kind === "progress" || entry.kind === "checkpoint") {
       items.push(entry);
+      continue;
+    }
+    if (entry.kind === "artifactLink") {
+      if (typeof entry.label === "string" && entry.label && entry.artifactType === "implementation_plan") {
+        items.push(entry);
+      }
       continue;
     }
     if (entry.kind === "diffCard") {
@@ -243,6 +301,7 @@ function toolVerb(toolName: string): string {
   if (toolName === "read_file") return "Read";
   if (toolName === "search_files") return "Searched";
   if (toolName === "write_file") return "Wrote";
+  if (toolName === "edit_file") return "Edited";
   if (toolName === "list_directory") return "Listed";
   return "Used";
 }
@@ -253,12 +312,13 @@ export function groupTitle(tools: ToolCall[]): string {
     acc[tool.toolName] = (acc[tool.toolName] ?? 0) + 1;
     return acc;
   }, {});
-  const known = ["run_command", "read_file", "search_files", "write_file", "list_directory"];
+  const known = ["run_command", "read_file", "search_files", "write_file", "edit_file", "list_directory"];
   const parts: string[] = [];
   if (counts.run_command) parts.push(`Ran ${pluralize(counts.run_command, "command")}`);
   if (counts.read_file) parts.push(`Read ${pluralize(counts.read_file, "file")}`);
   if (counts.search_files) parts.push(`Searched ${pluralize(counts.search_files, "location")}`);
   if (counts.write_file) parts.push(`Wrote ${pluralize(counts.write_file, "file")}`);
+  if (counts.edit_file) parts.push(`Edited ${pluralize(counts.edit_file, "file")}`);
   if (counts.list_directory) parts.push(`Listed ${pluralize(counts.list_directory, "folder")}`);
   const remaining = Object.entries(counts)
     .filter(([name]) => !known.includes(name))
@@ -326,6 +386,7 @@ type NormalizedToolEventBody =
       target?: ToolTargetView;
       runtime?: string;
       output?: ToolOutputView;
+      semantics?: ToolSemanticsView;
       error?: string;
       repairGroupId?: string;
       repairsToolCallId?: string;
@@ -360,6 +421,7 @@ function asTargetView(value: unknown): ToolTargetView | undefined {
     commandPreview: str(record.commandPreview),
     url: str(record.url),
     query: str(record.query),
+    agentIntent: str(record.agentIntent),
   };
 }
 
@@ -378,6 +440,47 @@ function asOutputView(value: unknown): ToolOutputView | undefined {
   };
   const hasAny = Object.values(view).some((entry) => entry !== undefined);
   return hasAny ? view : undefined;
+}
+
+function asSemanticsView(value: unknown): ToolSemanticsView | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.kind === "commandExecution") {
+    const commands = Array.isArray(record.commands)
+      ? record.commands.flatMap((value) => {
+          if (!value || typeof value !== "object") return [];
+          const command = value as Record<string, unknown>;
+          if (typeof command.nodeId !== "number" || typeof command.pipelineId !== "number") return [];
+          return [{
+            nodeId: command.nodeId,
+            pipelineId: command.pipelineId,
+            command: str(command.command) || "command",
+            argv: Array.isArray(command.argv) ? command.argv.filter((arg): arg is string => typeof arg === "string") : [],
+            shellExitCode: typeof command.shellExitCode === "number" ? command.shellExitCode : 1,
+            nativeExitCode: typeof command.nativeExitCode === "number" ? command.nativeExitCode : undefined,
+            durationMs: typeof command.durationMs === "number" ? command.durationMs : 0,
+            stdoutBytes: typeof command.stdoutBytes === "number" ? command.stdoutBytes : 0,
+            stderrBytes: typeof command.stderrBytes === "number" ? command.stderrBytes : 0,
+            gateDecision: str(command.gateDecision) || "unknown",
+            capability: str(command.capability) || "unknown",
+          }];
+        })
+      : [];
+    return { kind: "commandExecution", runtime: str(record.runtime) || "flint", commands };
+  }
+  if (record.kind !== "fileEdit") return undefined;
+  const path = str(record.path);
+  const op = record.op === "created" || record.op === "modified" ? record.op : undefined;
+  if (!path || !op) return undefined;
+  return {
+    kind: "fileEdit",
+    path,
+    op,
+    added: typeof record.added === "number" ? record.added : 0,
+    removed: typeof record.removed === "number" ? record.removed : 0,
+    diff: str(record.diff),
+    truncated: record.truncated === true,
+  };
 }
 
 function correlationFrom(event: ExecutionEvent, toolCallId: string): ToolCorrelation {
@@ -485,6 +588,7 @@ export function normalizeExecutionEvent(event: ExecutionEvent): NormalizedToolEv
         target: asTargetView(event.targetView),
         runtime: str(event.runtime),
         output: asOutputView(event.outputView),
+        semantics: asSemanticsView(event.semanticsView),
         error: str(event.error),
         repairGroupId: str(event.repairGroupId),
         repairsToolCallId: str(event.repairsToolCallId),
@@ -537,6 +641,39 @@ export function flushProgress(timeline: ToolTimeline, prose: string): ToolTimeli
   };
 }
 
+/** Append a compact artifact-reference item (e.g. the accepted implementation
+ *  plan) instead of persisting the full artifact blob as progress prose. */
+export function appendArtifactLink(
+  timeline: ToolTimeline,
+  ref: { artifactType: ArtifactLinkType; label: string; planId?: string },
+): ToolTimeline {
+  return {
+    ...timeline,
+    items: [
+      ...timeline.items,
+      {
+        kind: "artifactLink",
+        id: makeId("artifact-link"),
+        artifactType: ref.artifactType,
+        label: ref.label,
+        planId: ref.planId,
+      },
+    ],
+  };
+}
+
+/** Whitespace-normalized comparison used to decide whether a chunk of flushed
+ *  prose IS an artifact that already lives elsewhere (so it can be replaced by a
+ *  compact link rather than dumped verbatim). Tolerant of streaming whitespace
+ *  drift: matches when either side contains the other's normalized body. */
+export function proseMatchesArtifact(prose: string, artifact: string): boolean {
+  const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+  const a = normalize(prose);
+  const b = normalize(artifact);
+  if (!a || !b || b.length < 40) return false;
+  return a === b || a.includes(b) || b.includes(a);
+}
+
 function statusForEvent(event: NormalizedToolLifecycleEvent): ToolCallStatus {
   switch (event.kind) {
     case "started":
@@ -583,6 +720,7 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
     correlation: event.correlation,
     runtime: "runtime" in event ? event.runtime : undefined,
     output: "output" in event ? event.output : undefined,
+    semantics: "semantics" in event ? event.semantics : undefined,
     error: "error" in event ? event.error : undefined,
     permission: "permission" in event ? event.permission : undefined,
     origin: "origin" in event ? str((event as unknown as Record<string, unknown>).origin) : undefined,
@@ -618,6 +756,7 @@ function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall 
     origin: ("origin" in event && str((event as unknown as Record<string, unknown>).origin)) || row.origin,
     runtime: ("runtime" in event && event.runtime) || row.runtime,
     output: ("output" in event && event.output) || row.output,
+    semantics: ("semantics" in event && event.semantics) || row.semantics,
     error: ("error" in event && event.error) || row.error,
     repairGroupId: ("repairGroupId" in event && event.repairGroupId) || row.repairGroupId,
     repairsToolCallId: ("repairsToolCallId" in event && event.repairsToolCallId) || row.repairsToolCallId,

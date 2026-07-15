@@ -6,7 +6,11 @@ import {
   messagingDisconnectBridge,
   messagingGetState,
   messagingReceiveMessage,
+  messagingRespondPairing,
   messagingReviewTask,
+  messagingSetConversationalVoice,
+  messagingSetDmPolicy,
+  MESSAGING_UPDATED_EVENT,
   messagingSendMessage,
   messagingSendProactiveNotification,
   messagingUpdateAllowlist,
@@ -21,6 +25,20 @@ import {
 
 const MESSAGING_REFRESH_STALE_MS = 30_000;
 let refreshInFlight: Promise<MessagingState> | null = null;
+let updateListenerBound = false;
+
+/** Sidecar events (QR rotation, connect, inbound) push state changes from
+ * Rust; refresh the store whenever one lands. */
+function bindUpdateListener(refresh: () => Promise<unknown>) {
+  if (updateListenerBound) return;
+  updateListenerBound = true;
+  if (!(globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) return;
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) => listen(MESSAGING_UPDATED_EVENT, () => void refresh().catch(() => undefined)))
+    .catch(() => {
+      updateListenerBound = false;
+    });
+}
 
 interface MessagingStore {
   state: MessagingState | null;
@@ -38,6 +56,10 @@ interface MessagingStore {
   connect: (bridge: MessagingBridgeId, token?: string, account?: string) => Promise<MessagingBridgeCard>;
   disconnect: (bridge: MessagingBridgeId) => Promise<MessagingBridgeCard>;
   addAllowlistAccount: (bridge: MessagingBridgeId, account: string) => Promise<MessagingBridgeCard>;
+  removeAllowlistAccount: (bridge: MessagingBridgeId, account: string) => Promise<MessagingBridgeCard>;
+  setDmPolicy: (bridge: MessagingBridgeId, policy: "allowlist" | "pairing") => Promise<MessagingBridgeCard>;
+  respondPairing: (bridge: MessagingBridgeId, code: string, approve: boolean) => Promise<MessagingBridgeCard>;
+  setConversationalVoice: (enabled: boolean) => Promise<void>;
   receiveMessage: (bridge: MessagingBridgeId, account: string, text: string, voiceNote?: boolean, attachmentKind?: string) => Promise<MessagingMessageResult>;
   sendMessage: (bridge: MessagingBridgeId, text: string, voiceNote?: boolean) => Promise<MessagingSendResult>;
   assignTask: (bridge: MessagingBridgeId, account: string, description: string) => Promise<MessagingTaskResult>;
@@ -70,6 +92,7 @@ export const useMessagingStore = create<MessagingStore>((set, get) => ({
   error: null,
 
   refresh: async (options) => {
+    bindUpdateListener(() => get().refresh({ force: true }));
     const current = get();
     const now = Date.now();
     if (!options?.force && current.state && current.hydrated && now - current.lastRefreshAt < MESSAGING_REFRESH_STALE_MS) {
@@ -135,15 +158,83 @@ export const useMessagingStore = create<MessagingStore>((set, get) => ({
   },
 
   addAllowlistAccount: async (bridge, account) => {
+    const trimmed = account.trim();
     const current = get().bridges.find((candidate) => candidate.id === bridge);
-    const accounts = [...(current?.allowlist ?? []), account].filter((value) => value.trim().length > 0);
-    const next = await messagingUpdateAllowlist({ bridge, accounts });
-    set((state) => ({
-      bridges: replaceBridge(state.bridges, next),
-      statusMessage: `${next.label} allowlist updated`,
-      error: null }));
-    void get().refresh({ force: true }).catch(() => undefined);
-    return next;
+    const accounts = [...(current?.allowlist ?? [])];
+    if (trimmed.length > 0 && !accounts.includes(trimmed)) accounts.push(trimmed);
+    try {
+      const next = await messagingUpdateAllowlist({ bridge, accounts });
+      set((state) => ({
+        bridges: replaceBridge(state.bridges, next),
+        statusMessage: `${next.label} allowlist updated`,
+        error: null }));
+      void get().refresh({ force: true }).catch(() => undefined);
+      return next;
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      throw error;
+    }
+  },
+
+  removeAllowlistAccount: async (bridge, account) => {
+    const current = get().bridges.find((candidate) => candidate.id === bridge);
+    const accounts = (current?.allowlist ?? []).filter((value) => value !== account);
+    try {
+      const next = await messagingUpdateAllowlist({ bridge, accounts });
+      set((state) => ({
+        bridges: replaceBridge(state.bridges, next),
+        statusMessage: `${next.label} allowlist updated`,
+        error: null }));
+      void get().refresh({ force: true }).catch(() => undefined);
+      return next;
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      throw error;
+    }
+  },
+
+  setDmPolicy: async (bridge, policy) => {
+    try {
+      const next = await messagingSetDmPolicy(bridge, policy);
+      set((state) => ({
+        bridges: replaceBridge(state.bridges, next),
+        statusMessage: `${next.label} DM policy: ${policy}`,
+        error: null }));
+      void get().refresh({ force: true }).catch(() => undefined);
+      return next;
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      throw error;
+    }
+  },
+
+  respondPairing: async (bridge, code, approve) => {
+    try {
+      const next = await messagingRespondPairing(bridge, code, approve);
+      set((state) => ({
+        bridges: replaceBridge(state.bridges, next),
+        statusMessage: approve ? `${next.label} pairing approved` : `${next.label} pairing denied`,
+        error: null }));
+      void get().refresh({ force: true }).catch(() => undefined);
+      return next;
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      throw error;
+    }
+  },
+
+  setConversationalVoice: async (enabled) => {
+    try {
+      await messagingSetConversationalVoice(enabled);
+      set((state) => ({
+        state: state.state ? { ...state.state, conversationalVoiceReplies: enabled } : state.state,
+        statusMessage: enabled ? "Conversational voice replies on" : "Conversational voice replies off",
+        error: null }));
+      void get().refresh({ force: true }).catch(() => undefined);
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      throw error;
+    }
   },
 
   receiveMessage: async (bridge, account, text, voiceNote, attachmentKind) => {

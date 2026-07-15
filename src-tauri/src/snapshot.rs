@@ -3,14 +3,11 @@ use crate::{
     execution_stream::{emit_execution_event, ExecutionEvent, ExecutionEventType},
     paths::CodeDwellerPaths,
 };
-use chrono::Local;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
-use tauri::{AppHandle, State};
+use std::{fs, path::Path};
+use tauri::AppHandle;
 
 const SNAPSHOT_DIRS: &[&str] = &[
     "sessions",
@@ -59,49 +56,6 @@ pub struct SnapshotMetadata {
     pub size: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotRestoreResult {
-    pub restored_snapshot_id: String,
-    pub pre_restore_snapshot_id: String,
-    pub restored: bool,
-    pub data_root: String,
-    pub timestamp: String,
-}
-
-#[derive(Clone)]
-struct RestoreOptions {
-    pre_restore_id_override: Option<String>,
-}
-
-#[tauri::command]
-pub async fn snapshot_create(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    trigger: String,
-) -> CommandResult<SnapshotMetadata> {
-    let paths = paths.inner().clone();
-    run_snapshot_blocking(move || create_snapshot_sync(&app, &paths, &trigger)).await
-}
-
-#[tauri::command]
-pub async fn snapshot_restore(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    id: String,
-) -> CommandResult<SnapshotRestoreResult> {
-    let paths = paths.inner().clone();
-    run_snapshot_blocking(move || restore_snapshot_sync(&app, &paths, &id)).await
-}
-
-#[tauri::command]
-pub async fn snapshot_list(
-    paths: State<'_, CodeDwellerPaths>,
-) -> CommandResult<Vec<SnapshotMetadata>> {
-    let paths = paths.inner().clone();
-    run_snapshot_blocking(move || list_snapshots_sync(&paths)).await
-}
-
 pub fn create_snapshot_sync(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -136,7 +90,7 @@ fn create_snapshot_with_id_sync(
 
     let id = id_override.unwrap_or_else(|| make_snapshot_id(trigger));
     let snapshot_dir = paths.snapshots.join(&id);
-    let timestamp = Local::now().to_rfc3339();
+    let timestamp = Utc::now().to_rfc3339();
 
     let result = (|| -> CommandResult<SnapshotMetadata> {
         fs::create_dir_all(&paths.snapshots).map_err(|error| {
@@ -163,136 +117,6 @@ fn create_snapshot_with_id_sync(
             ),
         ),
     }
-}
-
-pub fn restore_snapshot_sync(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    id: &str,
-) -> CommandResult<SnapshotRestoreResult> {
-    restore_snapshot_with_options_sync(
-        app,
-        paths,
-        id,
-        RestoreOptions {
-            pre_restore_id_override: None,
-        },
-    )
-}
-
-fn restore_snapshot_with_options_sync(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    id: &str,
-    options: RestoreOptions,
-) -> CommandResult<SnapshotRestoreResult> {
-    let snapshot_dir = match snapshot_dir_for_id(paths, id) {
-        Ok(path) => path,
-        Err(error) => {
-            return snapshot_failed(
-                app,
-                paths,
-                format!("Snapshot restore failed: {}", command_error_message(&error)),
-                format!("invalid snapshot_id={id}; error={error:?}"),
-            );
-        }
-    };
-
-    if !snapshot_dir.is_dir() {
-        return snapshot_failed(
-            app,
-            paths,
-            format!("Snapshot not found: {id}"),
-            format!(
-                "Snapshot directory does not exist: {}",
-                snapshot_dir.display()
-            ),
-        );
-    }
-
-    let manifest_path = snapshot_dir.join("snapshot.json");
-    if !manifest_path.is_file() {
-        return snapshot_failed(
-            app,
-            paths,
-            format!("Snapshot manifest missing: {id}"),
-            format!(
-                "Snapshot manifest does not exist: {}",
-                manifest_path.display()
-            ),
-        );
-    }
-
-    let pre_restore = create_snapshot_with_id_sync(
-        app,
-        paths,
-        "pre-restore",
-        options.pre_restore_id_override.clone(),
-    )?;
-
-    let result = (|| -> CommandResult<()> {
-        for dir in SNAPSHOT_DIRS {
-            let src = snapshot_dir.join(dir);
-            let dest = paths.data_root.join(dir);
-            remove_dir_if_exists(&dest)?;
-            if src.exists() {
-                copy_dir_recursive(&src, &dest)?;
-            }
-        }
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => Ok(SnapshotRestoreResult {
-            restored_snapshot_id: id.to_string(),
-            pre_restore_snapshot_id: pre_restore.id,
-            restored: true,
-            data_root: paths.data_root.to_string_lossy().to_string(),
-            timestamp: Local::now().to_rfc3339(),
-        }),
-        Err(error) => snapshot_failed(
-            app,
-            paths,
-            format!("Snapshot restore failed: {}", command_error_message(&error)),
-            format!("snapshot_id={id}; error={error:?}"),
-        ),
-    }
-}
-
-fn list_snapshots_sync(paths: &CodeDwellerPaths) -> CommandResult<Vec<SnapshotMetadata>> {
-    if !paths.snapshots.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut snapshots = Vec::new();
-    for entry in fs::read_dir(&paths.snapshots)
-        .map_err(|error| CommandError::SnapshotFailed(format!("list snapshots: {error}")))?
-    {
-        let entry = entry.map_err(|error| {
-            CommandError::SnapshotFailed(format!("read snapshot entry: {error}"))
-        })?;
-        if !entry
-            .file_type()
-            .map_err(|error| {
-                CommandError::SnapshotFailed(format!("read snapshot file type: {error}"))
-            })?
-            .is_dir()
-        {
-            continue;
-        }
-
-        let manifest_path = entry.path().join("snapshot.json");
-        let Ok(raw) = fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(metadata) = serde_json::from_str::<SnapshotMetadata>(&raw) else {
-            continue;
-        };
-        snapshots.push(metadata);
-    }
-
-    snapshots.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    Ok(snapshots)
 }
 
 fn write_snapshot_payload(
@@ -367,16 +191,6 @@ fn snapshot_failed<T>(
     Err(CommandError::SnapshotFailed(message))
 }
 
-async fn run_snapshot_blocking<T, F>(work: F) -> CommandResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> CommandResult<T> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|error| CommandError::SnapshotFailed(format!("snapshot task failed: {error}")))?
-}
-
 fn copy_dir_recursive(src: &Path, dest: &Path) -> CommandResult<()> {
     fs::create_dir_all(dest).map_err(|error| {
         CommandError::SnapshotFailed(format!("create {}: {error}", dest.display()))
@@ -404,15 +218,6 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> CommandResult<()> {
         }
     }
     Ok(())
-}
-
-fn remove_dir_if_exists(path: &Path) -> CommandResult<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    fs::remove_dir_all(path).map_err(|error| {
-        CommandError::SnapshotFailed(format!("remove {}: {error}", path.display()))
-    })
 }
 
 fn dir_size_bytes(path: &Path) -> CommandResult<u64> {
@@ -443,15 +248,6 @@ fn dir_size_bytes(path: &Path) -> CommandResult<u64> {
     Ok(size)
 }
 
-fn snapshot_dir_for_id(paths: &CodeDwellerPaths, id: &str) -> CommandResult<PathBuf> {
-    if id.trim().is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
-        return Err(CommandError::SnapshotFailed(format!(
-            "invalid snapshot id: {id}"
-        )));
-    }
-    Ok(paths.snapshots.join(id))
-}
-
 fn is_allowed_trigger(trigger: &str) -> bool {
     if FIXED_TRIGGERS.contains(&trigger) {
         return true;
@@ -463,7 +259,7 @@ fn is_allowed_trigger(trigger: &str) -> bool {
 }
 
 fn make_snapshot_id(trigger: &str) -> String {
-    let timestamp = Local::now().format("%Y-%m-%dT%H-%M-%S-%9f").to_string();
+    let timestamp = Utc::now().format("%Y-%m-%dT%H-%M-%S-%9fZ").to_string();
     let safe_trigger: String = trigger
         .chars()
         .map(|ch| {
@@ -496,8 +292,8 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::InferenceFailed(message)
         | CommandError::ModelProfileFailed(message)
         | CommandError::EmbeddingFailed(message)
-        | CommandError::ChatFailed(message)
         | CommandError::TaskBoardFailed(message)
+        | CommandError::SubagentExecutionUnavailable(message)
         | CommandError::CompactFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SlashCommandFailed(message)
@@ -514,6 +310,9 @@ fn command_error_message(error: &CommandError) -> String {
         | CommandError::SecretVaultFailed(message)
         | CommandError::SecretSessionFailed(message)
         | CommandError::LogsFailed(message)
-        | CommandError::ParserProfileFailed(message) => message.clone(),
+        | CommandError::ParserProfileFailed(message)
+        | CommandError::SoulRegistryFailed(message)
+        | CommandError::SkillFailed(message)
+        | CommandError::McpFailed(message) => message.clone(),
     }
 }

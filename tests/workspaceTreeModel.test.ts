@@ -70,6 +70,21 @@ describe("buildWorkspaceTreeNodes", () => {
   test("returns an empty list for no files", () => {
     expect(buildWorkspaceTreeNodes([])).toEqual([]);
   });
+
+  test("uses complete backend directory statistics even when descendants are outside the rendered file cap", () => {
+    const nodes = buildWorkspaceTreeNodes(
+      [entry("src/visible.ts", 2, 1)],
+      [
+        { path: "src", added: 102, removed: 51, pending: false },
+        { path: "tests", added: 20, removed: 0, pending: true },
+      ],
+    );
+    const src = nodes.find((node) => node.path === "src") as WorkspaceTreeFolderNode;
+    const tests = nodes.find((node) => node.path === "tests") as WorkspaceTreeFolderNode;
+
+    expect(src).toMatchObject({ added: 102, removed: 51, pending: false });
+    expect(tests).toMatchObject({ added: 20, removed: 0, pending: true, children: [] });
+  });
 });
 
 describe("touchedFiles", () => {

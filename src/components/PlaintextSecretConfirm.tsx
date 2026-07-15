@@ -60,7 +60,7 @@ export function PlaintextSecretConfirm({
             data-plaintext-secret-deny="true"
             disabled={busy}
             onClick={onDeny}
-            className="flex h-9 items-center gap-2 rounded-[8px] border border-[rgba(120,170,255,0.4)] bg-[rgba(120,170,255,0.12)] px-3 text-[12px] font-semibold hover:bg-[rgba(120,170,255,0.2)] disabled:opacity-40"
+            className="flex h-9 items-center gap-2 rounded-[8px] border border-[rgba(95,168,220,0.4)] bg-[rgba(95,168,220,0.12)] px-3 text-[12px] font-semibold hover:bg-[rgba(95,168,220,0.2)] disabled:opacity-40"
           >
             <Lock size={14} />
             Keep vaulted

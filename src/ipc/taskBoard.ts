@@ -4,6 +4,7 @@ export const TASK_BOARD_COMMANDS = {
   snapshot: "task_board_snapshot",
   getObservations: "task_board_get_observations",
   createTask: "task_board_create_task",
+  startTask: "task_board_start_task",
   setStatus: "task_board_set_status",
   verifyTask: "task_board_verify_task",
   rejectTask: "task_board_reject_task",
@@ -21,6 +22,7 @@ export type TaskStatus =
   | "needs_planning_review"
   | "pending_agent_review"
   | "failed_pending_review"
+  | "awaiting_user_review"
   | "pending_user_review"
   | "blocked_pending_external_read_grant"
   | "completed"
@@ -108,6 +110,7 @@ export interface PlanningRepairContext {
 /** Agentic plan metadata mirrored from `agentic_types::AgenticTaskMetadata`.
  *  Fields are read-only display data — controls never mutate these. */
 export interface AgenticTaskMetadata {
+  derivedFromTaskId?: string | null;
   parentTaskId?: string | null;
   phaseId?: string | null;
   soulId?: string | null;
@@ -117,6 +120,12 @@ export interface AgenticTaskMetadata {
   attemptLedger?: AttemptLedgerEntry[];
   reviewerVerdict?: ReviewerVerdict | null;
   blockedReason?: string | null;
+  /** When the current blocker was first stamped (RFC3339). */
+  blockedSince?: string | null;
+  /** Consecutive worker-pump passes that observed the same blocker. */
+  blockedPumpCount?: number | null;
+  /** True once the same blocker persisted past the stall threshold. */
+  stalled?: boolean | null;
   /** WS5 — external roots a held external_read task is requesting grant for. */
   externalReadRequests?: string[];
   scopedTools?: string[];
@@ -194,12 +203,37 @@ export type BlockerType =
   | "dependency_missing"
   | "scope_mismatch";
 
+/** Closed evidence-kind vocabulary (spec G3) — staffing derives from these. */
+export type EvidenceKind =
+  | "file_artifact"
+  | "command_output"
+  | "browser_observation"
+  | "web_citation"
+  | "inline_analysis";
+
+export const EVIDENCE_KIND_OPTIONS: { value: EvidenceKind; label: string }[] = [
+  { value: "file_artifact", label: "📄 file artifact" },
+  { value: "command_output", label: "💻 command output" },
+  { value: "browser_observation", label: "🌐 browser observation" },
+  { value: "web_citation", label: "🔍 web citation" },
+  { value: "inline_analysis", label: "📝 inline analysis" },
+];
+
 export interface PrerequisiteTaskRequest {
   blockedTaskId: string;
   reason: string;
   requiredEvidence?: string[];
   prerequisiteTitle: string;
   successCriteria?: string[];
+  /** The prerequisite's worker soul + tools are derived from these (spec D3). */
+  evidenceKinds?: EvidenceKind[];
+}
+
+/** The unmet half of a partially-accepted task (spec D4). */
+export interface RemainderRequest {
+  title: string;
+  successCriteria?: string[];
+  evidenceKinds?: EvidenceKind[];
 }
 
 export interface FailureLaneDecision {
@@ -207,6 +241,7 @@ export interface FailureLaneDecision {
   reason?: string;
   blockerType?: BlockerType | null;
   prerequisite?: PrerequisiteTaskRequest | null;
+  remainder?: RemainderRequest | null;
 }
 
 export interface TaskArchiveResult {
@@ -229,6 +264,10 @@ export function taskBoardGetObservations(taskId: string): Promise<unknown[]> {
 
 export function taskBoardCreateTask(request: CreateTaskRequest): Promise<TaskBoardTask> {
   return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.createTask, { request });
+}
+
+export function taskBoardStartTask(taskId: string): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.startTask, { taskId });
 }
 
 export function taskBoardSetStatus(taskId: string, status: TaskStatus, by?: string): Promise<TaskBoardTask> {

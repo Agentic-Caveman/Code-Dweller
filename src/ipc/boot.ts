@@ -6,13 +6,15 @@ export const BOOT_COMMANDS = {
   preferencesSet: "preferences_set",
 } as const;
 
-export type ChatGptSubscriptionReasoningEffort =
-  | "none"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh";
+import type { ReasoningEffort } from "../lib/reasoningEfforts";
+
+// Legacy alias: preferences carried this name back when the ChatGPT
+// subscription was the only reasoning-capable route.
+export type ChatGptSubscriptionReasoningEffort = ReasoningEffort;
+
+export type AppTheme = "dark" | "light";
+export type AppAccentColor = "orange" | "blue" | "purple" | "green" | "gold";
+export type AppDensity = "compact" | "balanced";
 
 export interface AppPreferences {
   agentName: string;
@@ -20,7 +22,11 @@ export interface AppPreferences {
   firstRun: boolean;
   agentViewportOpenByDefault: boolean;
   autoCompactAt75: boolean;
-  chatgptSubscriptionReasoningEffort: ChatGptSubscriptionReasoningEffort;
+  cavemanReasoningEffort: ChatGptSubscriptionReasoningEffort;
+  subagentReasoningEffort: ChatGptSubscriptionReasoningEffort;
+  theme: AppTheme;
+  accentColor: AppAccentColor;
+  density: AppDensity;
 }
 
 export interface PreferencePatch {
@@ -29,7 +35,11 @@ export interface PreferencePatch {
   firstRun?: boolean;
   agentViewportOpenByDefault?: boolean;
   autoCompactAt75?: boolean;
-  chatgptSubscriptionReasoningEffort?: ChatGptSubscriptionReasoningEffort;
+  cavemanReasoningEffort?: ChatGptSubscriptionReasoningEffort;
+  subagentReasoningEffort?: ChatGptSubscriptionReasoningEffort;
+  theme?: AppTheme;
+  accentColor?: AppAccentColor;
+  density?: AppDensity;
 }
 
 export interface BootContext {

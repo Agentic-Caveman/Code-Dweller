@@ -8,9 +8,9 @@
 //! - **Source inputs** must exist, be readable, be inside an approved root, and
 //!   match the expected kind. A missing source input fails intake — no worker
 //!   is spawned to hunt a fabricated path.
-//! - **Output roots** are validated by parent-exists + inside-approved-root +
-//!   creatable. The output root itself does **not** need to exist yet
-//!   (Resolution 8).
+//! - **Output roots** are validated by inside-approved-root containment. The
+//!   output root itself does **not** need to exist yet (Resolution 8 —
+//!   `create_dir_all` semantics on first write).
 //! - **Dependency inputs** stay relationships until the upstream producer is
 //!   accepted; they resolve to inline evidence or a real path later.
 
@@ -31,6 +31,10 @@ pub enum PathResolutionError {
     SourceOutsideApprovedRoot { named: String },
     /// The output root resolves outside every approved root.
     OutputOutsideApprovedRoot { named: String },
+    /// An authored output path is an existing file, but the task declares a
+    /// different child deliverable beneath it. Files cannot be output roots
+    /// for sibling/child artifacts.
+    OutputFileCannotContainDeliverable { named: String, deliverable: String },
 }
 
 impl PathResolutionError {
@@ -41,6 +45,9 @@ impl PathResolutionError {
             PathResolutionError::SourceUnreadable { .. } => "source_input_unreadable",
             PathResolutionError::SourceOutsideApprovedRoot { .. } => "source_outside_approved_root",
             PathResolutionError::OutputOutsideApprovedRoot { .. } => "output_outside_approved_root",
+            PathResolutionError::OutputFileCannotContainDeliverable { .. } => {
+                "output_file_cannot_contain_deliverable"
+            }
         }
     }
 
@@ -57,6 +64,9 @@ impl PathResolutionError {
             }
             PathResolutionError::OutputOutsideApprovedRoot { named } => {
                 format!("output root is outside an approved root: {named}")
+            }
+            PathResolutionError::OutputFileCannotContainDeliverable { named, deliverable } => {
+                format!("output path is a file and cannot contain deliverable {deliverable}: {named}")
             }
         }
     }
@@ -214,6 +224,35 @@ pub fn resolve_authored_output(
         .unwrap_or(OutputKind::TheCave);
     let authored_path = output.and_then(|o| o.path.as_deref());
 
+    // A file may itself be the deliverable, but it cannot act as a directory
+    // for a differently named deliverable. This catches malformed authored
+    // shapes such as `CaveWallView.tsx/surface-coordinate-conversion` before a
+    // worker or reviewer ever receives the impossible path.
+    if !matches!(&kind, OutputKind::None) {
+        if let Some(output) = output {
+            let target = authored_target(
+                if matches!(&kind, OutputKind::TheCave) {
+                    the_cave
+                } else {
+                    source_root
+                },
+                authored_path,
+            );
+            if target.is_file() {
+                let target_name = target.file_name();
+                if let Some(deliverable) = output.deliverables.iter().find(|deliverable| {
+                    let declared_name = Path::new(deliverable.trim()).file_name();
+                    declared_name.is_some() && declared_name != target_name
+                }) {
+                    return Err(PathResolutionError::OutputFileCannotContainDeliverable {
+                        named: target.to_string_lossy().to_string(),
+                        deliverable: deliverable.clone(),
+                    });
+                }
+            }
+        }
+    }
+
     match kind {
         OutputKind::None => Ok(DerivedOutput {
             // A valid no-write record: a well-formed, readiness-passing record
@@ -221,9 +260,7 @@ pub fn resolve_authored_output(
             // write tools downstream, so nothing is ever written.
             root: ResolvedOutputRoot {
                 path: String::new(),
-                parent_exists: true,
                 approved_root: true,
-                creatable: true,
             },
             source_root_write: false,
             artifact_write: false,
@@ -285,9 +322,7 @@ fn resolve_output_target(
         .unwrap_or_else(|_| target.to_path_buf());
     Ok(ResolvedOutputRoot {
         path: resolved.to_string_lossy().to_string(),
-        parent_exists: true,
         approved_root: true,
-        creatable: true,
     })
 }
 
@@ -365,6 +400,61 @@ mod tests {
         assert_eq!(
             Path::new(&resolved.path),
             file.canonicalize().unwrap().as_path()
+        );
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn existing_output_file_cannot_contain_different_deliverable() {
+        let cave = temp_dir();
+        let source_root = temp_dir();
+        let file = source_root.join("CaveWallView.tsx");
+        std::fs::write(&file, "export {};").unwrap();
+        let output = OutputSpec {
+            kind: OutputKind::SourceRootWrite,
+            path: Some("CaveWallView.tsx".to_string()),
+            deliverables: vec!["surface-coordinate-conversion".to_string()],
+            reason: None,
+        };
+
+        let error = resolve_authored_output(
+            Some(&output),
+            &cave,
+            &source_root,
+            &[cave.clone(), source_root.clone()],
+        )
+        .expect_err("an existing file cannot be used as a child-deliverable directory");
+
+        assert_eq!(error.code(), "output_file_cannot_contain_deliverable");
+        let _ = std::fs::remove_dir_all(cave);
+        let _ = std::fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn existing_output_file_may_be_the_declared_deliverable() {
+        let cave = temp_dir();
+        let source_root = temp_dir();
+        let file = source_root.join("CaveWallView.tsx");
+        std::fs::write(&file, "export {};").unwrap();
+        let output = OutputSpec {
+            kind: OutputKind::SourceRootWrite,
+            path: Some("CaveWallView.tsx".to_string()),
+            deliverables: vec!["CaveWallView.tsx".to_string()],
+            reason: None,
+        };
+
+        let resolved = resolve_authored_output(
+            Some(&output),
+            &cave,
+            &source_root,
+            &[cave.clone(), source_root.clone()],
+        )
+        .expect("the existing file itself is a valid deliverable");
+
+        assert_eq!(
+            Path::new(&resolved.root.path).canonicalize().unwrap(),
+            file.canonicalize().unwrap()
         );
         let _ = std::fs::remove_dir_all(cave);
         let _ = std::fs::remove_dir_all(source_root);
@@ -456,9 +546,7 @@ mod tests {
         let derived =
             resolve_authored_output(Some(&output), &cave, &src, &[cave.clone(), src.clone()])
                 .expect("resolves");
-        assert!(derived.root.parent_exists);
         assert!(derived.root.approved_root);
-        assert!(derived.root.creatable);
         assert!(derived.artifact_write);
         assert!(!derived.source_root_write);
         assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
@@ -496,8 +584,6 @@ mod tests {
         let src = temp_dir();
         let derived = resolve_authored_output(None, &cave, &src, &[cave.clone(), src.clone()])
             .expect("resolves");
-        assert!(derived.root.creatable);
-        assert!(derived.root.parent_exists);
         assert!(derived.artifact_write);
         assert!(!derived.source_root_write);
         assert_eq!(derived.write_scope, WriteScope::DeclaredOutputRootOnly);
@@ -531,9 +617,7 @@ mod tests {
         assert_eq!(derived.write_scope, WriteScope::None);
         // Valid record: passes the readiness gate (parent_exists/approved/creatable),
         // but has no artifact destination.
-        assert!(derived.root.parent_exists);
         assert!(derived.root.approved_root);
-        assert!(derived.root.creatable);
         assert!(derived.root.path.is_empty(), "no artifact destination");
         let _ = std::fs::remove_dir_all(cave);
         let _ = std::fs::remove_dir_all(src);

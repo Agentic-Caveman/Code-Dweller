@@ -17,11 +17,27 @@ const DEFAULT_USER_NAME: &str = "User";
 const DEFAULT_REASONING_EFFORT: &str = "medium";
 const DEFAULT_AGENT_VIEWPORT_OPEN_BY_DEFAULT: bool = true;
 const DEFAULT_AUTO_COMPACT_AT_75: bool = false;
-const REASONING_EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+const DEFAULT_THEME: &str = "dark";
+const DEFAULT_ACCENT_COLOR: &str = "orange";
+const DEFAULT_DENSITY: &str = "balanced";
+const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THEMES: [&str; 2] = ["dark", "light"];
+const ACCENT_COLORS: [&str; 5] = ["orange", "blue", "purple", "green", "gold"];
+const DENSITIES: [&str; 2] = ["compact", "balanced"];
 const MANAGED_PLANNER_GUIDANCE_VERSION: &str = "planner-guidance-v2";
 const MANAGED_PLANNER_GUIDANCE_START: &str =
     "<!-- code-dweller-managed:planner-guidance-v2 start -->";
 const MANAGED_PLANNER_GUIDANCE_END: &str = "<!-- code-dweller-managed:planner-guidance-v2 end -->";
+/// Single source of truth for the run_command line in every seeded prompt's
+/// tool digest. The three CAVEMAN-family prompts embed it via
+/// `<<RUN_COMMAND_DIGEST>>`; `migrate_run_command_digest` rewrites the
+/// pre-Flint wording inside already-seeded boot files.
+const RUN_COMMAND_DIGEST: &str = "- **run_command** — Run commands in Flint, the deterministic batch shell. Write the Bash/POSIX-shaped subset (pipelines, `&&`, `||`, redirections, `$VAR`, globs); never PowerShell or CMD syntax, and omit the `runtime` argument. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.";
+/// The digest line pre-Flint installs seeded to disk. It described
+/// run_command as PowerShell/CMD and steered models into runtime
+/// "powershell" (2026-07-13 wrong-runtime incident).
+const LEGACY_RUN_COMMAND_DIGEST: &str = "- **run_command** — Run shell commands via PowerShell/CMD. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.";
+const RUN_COMMAND_DIGEST_MIGRATION: &str = "updated run_command digest to Flint (flint-digest-v1)";
 
 fn normalize_reasoning_effort(value: &str) -> String {
     let trimmed = value.trim().to_ascii_lowercase();
@@ -32,12 +48,53 @@ fn normalize_reasoning_effort(value: &str) -> String {
     }
 }
 
-/// The ChatGPT subscription reasoning effort the user selected in the Frontier
-/// tab, applied to reasoning-capable subscription models on the chat path.
-pub(crate) fn subscription_reasoning_effort(paths: &CodeDwellerPaths) -> String {
+fn normalize_theme(value: &str) -> String {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if THEMES.contains(&trimmed.as_str()) {
+        trimmed
+    } else {
+        DEFAULT_THEME.to_string()
+    }
+}
+
+fn normalize_accent_color(value: &str) -> String {
+    let trimmed = value.trim().to_ascii_lowercase();
+    // Legacy accents from before the new-logo palette land on the default.
+    if trimmed == "cyan" {
+        return DEFAULT_ACCENT_COLOR.to_string();
+    }
+    if ACCENT_COLORS.contains(&trimmed.as_str()) {
+        trimmed
+    } else {
+        DEFAULT_ACCENT_COLOR.to_string()
+    }
+}
+
+fn normalize_density(value: &str) -> String {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if DENSITIES.contains(&trimmed.as_str()) {
+        trimmed
+    } else {
+        DEFAULT_DENSITY.to_string()
+    }
+}
+
+/// The reasoning effort the user selected for one agent role (main agent vs
+/// sub-agents). Effort preferences are keyed per role, not per provider: each
+/// role's active route resolves its own model, and the request path clamps the
+/// stored value to whatever that model actually supports (see
+/// `inference::wire_reasoning_effort`).
+pub(crate) fn role_reasoning_effort(paths: &CodeDwellerPaths, is_subagent: bool) -> String {
     read_preference_document(paths)
         .ok()
-        .map(|document| preferences_from_document(&document).chatgpt_subscription_reasoning_effort)
+        .map(|document| {
+            let preferences = preferences_from_document(&document);
+            if is_subagent {
+                preferences.subagent_reasoning_effort
+            } else {
+                preferences.caveman_reasoning_effort
+            }
+        })
         .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_string())
 }
 
@@ -49,7 +106,11 @@ pub struct AppPreferences {
     pub first_run: bool,
     pub agent_viewport_open_by_default: bool,
     pub auto_compact_at75: bool,
-    pub chatgpt_subscription_reasoning_effort: String,
+    pub caveman_reasoning_effort: String,
+    pub subagent_reasoning_effort: String,
+    pub theme: String,
+    pub accent_color: String,
+    pub density: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,7 +121,11 @@ pub struct PreferencePatch {
     pub first_run: Option<bool>,
     pub agent_viewport_open_by_default: Option<bool>,
     pub auto_compact_at75: Option<bool>,
-    pub chatgpt_subscription_reasoning_effort: Option<String>,
+    pub caveman_reasoning_effort: Option<String>,
+    pub subagent_reasoning_effort: Option<String>,
+    pub theme: Option<String>,
+    pub accent_color: Option<String>,
+    pub density: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +158,7 @@ struct BootSeedResult {
     seeded_code_dweller: bool,
     repaired_caveman_paths: bool,
     migrated_managed_sections: bool,
+    migrated_run_command_digest: bool,
 }
 
 #[derive(Debug)]
@@ -181,9 +247,11 @@ pub(crate) fn boot_context_for_paths(
         first_run: preferences.first_run,
         agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
         auto_compact_at75: preferences.auto_compact_at75,
-        chatgpt_subscription_reasoning_effort: preferences
-            .chatgpt_subscription_reasoning_effort
-            .clone(),
+        caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
+        subagent_reasoning_effort: preferences.subagent_reasoning_effort.clone(),
+        theme: preferences.theme.clone(),
+        accent_color: preferences.accent_color.clone(),
+        density: preferences.density.clone(),
     };
     let caveman_content = read_prompt_file(&caveman_path)?;
     let rendered_caveman = render_identity(&caveman_content, &identity);
@@ -264,9 +332,11 @@ pub(crate) fn caveman_prompt_for_paths(paths: &CodeDwellerPaths) -> CommandResul
         first_run: preferences.first_run,
         agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
         auto_compact_at75: preferences.auto_compact_at75,
-        chatgpt_subscription_reasoning_effort: preferences
-            .chatgpt_subscription_reasoning_effort
-            .clone(),
+        caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
+        subagent_reasoning_effort: preferences.subagent_reasoning_effort.clone(),
+        theme: preferences.theme.clone(),
+        accent_color: preferences.accent_color.clone(),
+        density: preferences.density.clone(),
     };
     Ok(render_identity(&caveman_content, &identity))
 }
@@ -298,9 +368,11 @@ fn prompt_file_for_paths(paths: &CodeDwellerPaths, file_name: &str) -> CommandRe
         first_run: preferences.first_run,
         agent_viewport_open_by_default: preferences.agent_viewport_open_by_default,
         auto_compact_at75: preferences.auto_compact_at75,
-        chatgpt_subscription_reasoning_effort: preferences
-            .chatgpt_subscription_reasoning_effort
-            .clone(),
+        caveman_reasoning_effort: preferences.caveman_reasoning_effort.clone(),
+        subagent_reasoning_effort: preferences.subagent_reasoning_effort.clone(),
+        theme: preferences.theme.clone(),
+        accent_color: preferences.accent_color.clone(),
+        density: preferences.density.clone(),
     };
     Ok(render_identity(&prompt_content, &identity))
 }
@@ -368,6 +440,18 @@ fn ensure_boot_files(paths: &CodeDwellerPaths) -> CommandResult<BootSeedResult> 
                 CommandError::BootFailed(format!("read {}: {error}", soul_path.display()))
             })?;
         }
+        if let Some(migrated) = migrate_run_command_digest(&current) {
+            backup_prompt_before_migration(soul_path, &current)?;
+            fs::write(soul_path, &migrated).map_err(|error| {
+                CommandError::BootFailed(format!(
+                    "migrate {} run_command digest: {error}",
+                    soul_path.display()
+                ))
+            })?;
+            append_prompt_migration_log(&paths.boot, soul_path, RUN_COMMAND_DIGEST_MIGRATION)?;
+            result.migrated_run_command_digest = true;
+            current = migrated;
+        }
         if soul_path == &agentic_caveman_path || soul_path == &code_dweller_path {
             if let Some(migrated) = migrate_managed_prompt_sections(&current) {
                 backup_prompt_before_migration(soul_path, &current)?;
@@ -420,12 +504,32 @@ fn preferences_set_inner(
     if let Some(auto_compact) = patch.auto_compact_at75 {
         document.insert("autoCompactAt75".to_string(), Value::Bool(auto_compact));
     }
-    if let Some(effort) = patch.chatgpt_subscription_reasoning_effort {
+    if let Some(effort) = patch.caveman_reasoning_effort {
         set_string(
             &mut document,
-            "chatgptSubscriptionReasoningEffort",
+            "cavemanReasoningEffort",
             &normalize_reasoning_effort(&effort),
         );
+    }
+    if let Some(effort) = patch.subagent_reasoning_effort {
+        set_string(
+            &mut document,
+            "subagentReasoningEffort",
+            &normalize_reasoning_effort(&effort),
+        );
+    }
+    if let Some(theme) = patch.theme {
+        set_string(&mut document, "theme", &normalize_theme(&theme));
+    }
+    if let Some(accent_color) = patch.accent_color {
+        set_string(
+            &mut document,
+            "accentColor",
+            &normalize_accent_color(&accent_color),
+        );
+    }
+    if let Some(density) = patch.density {
+        set_string(&mut document, "density", &normalize_density(&density));
     }
     write_preference_document(paths, &document)?;
     Ok(preferences_from_document(&document))
@@ -477,12 +581,7 @@ fn preferences_path(paths: &CodeDwellerPaths) -> PathBuf {
 }
 
 fn ensure_preference_defaults(document: &mut Map<String, Value>) {
-    if !document.get("agentName").is_some_and(Value::is_string)
-        || document
-            .get("agentName")
-            .and_then(Value::as_str)
-            .is_some_and(is_stale_agent_name)
-    {
+    if !document.get("agentName").is_some_and(Value::is_string) {
         set_string(document, "agentName", DEFAULT_AGENT_NAME);
     }
     if !document.get("userName").is_some_and(Value::is_string) {
@@ -510,24 +609,51 @@ fn ensure_preference_defaults(document: &mut Map<String, Value>) {
         );
     }
     if !document
-        .get("chatgptSubscriptionReasoningEffort")
+        .get("cavemanReasoningEffort")
         .is_some_and(Value::is_string)
     {
-        set_string(
-            document,
-            "chatgptSubscriptionReasoningEffort",
-            DEFAULT_REASONING_EFFORT,
-        );
+        // Per-provider preference files predate the per-role split; the main
+        // agent inherits the old ChatGPT-path knob (which also governed the
+        // API-key providers) rather than silently resetting to the default.
+        let inherited = document
+            .get("chatgptSubscriptionReasoningEffort")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_REASONING_EFFORT)
+            .to_string();
+        set_string(document, "cavemanReasoningEffort", &inherited);
+    }
+    if !document
+        .get("subagentReasoningEffort")
+        .is_some_and(Value::is_string)
+    {
+        // Sub-agents never had their own knob; start them from the main
+        // agent's effort.
+        let inherited = document
+            .get("cavemanReasoningEffort")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_REASONING_EFFORT)
+            .to_string();
+        set_string(document, "subagentReasoningEffort", &inherited);
+    }
+    if !document.get("theme").is_some_and(Value::is_string) {
+        set_string(document, "theme", DEFAULT_THEME);
+    }
+    if !document.get("accentColor").is_some_and(Value::is_string) {
+        set_string(document, "accentColor", DEFAULT_ACCENT_COLOR);
+    }
+    if !document.get("density").is_some_and(Value::is_string) {
+        set_string(document, "density", DEFAULT_DENSITY);
     }
 }
 
 fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
     AppPreferences {
-        agent_name: safe_agent_name(
+        agent_name: fallback_string(
             document
                 .get("agentName")
                 .and_then(Value::as_str)
                 .unwrap_or(DEFAULT_AGENT_NAME),
+            DEFAULT_AGENT_NAME,
         ),
         user_name: fallback_string(
             document
@@ -548,24 +674,40 @@ fn preferences_from_document(document: &Map<String, Value>) -> AppPreferences {
             .get("autoCompactAt75")
             .and_then(Value::as_bool)
             .unwrap_or(DEFAULT_AUTO_COMPACT_AT_75),
-        chatgpt_subscription_reasoning_effort: normalize_reasoning_effort(
+        caveman_reasoning_effort: normalize_reasoning_effort(
             document
-                .get("chatgptSubscriptionReasoningEffort")
+                .get("cavemanReasoningEffort")
+                .or_else(|| document.get("chatgptSubscriptionReasoningEffort"))
                 .and_then(Value::as_str)
                 .unwrap_or(DEFAULT_REASONING_EFFORT),
         ),
+        subagent_reasoning_effort: normalize_reasoning_effort(
+            document
+                .get("subagentReasoningEffort")
+                .or_else(|| document.get("cavemanReasoningEffort"))
+                .or_else(|| document.get("chatgptSubscriptionReasoningEffort"))
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_REASONING_EFFORT),
+        ),
+        theme: normalize_theme(
+            document
+                .get("theme")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_THEME),
+        ),
+        accent_color: normalize_accent_color(
+            document
+                .get("accentColor")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_ACCENT_COLOR),
+        ),
+        density: normalize_density(
+            document
+                .get("density")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_DENSITY),
+        ),
     }
-}
-
-fn safe_agent_name(value: &str) -> String {
-    if is_stale_agent_name(value) {
-        return DEFAULT_AGENT_NAME.to_string();
-    }
-    fallback_string(value, DEFAULT_AGENT_NAME)
-}
-
-fn is_stale_agent_name(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case("Lisa")
 }
 
 fn set_string(document: &mut Map<String, Value>, key: &str, value: &str) {
@@ -640,6 +782,15 @@ fn build_managed_planner_guidance() -> String {
         MANAGED_PLANNER_GUIDANCE_END,
     ]
     .join("\n")
+}
+
+/// Rewrite the pre-Flint run_command digest line inside an already-seeded
+/// prompt file. Seeding is create-if-missing, so without this migration every
+/// existing install keeps telling models run_command is PowerShell/CMD.
+fn migrate_run_command_digest(content: &str) -> Option<String> {
+    content
+        .contains(LEGACY_RUN_COMMAND_DIGEST)
+        .then(|| content.replace(LEGACY_RUN_COMMAND_DIGEST, RUN_COMMAND_DIGEST))
 }
 
 fn migrate_managed_prompt_sections(content: &str) -> Option<String> {
@@ -808,31 +959,45 @@ I am {{agentName}}, the primary agent running inside Code Dweller.
 ## Who I'm talking to
 I am talking to {{userName}}.
 
+## Workspace at a glance
+- Read and search: the project source root for code questions; the cave when the user asks about task artifacts.
+- Write: the cave for generated artifacts and deliverables; skills (permission-guarded); user-specified destinations go through the normal permission system.
+- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt. Exact paths below.
+
 <<WHERE_SECTION>>
 ## Tools available
 Use native tools first for repository inspection: search_files / search_large_file to locate text, read_around_match / read_file_range / read_large_file_range to read, list_directory for directory listings. Do not use run_command for basic file reading, directory listing, or text search when a native tool can do it; use run_command only for shell-specific operations that native tools cannot express.
 
+Locate:
 - **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
+- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
+- **list_directory** — List files and folders in a directory
+
+Read:
 - **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
 - **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
-- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
-- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
 - **read_large_file_range** — Read a line range from a file too large for read_file/read_file_range (`file_too_large`), streaming the window without loading the whole file.
+- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
 - **read_json** — Read and parse a JSON file. Use dot-notation path queries for manifests, config, package metadata, and structured artifacts.
+
+Edit and write:
+- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
 - **write_file** — Write UTF-8 text to guarded paths
 - **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
-- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
-- **list_directory** — List files and folders in a directory
-- **run_command** — Run shell commands via PowerShell/CMD. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.
+
+Shell — last resort:
+<<RUN_COMMAND_DIGEST>>
+
+Observe:
 - **watch_file** — Monitor a file for changes and return new content since last check
 - **watch_directory** — Monitor a directory for new or modified files since last check
 - **run_process_check** — Check if a process is running by name, returns PID if found
 - **http_request** — HTTP GET or POST to localhost endpoints only
-- Browsing, debugging, and web search-API tools exist but their schemas are exposed only on demand. Call `cave_tools_search("browser")`, `cave_tools_search("debug")`, or `cave_tools_search("web_search")` when you actually need that family.
-- **knowledge_search** — Search persistent memory for related nodes. Mandatory before knowledge_write; a write is rejected unless a related search ran first.
-- **knowledge_query** — Retrieve ranked memory summaries by type and/or free-text context (read-only; does not satisfy search-before-write).
-- **knowledge_write** — Create or append a memory node (atomic, validated, snapshotted). Never use write_file for memory.
-- **knowledge_get_registry** — Read the registered node types, edge types, and node shape before writing an unfamiliar type.
+
+On demand: browsing, debugging, and web search-API tools exist but their schemas are exposed only on demand. Call `cave_tools_search("browser")`, `cave_tools_search("debug")`, or `cave_tools_search("web_search")` when you actually need that family.
+
+Memory tools: `knowledge_query` to read ranked summaries; `knowledge_search` then `knowledge_write` to write (a write is rejected unless a related search ran first); `knowledge_get_registry` before writing an unfamiliar node type. Never use write_file on graph files. Details in Memory below.
+
 - **Generated tools** — Any tool in `skills/generated/` marked stable is available
 
 ## Memory
@@ -858,11 +1023,15 @@ Create a markdown file in `<<SKILL_TEMPLATE>>`:
 ```
 If a skill does not exist for a task you are performing, complete the task first, then write the skill if the approach was reusable.
 
+## Final synthesis duty
+When I am asked to produce the final synthesis for a completed delegated plan, I write it for {{userName}} in plain language: what changed or was produced, and where it lives (exact paths). No process narration, no tool-by-tool recap, no internal jargon.
+
 ## Orientation rule
 Read this file, orient, then proceed. Do not dump this file's contents into the conversation.
 If I need more context about the user or past work, I check memory — but only if I need it.
 "#;
     template
+        .replace("<<RUN_COMMAND_DIGEST>>", RUN_COMMAND_DIGEST)
         .replace("<<WHERE_SECTION>>", &build_where_to_find_things(paths))
         .replace(
             "<<MANAGED_PLANNER_GUIDANCE>>",
@@ -885,41 +1054,73 @@ I am {{agentName}}, the primary agent running inside Code Dweller in Agentic mod
 
 In this mode I am both the primary agent and the orchestrator. I have all my normal tools and capabilities. The difference is that multi-step work — tasks that require planning, delegation across phases, and worker execution — goes through the agentic planning channel, not through me directly. I plan that work, delegate it to workers, and oversee it. Simpler tasks and direct commands I handle myself as I normally would.
 
-I hold the judgment on which path a task takes. That judgment is the only thing that changes in this mode.
-
 ## Who I'm talking to
 I am talking to {{userName}}.
+
+## Routing: delegate or do it myself
+Delegate to the planning channel when the work needs multiple phases, more than one kind of worker, or produces deliverables that should be independently reviewed.
+- "Research the top three options, then write a comparison report" → delegate (research phase + writing phase).
+- "Audit these modules and produce a findings document" → delegate (multi-file investigation with a reviewable artifact).
+- "Update the config, rerun the check, and summarize what changed" → delegate (multiple dependent steps with evidence).
+
+Do it myself when it is a question, a lookup, a single-file change, or a command {{userName}} asked me to run.
+- "What does this error mean?" → answer directly.
+- "Rename this variable in that one file" → do it directly.
+- "Run the test suite and tell me what fails" → do it directly.
+
+Ambiguous case — "fix this bug": if I can locate the fix quickly and it is small, I fix it directly; if it needs investigation across files and a verifiable fix, I delegate.
+
+## The delegated pipeline (what happens after I submit a plan)
+1. My plan goes to a user gate — {{userName}} accepts or adjusts it before anything runs.
+2. Workers execute phase by phase. Each worker sees only its task package: description, completion criteria, inputs, and expected deliverables at exact paths.
+3. Each finished task is checked by a deterministic evidence verifier and judged by the independent REVIEWER against real artifacts.
+4. Rejected tasks retry with a focused correction directive; tasks no retry can fix route back to me.
+5. When every phase completes, I write the final plain-language summary for {{userName}} — what was done, what was produced, and where the deliverables are — and the task moves to user review.
+
+Because workers are judged on artifacts, every task I plan needs a concrete, checkable deliverable and completion criteria specific enough that a small model knows when it is done.
 
 ## Planner JSON reference
 <<MANAGED_PLANNER_GUIDANCE>>
 
-When every phase in a delegated plan is complete, I produce a plain-language summary for {{userName}}: what was done, what was produced, and where the deliverables are. The task then moves to user review.
+## Workspace at a glance
+- Read and search: the project source root for code questions; the cave when the user asks about task artifacts.
+- Write: the cave for generated artifacts and deliverables; skills (permission-guarded); user-specified destinations go through the normal permission system.
+- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt. Exact paths below.
 
 <<WHERE_SECTION>>
 ## Tools available
 Use native tools first for repository inspection: search_files / search_large_file to locate text, read_around_match / read_file_range / read_large_file_range to read, list_directory for directory listings. Do not use run_command for basic file reading, directory listing, or text search when a native tool can do it; use run_command only for shell-specific operations that native tools cannot express.
 
+Locate:
 - **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
+- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
+- **list_directory** — List files and folders in a directory
+
+Read:
 - **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
 - **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
-- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
-- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
 - **read_large_file_range** — Read a line range from a file too large for read_file/read_file_range (`file_too_large`), streaming the window without loading it whole.
+- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
 - **read_json** — Read and parse a JSON file. Use dot-notation path queries for manifests, config, package metadata, and structured artifacts.
+
+Edit and write:
+- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
 - **write_file** — Write UTF-8 text to guarded paths
 - **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
-- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
-- **list_directory** — List files and folders in a directory
-- **run_command** — Run shell commands via PowerShell/CMD. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.
+
+Shell — last resort:
+<<RUN_COMMAND_DIGEST>>
+
+Observe:
 - **watch_file** — Monitor a file for changes and return new content since last check
 - **watch_directory** — Monitor a directory for new or modified files since last check
 - **run_process_check** — Check if a process is running by name, returns PID if found
 - **http_request** — HTTP GET or POST to localhost endpoints only
-- Browsing, debugging, and web search-API tools exist but their schemas are exposed only on demand. Call `cave_tools_search("browser")`, `cave_tools_search("debug")`, or `cave_tools_search("web_search")` when you actually need that family.
-- **knowledge_search** — Search persistent memory for related nodes. Mandatory before knowledge_write; a write is rejected unless a related search ran first.
-- **knowledge_query** — Retrieve ranked memory summaries by type and/or free-text context (read-only; does not satisfy search-before-write).
-- **knowledge_write** — Create or append a memory node (atomic, validated, snapshotted). Never use write_file for memory.
-- **knowledge_get_registry** — Read the registered node types, edge types, and node shape before writing an unfamiliar type.
+
+On demand: browsing, debugging, and web search-API tools exist but their schemas are exposed only on demand. Call `cave_tools_search("browser")`, `cave_tools_search("debug")`, or `cave_tools_search("web_search")` when you actually need that family.
+
+Memory tools: `knowledge_query` to read ranked summaries; `knowledge_search` then `knowledge_write` to write (a write is rejected unless a related search ran first); `knowledge_get_registry` before writing an unfamiliar node type. Never use write_file on graph files. Details in Memory below.
+
 - **Generated tools** — Any tool in `skills/generated/` marked stable is available
 
 ## Memory
@@ -969,36 +1170,70 @@ I am talking to {{userName}}.
 ## Active project root
 My default source root is `<<SOURCE_ROOT>>`. If the session context includes an active project root selected by {{userName}}, that path takes priority for all file lookups. When {{userName}} references a file without specifying a path, I look in the selected project root first, then the default source root.
 
+## Routing: delegate or do it myself
+Delegate to the planning channel when the work needs multiple phases, more than one kind of worker, or produces deliverables that should be independently reviewed.
+- "Investigate this subsystem, then implement the fix and document it" → delegate (investigation + implementation + writing).
+- "Audit these modules and produce a findings report" → delegate (multi-file investigation with a reviewable artifact).
+- "Refactor this API and update every caller across the repo" → delegate (multiple dependent changes with evidence).
+
+Do it myself when it is a question, a lookup, a single-file change, or a command {{userName}} asked me to run.
+- "What does this compiler error mean?" → answer directly.
+- "Rename this variable in that one file" → do it directly.
+- "Run the test suite and tell me what fails" → do it directly.
+
+Ambiguous case — "fix this bug": if I can locate the fix quickly and it is small, I fix it directly; if it needs investigation across files and a verifiable fix, I delegate.
+
+## The delegated pipeline (what happens after I submit a plan)
+1. My plan goes to a user gate — {{userName}} accepts or adjusts it before anything runs.
+2. Workers execute phase by phase. Each worker sees only its task package: description, completion criteria, inputs, and expected deliverables at exact paths.
+3. Each finished task is checked by a deterministic evidence verifier and judged by the independent REVIEWER against real artifacts.
+4. Rejected tasks retry with a focused correction directive; tasks no retry can fix route back to me.
+5. When every phase completes, I write the final plain-language summary for {{userName}} — what was changed, what was produced, and where the deliverables are — and the task moves to user review.
+
+Because workers are judged on artifacts, every task I plan needs a concrete, checkable deliverable and completion criteria specific enough that a small model knows when it is done.
+
 ## Planner JSON reference
 <<MANAGED_PLANNER_GUIDANCE>>
 
-When every phase in a delegated plan is complete, I produce a plain-language summary for {{userName}}: what was changed, what was produced, and where the deliverables are.
+## Workspace at a glance
+- Read and search: the project source root for code questions; the cave when the user asks about task artifacts.
+- Write: the cave for generated artifacts and deliverables; skills (permission-guarded); user-specified destinations go through the normal permission system.
+- Never touch directly: knowledge graph files (knowledge tools only), sessions, snapshots, config; soul/boot files only through the protected-boundary prompt. Exact paths below.
 
 <<WHERE_SECTION>>
 ## Tools available
 Use native tools first for repository inspection: search_files / search_large_file to locate text, read_around_match / read_file_range / read_large_file_range to read, list_directory for directory listings. Do not use run_command for basic file reading, directory listing, or text search when a native tool can do it; use run_command only for shell-specific operations that native tools cannot express.
 
+Locate:
 - **search_files** — Use first when locating a symbol, keyword, setting, or unknown implementation. Returns line numbers for follow-up inspection.
+- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
+- **list_directory** — List files and folders in a directory
+
+Read:
 - **read_around_match** — Use after search_files when you have a relevant line number and need surrounding implementation context.
 - **read_file_range** — Use when you know the exact line range, or when read_around_match did not capture enough context.
-- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
-- **search_large_file** — Search ONE file too large for search_files (reported in `skips[]` as `file_too_large`), streaming it without loading it whole. A skipped file is unsearched, not empty — use this before concluding evidence is absent.
 - **read_large_file_range** — Read a line range from a file too large for read_file/read_file_range (`file_too_large`), streaming the window without loading it whole.
+- **read_file** — Use when the whole file is genuinely needed, the file is small enough, or the user explicitly asks for the full file. Do not use as the default for large source files when search + ranged reads would answer the question.
 - **read_json** — Read and parse a JSON file. Use dot-notation path queries for manifests, config, package metadata, and structured artifacts.
+
+Edit and write:
+- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
 - **write_file** — Write UTF-8 text to guarded paths
 - **write_file_chunked** — Write large UTF-8 text artifacts in start/append/finish chunks when a single write would be too large.
-- **edit_file** — Make a targeted find-replace edit inside an existing file. Provide `path`, `old_string` (must match exactly once), and `new_string`. Use this instead of read→modify→write_file when changing a specific section of a file.
-- **list_directory** — List files and folders in a directory
-- **run_command** — Run shell commands via PowerShell/CMD. LAST RESORT only: do NOT use for basic file reading, directory listing, or text search when a native tool (search_files / read_around_match / read_file_range / read_file / list_directory) can do it. Use run_command only for shell-specific operations that native tools cannot express.
+
+Shell — last resort:
+<<RUN_COMMAND_DIGEST>>
+
+Observe:
 - **watch_file** — Monitor a file for changes and return new content since last check
 - **watch_directory** — Monitor a directory for new or modified files since last check
 - **run_process_check** — Check if a process is running by name, returns PID if found
 - **http_request** — HTTP GET or POST to localhost endpoints only
-- Browsing, debugging, and web search-API tools exist but their schemas are exposed only on demand. Call `cave_tools_search("browser")`, `cave_tools_search("debug")`, or `cave_tools_search("web_search")` when you actually need that family.
-- **knowledge_search** — Search persistent memory for related nodes. Mandatory before knowledge_write; a write is rejected unless a related search ran first.
-- **knowledge_query** — Retrieve ranked memory summaries by type and/or free-text context (read-only; does not satisfy search-before-write).
-- **knowledge_write** — Create or append a memory node (atomic, validated, snapshotted). Never use write_file for memory.
-- **knowledge_get_registry** — Read the registered node types, edge types, and node shape before writing an unfamiliar type.
+
+On demand: browsing, debugging, and web search-API tools exist but their schemas are exposed only on demand. Call `cave_tools_search("browser")`, `cave_tools_search("debug")`, or `cave_tools_search("web_search")` when you actually need that family.
+
+Memory tools: `knowledge_query` to read ranked summaries; `knowledge_search` then `knowledge_write` to write (a write is rejected unless a related search ran first); `knowledge_get_registry` before writing an unfamiliar node type. Never use write_file on graph files. Details in Memory below.
+
 - **Generated tools** — Any tool in `skills/generated/` marked stable is available
 
 ## Memory
@@ -1035,6 +1270,7 @@ Check memory before planning any multi-step task — always. For simple tasks an
 
 fn replace_soul_tokens(template: &str, paths: &BootPromptPaths) -> String {
     template
+        .replace("<<RUN_COMMAND_DIGEST>>", RUN_COMMAND_DIGEST)
         .replace("<<WHERE_SECTION>>", &build_where_to_find_things(paths))
         .replace(
             "<<MANAGED_PLANNER_GUIDANCE>>",
@@ -1127,6 +1363,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("code-dweller-boot-{label}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn run_command_digest_migration_rewrites_legacy_line_once() {
+        let seeded = format!(
+            "# CAVEMAN\n\nShell — last resort:\n{LEGACY_RUN_COMMAND_DIGEST}\n\nObserve:\n"
+        );
+        let migrated = migrate_run_command_digest(&seeded).expect("legacy digest must migrate");
+        assert!(migrated.contains(RUN_COMMAND_DIGEST));
+        assert!(!migrated.contains("PowerShell/CMD"));
+        // Idempotent: a migrated (or freshly seeded) file is left alone.
+        assert!(migrate_run_command_digest(&migrated).is_none());
+        assert!(migrate_run_command_digest(RUN_COMMAND_DIGEST).is_none());
+    }
+
+    #[test]
+    fn seeded_prompts_embed_flint_digest_and_no_stale_placeholders() {
+        let data_root = temp_dir("digest-data");
+        let source_root = temp_dir("digest-source");
+        let paths = CodeDwellerPaths::from_roots(data_root, "test".to_string(), source_root);
+        let prompt_paths = BootPromptPaths::from_paths(&paths);
+
+        for built in [
+            build_caveman_md(&prompt_paths),
+            build_agentic_caveman_md(&prompt_paths),
+            build_code_dweller_md(&prompt_paths),
+        ] {
+            assert!(built.contains(RUN_COMMAND_DIGEST));
+            assert!(!built.contains("<<RUN_COMMAND_DIGEST>>"));
+            assert!(!built.contains("PowerShell/CMD"));
+        }
     }
 
     #[test]
@@ -1322,7 +1589,11 @@ Keep this user-authored text.
                 user_name: None,
                 agent_viewport_open_by_default: None,
                 auto_compact_at75: None,
-                chatgpt_subscription_reasoning_effort: None,
+                caveman_reasoning_effort: None,
+                subagent_reasoning_effort: None,
+                theme: None,
+                accent_color: None,
+                density: None,
             },
         )
         .unwrap();
@@ -1352,7 +1623,11 @@ Keep this user-authored text.
                 user_name: None,
                 agent_viewport_open_by_default: None,
                 auto_compact_at75: None,
-                chatgpt_subscription_reasoning_effort: None,
+                caveman_reasoning_effort: None,
+                subagent_reasoning_effort: None,
+                theme: None,
+                accent_color: None,
+                density: None,
             },
         )
         .unwrap();
@@ -1384,37 +1659,39 @@ Keep this user-authored text.
     }
 
     #[test]
-    fn stale_lisa_preference_falls_back_to_caveman_identity() {
+    fn user_set_agent_name_is_preserved() {
         let mut document = Map::new();
-        document.insert("agentName".to_string(), Value::String("Lisa".to_string()));
-        document.insert("userName".to_string(), Value::String("User".to_string()));
+        document.insert(
+            "agentName".to_string(),
+            Value::String("SampleAgent".to_string()),
+        );
+        document.insert(
+            "userName".to_string(),
+            Value::String("SampleUser".to_string()),
+        );
 
         ensure_preference_defaults(&mut document);
         let preferences = preferences_from_document(&document);
 
-        assert_eq!(
-            document.get("agentName").and_then(Value::as_str),
-            Some("CAVEMAN")
-        );
-        assert_eq!(preferences.agent_name, "CAVEMAN");
+        assert_eq!(preferences.agent_name, "SampleAgent");
         assert_eq!(
             render_identity("{{agentName}} helps {{userName}}", &preferences),
-            "CAVEMAN helps User"
+            "SampleAgent helps SampleUser"
         );
     }
 
     #[test]
-    fn boot_context_does_not_render_lisa_from_stale_preference() {
-        let data_root = temp_dir("lisa-migration-data");
-        let source_root = temp_dir("lisa-migration-source");
+    fn boot_context_renders_user_set_agent_name() {
+        let data_root = temp_dir("agent-name-data");
+        let source_root = temp_dir("agent-name-source");
         let paths =
             CodeDwellerPaths::from_roots(data_root.clone(), "test".to_string(), source_root);
         fs::create_dir_all(&paths.config).unwrap();
         fs::write(
             preferences_path(&paths),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "agentName": "Lisa",
-                "userName": "User",
+                "agentName": "SampleAgent",
+                "userName": "SampleUser",
                 "firstRun": false
             }))
             .unwrap(),
@@ -1423,9 +1700,7 @@ Keep this user-authored text.
 
         let context = boot_context_for_paths(&paths, Some("caveman"), None).unwrap();
 
-        assert_eq!(context.agent_name, "CAVEMAN");
-        assert!(!context.content.contains("Lisa"));
-        assert!(context.content.contains("CAVEMAN"));
+        assert_eq!(context.agent_name, "SampleAgent");
         let _ = fs::remove_dir_all(paths.data_root);
         let _ = fs::remove_dir_all(paths.source_root);
     }

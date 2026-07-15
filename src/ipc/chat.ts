@@ -1,9 +1,5 @@
 import { getBootContext, type BootContext } from "./boot";
 
-export const CHAT_COMMANDS = {
-  readCaveman: "chat_read_caveman",
-} as const;
-
 export type CavemanPrompt = BootContext;
 
 

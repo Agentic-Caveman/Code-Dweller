@@ -774,6 +774,109 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
   }
 }
 
+// --- Skills dev fallback — mirrors src-tauri/src/skills.rs (scan order is
+// collision priority: user > generated > sandbox; `[skill-name].md` is the
+// non-runnable template; parsing is tolerant of missing sections). ---
+
+function skillScanDirs(dataRoot: string): Array<{ origin: "user" | "generated" | "sandbox"; dir: string }> {
+  return [
+    { origin: "user", dir: path.join(dataRoot, "skills") },
+    { origin: "generated", dir: path.join(dataRoot, "skills", "generated") },
+    { origin: "sandbox", dir: path.join(dataRoot, "skills", "sandbox") },
+  ];
+}
+
+function parseSkillMetadata(stem: string, raw: string): { name: string; description: string; confidence: number | null } {
+  let name: string | null = null;
+  let description: string | null = null;
+  let fallbackDescription: string | null = null;
+  let confidence: number | null = null;
+  let section = "";
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("##")) {
+      section = trimmed.replace(/^#+/, "").trim().toLowerCase();
+      continue;
+    }
+    if (trimmed.startsWith("#")) {
+      if (name === null) {
+        const cleaned = trimmed.replace(/^#+/, "").trim().replace(/^Skill:/, "").trim();
+        if (cleaned) name = cleaned;
+      }
+      section = "";
+      continue;
+    }
+    if (section.startsWith("trigger") && description === null) {
+      description = trimmed.replace(/^[-*]+/, "").trim();
+    } else if (section.startsWith("confidence") && confidence === null) {
+      const token = trimmed.split(/[^0-9.]+/).find((candidate) => {
+        const value = Number.parseFloat(candidate);
+        return Number.isFinite(value);
+      });
+      if (token !== undefined) {
+        const value = Number.parseFloat(token);
+        if (value >= 0 && value <= 1) confidence = value;
+      }
+    } else if (!section && fallbackDescription === null) {
+      fallbackDescription = trimmed.replace(/^[-*]+/, "").trim();
+    }
+  }
+  return { name: name ?? stem, description: description ?? fallbackDescription ?? "", confidence };
+}
+
+interface DevSkillSummary {
+  id: string;
+  name: string;
+  description: string;
+  confidence: number | null;
+  origin: "user" | "generated" | "sandbox";
+  path: string;
+  shadowsDuplicate: boolean;
+}
+
+async function listSkillsDev(dataRoot: string): Promise<DevSkillSummary[]> {
+  const skills: DevSkillSummary[] = [];
+  for (const { origin, dir } of skillScanDirs(dataRoot)) {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const files = entries
+      .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name))
+      .map((entry) => entry.name)
+      .sort();
+    for (const fileName of files) {
+      const stem = fileName.replace(/\.md$/i, "");
+      if (stem === "[skill-name]") continue;
+      const existing = skills.find((skill) => skill.id === stem);
+      if (existing) {
+        existing.shadowsDuplicate = true;
+        continue;
+      }
+      let raw: string;
+      try {
+        raw = await fs.readFile(path.join(dir, fileName), "utf-8");
+      } catch {
+        continue;
+      }
+      const meta = parseSkillMetadata(stem, raw);
+      skills.push({
+        id: stem,
+        name: meta.name,
+        description: meta.description,
+        confidence: meta.confidence,
+        origin,
+        path: path.join(dir, fileName),
+        shadowsDuplicate: false,
+      });
+    }
+  }
+  return skills;
+}
+
 async function readRequestJson<T>(request: IncomingMessage): Promise<T | null> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) {
@@ -891,6 +994,8 @@ function defaultDevPreferences(): DevPreferences {
     firstRun: true,
     agentViewportOpenByDefault: true,
     autoCompactAt75: false,
+    chatgptSubscriptionReasoningEffort: "medium",
+    xaiSubscriptionReasoningEffort: "medium",
   };
 }
 
@@ -925,6 +1030,12 @@ async function updateDevPreferences(request: IncomingMessage) {
     next.agentViewportOpenByDefault = patch.agentViewportOpenByDefault;
   }
   if (typeof patch?.autoCompactAt75 === "boolean") next.autoCompactAt75 = patch.autoCompactAt75;
+  if (typeof patch?.chatgptSubscriptionReasoningEffort === "string") {
+    next.chatgptSubscriptionReasoningEffort = patch.chatgptSubscriptionReasoningEffort;
+  }
+  if (typeof patch?.xaiSubscriptionReasoningEffort === "string") {
+    next.xaiSubscriptionReasoningEffort = patch.xaiSubscriptionReasoningEffort;
+  }
   await writeDevPreferencesDocument(next);
   return next;
 }
@@ -1379,11 +1490,19 @@ async function readDevRuntimeLaneProbeSummary() {
   };
 }
 
-const devTtsEngineOrder = ["faster-qwen", "orpheus", "kokoro", "elevenlabs", "openai-tts"] as const;
-type DevTtsEngineId = (typeof devTtsEngineOrder)[number];
+// Voice engine dev fallbacks mirror the real backend registry: STT
+// {parakeet, gpt-realtime-2} and TTS {kokoro, omnivoice, gpt-realtime-2}.
+const devVoiceCards = [
+  { id: "parakeet", group: "stt", kind: "local" },
+  { id: "gpt-realtime-2", group: "stt", kind: "cloud" },
+  { id: "kokoro", group: "tts", kind: "local" },
+  { id: "omnivoice", group: "tts", kind: "local" },
+  { id: "gpt-realtime-2", group: "tts", kind: "cloud" },
+] as const;
+type DevVoiceEngineId = (typeof devVoiceCards)[number]["id"];
 
-function isDevTtsEngine(value: unknown): value is DevTtsEngineId {
-  return typeof value === "string" && devTtsEngineOrder.includes(value as DevTtsEngineId);
+function isDevVoiceEngine(value: unknown): value is DevVoiceEngineId {
+  return typeof value === "string" && devVoiceCards.some((card) => card.id === value);
 }
 
 function devTtsSettingsPath() {
@@ -1394,25 +1513,23 @@ function defaultDevTtsSettings() {
   return {
     chatTtsEnabled: false,
     systemVoiceEnabled: false,
-    selectedEngine: "kokoro" as DevTtsEngineId,
-    selectedVoice: "kokoro-default",
+    selectedSttEngine: "parakeet" as DevVoiceEngineId,
+    selectedTtsEngine: "kokoro" as DevVoiceEngineId,
+    selectedVoice: "kokoro-0",
     speed: 1,
-    refAudioPath: null,
-    refText: null,
-    previewAudioPath: null,
+    sttAutoSend: true,
+    refAudioPath: null as string | null,
+    refText: null as string | null,
     voiceProfileSaved: false,
-    lastSpokenText: null,
-    lastSpokenChannel: null,
-    lastAudioPath: null,
-    lastSttTranscript: null,
-    outputStreamOpenedBeforeGeneration: false,
-    ttsRoute: "cpu",
+    lastSpokenText: null as string | null,
+    lastSttTranscript: null as string | null,
     updatedAt: new Date().toISOString(),
   };
 }
 
 async function readDevTtsSettings() {
-  return (await readJsonFile<ReturnType<typeof defaultDevTtsSettings>>(devTtsSettingsPath())) ?? defaultDevTtsSettings();
+  const raw = await readJsonFile<Partial<ReturnType<typeof defaultDevTtsSettings>>>(devTtsSettingsPath());
+  return { ...defaultDevTtsSettings(), ...(raw ?? {}) };
 }
 
 async function writeDevTtsSettings(settings: ReturnType<typeof defaultDevTtsSettings>) {
@@ -1421,64 +1538,56 @@ async function writeDevTtsSettings(settings: ReturnType<typeof defaultDevTtsSett
   await fs.writeFile(target, JSON.stringify({ ...settings, updatedAt: new Date().toISOString() }, null, 2), "utf-8");
 }
 
-function devTtsProviderLabel(engine: DevTtsEngineId) {
+function devVoiceLabel(engine: DevVoiceEngineId) {
   return {
-    "faster-qwen": "FasterQwen3TTS",
-    orpheus: "Orpheus",
-    kokoro: "Kokoro",
-    elevenlabs: "ElevenLabs",
-    "openai-tts": "OpenAI TTS",
+    parakeet: "Parakeet TDT 0.6B",
+    kokoro: "Kokoro 82M v1.0",
+    omnivoice: "OmniVoice 613M",
+    "gpt-realtime-2": "OpenAI gpt-realtime-2",
   }[engine];
 }
 
-function devTtsVoices(engine: DevTtsEngineId) {
+function devVoiceVoices(engine: DevVoiceEngineId, group: "stt" | "tts") {
+  if (group === "stt") return [];
   return {
-    "faster-qwen": ["clone", "fasterqwen-preset"],
-    orpheus: ["orpheus-neutral", "orpheus-warm"],
-    kokoro: ["kokoro-default", "kokoro-bright"],
-    elevenlabs: ["elevenlabs-library"],
-    "openai-tts": ["alloy", "verse"],
+    parakeet: [] as string[],
+    kokoro: Array.from({ length: 53 }, (_, index) => `kokoro-${index}`),
+    omnivoice: ["clone"],
+    "gpt-realtime-2": ["realtime-marin", "realtime-cedar", "realtime-alloy"],
   }[engine];
 }
 
-function devTtsDefaultVoice(engine: DevTtsEngineId) {
-  return devTtsVoices(engine)[0];
-}
-
-function devTtsRecommendedEngine(runtime: Awaited<ReturnType<typeof readDevRuntimeLaneState>>): DevTtsEngineId {
-  return runtime.detection.gpus.some((gpu: { vramFreeMb?: number }) => Number(gpu.vramFreeMb ?? 0) >= 6144)
-    ? "faster-qwen"
-    : runtime.detection.gpus.some((gpu: { vramFreeMb?: number }) => Number(gpu.vramFreeMb ?? 0) >= 2048)
-      ? "orpheus"
-      : "kokoro";
-}
-
-function devTtsHardwareRecommendation(engine: DevTtsEngineId) {
-  if (engine === "faster-qwen") return "FasterQwen3TTS recommended: enough free VRAM for full ICL voice cloning.";
-  if (engine === "orpheus") return "Orpheus recommended: balanced path for limited GPU headroom.";
-  return "Kokoro recommended: CPU-safe preset voice path.";
-}
-
-async function buildDevTtsProvider(engine: DevTtsEngineId, settings: ReturnType<typeof defaultDevTtsSettings>, recommended: DevTtsEngineId) {
-  const cloud = engine === "elevenlabs" || engine === "openai-tts";
-  const connected = cloud ? Boolean((await readDevTtsSecretFlags())[engine]) : true;
+async function buildDevVoiceCard(
+  card: (typeof devVoiceCards)[number],
+  settings: ReturnType<typeof defaultDevTtsSettings>,
+) {
+  const cloud = card.kind === "cloud";
+  const flags = await readDevTtsSecretFlags();
+  const connected = cloud ? Boolean(flags[card.id]) : Boolean(flags[`installed:${card.id}`]);
+  const selected =
+    card.group === "stt" ? settings.selectedSttEngine === card.id : settings.selectedTtsEngine === card.id;
   return {
-    id: engine,
-    label: devTtsProviderLabel(engine),
-    kind: cloud ? "cloud" : "local",
+    id: card.id,
+    group: card.group,
+    label: devVoiceLabel(card.id),
+    kind: card.kind,
     connected,
-    enabled: connected,
-    selected: settings.selectedEngine === engine,
-    status: connected ? "connected" : "needs-api-key",
-    account: connected ? (cloud ? "key stored in keyring" : "managed venv") : null,
-    voices: devTtsVoices(engine),
-    allowsClone: engine === "faster-qwen",
+    selected,
+    status: connected ? "ready" : cloud ? "needs-api-key" : "not-installed",
+    account: cloud && connected ? "key stored in keyring" : null,
+    voices: devVoiceVoices(card.id, card.group),
+    allowsClone: card.id === "omnivoice",
     requiresApiKey: cloud,
-    recommendation: engine === recommended ? "recommended for this hardware" : "available",
-    managedSidecar: !cloud,
-    sidecarLifecycle: cloud ? "api-key-route" : "backend-managed-sidecar",
-    installPath: cloud ? null : path.join(dataRoot, "tts", engine, ".venv"),
-    secretsReturnedToRenderer: false,
+    recommendation:
+      card.id === "parakeet"
+        ? "CPU-only, ~30× realtime — zero VRAM cost."
+        : card.id === "kokoro"
+          ? "CPU-only, faster than realtime — recommended default."
+          : card.id === "omnivoice"
+            ? "GPU route gated on VRAM headroom; voice cloning."
+            : "Cloud fallback — one key covers both STT and TTS lanes.",
+    installPath: !cloud && connected ? path.join(dataRoot, "voice", card.id) : null,
+    downloadLabel: !cloud && !connected ? "dev fallback install" : null,
   };
 }
 
@@ -1501,62 +1610,74 @@ async function ensureDevTtsVerifiedSettings() {
     ...settings,
     chatTtsEnabled: true,
     systemVoiceEnabled: true,
-    selectedEngine: settings.selectedEngine ?? "kokoro",
     refAudioPath: preview,
-    refText: "Lisa reference voice sample transcript.",
-    previewAudioPath: preview,
+    refText: "Sample reference voice transcript.",
     voiceProfileSaved: true,
-    outputStreamOpenedBeforeGeneration: true,
-    ttsRoute: settings.ttsRoute ?? "cpu",
   });
-  await writeDevTtsSecretFlags({ elevenlabs: true, "openai-tts": true });
+  await writeDevTtsSecretFlags({
+    "gpt-realtime-2": true,
+    "installed:parakeet": true,
+    "installed:kokoro": true,
+  });
 }
 
 async function readDevTtsState() {
   const runtime = await readDevRuntimeLaneState();
   const settings = await readDevTtsSettings();
-  const recommended = devTtsRecommendedEngine(runtime);
+  const gpuHeadroom = runtime.detection.gpus.some(
+    (gpu: { vramFreeMb?: number }) => Number(gpu.vramFreeMb ?? 0) >= 3072,
+  );
   return {
-    chunk: "T-29",
     dataRoot,
     settingsPath: devTtsSettingsPath(),
     voiceRoot: path.join(dataRoot, "voices"),
     ffmpegAvailable: Boolean(runtime.ffmpegAvailable),
-    ffmpegPath: runtime.detection.ffmpegPath ?? null,
-    hardwareRecommendation: devTtsHardwareRecommendation(recommended),
-    recommendedEngine: recommended,
-    inferenceSlotsSaturated: false,
+    hardwareRecommendation: gpuHeadroom
+      ? "GPU route available for OmniVoice; Parakeet + Kokoro run on CPU."
+      : "CPU routing: Parakeet + Kokoro run without VRAM; Kokoro recommended for TTS.",
     settings,
-    providers: await Promise.all(devTtsEngineOrder.map((engine) => buildDevTtsProvider(engine, settings, recommended))),
-    managedSpawnCount: 3,
+    providers: await Promise.all(devVoiceCards.map((card) => buildDevVoiceCard(card, settings))),
+    lastSynthError: null,
     timestamp: new Date().toISOString(),
   };
 }
 
 async function runDevTtsToggle(request: IncomingMessage) {
-  const body = await readRequestJson<{ chatTtsEnabled?: boolean; systemVoiceEnabled?: boolean }>(request);
+  const body = await readRequestJson<{
+    chatTtsEnabled?: boolean;
+    systemVoiceEnabled?: boolean;
+    sttAutoSend?: boolean;
+    speed?: number;
+    selectedVoice?: string;
+  }>(request);
   const settings = await readDevTtsSettings();
   const next = {
     ...settings,
     chatTtsEnabled: typeof body?.chatTtsEnabled === "boolean" ? body.chatTtsEnabled : settings.chatTtsEnabled,
     systemVoiceEnabled: typeof body?.systemVoiceEnabled === "boolean" ? body.systemVoiceEnabled : settings.systemVoiceEnabled,
+    sttAutoSend: typeof body?.sttAutoSend === "boolean" ? body.sttAutoSend : settings.sttAutoSend,
+    speed: typeof body?.speed === "number" ? body.speed : settings.speed,
+    selectedVoice: typeof body?.selectedVoice === "string" ? body.selectedVoice : settings.selectedVoice,
   };
   await writeDevTtsSettings(next);
   return next;
 }
 
 async function runDevTtsSelectEngine(request: IncomingMessage) {
-  const body = await readRequestJson<{ engine?: unknown }>(request);
-  if (!isDevTtsEngine(body?.engine)) throw new Error("invalid TTS engine");
+  const body = await readRequestJson<{ engine?: unknown; group?: unknown }>(request);
+  if (!isDevVoiceEngine(body?.engine)) throw new Error("invalid voice engine");
   const settings = await readDevTtsSettings();
-  const next = { ...settings, selectedEngine: body.engine, selectedVoice: devTtsDefaultVoice(body.engine) };
+  const next =
+    body?.group === "stt"
+      ? { ...settings, selectedSttEngine: body.engine }
+      : { ...settings, selectedTtsEngine: body.engine, selectedVoice: devVoiceVoices(body.engine, "tts")[0] ?? "" };
   await writeDevTtsSettings(next);
   return next;
 }
 
 async function runDevTtsConnect(request: IncomingMessage) {
   const body = await readRequestJson<{ provider?: unknown; apiKey?: string }>(request);
-  if (!isDevTtsEngine(body?.provider) || !String(body.apiKey ?? "").trim()) throw new Error("invalid TTS connect request");
+  if (!isDevVoiceEngine(body?.provider) || !String(body.apiKey ?? "").trim()) throw new Error("invalid TTS connect request");
   const flags = await readDevTtsSecretFlags();
   await writeDevTtsSecretFlags({ ...flags, [body.provider]: true });
   const state = await readDevTtsState();
@@ -1565,12 +1686,20 @@ async function runDevTtsConnect(request: IncomingMessage) {
 
 async function runDevTtsDisconnect(request: IncomingMessage) {
   const body = await readRequestJson<{ provider?: unknown }>(request);
-  if (!isDevTtsEngine(body?.provider)) throw new Error("invalid TTS disconnect request");
+  if (!isDevVoiceEngine(body?.provider)) throw new Error("invalid TTS disconnect request");
   const flags = await readDevTtsSecretFlags();
   delete flags[body.provider];
   await writeDevTtsSecretFlags(flags);
   const state = await readDevTtsState();
   return state.providers.find((provider) => provider.id === body.provider);
+}
+
+async function runDevTtsInstall(request: IncomingMessage) {
+  const body = await readRequestJson<{ engine?: unknown }>(request);
+  if (!isDevVoiceEngine(body?.engine)) throw new Error("invalid voice engine install request");
+  const flags = await readDevTtsSecretFlags();
+  await writeDevTtsSecretFlags({ ...flags, [`installed:${body.engine}`]: true });
+  return { ok: true };
 }
 
 async function runDevTtsVoiceCheck(request: IncomingMessage) {
@@ -1583,7 +1712,7 @@ async function runDevTtsVoiceCheck(request: IncomingMessage) {
     checksRun: passed ? ["Checking format…", "Checking length…", "Checking audio quality…"] : ["Checking format…"],
     stoppedAt: passed ? null : "format",
     autoTrimmedToSeconds: Number(body?.durationSeconds ?? 0) > 15 ? 15 : null,
-    refText: passed ? "Lisa reference voice sample transcript." : null,
+    refText: passed ? "Sample reference voice transcript." : null,
   };
   if (passed) {
     const settings = await readDevTtsSettings();
@@ -1593,18 +1722,13 @@ async function runDevTtsVoiceCheck(request: IncomingMessage) {
 }
 
 async function runDevTtsPreview(request: IncomingMessage) {
-  await readRequestJson<Record<string, unknown>>(request);
-  const target = path.join(dataRoot, "voices", "voice-preview.wav");
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, "RIFF----WAVEfmt ", "utf-8");
+  const body = await readRequestJson<{ text?: string }>(request);
   const settings = await readDevTtsSettings();
-  await writeDevTtsSettings({ ...settings, previewAudioPath: target, outputStreamOpenedBeforeGeneration: true });
   return {
-    audioPath: target,
-    durationSeconds: 6,
-    playedBeforeSave: true,
-    reRecordAvailable: true,
-    outputStreamOpenedBeforeGeneration: true,
+    spoken: true,
+    engine: settings.selectedTtsEngine,
+    chunks: 1,
+    text: body?.text ?? "",
   };
 }
 
@@ -1622,44 +1746,35 @@ async function runDevTtsSaveVoice(request: IncomingMessage) {
 }
 
 async function runDevTtsSpeak(request: IncomingMessage) {
-  const body = await readRequestJson<{ text?: string; channel?: string; forceCpu?: boolean }>(request);
-  const runtime = await readDevRuntimeLaneState();
+  const body = await readRequestJson<{ text?: string; channel?: string }>(request);
   const settings = await readDevTtsSettings();
-  const audioPath = path.join(dataRoot, "voices", "tts-output.wav");
-  await fs.mkdir(path.dirname(audioPath), { recursive: true });
-  await fs.writeFile(audioPath, "RIFF----WAVEfmt ", "utf-8");
   const channel = body?.channel === "system" ? "system" : "chat";
-  const route = body?.forceCpu ? "cpu" : runtime.recommendedParallel > 1 ? "gpu" : "cpu";
-  await writeDevTtsSettings({
-    ...settings,
-    lastSpokenText: body?.text ?? "",
-    lastSpokenChannel: channel,
-    lastAudioPath: audioPath,
-    outputStreamOpenedBeforeGeneration: true,
-    ttsRoute: route,
-  });
+  await writeDevTtsSettings({ ...settings, lastSpokenText: body?.text ?? "" });
+  const enabled = channel === "system" ? settings.systemVoiceEnabled : settings.chatTtsEnabled;
   return {
-    spoken: channel === "system" ? settings.systemVoiceEnabled : settings.chatTtsEnabled,
-    engine: settings.selectedEngine,
-    route,
-    audioPath,
-    firstChunkStreamOpened: true,
-    ffmpegAvailable: Boolean(runtime.ffmpegAvailable),
+    spoken: enabled,
+    engine: settings.selectedTtsEngine,
+    chunks: enabled ? 1 : 0,
     text: body?.text ?? "",
   };
 }
 
 async function runDevTtsTranscribe(request: IncomingMessage) {
   await readRequestJson<Record<string, unknown>>(request);
-  const transcript = "Transcribed speech from faster-whisper.";
   const settings = await readDevTtsSettings();
+  const transcript = "Transcribed speech from the dev Parakeet fallback.";
   await writeDevTtsSettings({ ...settings, lastSttTranscript: transcript });
   return {
     text: transcript,
-    engine: "faster-whisper",
-    managedSidecar: true,
-    replacesWebSpeechNoop: true,
+    engine: settings.selectedSttEngine,
   };
+}
+
+async function runDevTtsStream(request: IncomingMessage) {
+  const body = await readRequestJson<{ op?: string; delta?: string }>(request);
+  const settings = await readDevTtsSettings();
+  const active = body?.op === "begin" ? settings.chatTtsEnabled : body?.op === "feed";
+  return { active, chunksEnqueued: body?.op === "feed" && body?.delta ? 1 : 0 };
 }
 
 async function readDevTtsProbeSummary() {
@@ -1710,23 +1825,36 @@ function isDevMessagingBridge(value: unknown): value is DevMessagingBridgeId {
   return typeof value === "string" && devMessagingBridgeOrder.includes(value as DevMessagingBridgeId);
 }
 
+// The browser dev mock is a standalone UI sandbox — there is no Tauri backend
+// behind it, so it must NEVER read or write the real app's config files.
+// Everything the mock persists lives under this dedicated dev-mock directory,
+// so mock traffic (including automated tests hitting the /__codedweller/*
+// endpoints) can never pollute the real ~/.codedweller/config state.
+function devMockDir() {
+  return path.join(dataRoot, "cache", "dev-mock");
+}
+
 function devMessagingConfigPath() {
-  return path.join(dataRoot, "config", "messaging-bridges.json");
+  return path.join(devMockDir(), "messaging-bridges.json");
 }
 
 function devMessagingWhatsappAuthPath() {
-  return path.join(dataRoot, "config", "whatsapp-auth");
+  return path.join(devMockDir(), "whatsapp-auth");
 }
 
-function devMessagingWarning() {
-  return "By default Lisa will only respond to your account. Expanding access is possible but not recommended.";
+async function devMessagingWarning() {
+  const preferences = await readDevPreferencesDocument();
+  return `By default ${preferences.agentName} will only respond to your account. Expanding access is possible but not recommended.`;
 }
 
-function devMessagingDefaultAccount(bridge: DevMessagingBridgeId) {
+// The account/identity a mock connect assigns. Disconnected bridges have NO
+// account (mirrors the real Rust path, where identity comes from the platform
+// on connect) so the UI never shows a fabricated placeholder.
+function devMessagingMockConnectedAccount(bridge: DevMessagingBridgeId) {
   return {
     whatsapp: "whatsapp:+15550100",
-    telegram: "telegram:@codedweller-user",
-    discord: "discord:LisaDM#0001",
+    telegram: "telegram:@mock_bot",
+    discord: "discord:mock-bot#0001",
   }[bridge];
 }
 
@@ -1746,15 +1874,15 @@ function devMessagingKeyringTarget(bridge: DevMessagingBridgeId) {
   }[bridge];
 }
 
-function defaultDevMessagingBridge(bridge: DevMessagingBridgeId) {
+async function defaultDevMessagingBridge(bridge: DevMessagingBridgeId) {
   return {
     bridge,
     connected: false,
     status: "disconnected",
-    registeredAccount: devMessagingDefaultAccount(bridge),
-    allowlist: [devMessagingDefaultAccount(bridge)],
+    registeredAccount: "",
+    allowlist: [] as string[],
     allowlistExpanded: false,
-    allowlistExpansionWarning: devMessagingWarning(),
+    allowlistExpansionWarning: await devMessagingWarning(),
     whatsappQr: null as string | null,
     whatsappSessionExpiresAt: null as string | null,
     unofficialDisclaimerShown: bridge === "whatsapp",
@@ -1763,35 +1891,49 @@ function defaultDevMessagingBridge(bridge: DevMessagingBridgeId) {
     lastOutboundMessage: null as string | null,
     lastVoiceTranscript: null as string | null,
     lastVoiceNotePath: null as string | null,
+    dmPolicy: "allowlist" as string,
+    pendingPairings: [] as Array<{ code: string; senderId: string; senderDisplay: string; chatId: string; requestedAt: string; expiresAt: string }>,
+    lastChatId: null as string | null,
   };
 }
 
-type DevMessagingBridge = ReturnType<typeof defaultDevMessagingBridge>;
+type DevMessagingBridge = Awaited<ReturnType<typeof defaultDevMessagingBridge>>;
 
 type DevMessagingConfig = {
   bridges: DevMessagingBridge[];
   proactiveNotifications: Array<{ bridge: DevMessagingBridgeId; account: string; text: string; sentAt: string }>;
   lastTaskId: string | null;
   updatedAt: string;
+  conversationalVoiceReplies: boolean;
 };
 
-function normalizeDevMessagingConfig(existing: Partial<DevMessagingConfig> | null | undefined): DevMessagingConfig {
+async function normalizeDevMessagingConfig(existing: Partial<DevMessagingConfig> | null | undefined): Promise<DevMessagingConfig> {
   const byBridge = new Map<string, Partial<DevMessagingBridge>>();
   for (const bridge of existing?.bridges ?? []) byBridge.set(String(bridge.bridge), bridge);
   return {
-    bridges: devMessagingBridgeOrder.map((bridge) => {
-      const merged = { ...defaultDevMessagingBridge(bridge), ...(byBridge.get(bridge) ?? {}) };
+    bridges: await Promise.all(devMessagingBridgeOrder.map(async (bridge) => {
+      const merged = { ...(await defaultDevMessagingBridge(bridge)), ...(byBridge.get(bridge) ?? {}) };
       merged.bridge = bridge;
-      merged.registeredAccount = String(merged.registeredAccount || devMessagingDefaultAccount(bridge));
+      merged.registeredAccount = String(merged.registeredAccount ?? "");
       merged.allowlist = Array.from(new Set((Array.isArray(merged.allowlist) ? merged.allowlist : []).map(String).filter(Boolean)));
-      if (merged.allowlist.length === 0) merged.allowlist = [merged.registeredAccount];
+      // Disconnected bridges carry no fabricated identity or allowlist; a
+      // connected one seeds its allowlist from its real account (mirrors Rust).
+      if (!merged.connected) {
+        merged.registeredAccount = "";
+        merged.allowlist = [];
+      } else if (merged.allowlist.length === 0 && merged.registeredAccount) {
+        merged.allowlist = [merged.registeredAccount];
+      }
       merged.allowlistExpanded = merged.allowlist.length > 1;
-      merged.allowlistExpansionWarning = devMessagingWarning();
+      merged.allowlistExpansionWarning = await devMessagingWarning();
+      if (merged.dmPolicy !== "pairing") merged.dmPolicy = "allowlist";
+      if (!Array.isArray(merged.pendingPairings)) merged.pendingPairings = [];
       return merged;
-    }),
+    })),
     proactiveNotifications: Array.isArray(existing?.proactiveNotifications) ? existing.proactiveNotifications : [],
     lastTaskId: typeof existing?.lastTaskId === "string" ? existing.lastTaskId : null,
     updatedAt: typeof existing?.updatedAt === "string" ? existing.updatedAt : new Date().toISOString(),
+    conversationalVoiceReplies: typeof existing?.conversationalVoiceReplies === "boolean" ? existing.conversationalVoiceReplies : true,
   };
 }
 
@@ -1802,15 +1944,15 @@ async function readDevMessagingConfig(): Promise<DevMessagingConfig> {
 async function writeDevMessagingConfig(config: DevMessagingConfig) {
   const target = devMessagingConfigPath();
   await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, JSON.stringify({ ...normalizeDevMessagingConfig(config), updatedAt: new Date().toISOString() }, null, 2), "utf-8");
+  await fs.writeFile(target, JSON.stringify({ ...(await normalizeDevMessagingConfig(config)), updatedAt: new Date().toISOString() }, null, 2), "utf-8");
 }
 
 async function readDevMessagingSecretFlags(): Promise<Record<string, boolean>> {
-  return (await readJsonFile<Record<string, boolean>>(path.join(dataRoot, "cache", "messaging-keyring-flags.json"))) ?? {};
+  return (await readJsonFile<Record<string, boolean>>(path.join(devMockDir(), "messaging-keyring-flags.json"))) ?? {};
 }
 
 async function writeDevMessagingSecretFlags(flags: Record<string, boolean>) {
-  const target = path.join(dataRoot, "cache", "messaging-keyring-flags.json");
+  const target = path.join(devMockDir(), "messaging-keyring-flags.json");
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, JSON.stringify(flags, null, 2), "utf-8");
 }
@@ -1818,12 +1960,12 @@ async function writeDevMessagingSecretFlags(flags: Record<string, boolean>) {
 async function buildDevMessagingCard(bridge: DevMessagingBridge) {
   const flags = await readDevMessagingSecretFlags();
   const keyringPresent = Boolean(flags[bridge.bridge]);
-  const connected = bridge.connected && keyringPresent;
+  const connected = bridge.connected && (bridge.bridge === "whatsapp" || keyringPresent);
   return {
     id: bridge.bridge,
     label: devMessagingLabel(bridge.bridge),
     connected,
-    status: connected ? bridge.status : "disconnected",
+    status: connected || bridge.status === "pairing" || bridge.status === "logged_out" ? bridge.status : "disconnected",
     account: bridge.registeredAccount,
     allowlist: bridge.allowlist,
     allowlistDefaultOnly: bridge.allowlist.length === 1 && bridge.allowlist[0] === bridge.registeredAccount,
@@ -1844,7 +1986,9 @@ async function buildDevMessagingCard(bridge: DevMessagingBridge) {
     lastOutboundMessage: bridge.lastOutboundMessage,
     lastVoiceTranscript: bridge.lastVoiceTranscript,
     lastVoiceNotePath: bridge.lastVoiceNotePath,
-    secondaryStateSignal: `${bridge.status}:${connected ? "connected" : "disconnected"}:1`,
+    secondaryStateSignal: `${bridge.status} · ${bridge.allowlist.length} allowed · ${bridge.pendingPairings.length} pending`,
+    dmPolicy: bridge.dmPolicy,
+    pendingPairings: bridge.pendingPairings,
   };
 }
 
@@ -1869,6 +2013,7 @@ async function readDevMessagingState() {
     bridges: await Promise.all(config.bridges.map(buildDevMessagingCard)),
     proactiveNotifications: config.proactiveNotifications,
     taskCount: Array.isArray(tasks) ? tasks.length : 0,
+    conversationalVoiceReplies: config.conversationalVoiceReplies,
     timestamp: new Date().toISOString(),
   };
 }
@@ -1879,13 +2024,24 @@ async function runDevMessagingConnect(request: IncomingMessage) {
   if (body.bridge !== "whatsapp" && !String(body.token ?? "").trim()) throw new Error("token required");
   const config = await readDevMessagingConfig();
   const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  // WhatsApp mirrors the real flow: first Pair shows a rotating-QR pairing
+  // state; a second Pair call simulates the phone scan completing.
+  if (body.bridge === "whatsapp" && bridge.status !== "pairing") {
+    bridge.connected = false;
+    bridge.status = "pairing";
+    bridge.whatsappQr = `2@mock-baileys-qr-${Date.now()},mockkey==,mockid==`;
+    await writeDevMessagingConfig(config);
+    const pairingState = await readDevMessagingState();
+    return pairingState.bridges.find((candidate: { id: string }) => candidate.id === body.bridge);
+  }
   bridge.connected = true;
-  bridge.status = body.bridge === "whatsapp" ? "paired" : "connected";
-  bridge.registeredAccount = String(body.account || devMessagingDefaultAccount(body.bridge));
+  bridge.status = "connected";
+  bridge.registeredAccount = String(body.account || devMessagingMockConnectedAccount(body.bridge));
   bridge.allowlist = [bridge.registeredAccount];
   bridge.allowlistExpanded = false;
-  bridge.whatsappQr = body.bridge === "whatsapp" ? "WA-QR-CODE-DWELLER-PAIRING" : null;
-  bridge.whatsappSessionExpiresAt = body.bridge === "whatsapp" ? new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString() : null;
+  bridge.whatsappQr = null;
+  bridge.whatsappSessionExpiresAt = null;
+  bridge.lastChatId = body.bridge === "whatsapp" ? "15550100@s.whatsapp.net" : null;
   if (body.bridge === "whatsapp") {
     await fs.mkdir(devMessagingWhatsappAuthPath(), { recursive: true });
     await fs.writeFile(path.join(devMessagingWhatsappAuthPath(), "auth-state.json"), JSON.stringify({ paired: true, credentials: "redacted" }, null, 2), "utf-8");
@@ -1904,6 +2060,9 @@ async function runDevMessagingDisconnect(request: IncomingMessage) {
   const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
   bridge.connected = false;
   bridge.status = "disconnected";
+  bridge.whatsappQr = null;
+  bridge.pendingPairings = [];
+  bridge.lastChatId = null;
   const flags = await readDevMessagingSecretFlags();
   delete flags[body.bridge];
   await writeDevMessagingSecretFlags(flags);
@@ -1924,6 +2083,43 @@ async function runDevMessagingAllowlist(request: IncomingMessage) {
   return state.bridges.find((candidate: { id: string }) => candidate.id === body.bridge);
 }
 
+async function runDevMessagingDmPolicy(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; policy?: string }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  if (body.policy !== "allowlist" && body.policy !== "pairing") throw new Error("invalid dm policy");
+  const config = await readDevMessagingConfig();
+  const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  bridge.dmPolicy = body.policy;
+  // Seed a sample pending pairing so the approval UI is exercisable without a phone.
+  if (body.policy === "pairing" && bridge.pendingPairings.length === 0) {
+    bridge.pendingPairings = [{
+      code: "MOCKPAIR",
+      senderId: "15550199",
+      senderDisplay: "Mock Stranger",
+      chatId: "15550199@s.whatsapp.net",
+      requestedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    }];
+  }
+  await writeDevMessagingConfig(config);
+  const state = await readDevMessagingState();
+  return state.bridges.find((candidate: { id: string }) => candidate.id === body.bridge);
+}
+
+async function runDevMessagingPairing(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; code?: string; approve?: boolean }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const config = await readDevMessagingConfig();
+  const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  const index = bridge.pendingPairings.findIndex((pending) => pending.code.toUpperCase() === String(body.code ?? "").toUpperCase());
+  if (index < 0) throw new Error("pairing code not pending");
+  const [pending] = bridge.pendingPairings.splice(index, 1);
+  if (body.approve && !bridge.allowlist.includes(pending.senderId)) bridge.allowlist.push(pending.senderId);
+  await writeDevMessagingConfig(config);
+  const state = await readDevMessagingState();
+  return state.bridges.find((candidate: { id: string }) => candidate.id === body.bridge);
+}
+
 async function runDevMessagingReceive(request: IncomingMessage) {
   const body = await readRequestJson<{ bridge?: unknown; account?: string; text?: string; voiceNote?: boolean; attachmentKind?: string }>(request);
   if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
@@ -1933,15 +2129,50 @@ async function runDevMessagingReceive(request: IncomingMessage) {
   if (body.attachmentKind && body.attachmentKind !== "voice-note") {
     return { bridge: body.bridge, account, accepted: false, responseText: null, transcript: null, rejectedReason: "file uploads to the knowledge graph are disabled for messaging bridges" };
   }
-  if (String(body.text ?? "").trimStart().startsWith("/")) {
-    return { bridge: body.bridge, account, accepted: false, responseText: null, transcript: null, rejectedReason: "slash commands are not accepted through messaging bridges" };
-  }
-  const transcript = body.voiceNote ? "Inbound voice note transcribed by faster-whisper." : null;
-  bridge.lastInboundMessage = transcript ?? String(body.text ?? "");
-  bridge.lastOutboundMessage = `Lisa received ${bridge.lastInboundMessage} over ${devMessagingLabel(body.bridge)}.`;
+  const transcript = body.voiceNote ? "Inbound voice note transcribed by Parakeet STT." : null;
+  const text = transcript ?? String(body.text ?? "");
+  bridge.lastInboundMessage = text;
   bridge.lastVoiceTranscript = transcript;
+  const lower = text.toLowerCase();
+  // Mirror the real routing: task verbs answer directly; everything else
+  // routes through the live agent chat path (final answer arrives via the
+  // agent turn, so responseText is null here and only a temporary ack is set).
+  let responseText: string | null;
+  if (lower.startsWith("assign ") || lower.startsWith("status ")) {
+    responseText = `Task command handled: ${text}`;
+    bridge.lastOutboundMessage = responseText;
+  } else {
+    responseText = null;
+    bridge.lastOutboundMessage = "Received — processing…";
+  }
   await writeDevMessagingConfig(config);
-  return { bridge: body.bridge, account, accepted: true, responseText: bridge.lastOutboundMessage, transcript, rejectedReason: null };
+  return { bridge: body.bridge, account, accepted: true, responseText, transcript, rejectedReason: null };
+}
+
+async function runDevMessagingConversationalVoice(request: IncomingMessage) {
+  const body = await readRequestJson<{ enabled?: boolean }>(request);
+  const enabled = Boolean(body?.enabled);
+  const config = await readDevMessagingConfig();
+  config.conversationalVoiceReplies = enabled;
+  await writeDevMessagingConfig(config);
+  return enabled;
+}
+
+async function runDevMessagingBridgeReply(request: IncomingMessage) {
+  const body = await readRequestJson<{ bridge?: unknown; chatId?: string; text?: string; voiceNote?: boolean }>(request);
+  if (!isDevMessagingBridge(body?.bridge)) throw new Error("invalid messaging bridge");
+  const config = await readDevMessagingConfig();
+  const bridge = config.bridges.find((candidate) => candidate.bridge === body.bridge)!;
+  const voiceNote = Boolean(body.voiceNote);
+  bridge.lastOutboundMessage = String(body.text ?? "");
+  await writeDevMessagingConfig(config);
+  return {
+    bridge: body.bridge,
+    sent: true,
+    voiceNote,
+    text: String(body.text ?? ""),
+    voiceNoteFormat: voiceNote ? { ptt: true, codec: "opus", sampleRateHz: 48000, channels: 1, ffmpegAvailable: true } : null,
+  };
 }
 
 async function writeDevMessagingTranscodeManifest() {
@@ -2256,6 +2487,15 @@ async function runDevFrontierDisconnect(request: IncomingMessage) {
   delete config.modelCache?.[body.provider];
   delete config.validationErrors?.[body.provider];
   await writeDevFrontierConfig(config);
+  return buildDevFrontierCard(body.provider, config);
+}
+
+// Browser dev mode has no keyring, so a "refresh models" is a no-op that
+// returns the current card unchanged.
+async function runDevFrontierRefreshModels(request: IncomingMessage) {
+  const body = await readRequestJson<DevFrontierConnectRequest>(request);
+  if (!isDevFrontierProvider(body?.provider) || body.provider === "chatgpt") throw new Error("unsupported provider");
+  const config = await readDevFrontierConfig();
   return buildDevFrontierCard(body.provider, config);
 }
 
@@ -2742,6 +2982,13 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 404, { error: "frontier disconnect unavailable" });
         }
       });
+      server.middlewares.use("/__codedweller/frontier-refresh-models", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevFrontierRefreshModels(request));
+        } catch {
+          sendJson(response, 404, { error: "frontier model refresh unavailable" });
+        }
+      });
       server.middlewares.use("/__codedweller/frontier-provider-enabled", async (request, response) => {
         try {
           sendJson(response, 200, await runDevFrontierEnabled(request));
@@ -2829,6 +3076,31 @@ function codeDwellerVerificationPlugin() {
           response.setHeader("content-type", "application/json; charset=utf-8");
           response.end(JSON.stringify({ error: "task executor verification state unavailable" }));
         }
+      });
+      server.middlewares.use("/__codedweller/skills-list", async (_request, response) => {
+        try {
+          sendJson(response, 200, await listSkillsDev(dataRoot));
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) });
+        }
+      });
+      server.middlewares.use("/__codedweller/skills-read", async (request, response) => {
+        const id = decodeURIComponent((request.url ?? "/").replace(/^\//, "").split("?")[0]);
+        if (!id || id.includes("/") || id.includes("\\") || id.includes("..")) {
+          sendJson(response, 400, { error: `invalid skill id: ${id}` });
+          return;
+        }
+        for (const { origin, dir } of skillScanDirs(dataRoot)) {
+          try {
+            const content = await fs.readFile(path.join(dir, `${id}.md`), "utf-8");
+            const meta = parseSkillMetadata(id, content);
+            sendJson(response, 200, { id, name: meta.name, origin, content });
+            return;
+          } catch {
+            // Not in this dir — same priority walk as the Rust scanner.
+          }
+        }
+        sendJson(response, 404, { error: `unknown skill: ${id}` });
       });
       server.middlewares.use("/__codedweller/pulse-verification-state", async (_request, response) => {
         const verificationPath = path.join(dataRoot, "cache", "pulse-verification-state.json");
@@ -3145,6 +3417,20 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 404, { error: "tts transcribe unavailable" });
         }
       });
+      server.middlewares.use("/__codedweller/tts-install", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsInstall(request));
+        } catch {
+          sendJson(response, 404, { error: "tts install unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/tts-stream", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevTtsStream(request));
+        } catch {
+          sendJson(response, 404, { error: "tts stream unavailable" });
+        }
+      });
       server.middlewares.use("/__codedweller/tts-verification-state", async (_request, response) => {
         try {
           sendJson(response, 200, await readDevTtsProbeSummary());
@@ -3178,6 +3464,34 @@ function codeDwellerVerificationPlugin() {
           sendJson(response, 200, await runDevMessagingAllowlist(request));
         } catch {
           sendJson(response, 404, { error: "messaging allowlist unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-dm-policy", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingDmPolicy(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging dm policy unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-pairing", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingPairing(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging pairing unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-bridge-reply", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingBridgeReply(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging bridge reply unavailable" });
+        }
+      });
+      server.middlewares.use("/__codedweller/messaging-conversational-voice", async (request, response) => {
+        try {
+          sendJson(response, 200, await runDevMessagingConversationalVoice(request));
+        } catch {
+          sendJson(response, 404, { error: "messaging conversational voice unavailable" });
         }
       });
       server.middlewares.use("/__codedweller/messaging-receive", async (request, response) => {

@@ -197,6 +197,10 @@ pub const BUILTIN_BOUNDARIES: &[(&str, &str)] = &[
     ("soul_boot", "Soul/boot files"),
     ("session_log", "Session/log app state"),
     ("secret", "Secret or credential state"),
+    (
+        "messaging_bridge",
+        "Messaging bridges (WhatsApp / Telegram / Discord)",
+    ),
     ("host_persistence", "Host persistence"),
     ("os_destructive", "OS-destructive operations"),
     ("unknown_command", "Unknown shell command"),
@@ -210,6 +214,7 @@ fn builtin_key_for(matched_boundary: &str) -> Option<&'static str> {
         "app-session" | "app-log" => Some("session_log"),
         "app-config-authority" | "app-protected-path" => Some("app_config"),
         "secret-vault" => Some("secret"),
+        "messaging-bridge" => Some("messaging_bridge"),
         "host-persistence" => Some("host_persistence"),
         "os-destructive" => Some("os_destructive"),
         "unknown-command" => Some("unknown_command"),

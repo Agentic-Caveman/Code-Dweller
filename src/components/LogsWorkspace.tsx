@@ -1,20 +1,50 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, FileSearch, RefreshCw, Search } from "lucide-react";
-import { useLogsStore } from "../stores/logsStore";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  Copy,
+  FileSearch,
+  Filter,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Terminal,
+  X,
+} from "lucide-react";
+import { useLogsStore, type DetailLoadState } from "../stores/logsStore";
+import { Dropdown } from "./ui/Dropdown";
 import {
   buildDetailModel,
+  buildReadableActivityRow,
   buildReadableEventRow,
   buildSessionOption,
+  filtersRequireRawEvents,
   humanizeType,
   LOG_CATEGORY_LABELS,
   LOG_PRESET_QUERIES,
-  LOG_CATEGORY_VALUES,
   type LogCategoryValue,
 } from "../lib/runtimeLogsNavigator";
-import type { LogEventRecord, RuntimeActivityDetail, RuntimeActivityItem } from "../ipc/logs";
+import type {
+  LogEventDetail,
+  LogEventRecord,
+  RuntimeActivityDetail,
+  RuntimeActivityItem,
+} from "../ipc/logs";
+
+const CATEGORY_OPTIONS: Array<{ value: LogCategoryValue; label: string; hint: string }> = [
+  { value: "overview", label: "Everything", hint: "Readable session activity" },
+  { value: "tools", label: "Flint & tools", hint: "Commands and tool calls" },
+  { value: "permissions", label: "Permissions", hint: "Allowed and denied actions" },
+  { value: "errors", label: "Errors", hint: "Failures and blocked work" },
+  { value: "model_reasoning", label: "Model activity", hint: "Inference and finalization" },
+  { value: "raw_events", label: "Raw proof", hint: "Indexed event records" },
+];
 
 function compactId(value?: string | null) {
-  if (!value) return "-";
+  if (!value) return "not linked";
   return value.length > 18 ? `${value.slice(0, 8)}...${value.slice(-6)}` : value;
 }
 
@@ -39,6 +69,8 @@ export function LogsWorkspace() {
   const selectedActivityId = useLogsStore((state) => state.selectedActivityId);
   const selectedEventId = useLogsStore((state) => state.selectedEventId);
   const hasQueried = useLogsStore((state) => state.hasQueried);
+  const activityCount = useLogsStore((state) => state.activityCount);
+  const activityHasMore = useLogsStore((state) => state.activityHasMore);
   const setFilters = useLogsStore((state) => state.setFilters);
   const loadInitial = useLogsStore((state) => state.loadInitial);
   const loadFacets = useLogsStore((state) => state.loadFacets);
@@ -46,10 +78,22 @@ export function LogsWorkspace() {
   const rebuild = useLogsStore((state) => state.rebuild);
   const selectActivity = useLogsStore((state) => state.selectActivity);
   const selectEvent = useLogsStore((state) => state.selectEvent);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    if (loadingMeta || filters.sessionId || sessions.length === 0) return;
+    setFilters({
+      sessionId: sessions[0].sessionId,
+      category: "overview",
+      eventType: "",
+      status: "",
+      cause: "",
+    });
+  }, [filters.sessionId, loadingMeta, sessions, setFilters]);
 
   useEffect(() => {
     void loadFacets();
@@ -57,193 +101,278 @@ export function LogsWorkspace() {
 
   useEffect(() => {
     if (!filters.sessionId) return;
-    if (!filters.category && !filters.eventType && !filters.status && !filters.cause && !filters.logFile) return;
-    void query();
-  }, [filters.sessionId, filters.category, filters.eventType, filters.status, filters.cause, filters.logFile, query]);
+    const delay = filters.text.trim() ? 260 : 0;
+    const timer = window.setTimeout(() => void query(), delay);
+    return () => window.clearTimeout(timer);
+  }, [
+    filters.sessionId,
+    filters.category,
+    filters.eventType,
+    filters.status,
+    filters.cause,
+    filters.text,
+    filters.logFile,
+    query,
+  ]);
 
   const sessionOptions = useMemo(() => sessions.map(buildSessionOption), [sessions]);
-  const detailModel = detail ? buildDetailModel(detail, relatedEvents) : null;
-  const availableCategories = LOG_CATEGORY_VALUES;
-  const presetQueries = Object.entries(LOG_PRESET_QUERIES);
-  const showingRawEvents = filters.category === "raw_events";
+  const showingRawEvents = filtersRequireRawEvents(filters);
+  const shownCount = showingRawEvents ? events.length : activities.length;
+  const proofFilterCount = [filters.eventType, filters.status, filters.cause, filters.logFile].filter(Boolean).length;
+  const selectedCategory = filters.category || "overview";
+
+  const selectCategory = (category: LogCategoryValue) => {
+    setFilters({ category, eventType: "", status: "", cause: "" });
+  };
+
+  const clearFilters = () => {
+    setFilters({
+      category: "overview",
+      eventType: "",
+      status: "",
+      cause: "",
+      text: "",
+      logFile: "",
+    });
+  };
 
   return (
-    <div className="absolute bottom-6 left-[92px] right-6 top-[60px] grid min-w-0 grid-cols-[340px_minmax(380px,1fr)_440px] gap-4 overflow-hidden">
-      <section className="flex min-h-0 flex-col rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-3">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
-            <FileSearch size={15} /> Runtime Logs
+    <div
+      data-testid="runtime-logs-workspace"
+      className="absolute bottom-6 left-[92px] right-6 top-[60px] flex min-w-0 flex-col gap-3 overflow-hidden"
+    >
+      <section className="shrink-0 rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)] p-3.5">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[9px] border border-[rgba(var(--mode-accent-rgb),0.25)] bg-[rgba(var(--mode-accent-rgb),0.09)] text-[var(--mode-accent)]">
+              <FileSearch size={16} />
+            </div>
+            <div className="min-w-0">
+              <div className="text-[13px] font-semibold text-[var(--text-primary)]">What happened in this session?</div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                Search the readable timeline first. Open any row for IDs, source records, and raw proof.
+              </div>
+            </div>
           </div>
-          <button
-            type="button"
-            title="Rebuild index"
-            onClick={() => void rebuild()}
-            disabled={rebuilding}
-            className="flex h-8 w-8 items-center justify-center rounded-[7px] border border-[rgba(77,184,200,0.24)] bg-[rgba(77,184,200,0.07)] text-[var(--accent-cyan)] disabled:opacity-50"
-          >
-            <RefreshCw size={13} className={rebuilding ? "animate-spin" : ""} />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="hidden h-8 items-center gap-1.5 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.2)] bg-[rgba(var(--mode-accent-rgb),0.07)] px-2.5 text-[10px] font-semibold text-[var(--mode-accent)] lg:flex">
+              <Terminal size={12} /> Flint runtime
+            </div>
+            <button
+              type="button"
+              title="Rebuild the local log index"
+              aria-label="Rebuild the local log index"
+              onClick={() => void rebuild()}
+              disabled={rebuilding}
+              className="flex h-8 items-center justify-center gap-1.5 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] px-2.5 text-[10.5px] font-semibold text-[var(--text-secondary)] transition hover:border-[rgba(var(--mode-accent-rgb),0.28)] hover:text-[var(--mode-accent)] disabled:opacity-50"
+            >
+              <RefreshCw size={12} className={rebuilding ? "animate-spin" : ""} />
+              {rebuilding ? "Rebuilding" : "Rebuild index"}
+            </button>
+          </div>
         </div>
 
-        <div className="flex min-h-0 flex-col gap-2">
+        <div className="mt-3 grid grid-cols-[minmax(210px,0.85fr)_minmax(260px,1.8fr)_auto] gap-2.5">
           <SelectField
             label="Session"
             value={filters.sessionId}
             disabled={loadingMeta}
-            onChange={(sessionId) => setFilters({ sessionId, category: "", eventType: "", status: "", cause: "" })}
+            onChange={(sessionId) =>
+              setFilters({ sessionId, category: "overview", eventType: "", status: "", cause: "" })
+            }
             options={sessionOptions}
             placeholder={loadingMeta ? "Loading sessions..." : "Choose a session"}
           />
-          <SelectField
-            label="Category"
-            value={filters.category}
+          <SearchField
+            value={filters.text}
             disabled={!filters.sessionId}
-            onChange={(category) => setFilters({ category: category as "" | LogCategoryValue, eventType: "" })}
-            options={availableCategories.map((value) => ({ value, label: LOG_CATEGORY_LABELS[value] }))}
-            placeholder={filters.sessionId ? "Choose a category" : "Select a session first"}
+            onChange={(text) => setFilters({ text })}
+            onSubmit={query}
           />
-          <SelectField
-            label="Event type"
-            value={filters.eventType}
-            disabled={!filters.sessionId || !facets}
-            onChange={(eventType) => setFilters({ eventType })}
-            options={(facets?.eventTypes ?? []).map((value) => ({ value, label: humanizeType(value) }))}
-            placeholder="Any event type"
-          />
-          <div className="flex flex-col gap-1">
-            <span className="text-[10px] font-semibold uppercase tracking-[0.04em] text-[var(--text-muted)]">Quick filters</span>
-            <div className="flex flex-wrap gap-1.5">
-              {presetQueries.map(([key, preset]) => {
+          <button
+            type="button"
+            aria-expanded={filtersOpen}
+            onClick={() => setFiltersOpen((open) => !open)}
+            className={`mt-[15px] inline-flex h-9 items-center justify-center gap-1.5 rounded-[8px] border px-3 text-[10.5px] font-semibold transition ${
+              filtersOpen || proofFilterCount > 0
+                ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(var(--mode-accent-rgb),0.1)] text-[var(--mode-accent)]"
+                : "border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] text-[var(--text-secondary)]"
+            }`}
+          >
+            <Filter size={12} /> More filters{proofFilterCount ? ` · ${proofFilterCount}` : ""}
+            {filtersOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </button>
+        </div>
+
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label="Log categories">
+          {CATEGORY_OPTIONS.map((category) => {
+            const active = category.value === "raw_events"
+              ? showingRawEvents
+              : selectedCategory === category.value && !showingRawEvents;
+            return (
+              <button
+                key={category.value}
+                type="button"
+                title={category.hint}
+                aria-pressed={active}
+                disabled={!filters.sessionId}
+                onClick={() => selectCategory(category.value)}
+                className={`inline-flex h-7 items-center rounded-[999px] border px-2.5 text-[10px] font-semibold transition disabled:opacity-40 ${
+                  active
+                    ? "border-[rgba(var(--mode-accent-rgb),0.38)] bg-[rgba(var(--mode-accent-rgb),0.15)] text-[var(--mode-accent)]"
+                    : "border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {category.label}
+              </button>
+            );
+          })}
+          {(filters.text || proofFilterCount > 0 || selectedCategory !== "overview") && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="ml-1 inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[10px] font-semibold text-[var(--text-muted)] transition hover:bg-[rgba(231,229,224,0.05)] hover:text-[var(--text-primary)]"
+            >
+              <X size={11} /> Clear
+            </button>
+          )}
+        </div>
+
+        {filtersOpen ? (
+          <div className="mt-3 rounded-[9px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.22)] p-3">
+            <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
+              <SelectField
+                label="Exact event type"
+                value={filters.eventType}
+                disabled={!filters.sessionId || !facets}
+                onChange={(eventType) => setFilters({ eventType })}
+                options={(facets?.eventTypes ?? []).map((value) => ({ value, label: humanizeType(value) }))}
+                placeholder="Any event type"
+              />
+              <SelectField
+                label="Status"
+                value={filters.status}
+                disabled={!filters.sessionId || !facets}
+                onChange={(status) => setFilters({ status })}
+                options={(facets?.statuses ?? []).map((value) => ({ value, label: humanizeType(value) }))}
+                placeholder="Any status"
+              />
+              <SelectField
+                label="Cause"
+                value={filters.cause}
+                disabled={!filters.sessionId || !facets}
+                onChange={(cause) => setFilters({ cause })}
+                options={(facets?.causes ?? []).map((value) => ({ value, label: humanizeType(value) }))}
+                placeholder="Any cause"
+              />
+              <SelectField
+                label="Source file"
+                value={filters.logFile}
+                onChange={(logFile) => setFilters({ logFile })}
+                options={(facets?.logFiles ?? files?.files ?? []).map((value) => ({ value, label: value }))}
+                placeholder="All indexed files"
+              />
+            </div>
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 text-[9.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]">Find proof for</span>
+              {Object.entries(LOG_PRESET_QUERIES).map(([key, preset]) => {
                 const active = filters.eventType === preset.eventTypeFilter;
                 return (
                   <button
                     key={key}
                     type="button"
                     disabled={!filters.sessionId}
-                    onClick={() => setFilters({ eventType: preset.eventTypeFilter, category: "" })}
-                    className={`inline-flex h-7 items-center justify-center rounded-[7px] border px-2.5 text-[10px] font-semibold transition ${
+                    onClick={() => setFilters({ eventType: active ? "" : preset.eventTypeFilter })}
+                    className={`inline-flex h-6 items-center rounded-[6px] border px-2 text-[9.5px] font-semibold transition disabled:opacity-40 ${
                       active
-                        ? "border-[rgba(77,184,200,0.36)] bg-[rgba(77,184,200,0.16)] text-[var(--accent-cyan)]"
-                        : "border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] text-[var(--text-secondary)]"
-                    } disabled:opacity-45`}
+                        ? "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(var(--mode-accent-rgb),0.12)] text-[var(--mode-accent)]"
+                        : "border-[var(--glass-border)] text-[var(--text-secondary)]"
+                    }`}
                   >
                     {preset.label}
                   </button>
                 );
               })}
+              <span className="ml-auto text-[9.5px] text-[var(--text-muted)]">Exact filters show raw indexed records.</span>
             </div>
           </div>
-          <SelectField
-            label="Status"
-            value={filters.status}
-            disabled={!filters.sessionId || !facets}
-            onChange={(status) => setFilters({ status })}
-            options={(facets?.statuses ?? []).map((value) => ({ value, label: value }))}
-            placeholder="Any status"
-          />
-          <SelectField
-            label="Cause"
-            value={filters.cause}
-            disabled={!filters.sessionId || !facets}
-            onChange={(cause) => setFilters({ cause })}
-            options={(facets?.causes ?? []).map((value) => ({ value, label: value }))}
-            placeholder="Any cause"
-          />
-          <FilterInput label="Search" value={filters.text} onChange={(text) => setFilters({ text })} onSubmit={query} />
-          <SelectField
-            label="Log file"
-            value={filters.logFile}
-            onChange={(logFile) => setFilters({ logFile })}
-            options={(facets?.logFiles ?? files?.files ?? []).map((value) => ({ value, label: value }))}
-            placeholder="All files"
-          />
-          <button
-            type="button"
-            onClick={() => void query()}
-            disabled={loading || (!filters.sessionId && !filters.category && !filters.eventType && !filters.text && !filters.logFile)}
-            className="mt-1 inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] text-[11px] font-semibold text-[var(--accent-cyan)] disabled:opacity-45"
-          >
-            <Search size={12} /> {loading ? "Loading..." : "Show activity"}
-          </button>
-        </div>
+        ) : null}
 
         {(error || warnings.length > 0) && (
-          <div className="mt-3 min-h-0 overflow-auto rounded-[7px] border border-[rgba(224,130,48,0.28)] bg-[rgba(224,130,48,0.07)] p-2 text-[10.5px] text-[var(--status-amber)]">
-            {error ? <div>{error}</div> : null}
-            {warnings.slice(0, 5).map((warning) => (
-              <div key={warning.warningId} className="mt-1 flex gap-1.5">
-                <AlertTriangle size={11} className="mt-0.5 shrink-0" />
-                <span>{warning.logFileRef ?? "index"}:{warning.lineNumber ?? "-"} {warning.message}</span>
-              </div>
-            ))}
+          <div className="mt-3 flex max-h-20 items-start gap-2 overflow-auto rounded-[8px] border border-[rgba(224,130,48,0.28)] bg-[rgba(224,130,48,0.07)] px-2.5 py-2 text-[10.5px] text-[var(--status-amber)]">
+            <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+            <div>
+              {error ? <div>{error}</div> : null}
+              {warnings.slice(0, 4).map((warning) => (
+                <div key={`${warning.warningId}-${warning.logFileRef ?? "index"}-${warning.lineNumber ?? 0}`}>
+                  {warning.message}
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </section>
 
-      <section className="flex min-h-0 flex-col overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)]">
-        <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--glass-border)] px-3">
-          <span className="text-[13px] font-semibold text-[var(--text-primary)]">Results</span>
-          <span className="mono text-[10px] text-[var(--text-muted)]">
-            {loading ? "loading" : `${showingRawEvents ? events.length : activities.length} shown`}
-          </span>
+      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)]">
+        <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--glass-border)] px-3.5">
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-[var(--text-primary)]">
+              {showingRawEvents ? "Indexed event proof" : "Readable session timeline"}
+            </div>
+            <div className="mt-0.5 text-[9.5px] text-[var(--text-muted)]">
+              {showingRawEvents
+                ? "Exact records are shown without hiding correlation or source evidence."
+                : "Commands, permissions, failures, and model activity are grouped into human-readable moments."}
+            </div>
+          </div>
+          <div className="mono shrink-0 text-[9.5px] text-[var(--text-muted)]">
+            {loading ? "searching..." : `${shownCount} shown${activityHasMore && !showingRawEvents ? ` of ${activityCount}` : ""}`}
+          </div>
         </div>
+
         <div className="min-h-0 flex-1 overflow-auto">
           {resultsLoadState !== "loaded" ? (
-            <ResultsState state={resultsLoadState} category={filters.category || "overview"} hasQueried={hasQueried} error={error} onRetry={query} />
+            <ResultsState
+              state={resultsLoadState}
+              category={filters.category || "overview"}
+              hasQueried={hasQueried}
+              error={error}
+              sessionUnlinkable={warnings.some((warning) => warning.warningId === "logs-session-unlinkable")}
+              onRetry={query}
+            />
           ) : showingRawEvents ? (
-            events.map((event) => (
-              <EventRow
-                key={rawEventKey(event)}
-                event={event}
-                active={selectedEventId === event.eventId}
-                onClick={() => void selectEvent(event.eventId)}
-              />
-            ))
+            events.map((event) => {
+              const active = selectedEventId === event.eventId;
+              return (
+                <EventRow
+                  key={rawEventKey(event)}
+                  event={event}
+                  active={active}
+                  detailState={active ? detailLoadState : "none"}
+                  detailError={active ? detailError : null}
+                  detail={active ? detail : null}
+                  relatedEvents={active ? relatedEvents : []}
+                  onClick={() => void selectEvent(active ? null : event.eventId)}
+                />
+              );
+            })
           ) : (
-            activities.map((activity) => (
-              <ActivityRow
-                key={activity.id}
-                activity={activity}
-                active={selectedActivityId === activity.id}
-                onClick={() => void selectActivity(activity.id)}
-              />
-            ))
+            activities.map((activity) => {
+              const active = selectedActivityId === activity.id;
+              return (
+                <ActivityRow
+                  key={activity.id}
+                  activity={activity}
+                  active={active}
+                  detailState={active ? detailLoadState : "none"}
+                  detailError={active ? detailError : null}
+                  detail={active ? activityDetail : null}
+                  onClick={() => void selectActivity(active ? null : activity.id)}
+                />
+              );
+            })
           )}
         </div>
-      </section>
-
-      <section className="flex min-h-0 flex-col overflow-hidden rounded-[var(--r-md)] border border-[var(--glass-border)] bg-[var(--glass-bg-faint)]">
-        <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--glass-border)] px-3">
-          <span className="text-[13px] font-semibold text-[var(--text-primary)]">Detail</span>
-          <span className="mono text-[10px] text-[var(--text-muted)]">{detailLoadState}</span>
-        </div>
-        {detailLoadState === "loading" ? (
-          <div className="p-5 text-center text-[12px] text-[var(--text-muted)]">Loading detail...</div>
-        ) : detailLoadState === "error" ? (
-          <div className="p-5 text-center text-[12px] text-[var(--status-amber)]">{detailError ?? "Could not load detail."}</div>
-        ) : activityDetail ? (
-          <ActivityDetailPanel detail={activityDetail} />
-        ) : detailModel ? (
-          <div className="min-h-0 flex-1 overflow-auto p-3">
-            <div className="mb-3 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] p-2">
-              <div className="text-[12px] font-semibold text-[var(--text-primary)]">{detailModel.title}</div>
-              <div className="mono mt-1 text-[10.5px] text-[var(--text-muted)]">
-                req {compactId(detail?.correlationIds.requestId)} · run {compactId(detail?.correlationIds.runId)}
-              </div>
-            </div>
-            {detailModel.sections.map((section) => (
-              <DetailSection key={section.title} title={section.title} body={section.body} />
-            ))}
-            <details className="mt-3 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] p-2">
-              <summary className="cursor-pointer text-[11px] font-semibold text-[var(--text-primary)]">{detailModel.advanced.title}</summary>
-              <pre className="mt-2 max-h-[260px] overflow-auto whitespace-pre-wrap text-[10.5px] leading-4 text-[var(--text-secondary)]">
-                {detailModel.advanced.rawJson}
-              </pre>
-            </details>
-          </div>
-        ) : (
-          <div className="p-5 text-center text-[12px] text-[var(--text-muted)]">Select an event to load readable detail.</div>
-        )}
       </section>
     </div>
   );
@@ -254,119 +383,319 @@ function ResultsState({
   category,
   hasQueried,
   error,
+  sessionUnlinkable,
   onRetry,
 }: {
   state: string;
   category: string;
   hasQueried: boolean;
   error: string | null;
+  sessionUnlinkable: boolean;
   onRetry: () => Promise<void>;
 }) {
   const label = LOG_CATEGORY_LABELS[category as LogCategoryValue] ?? "activity";
   if (state === "loading") {
-    return <div className="p-5 text-center text-[12px] text-[var(--text-muted)]">Loading {label.toLowerCase()} for this session...</div>;
+    return (
+      <EmptyState
+        icon={<RefreshCw size={16} className="animate-spin" />}
+        title={`Searching ${label.toLowerCase()}`}
+        body="Reading the local index and grouping related records..."
+      />
+    );
   }
   if (state === "error") {
     return (
-      <div className="flex flex-col items-center gap-2 p-5 text-center text-[12px] text-[var(--status-amber)]">
-        <div>{error ?? "Could not load activity."}</div>
-        <button type="button" onClick={() => void onRetry()} className="rounded-[6px] border border-[rgba(224,130,48,0.28)] px-2 py-1 text-[10.5px] font-semibold">
-          Retry
-        </button>
-      </div>
+      <EmptyState
+        icon={<CircleAlert size={16} />}
+        title="Runtime history could not be loaded"
+        body={error ?? "The local event index did not answer the query."}
+        action={
+          <button type="button" onClick={() => void onRetry()} className="rounded-[6px] border border-[rgba(224,130,48,0.28)] px-2.5 py-1 text-[10px] font-semibold text-[var(--status-amber)]">
+            Try again
+          </button>
+        }
+      />
     );
   }
   if (state === "empty") {
-    return <div className="p-5 text-center text-[12px] text-[var(--text-muted)]">No {label.toLowerCase()} found for this session.</div>;
+    return (
+      <EmptyState
+        icon={<Search size={16} />}
+        title={`No ${label.toLowerCase()} matched`}
+        body={
+          sessionUnlinkable
+            ? "This older session was recorded before session-tagged logging, so its runtime history cannot be linked. New sessions are linked automatically."
+            : "Try a broader phrase, choose Everything, or clear the exact event filters."
+        }
+      />
+    );
   }
   return (
-    <div className="p-5 text-center text-[12px] text-[var(--text-muted)]">
-      {hasQueried ? "Choose a different session/category and click Show activity." : "Choose a session/category and click Show activity."}
+    <EmptyState
+      icon={<FileSearch size={16} />}
+      title={hasQueried ? "Choose another view" : "Choose a session"}
+      body={hasQueried ? "Change the category or search to explore a different part of the timeline." : "Select a session to see what Flint and Code Dweller did."}
+    />
+  );
+}
+
+function EmptyState({ icon, title, body, action }: { icon: React.ReactNode; title: string; body: string; action?: React.ReactNode }) {
+  return (
+    <div className="flex min-h-52 flex-col items-center justify-center px-6 py-10 text-center">
+      <div className="mb-2 flex h-8 w-8 items-center justify-center rounded-[9px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.3)] text-[var(--text-muted)]">{icon}</div>
+      <div className="text-[12px] font-semibold text-[var(--text-primary)]">{title}</div>
+      <div className="mt-1 max-w-lg text-[10.5px] leading-4 text-[var(--text-muted)]">{body}</div>
+      {action ? <div className="mt-3">{action}</div> : null}
     </div>
   );
 }
 
-function ActivityRow({ activity, active, onClick }: { activity: RuntimeActivityItem; active: boolean; onClick: () => void }) {
-  const tone = activity.severity === "error" ? "text-[var(--status-red)]" : activity.severity === "warning" ? "text-[var(--status-amber)]" : "text-[var(--accent-cyan)]";
+function ActivityRow({
+  activity,
+  active,
+  detailState,
+  detailError,
+  detail,
+  onClick,
+}: {
+  activity: RuntimeActivityItem;
+  active: boolean;
+  detailState: DetailLoadState;
+  detailError: string | null;
+  detail: RuntimeActivityDetail | null;
+  onClick: () => void;
+}) {
+  const row = buildReadableActivityRow(activity);
+  const tone = toneClasses(row.severity);
   return (
-    <button
-      type="button"
-      aria-current={active ? "true" : undefined}
-      onClick={onClick}
-      className="grid w-full grid-cols-[82px_132px_1fr_86px] gap-3 border-b border-[var(--glass-border)] px-3 py-2.5 text-left hover:bg-[rgba(77,184,200,0.05)] aria-[current=true]:border-l-2 aria-[current=true]:border-l-[var(--accent-cyan)] aria-[current=true]:bg-[rgba(77,184,200,0.11)]"
-    >
-      <div className="mono min-w-0 truncate text-[10px] text-[var(--text-muted)]">{formatActivityTime(activity.startedAt)}</div>
-      <div className="min-w-0">
-        <div className={`truncate text-[11px] font-semibold ${tone}`}>{activity.title.replace(/^Tool executed:\s*/i, "")}</div>
-        <div className="truncate text-[10px] text-[var(--text-muted)]">{activity.category}</div>
-      </div>
-      <div className="min-w-0">
-        <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{activity.primaryValue ?? activity.summary}</div>
-        <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-secondary)]">{activity.summary}</div>
-      </div>
-      <div className="min-w-0 text-right">
-        <div className={`truncate text-[11px] font-semibold ${tone}`}>{activity.status ?? "recorded"}</div>
-        <div className="mono truncate text-[10px] text-[var(--text-muted)]">{activity.rawEventRefs.length} raw</div>
-      </div>
-    </button>
+    <article className={`border-b border-[var(--glass-border)] ${active ? "bg-[rgba(var(--mode-accent-rgb),0.065)]" : ""}`}>
+      <button
+        type="button"
+        aria-expanded={active}
+        onClick={onClick}
+        className="grid w-full grid-cols-[72px_minmax(0,1fr)_104px_18px] gap-3 px-3.5 py-3 text-left transition hover:bg-[rgba(231,229,224,0.04)]"
+      >
+        <div className="pt-0.5">
+          <div className="mono text-[9.5px] text-[var(--text-muted)]">{formatActivityTime(activity.startedAt)}</div>
+          <div className={`mt-2 h-2 w-2 rounded-full ${tone.dot}`} />
+        </div>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[12px] font-semibold text-[var(--text-primary)]">{row.title}</span>
+            <span className="rounded-[999px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.28)] px-1.5 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
+              {row.categoryLabel}
+            </span>
+            {row.runtimeLabel && row.categoryLabel !== row.runtimeLabel ? (
+              <span className="rounded-[999px] border border-[rgba(var(--mode-accent-rgb),0.26)] bg-[rgba(var(--mode-accent-rgb),0.08)] px-1.5 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.06em] text-[var(--mode-accent)]">
+                {row.runtimeLabel}
+              </span>
+            ) : null}
+          </div>
+          {row.primaryValue ? (
+            <div className="mono mt-1.5 max-w-full truncate rounded-[6px] border border-[rgba(var(--mode-accent-rgb),0.14)] bg-[rgba(10,10,12,0.38)] px-2 py-1 text-[10.5px] text-[var(--text-primary)]">
+              {row.primaryValue}
+            </div>
+          ) : null}
+          <div className="mt-1.5 line-clamp-2 text-[10.5px] leading-4 text-[var(--text-secondary)]">{row.description}</div>
+        </div>
+        <div className="pt-0.5 text-right">
+          <span className={`inline-flex rounded-[999px] border px-2 py-0.5 text-[9px] font-semibold ${tone.badge}`}>
+            {row.statusLabel}
+          </span>
+          <div className="mono mt-2 text-[8.5px] text-[var(--text-muted)]">{formatDuration(activity.durationMs)}</div>
+        </div>
+        <div className="pt-1 text-[var(--text-muted)]">{active ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</div>
+      </button>
+      {active ? (
+        <InlineDetailState state={detailState} error={detailError}>
+          {detail ? <ActivityDetailPanel detail={detail} /> : null}
+        </InlineDetailState>
+      ) : null}
+    </article>
   );
 }
 
 function ActivityDetailPanel({ detail }: { detail: RuntimeActivityDetail }) {
   const [copied, setCopied] = useState(false);
+  const row = buildReadableActivityRow(detail.activity);
+  const whatHappened = detail.whatHappened === detail.activity.title ? row.description : detail.whatHappened;
 
   const handleCopy = () => {
     const lines = [
-      "Code Dweller — Session Diagnostic",
-      "──────────────────────────────────",
-      `Event:    ${detail.activity.title}`,
-      `Time:     ${formatDiagnosticTime(detail.activity.startedAt)}`,
-      `Category: ${detail.activity.category}`,
-      `Status:   ${detail.activity.status ?? "recorded"}`,
-      `Target:   ${detail.activity.primaryValue ?? "not recorded"}`,
+      "Code Dweller - Session diagnostic",
+      `Activity: ${row.title}`,
+      `Time: ${formatDiagnosticTime(detail.activity.startedAt)}`,
+      `Status: ${row.statusLabel}`,
+      `Runtime: ${row.runtimeLabel ?? "not recorded"}`,
+      `Command / target: ${row.primaryValue ?? "not recorded"}`,
       "",
       "What happened:",
-      detail.whatHappened,
+      whatHappened,
       "",
-      "Related activity:",
+      "Timeline:",
       ...detail.timelineSummary,
     ];
     void navigator.clipboard.writeText(lines.join("\n")).then(() => {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      window.setTimeout(() => setCopied(false), 1800);
     });
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-3">
-      <div className="mb-3 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] p-2">
-        <div className="text-[12px] font-semibold text-[var(--text-primary)]">{detail.activity.title}</div>
-      </div>
-      <button
-        type="button"
-        onClick={handleCopy}
-        className="mb-3 inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.08)] text-[11px] font-semibold text-[var(--accent-cyan)]"
-      >
-        {copied ? "Copied!" : "Copy Diagnostic"}
-      </button>
-      <DetailSection title="What happened" body={detail.whatHappened} />
-      <DetailSection title="What ran / what it touched" body={detail.activity.primaryValue ?? "No target was recorded."} />
-      <DetailSection title="Permission" body={permissionFromSummary(detail.activity.summary)} />
-      <DetailSection title="Result" body={detail.activity.summary} />
-      <DetailSection title="Related activity" body={detail.timelineSummary} />
-      <details className="mt-3 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] p-2">
-        <summary className="cursor-pointer text-[11px] font-semibold text-[var(--text-primary)]">Advanced</summary>
-        <div className="mt-2 text-[11px] leading-5 text-[var(--text-secondary)]">
-          {[...detail.whereItHappened, ...detail.technicalDetails].map((line, i) => (
-            <div key={i}>{line}</div>
-          ))}
+    <div className="px-3.5 pb-3.5">
+      <div className="rounded-[9px] border border-[rgba(var(--mode-accent-rgb),0.2)] bg-[rgba(10,10,12,0.34)] p-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--mode-accent)]">Readable detail</span>
+            {detail.activity.requestId ? <EvidencePill label="request" value={detail.activity.requestId} /> : null}
+            {detail.activity.runId ? <EvidencePill label="run" value={detail.activity.runId} /> : null}
+            {detail.activity.toolCallId ? <EvidencePill label="tool" value={detail.activity.toolCallId} /> : null}
+          </div>
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-[var(--glass-border)] px-2.5 text-[9.5px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />} {copied ? "Copied" : "Copy diagnostic"}
+          </button>
         </div>
-        <pre className="mt-3 max-h-[260px] overflow-auto whitespace-pre-wrap text-[10.5px] leading-4 text-[var(--text-secondary)]">
-          {JSON.stringify(detail.rawEvents, null, 2)}
-        </pre>
-      </details>
+
+        <div className="mt-3 grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+          <DetailSection title="What happened" body={whatHappened} />
+          <DetailSection title={detail.activity.primaryLabel ?? "Command / target"} body={row.primaryValue ?? "No command or target was recorded."} mono={Boolean(row.primaryValue)} />
+          <DetailSection title="Permission" body={permissionFromSummary(detail.activity.summary)} icon={<ShieldCheck size={11} />} />
+          <DetailSection title="Timing and related activity" body={detail.timelineSummary} />
+        </div>
+
+        <details className="mt-2.5 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] p-2.5">
+          <summary className="cursor-pointer text-[10px] font-semibold text-[var(--text-secondary)]">
+            Technical evidence · {detail.rawEvents.length} raw {detail.rawEvents.length === 1 ? "record" : "records"}
+          </summary>
+          <div className="mt-2 grid grid-cols-1 gap-2 text-[9.5px] leading-4 text-[var(--text-muted)] lg:grid-cols-2">
+            <div>{detail.whereItHappened.map((line) => <div key={line}>{line}</div>)}</div>
+            <div>{detail.technicalDetails.map((line) => <div key={line}>{line}</div>)}</div>
+          </div>
+          <pre className="mt-2.5 max-h-[260px] overflow-auto whitespace-pre-wrap rounded-[7px] bg-[rgba(8,8,10,0.5)] p-2.5 text-[9.5px] leading-4 text-[var(--text-secondary)]">
+            {JSON.stringify(detail.rawEvents, null, 2)}
+          </pre>
+        </details>
+      </div>
     </div>
   );
+}
+
+function EventRow({
+  event,
+  active,
+  detailState,
+  detailError,
+  detail,
+  relatedEvents,
+  onClick,
+}: {
+  event: LogEventRecord;
+  active: boolean;
+  detailState: DetailLoadState;
+  detailError: string | null;
+  detail: LogEventDetail | null;
+  relatedEvents: LogEventRecord[];
+  onClick: () => void;
+}) {
+  const row = buildReadableEventRow(event);
+  const tone = toneClasses(row.severity);
+  return (
+    <article className={`border-b border-[var(--glass-border)] ${active ? "bg-[rgba(var(--mode-accent-rgb),0.065)]" : ""}`}>
+      <button
+        type="button"
+        aria-expanded={active}
+        onClick={onClick}
+        className="grid w-full grid-cols-[72px_minmax(0,1fr)_112px_18px] gap-3 px-3.5 py-3 text-left transition hover:bg-[rgba(231,229,224,0.04)]"
+      >
+        <div className="pt-0.5">
+          <div className="mono text-[9.5px] text-[var(--text-muted)]">{row.time}</div>
+          <div className={`mt-2 h-2 w-2 rounded-full ${tone.dot}`} />
+        </div>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[12px] font-semibold text-[var(--text-primary)]">{row.title}</span>
+            <span className="rounded-[999px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">{row.category}</span>
+          </div>
+          <div className="mt-1 line-clamp-2 text-[10.5px] leading-4 text-[var(--text-secondary)]">{row.explanation}</div>
+          {row.targetLabel !== "-" ? <div className="mono mt-1 truncate text-[9px] text-[var(--text-muted)]">{row.targetLabel}</div> : null}
+        </div>
+        <div className="pt-0.5 text-right">
+          <span className={`inline-flex rounded-[999px] border px-2 py-0.5 text-[9px] font-semibold ${tone.badge}`}>{humanizeType(row.statusLabel)}</span>
+          <div className="mono mt-2 truncate text-[8.5px] text-[var(--text-muted)]">{event.eventType}</div>
+        </div>
+        <div className="pt-1 text-[var(--text-muted)]">{active ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</div>
+      </button>
+      {active ? (
+        <InlineDetailState state={detailState} error={detailError}>
+          {detail ? <EventDetailPanel detail={detail} relatedEvents={relatedEvents} /> : null}
+        </InlineDetailState>
+      ) : null}
+    </article>
+  );
+}
+
+function EventDetailPanel({ detail, relatedEvents }: { detail: LogEventDetail; relatedEvents: LogEventRecord[] }) {
+  const model = buildDetailModel(detail, relatedEvents);
+  return (
+    <div className="px-3.5 pb-3.5">
+      <div className="rounded-[9px] border border-[rgba(var(--mode-accent-rgb),0.2)] bg-[rgba(10,10,12,0.34)] p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--mode-accent)]">Indexed proof</span>
+          <EvidencePill label="request" value={detail.correlationIds.requestId} />
+          <EvidencePill label="run" value={detail.correlationIds.runId} />
+          <EvidencePill label="tool" value={detail.correlationIds.toolCallId} />
+        </div>
+        <div className="mt-3 grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+          {model.sections.map((section) => <DetailSection key={section.title} title={section.title} body={section.body} />)}
+        </div>
+        <details className="mt-2.5 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] p-2.5">
+          <summary className="cursor-pointer text-[10px] font-semibold text-[var(--text-secondary)]">{model.advanced.title}</summary>
+          <pre className="mt-2.5 max-h-[280px] overflow-auto whitespace-pre-wrap rounded-[7px] bg-[rgba(8,8,10,0.5)] p-2.5 text-[9.5px] leading-4 text-[var(--text-secondary)]">{model.advanced.rawJson}</pre>
+        </details>
+      </div>
+    </div>
+  );
+}
+
+function InlineDetailState({ state, error, children }: { state: DetailLoadState; error: string | null; children: React.ReactNode }) {
+  if (state === "loading") {
+    return <div className="px-3.5 pb-3.5 text-[10.5px] text-[var(--text-muted)]">Loading readable detail...</div>;
+  }
+  if (state === "error") {
+    return <div className="px-3.5 pb-3.5 text-[10.5px] text-[var(--status-amber)]">{error ?? "Could not load detail."}</div>;
+  }
+  return <>{children}</>;
+}
+
+function DetailSection({
+  title,
+  body,
+  mono = false,
+  icon,
+}: {
+  title: string;
+  body: string | string[];
+  mono?: boolean;
+  icon?: React.ReactNode;
+}) {
+  const lines = Array.isArray(body) ? body : [body];
+  return (
+    <div className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(16,16,18,0.24)] p-2.5">
+      <div className="mb-1.5 flex items-center gap-1 mono text-[9px] uppercase tracking-[0.08em] text-[var(--text-muted)]">{icon}{title}</div>
+      <div className={`${mono ? "mono" : ""} text-[10.5px] leading-[17px] text-[var(--text-secondary)]`}>
+        {lines.map((line, index) => <div key={`${title}-${index}-${line.slice(0, 24)}`}>{line}</div>)}
+      </div>
+    </div>
+  );
+}
+
+function EvidencePill({ label, value }: { label: string; value?: string | null }) {
+  if (!value) return null;
+  return <span title={value} className="mono rounded-[999px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[8.5px] text-[var(--text-muted)]">{label} {compactId(value)}</span>;
 }
 
 function SelectField({
@@ -385,117 +714,107 @@ function SelectField({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="flex flex-col gap-1">
-      <span className="mono text-[10px] uppercase tracking-[0.8px] text-[var(--text-muted)]">{label}</span>
-      <select
+    <label className="flex min-w-0 flex-col gap-1">
+      <span className="mono text-[9px] uppercase tracking-[0.08em] text-[var(--text-muted)]">{label}</span>
+      <Dropdown
         value={value}
         disabled={disabled}
-        onChange={(event) => onChange(event.currentTarget.value)}
-        className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(8,14,24,0.62)] px-2 text-[11px] text-[var(--text-primary)] outline-none disabled:opacity-50"
-      >
-        <option value="">{placeholder}</option>
-        {options.map((option) => (
-          <option key={option.value} value={option.value}>{option.label}</option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
-function FilterInput({
-  label,
-  value,
-  onChange,
-  onSubmit,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  onSubmit: () => Promise<void>;
-}) {
-  return (
-    <label className="flex flex-col gap-1">
-      <span className="mono text-[10px] uppercase tracking-[0.8px] text-[var(--text-muted)]">{label}</span>
-      <input
-        value={value}
-        onChange={(event) => onChange(event.currentTarget.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") void onSubmit();
-        }}
-        className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(8,14,24,0.62)] px-2 text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        onChange={onChange}
+        placeholder={placeholder}
+        triggerClassName="h-9 rounded-[8px] px-2.5 text-[10.5px] font-normal"
+        options={options}
       />
     </label>
   );
 }
 
-function EventRow({ event, active, onClick }: { event: LogEventRecord; active: boolean; onClick: () => void }) {
-  const row = buildReadableEventRow(event);
-  const tone = row.severity === "error" ? "text-[var(--status-red)]" : row.severity === "warning" ? "text-[var(--status-amber)]" : "text-[var(--accent-cyan)]";
+function SearchField({
+  value,
+  disabled,
+  onChange,
+  onSubmit,
+}: {
+  value: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+  onSubmit: () => Promise<void>;
+}) {
   return (
-    <button
-      type="button"
-      aria-current={active ? "true" : undefined}
-      onClick={onClick}
-      className="grid w-full grid-cols-[86px_118px_1fr] gap-3 border-b border-[var(--glass-border)] px-3 py-2.5 text-left hover:bg-[rgba(77,184,200,0.05)] aria-[current=true]:border-l-2 aria-[current=true]:border-l-[var(--accent-cyan)] aria-[current=true]:bg-[rgba(77,184,200,0.11)]"
-    >
-      <div className="mono min-w-0 truncate text-[10px] text-[var(--text-muted)]">{row.time}</div>
-      <div className="min-w-0">
-        <div className={`truncate text-[11px] font-semibold ${tone}`}>{row.statusLabel}</div>
-        <div className="truncate text-[10px] text-[var(--text-muted)]">{row.category}</div>
+    <label className="flex min-w-0 flex-col gap-1">
+      <span className="mono text-[9px] uppercase tracking-[0.08em] text-[var(--text-muted)]">Search the timeline</span>
+      <div className="relative">
+        <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+        <input
+          aria-label="Search runtime logs"
+          value={value}
+          disabled={disabled}
+          placeholder="Search a command, file, error, permission, or status..."
+          onChange={(event) => onChange(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") void onSubmit();
+          }}
+          className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.62)] pl-8 pr-8 text-[10.5px] text-[var(--text-primary)] outline-none transition placeholder:text-[var(--text-muted)] focus:border-[rgba(var(--mode-accent-rgb),0.42)] disabled:opacity-45"
+        />
+        {value ? (
+          <button
+            type="button"
+            aria-label="Clear log search"
+            onClick={() => onChange("")}
+            className="absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[rgba(231,229,224,0.06)] hover:text-[var(--text-primary)]"
+          >
+            <X size={12} />
+          </button>
+        ) : null}
       </div>
-      <div className="min-w-0">
-        <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">{row.title}</div>
-        <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-secondary)]">{row.explanation}</div>
-        <div className="mono mt-0.5 truncate text-[10px] text-[var(--text-muted)]">{row.targetLabel}</div>
-      </div>
-    </button>
+    </label>
   );
 }
 
-function DetailSection({ title, body }: { title: string; body: string | string[] }) {
-  const lines = Array.isArray(body) ? body : [body];
-  return (
-    <div className="mt-3">
-      <div className="mb-1 mono text-[10px] uppercase tracking-[0.8px] text-[var(--text-muted)]">{title}</div>
-      <div className="rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.28)] p-2 text-[11px] leading-5 text-[var(--text-secondary)]">
-        {lines.map((line, index) => (
-          <div key={`${title}-${index}-${line.slice(0, 24)}`}>{line}</div>
-        ))}
-      </div>
-    </div>
-  );
+function toneClasses(severity: "error" | "warning" | "info") {
+  if (severity === "error") {
+    return {
+      dot: "bg-[var(--status-red)] shadow-[0_0_0_3px_rgba(205,79,76,0.1)]",
+      badge: "border-[rgba(205,79,76,0.28)] bg-[rgba(205,79,76,0.08)] text-[var(--status-red)]",
+    };
+  }
+  if (severity === "warning") {
+    return {
+      dot: "bg-[var(--status-amber)] shadow-[0_0_0_3px_rgba(224,130,48,0.1)]",
+      badge: "border-[rgba(224,130,48,0.28)] bg-[rgba(224,130,48,0.08)] text-[var(--status-amber)]",
+    };
+  }
+  return {
+    dot: "bg-[var(--mode-accent)] shadow-[0_0_0_3px_rgba(var(--mode-accent-rgb),0.1)]",
+    badge: "border-[rgba(var(--mode-accent-rgb),0.25)] bg-[rgba(var(--mode-accent-rgb),0.07)] text-[var(--mode-accent)]",
+  };
 }
 
 function rawEventKey(event: LogEventRecord) {
-  return [
-    event.eventId,
-    event.logRef.logFileRef,
-    event.logRef.lineNumber,
-    event.logRef.byteOffset,
-  ].join(":");
+  return [event.eventId, event.logRef.logFileRef, event.logRef.lineNumber, event.logRef.byteOffset].join(":");
 }
 
 function formatActivityTime(value?: string | null) {
-  if (!value) return "-";
+  if (!value) return "--:--";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
 }
 
 function formatDiagnosticTime(value?: string | null): string {
   if (!value) return "not recorded";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString([], {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return date.toLocaleString([], { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function formatDuration(value?: number | null) {
+  if (value == null) return "";
+  if (value < 1000) return `${value} ms`;
+  if (value < 60_000) return `${(value / 1000).toFixed(value < 10_000 ? 1 : 0)} s`;
+  return `${Math.floor(value / 60_000)}m ${Math.round((value % 60_000) / 1000)}s`;
 }
 
 function permissionFromSummary(summary: string) {
-  const match = summary.match(/Permission:\s*([^·]+)/i);
-  return match ? match[1].trim() : "No permission requirement was recorded.";
+  const match = summary.match(/Permission:\s*([^·|]+)/i);
+  return match ? humanizeType(match[1].trim()) : "No permission requirement was recorded.";
 }

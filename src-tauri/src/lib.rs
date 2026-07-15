@@ -1,5 +1,6 @@
 mod agent_subprocess;
 mod agentic_evidence;
+mod artifact_preview;
 mod agentic_plan;
 mod agentic_planner;
 mod agentic_runtime;
@@ -15,11 +16,13 @@ mod commands;
 mod compact;
 mod console;
 mod data_portability;
+mod deps_install;
 mod duckduckgo_search;
 mod embeddings;
 mod execution_stream;
 mod external_read_grants;
 mod frontier;
+mod flint;
 mod generation_config;
 mod gguf;
 mod hints;
@@ -30,11 +33,15 @@ mod logs_index;
 mod reasoning_template;
 
 mod assistant_finalizer;
+#[cfg(windows)]
+mod dpapi_vault_store;
 mod inference;
 mod knowledge;
+mod mcp;
 mod messaging;
 mod model_control;
 mod model_profiles;
+mod omnivoice_sidecar;
 mod paintings;
 mod paintings_capture;
 mod parser_profiles;
@@ -42,9 +49,11 @@ mod path_resolution;
 mod path_safety;
 mod paths;
 mod permissions;
+mod plan_gate;
 mod protected_boundary;
 mod protected_policy;
 mod pulse;
+mod realtime_voice;
 mod reviewer_lane;
 mod router_redirect;
 mod runtime_lanes;
@@ -55,10 +64,12 @@ mod secret_vault;
 mod secure_keyring;
 mod sessions;
 mod sidecar;
+mod skills;
 mod slash;
 mod snapshot;
 mod soul_capability_matrix;
 mod soul_defaults;
+mod soul_registry;
 mod stream_normalizer;
 mod sub_agents;
 mod subscription;
@@ -71,11 +82,14 @@ mod tool_input_repair;
 mod tool_permission_gate;
 mod tool_retrieval_redundancy;
 mod tool_segment_anchors;
+mod tool_semantics;
 mod tool_timeline;
 mod tools;
 mod tts;
+mod voice_models;
+mod voice_runtime;
 
-use tauri::{Listener, Manager};
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -96,15 +110,24 @@ pub fn run() {
         .manage(tools::ToolRuntimeState::default())
         .manage(host_persistence::HostPersistenceState::default())
         .manage(tool_permission_gate::PendingToolPermissions::default())
+        .manage(plan_gate::PendingPlanDecisions::default())
+        .manage(plan_gate::PlanTaskRegistry::default())
         .manage(tts::TtsRuntimeState::default())
+        .manage(voice_runtime::VoiceRuntime::default())
         .manage(messaging::MessagingRuntimeState::default())
         .manage(browser_controller::BrowserControllerState::default())
         .manage(console::ConsoleState::default())
         .manage(code_mode::CodeModeState::default())
         .manage(model_control::ModelDownloadManager::default())
+        .manage(mcp::McpState::default())
+        .register_uri_scheme_protocol(artifact_preview::PROTOCOL, |ctx, request| {
+            artifact_preview::protocol_response(&ctx.app_handle().clone(), &request)
+        })
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::panel_get_runtime_paths,
+            artifact_preview::artifact_preview_open,
+            artifact_preview::artifact_open_external,
             paintings_capture::capture_app_frame,
             paintings_capture::save_capture_spike,
             paintings_capture::reveal_capture_spike,
@@ -117,7 +140,6 @@ pub fn run() {
             boot::boot_get_context,
             boot::preferences_get,
             boot::preferences_set,
-            commands::chat_read_caveman,
             logs_index::logs_list_files,
             logs_index::logs_rebuild_index,
             logs_index::logs_query_events,
@@ -130,10 +152,8 @@ pub fn run() {
             parser_profiles::parser_profiles_get,
             parser_profiles::parser_profiles_set_enabled,
             parser_profiles::parser_profiles_reset,
-            snapshot::snapshot_create,
-            snapshot::snapshot_restore,
-            snapshot::snapshot_list,
             sidecar::load_model,
+            sidecar::cancel_model_load,
             sidecar::unload_model,
             sidecar::sidecar_get_status,
             sidecar::plan_fit_print,
@@ -143,37 +163,52 @@ pub fn run() {
             embeddings::embedding_embed_texts,
             inference::inference_generate,
             inference::inference_cancel,
+            inference::inference_steer,
             inference::inference_get_status,
             inference::inference_activate_subscription_model,
             inference::inference_activate_frontier_model,
             inference::inference_clear_route,
-            inference::inference_set_context_used,
             inference::inference_rebase_token_counter,
-            inference::guard_inference_generate,
+            inference::infer_session_title,
+            frontier::frontier_refresh_provider_models,
             model_control::model_control_get_state,
             model_control::model_control_search_huggingface,
-            model_control::model_control_get_recommended,
             model_control::model_control_list_gguf_files,
             model_control::model_control_get_logo,
+            model_control::model_control_delete_model,
             model_control::model_download_start,
             model_control::model_download_pause,
             model_control::model_download_resume,
             model_control::model_download_cancel,
-            runtime_lanes::runtime_lane_get_state,
             tts::tts_get_state,
             tts::tts_set_toggles,
             tts::tts_select_engine,
             tts::tts_connect_cloud_provider,
             tts::tts_disconnect_cloud_provider,
             tts::tts_run_voice_clone_check,
+            tts::tts_import_voice_reference,
             tts::tts_generate_preview,
             tts::tts_save_voice_profile,
             tts::tts_speak,
             tts::tts_transcribe,
+            tts::tts_install_engine,
+            deps_install::dependency_state,
+            deps_install::install_dependency,
+            deps_install::uninstall_dependency,
+            deps_install::dependency_attributions,
+            tts::tts_stream_begin,
+            tts::tts_stream_feed,
+            tts::tts_stream_end,
+            tts::tts_stop,
             messaging::messaging_get_state,
+            messaging::messaging_install_bridge,
             messaging::messaging_connect_bridge,
             messaging::messaging_disconnect_bridge,
             messaging::messaging_update_allowlist,
+            messaging::messaging_set_dm_policy,
+            messaging::messaging_respond_pairing,
+            messaging::messaging_send_bridge_reply,
+            messaging::messaging_set_conversational_voice,
             messaging::messaging_receive_message,
             messaging::messaging_send_message,
             messaging::messaging_assign_task,
@@ -202,10 +237,12 @@ pub fn run() {
             subscription::subscription_list_models,
             subscription::subscription_start_device_flow,
             subscription::subscription_cancel_device_flow,
+            subscription::subscription_complete_manual_code,
             subscription::subscription_disconnect,
             permissions::permission_get_state,
-            permissions::permission_request,
             permissions::permission_respond,
+            plan_gate::plan_respond,
+            plan_gate::plan_pending,
             permissions::permission_revoke_standing,
             permissions::permission_acknowledge_tamper,
             permissions::autonomous_get_pre_approval,
@@ -218,8 +255,6 @@ pub fn run() {
             host_persistence::host_persistence_resolve,
             autonomous::autonomous_get_state,
             autonomous::autonomous_set_state,
-            autonomous::autonomous_evaluate_action,
-            autonomous::autonomous_read_action_log,
             autonomous::autonomous_get_security_state,
             autonomous::autonomous_acknowledge_tamper,
             secret_session::secret_detect_text,
@@ -231,12 +266,8 @@ pub fn run() {
             tools::tools_registry_list,
             tools::tools_collect_calls,
             tools::tools_execute_call,
-            tools::search_large_file,
-            tools::read_large_file_range,
             model_profiles::load_model_profile,
             model_profiles::save_model_profile,
-            model_profiles::migrate_profile_defaults_v1,
-            model_profiles::migrate_profile_defaults_v2,
             generation_config::load_generation_config,
             generation_config::save_generation_config,
             sessions::create_session,
@@ -256,22 +287,18 @@ pub fn run() {
             data_portability::data_portability_import,
             data_portability::data_portability_selective_defaults,
             knowledge::knowledge_snapshot,
-            knowledge::knowledge_query,
-            knowledge::knowledge_search,
-            knowledge::knowledge_write,
-            knowledge::knowledge_get_node,
-            knowledge::knowledge_get_user_model,
-            knowledge::knowledge_get_registry,
             knowledge::knowledge_register_type,
             knowledge::knowledge_register_edge_type,
             knowledge::knowledge_set_bookmark,
             knowledge::knowledge_correct,
             knowledge::knowledge_delete_node,
             slash::slash_compact,
+            slash::slash_record_runtime_event,
             compact::compact_run,
             task_board::task_board_snapshot,
             task_board::task_board_get_observations,
             task_board::task_board_create_task,
+            task_board::task_board_start_task,
             task_board::task_board_set_status,
             task_board::task_board_verify_task,
             task_board::task_board_reject_task,
@@ -280,7 +307,6 @@ pub fn run() {
             task_board::task_board_external_read_grant_history,
             task_board::task_board_issue_binding,
             task_board::task_board_remove_task,
-            task_executor::task_executor_wake,
             agentic_planner::agentic_plan_request,
             agentic_planner::agentic_plan_intake,
             reviewer_lane::task_board_failure_decision,
@@ -311,6 +337,7 @@ pub fn run() {
             code_mode::pending_diffs,
             code_mode::applied_diffs,
             code_mode::read_workspace_file,
+            code_mode::read_output_artifact,
             code_mode::register_pending_diff,
             code_mode::accept_diff,
             code_mode::accept_all_diffs,
@@ -326,6 +353,22 @@ pub fn run() {
             code_mode::workspace_absolute_path,
             code_mode::reveal_workspace_path,
             sub_agents::sub_agent_snapshot,
+            soul_registry::soul_registry_list,
+            soul_registry::soul_registry_read_prompt,
+            soul_registry::soul_registry_save_prompt,
+            soul_registry::soul_registry_save_manifest,
+            soul_registry::soul_registry_set_enabled,
+            soul_registry::soul_registry_create,
+            mcp::mcp_get_state,
+            mcp::mcp_upsert_server,
+            mcp::mcp_remove_server,
+            mcp::mcp_set_enabled,
+            mcp::mcp_connect,
+            mcp::mcp_disconnect,
+            mcp::mcp_preflight,
+            skills::skills_list,
+            skills::skills_read,
+            skills::skills_create,
         ])
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
@@ -363,24 +406,14 @@ pub fn run() {
             app.manage(egress_state);
             app.manage(secret_session_state);
             app.manage(paths);
-            let review_wake_handle = app.handle().clone();
-            app.listen(execution_stream::EXECUTION_EVENT_NAME, move |event| {
-                let is_model_loaded = serde_json::from_str::<serde_json::Value>(event.payload())
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("type")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .as_deref()
-                    == Some("modelLoaded");
-                if is_model_loaded {
-                    reviewer_lane::start_reviewer_recovery_sweep(&review_wake_handle);
-                }
-            });
+            mcp::startup(app.handle());
+            messaging::resume_on_boot(app.handle());
             pulse::start_scheduler(app.handle());
             reviewer_lane::start_reviewer_recovery_sweep(app.handle());
+            // Wire the voice runtime so its playback watcher can emit
+            // `tts-playback-finished` when the speaker actually falls silent.
+            app.state::<voice_runtime::VoiceRuntime>()
+                .set_app_handle(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -394,6 +427,11 @@ pub fn run() {
                 sidecar::terminate_sidecars_on_exit(app_handle);
                 console::terminate_console_on_exit(app_handle);
                 browser_controller::terminate_browser_on_exit(app_handle);
+                omnivoice_sidecar::shutdown();
+                app_handle
+                    .state::<messaging::MessagingRuntimeState>()
+                    .shutdown();
+                mcp::shutdown_all(app_handle);
             }
             _ => {}
         });
