@@ -1,8 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { chalkDark } from "../../lib/chalkSyntaxTheme";
 import { highlightLines, maxLineLength, type TokenLine } from "../../lib/lineTokenModel";
 
-const themeStyles = oneDark as Record<string, CSSProperties>;
+const themeStyles = chalkDark;
 const tokenStyleCache = new Map<string, CSSProperties | undefined>();
 
 function tokenStyle(className: string | undefined): CSSProperties | undefined {

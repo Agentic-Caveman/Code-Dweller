@@ -40,6 +40,13 @@ const TREE_CHANGED_EVENT = "codeModeTreeChanged";
 const TREE_CHANGED_REFRESH_DEBOUNCE_MS = 200;
 let treeChangedSubscribed = false;
 let treeChangedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let gitDiffRequestSequence = 0;
+
+function gitDiffMatchesScope(gitDiff: WorkspaceGitDiff | null, scope: DiffScope): boolean {
+  if (!gitDiff) return false;
+  if (!scope) return gitDiff.scopeKind === "all";
+  return gitDiff.scopeKind === scope.kind && gitDiff.path === scope.path;
+}
 
 // External writes (agent tools, editors outside the app) fire the backend
 // filesystem watcher, which debounces ~300ms and emits one burst of
@@ -290,15 +297,21 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
 
   loadGitDiff: async (scope = get().diffScope) => {
     if (!get().workspaceRoot) {
+      gitDiffRequestSequence += 1;
       set({ gitDiff: null, gitDiffLoading: false, gitDiffError: null });
       return;
     }
-    set({ gitDiffLoading: true, gitDiffError: null });
+    const requestSequence = ++gitDiffRequestSequence;
+    const workspaceRoot = get().workspaceRoot;
+    const previous = gitDiffMatchesScope(get().gitDiff, scope) ? get().gitDiff : null;
+    set({ gitDiff: previous, gitDiffLoading: true, gitDiffError: null });
     try {
       const gitDiff = await codeModeWorkspaceGitDiff(gitDiffScopeForSelection(scope));
+      if (requestSequence !== gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot) return;
       set({ gitDiff, gitDiffLoading: false, gitDiffError: null });
     } catch (error) {
-      set({ gitDiff: null, gitDiffLoading: false, gitDiffError: errorText(error) });
+      if (requestSequence !== gitDiffRequestSequence || get().workspaceRoot !== workspaceRoot) return;
+      set({ gitDiff: previous, gitDiffLoading: false, gitDiffError: errorText(error) });
     }
   },
 

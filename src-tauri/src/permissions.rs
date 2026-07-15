@@ -9,7 +9,7 @@ use crate::{
         PendingToolPermissions, RespondOutcome, ToolPermissionDecision, ToolPermissionOutcome,
     },
 };
-use chrono::Local;
+use chrono::{Local, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -440,7 +440,7 @@ impl PermissionBrokerState {
             "degraded": inner.mode == BrokerMode::Degraded,
             "reason": inner.degraded_reason,
             "beforeWindow": true,
-            "timestamp": Local::now().to_rfc3339(),
+            "timestamp": Utc::now().to_rfc3339(),
         });
         append_json_line(
             &paths
@@ -534,7 +534,7 @@ impl PermissionBrokerState {
                     "event": "permissionBrokerTamperDetected",
                     "reasonCode": code,
                     "detail": detail,
-                    "timestamp": Local::now().to_rfc3339(),
+                    "timestamp": Utc::now().to_rfc3339(),
                 }),
             );
             let _ = emit_execution_event(
@@ -867,7 +867,7 @@ impl PermissionBrokerState {
         for (action, entry) in current.standing {
             next.insert(action, entry.granted_at);
         }
-        next.insert(grant_key.to_string(), Local::now().to_rfc3339());
+        next.insert(grant_key.to_string(), Utc::now().to_rfc3339());
         self.persist_standing_change(paths, next, current.allow_counts)
     }
 
@@ -1075,7 +1075,7 @@ impl PermissionBrokerState {
                         "reasonCode": reason_code,
                         "detail": detail,
                         "error": format!("{error:?}"),
-                        "timestamp": Local::now().to_rfc3339(),
+                        "timestamp": Utc::now().to_rfc3339(),
                     }),
                 );
             }
@@ -1145,7 +1145,7 @@ impl PermissionBrokerState {
                     "event": "permissionBrokerTamperAcknowledged",
                     "reasonCode": reason,
                     "tamperCleared": true,
-                    "timestamp": Local::now().to_rfc3339(),
+                    "timestamp": Utc::now().to_rfc3339(),
                 }),
             )?;
             return Ok(self.security_state());
@@ -1164,7 +1164,7 @@ impl PermissionBrokerState {
                 "event": "permissionBrokerTamperAcknowledged",
                 "reasonCode": reason,
                 "tamperCleared": tamper_cleared,
-                "timestamp": Local::now().to_rfc3339(),
+                "timestamp": Utc::now().to_rfc3339(),
             }),
         )?;
         Ok(self.security_state())
@@ -1314,16 +1314,6 @@ pub fn permission_get_state(
     // banner. This is the mount-time path the frontend relies on for redisplay.
     let _ = broker.verify_and_notify(&app, paths.inner());
     broker.snapshot(paths.inner())
-}
-
-#[tauri::command]
-pub fn permission_request(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    broker: State<'_, PermissionBrokerState>,
-    request: PermissionRequestInput,
-) -> CommandResult<PermissionRequestOutcome> {
-    broker.request_permission(&app, paths.inner(), request)
 }
 
 #[tauri::command]
@@ -1568,7 +1558,7 @@ fn integrity_event_payload(reason_code: &str, detail: &str) -> serde_json::Value
         "reasonCode": reason_code,
         "detail": detail,
         "requiresAcknowledgement": true,
-        "timestamp": Local::now().to_rfc3339(),
+        "timestamp": Utc::now().to_rfc3339(),
     })
 }
 
@@ -1583,7 +1573,10 @@ fn quarantine_store(paths: &CodeDwellerPaths) -> CommandResult<Option<PathBuf>> 
     }
     let dest = paths.config.join(format!(
         "permissions-quarantine-{}.json",
-        Local::now().format("%Y-%m-%dT%H-%M-%S%.3f")
+        // UTC + Z: unambiguous and collision-free across the DST fall-back hour,
+        // when a local timestamp without offset would repeat and overwrite the
+        // prior quarantine of tampered security evidence (F3-8).
+        Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ")
     ));
     fs::rename(&path, &dest).map_err(|error| {
         CommandError::PermissionFailed(format!("quarantine permissions: {error}"))

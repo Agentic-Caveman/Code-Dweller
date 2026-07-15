@@ -167,3 +167,14 @@ export async function listenForPanelDockRequests(handler: (panelId: PanelId) => 
     if (PANEL_IDS.includes(event.payload.panelId)) handler(event.payload.panelId);
   });
 }
+
+export async function loadAllPanelBounds(): Promise<void> {
+  const store = await getPanelStore();
+  if (!store) return;
+  for (const panelId of PANEL_IDS) {
+    const bounds = await store.get<PanelBounds>(boundsKey(panelId));
+    if (bounds) {
+      useSessionUiStore.getState().setPanelBounds(panelId, bounds, true);
+    }
+  }
+}

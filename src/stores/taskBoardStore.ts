@@ -13,6 +13,7 @@ import {
   taskBoardRemoveTask,
   taskBoardSetStatus,
   taskBoardSnapshot,
+  taskBoardStartTask,
   taskBoardVerifyTask,
   type BindingSnapshot,
   type CreateTaskRequest,
@@ -23,13 +24,15 @@ import {
   type TaskStatus,
 } from "../ipc/taskBoard";
 
-const BROWSER_TASKS: TaskBoardTask[] = [
-  browserTask("T-01", "Gate planning skill on send-path", "active", "3 steps - 1m elapsed"),
-  browserTask("T-02", "Wire injector behind feature flag", "queued", "2 steps"),
-  browserTask("T-03", "Verify cave path matches disk truth", "queued", "4 steps - blocks on T-01"),
-  browserTask("T-04", "Pulse: nightly memory compaction", "delegated", "every 24h - next 4:00"),
-  browserTask("T-00", "Trim FAFO bypass from inference", "completed", "5 steps - 4m 12s"),
-];
+function browserTaskFixtures(): TaskBoardTask[] {
+  return [
+    browserTask("T-01", "Gate planning skill on send-path", "active", "3 steps - 1m elapsed"),
+    browserTask("T-02", "Wire injector behind feature flag", "queued", "2 steps"),
+    browserTask("T-03", "Verify cave path matches disk truth", "queued", "4 steps - blocks on T-01"),
+    browserTask("T-04", "Pulse: nightly memory compaction", "delegated", "every 24h - next 4:00"),
+    browserTask("T-00", "Trim FAFO bypass from inference", "completed", "5 steps - 4m 12s"),
+  ];
+}
 
 function browserTask(taskId: string, description: string, status: TaskStatus, priority: string): TaskBoardTask {
   return {
@@ -51,8 +54,6 @@ const TASK_BOARD_EVENTS = new Set([
   "taskCompleted",
   "taskCancelled",
   "taskFailed",
-  "taskReordered",
-  "taskInterruptIntent",
   "lockAcquired",
   "lockReleased",
 ]);
@@ -76,6 +77,7 @@ interface TaskBoardStore {
   loadSubAgentSnapshot: () => Promise<SubAgentSnapshot>;
   loadObservations: (taskId: string) => Promise<unknown[]>;
   createTask: (request: CreateTaskRequest) => Promise<TaskBoardTask>;
+  startTask: (taskId: string) => Promise<TaskBoardTask>;
   setStatus: (taskId: string, status: TaskStatus, by?: string) => Promise<TaskBoardTask>;
   verifyTask: (taskId: string) => Promise<TaskBoardTask>;
   rejectTask: (taskId: string, reason: string) => Promise<TaskBoardTask>;
@@ -118,11 +120,18 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
 
   loadSnapshot: async () => {
     if (!hasTauriRuntime()) {
-      set((state) => ({
-        tasks: state.tasks.length > 0 ? state.tasks : BROWSER_TASKS,
-        bindings: { byAgent: { CAVEMAN: "T-01" } },
-        loading: false,
-        lastError: null }));
+      if (import.meta.env.DEV) {
+        set((state) => ({
+          tasks: state.tasks.length > 0 ? state.tasks : browserTaskFixtures(),
+          bindings: { byAgent: { CAVEMAN: "T-01" } },
+          loading: false,
+          lastError: null }));
+      } else {
+        set({
+          loading: false,
+          lastError: "Task board requires the Tauri runtime.",
+        });
+      }
       return;
     }
     set({ loading: true });
@@ -188,6 +197,12 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
 
   createTask: async (request) => {
     const task = await taskBoardCreateTask(request);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  startTask: async (taskId) => {
+    const task = await taskBoardStartTask(taskId);
     await get().loadSnapshot();
     return task;
   },

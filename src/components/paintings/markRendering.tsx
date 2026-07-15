@@ -12,6 +12,7 @@ import {
   routedPolylinePath,
   splitPolylineAroundRect,
   styleOf,
+  type ImageMark,
   type LinearMark,
   type Mark,
   type MarkStyle,
@@ -30,6 +31,39 @@ export const HAND_FONT_FAMILY = '"Segoe Print", "Comic Sans MS", cursive';
 export function handFontCanvas(fontSize: number): string {
   return `${fontSize}px "Segoe Print", "Comic Sans MS", cursive`;
 }
+
+/**
+ * Resolved raster for an image mark. Callers load via paintingReadAsset (or a
+ * cache) and pass PNG-normalized (or original mime) data URLs / base64.
+ * Missing assets must surface as `{ status: "unavailable" }` — never throw.
+ */
+export type ResolvedImageAsset =
+  | { status: "ready"; dataUrl: string }
+  | { status: "unavailable"; reason?: string }
+  | { status: "loading" };
+
+/** Look up a painting asset by id for live SVG. Sync map/cache from PaintingLayer. */
+export type ResolveImageAsset = (assetId: string) => ResolvedImageAsset | undefined;
+
+/** Async resolver for bake / thumbnail / Send to Agent (may call paintingReadAsset). */
+export type ResolveImageAssetAsync = (assetId: string) => Promise<ResolvedImageAsset | undefined>;
+
+/** Build a data URL from raw base64 (PNG-normalized assets preferred). */
+export function imageAssetDataUrl(base64: string, mimeType = "image/png"): string {
+  const mime = mimeType && mimeType.includes("/") ? mimeType : "image/png";
+  if (base64.startsWith("data:")) return base64;
+  return `data:${mime};base64,${base64}`;
+}
+
+/** Deterministic unavailable placeholder (shared live + bake styling). */
+export const IMAGE_UNAVAILABLE = {
+  fill: "rgba(40, 42, 48, 0.92)",
+  stroke: "rgba(232, 236, 241, 0.45)",
+  strokeWidth: 1.5,
+  dash: "6 4",
+  label: "Image unavailable",
+  labelColor: "rgba(232, 236, 241, 0.7)",
+} as const;
 
 const generator = rough.generator();
 
@@ -182,9 +216,10 @@ export function linearLabelGapLookup(
 
 /**
  * Vector geometry for a mark, shared by the live SVG layer and the canvas
- * bake. Text and redaction are handled by the renderers directly (text isn't
- * a path; redaction must be a plain opaque fill, never a sketchy one).
- * `labelGap` splits a linear mark's stroke around its bound label.
+ * bake. Text, redaction, and image marks are handled by the renderers
+ * directly (text isn't a path; redaction must be a plain opaque fill; images
+ * are rasters resolved by assetId). `labelGap` splits a linear mark's stroke
+ * around its bound label.
  */
 export function markPathInfos(mark: Mark, labelGap?: Rect): PathInfo[] {
   switch (mark.kind) {
@@ -247,6 +282,9 @@ export function markPathInfos(mark: Mark, labelGap?: Rect): PathInfo[] {
         });
       return mark.kind === "arrow" ? [...infos, ...arrowHeadPaths(mark.points, mark)] : infos;
     }
+    case "image":
+      // Images are rasters, not vector paths — renderMark / bakeToPng draw them.
+      return [];
     default:
       return [];
   }
@@ -274,17 +312,94 @@ export function containedTextLayout(
   };
 }
 
+/** Live SVG for an image mark: ready raster, loading skeleton, or unavailable. */
+export function renderImageMark(
+  mark: ImageMark,
+  key: number | string,
+  opacity: number,
+  resolved: ResolvedImageAsset | undefined,
+): ReactNode {
+  const asset = resolved ?? { status: "unavailable" as const, reason: "missing-resolver" };
+  if (asset.status === "ready") {
+    return (
+      <image
+        key={key}
+        href={asset.dataUrl}
+        x={mark.x}
+        y={mark.y}
+        width={mark.width}
+        height={mark.height}
+        opacity={opacity}
+        preserveAspectRatio="none"
+      />
+    );
+  }
+  const label = asset.status === "loading" ? "Loading image…" : IMAGE_UNAVAILABLE.label;
+  const fontSize = Math.max(10, Math.min(14, Math.abs(mark.height) * 0.22));
+  return (
+    <g key={key} opacity={opacity} data-image-state={asset.status}>
+      <rect
+        x={mark.x}
+        y={mark.y}
+        width={mark.width}
+        height={mark.height}
+        fill={IMAGE_UNAVAILABLE.fill}
+        stroke={IMAGE_UNAVAILABLE.stroke}
+        strokeWidth={IMAGE_UNAVAILABLE.strokeWidth}
+        strokeDasharray={IMAGE_UNAVAILABLE.dash}
+        pointerEvents="none"
+      />
+      <line
+        x1={mark.x}
+        y1={mark.y}
+        x2={mark.x + mark.width}
+        y2={mark.y + mark.height}
+        stroke={IMAGE_UNAVAILABLE.stroke}
+        strokeWidth={1}
+        opacity={0.55}
+        pointerEvents="none"
+      />
+      <line
+        x1={mark.x + mark.width}
+        y1={mark.y}
+        x2={mark.x}
+        y2={mark.y + mark.height}
+        stroke={IMAGE_UNAVAILABLE.stroke}
+        strokeWidth={1}
+        opacity={0.55}
+        pointerEvents="none"
+      />
+      <text
+        x={mark.x + mark.width / 2}
+        y={mark.y + mark.height / 2}
+        fill={IMAGE_UNAVAILABLE.labelColor}
+        fontSize={fontSize}
+        fontFamily={HAND_FONT_FAMILY}
+        textAnchor="middle"
+        dominantBaseline="middle"
+        pointerEvents="none"
+      >
+        {label}
+      </text>
+    </g>
+  );
+}
+
 export function renderMark(
   mark: Mark,
   key: number | string,
   isDraft = false,
   containerLookup?: (id: string) => Mark | undefined,
   labelGap?: Rect,
+  resolveImageAsset?: ResolveImageAsset,
 ): ReactNode {
   if (mark.kind === "redact") {
     return <rect key={key} x={mark.x} y={mark.y} width={mark.width} height={mark.height} fill="#000" opacity={isDraft ? 0.72 : 1} />;
   }
   const opacity = (styleOf(mark).opacity / 100) * (isDraft ? 0.72 : 1);
+  if (mark.kind === "image") {
+    return renderImageMark(mark, key, opacity, resolveImageAsset?.(mark.assetId));
+  }
   if (mark.kind === "text") {
     const fontSize = mark.style.fontSize;
     const lineHeight = lineHeightFor(fontSize);
@@ -325,12 +440,62 @@ export function renderMark(
   );
 }
 
+async function decodeImage(dataUrl: string): Promise<HTMLImageElement | null> {
+  try {
+    const image = new Image();
+    image.src = dataUrl;
+    await image.decode();
+    return image;
+  } catch {
+    return null;
+  }
+}
+
+/** Draw unavailable / loading placeholder for an image mark on canvas. */
+function bakeImageUnavailable(
+  ctx: CanvasRenderingContext2D,
+  mark: ImageMark,
+  label: string = IMAGE_UNAVAILABLE.label,
+): void {
+  ctx.fillStyle = IMAGE_UNAVAILABLE.fill;
+  ctx.fillRect(mark.x, mark.y, mark.width, mark.height);
+  ctx.strokeStyle = IMAGE_UNAVAILABLE.stroke;
+  ctx.lineWidth = IMAGE_UNAVAILABLE.strokeWidth;
+  ctx.setLineDash([6, 4]);
+  ctx.strokeRect(mark.x, mark.y, mark.width, mark.height);
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(mark.x, mark.y);
+  ctx.lineTo(mark.x + mark.width, mark.y + mark.height);
+  ctx.moveTo(mark.x + mark.width, mark.y);
+  ctx.lineTo(mark.x, mark.y + mark.height);
+  ctx.strokeStyle = IMAGE_UNAVAILABLE.stroke;
+  ctx.lineWidth = 1;
+  const prevAlpha = ctx.globalAlpha;
+  ctx.globalAlpha = prevAlpha * 0.55;
+  ctx.stroke();
+  ctx.globalAlpha = prevAlpha;
+  const fontSize = Math.max(10, Math.min(14, Math.abs(mark.height) * 0.22));
+  ctx.font = handFontCanvas(fontSize);
+  ctx.fillStyle = IMAGE_UNAVAILABLE.labelColor;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, mark.x + mark.width / 2, mark.y + mark.height / 2);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+}
+
 /**
  * Bake a frame plus marks into PNG base64 at physical resolution, using the
  * exact same drawable geometry as the live layer. Redactions are ALWAYS
  * burned first as plain opaque fills — no code path may produce a raster
  * with recoverable redacted pixels. `frameBase64: null` bakes marks over a
  * plain dark ground (frameless Cave Wall paintings).
+ *
+ * Image marks resolve via `resolveImageAsset` (sync cache) or
+ * `resolveImageAssetAsync` (paintingReadAsset). Missing assets never throw;
+ * they bake as the deterministic unavailable placeholder so thumbnails and
+ * Send to Agent still succeed.
  */
 export async function bakeToPng(input: {
   frameBase64: string | null;
@@ -342,6 +507,10 @@ export async function bakeToPng(input: {
   marksScale?: number;
   redactionsOnly?: boolean;
   containerLookup?: (id: string) => Mark | undefined;
+  /** Sync asset map (preferred when assets are already loaded). */
+  resolveImageAsset?: ResolveImageAsset;
+  /** Async asset loader used when sync lookup misses or returns loading. */
+  resolveImageAssetAsync?: ResolveImageAssetAsync;
 }): Promise<string> {
   const canvas = document.createElement("canvas");
   canvas.width = input.physicalWidth;
@@ -354,7 +523,7 @@ export async function bakeToPng(input: {
     await image.decode();
     ctx.drawImage(image, 0, 0, input.physicalWidth, input.physicalHeight);
   } else {
-    ctx.fillStyle = "#04080e";
+    ctx.fillStyle = "#0b0b0d";
     ctx.fillRect(0, 0, input.physicalWidth, input.physicalHeight);
   }
   const markScale = input.devicePixelRatio * (input.marksScale ?? 1);
@@ -373,9 +542,47 @@ export async function bakeToPng(input: {
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   const labelGapFor = linearLabelGapLookup(input.marks, (id) => input.containerLookup?.(id));
+
+  async function resolveForBake(assetId: string): Promise<ResolvedImageAsset> {
+    const sync = input.resolveImageAsset?.(assetId);
+    if (sync?.status === "ready") return sync;
+    if (sync?.status === "unavailable") return sync;
+    if (input.resolveImageAssetAsync) {
+      try {
+        const asyncResult = await input.resolveImageAssetAsync(assetId);
+        if (asyncResult) return asyncResult;
+      } catch {
+        return { status: "unavailable", reason: "read-failed" };
+      }
+    }
+    if (sync?.status === "loading") return { status: "unavailable", reason: "still-loading" };
+    return { status: "unavailable", reason: "missing" };
+  }
+
   for (const mark of input.marks) {
     if (mark.kind === "redact") continue;
     ctx.globalAlpha = styleOf(mark).opacity / 100;
+    if (mark.kind === "image") {
+      const resolved = await resolveForBake(mark.assetId);
+      if (resolved.status === "ready") {
+        const dataUrl = resolved.dataUrl.startsWith("data:")
+          ? resolved.dataUrl
+          : imageAssetDataUrl(resolved.dataUrl, mark.mimeType || "image/png");
+        const img = await decodeImage(dataUrl);
+        if (img) {
+          ctx.drawImage(img, mark.x, mark.y, mark.width, mark.height);
+        } else {
+          bakeImageUnavailable(ctx, mark);
+        }
+      } else {
+        bakeImageUnavailable(
+          ctx,
+          mark,
+          resolved.status === "loading" ? "Loading image…" : IMAGE_UNAVAILABLE.label,
+        );
+      }
+      continue;
+    }
     if (mark.kind === "text") {
       const fontSize = mark.style.fontSize;
       const lineHeight = lineHeightFor(fontSize);

@@ -236,7 +236,13 @@ export const useModelControlStore = create<ModelControlStore>((set, get) => ({
       set({ statusMessage: "Model loaded", error: null });
       return status;
     } catch (loadError) {
-      set({ error: loadError instanceof Error ? loadError.message : String(loadError) });
+      const message = loadError instanceof Error ? loadError.message : String(loadError);
+      // A user-initiated cancel is not a failure — no error banner.
+      if (message.includes("Model load cancelled")) {
+        set({ statusMessage: "Model load cancelled", error: null });
+      } else {
+        set({ error: message });
+      }
       throw loadError;
     } finally {
       // Re-poll nvidia after every load attempt (pass or fail) so the allocator

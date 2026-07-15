@@ -5,9 +5,9 @@ import type { ModelProfile, SidecarStatus } from "./sidecar";
 export const MODEL_CONTROL_COMMANDS = {
   getState: "model_control_get_state",
   searchHuggingFace: "model_control_search_huggingface",
-  getRecommended: "model_control_get_recommended",
   listGgufFiles: "model_control_list_gguf_files",
   getLogo: "model_control_get_logo",
+  deleteModel: "model_control_delete_model",
   downloadStart: "model_download_start",
   downloadPause: "model_download_pause",
   downloadResume: "model_download_resume",
@@ -249,15 +249,6 @@ export async function searchHuggingFaceModels(query: string, fitVramOnly: boolea
   }
 }
 
-export async function getRecommendedModels(): Promise<HuggingFaceExplorerResult[]> {
-  try {
-    return await invoke<HuggingFaceExplorerResult[]>(MODEL_CONTROL_COMMANDS.getRecommended);
-  } catch (error) {
-    if (hasTauriRuntime()) throw error;
-    return fetchDevModelControlJson<HuggingFaceExplorerResult[]>("/__codedweller/model-control-recommended").catch(() => []);
-  }
-}
-
 export async function listGgufFiles(hfRepo: string): Promise<ExplorerGgufFile[]> {
   try {
     return await invoke<ExplorerGgufFile[]>(MODEL_CONTROL_COMMANDS.listGgufFiles, { hfRepo });
@@ -278,6 +269,19 @@ export async function getModelLogo(
     if (hasTauriRuntime()) throw error;
     return null;
   }
+}
+
+// Permanently delete a local model file (and optionally its mmproj projector).
+// Returns the deleted model ids.
+export async function deleteLocalModel(
+  modelId: string,
+  options?: { deleteMmproj?: boolean; mmprojId?: string | null },
+): Promise<string[]> {
+  return invoke<string[]>(MODEL_CONTROL_COMMANDS.deleteModel, {
+    modelId,
+    deleteMmproj: options?.deleteMmproj ?? false,
+    mmprojId: options?.mmprojId ?? null,
+  });
 }
 
 export async function startModelDownload(request: ModelDownloadRequest): Promise<ModelDownloadProgress> {

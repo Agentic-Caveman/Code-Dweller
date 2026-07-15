@@ -17,9 +17,9 @@ export const modeTheme: Record<InteractionMode, ModeTheme> = {
     noticeLabel: "CAVEMAN",
     description: "direct chat — replies, simple tools",
     openedDetail: "plain chat surface ready",
-    accentVar: "var(--accent-cyan)",
-    accentRgb: "77, 184, 200",
-    tone: "cyan",
+    accentVar: "var(--accent-orange)",
+    accentRgb: "232, 134, 60",
+    tone: "orange",
   },
   agentic: {
     label: "Agentic Caveman",
@@ -27,7 +27,7 @@ export const modeTheme: Record<InteractionMode, ModeTheme> = {
     description: "decides per message: reply, or plan + execute as a task",
     openedDetail: "agentic viewport + task board opened",
     accentVar: "var(--accent-blue)",
-    accentRgb: "58, 123, 213",
+    accentRgb: "79, 157, 217",
     tone: "blue",
   },
   code: {

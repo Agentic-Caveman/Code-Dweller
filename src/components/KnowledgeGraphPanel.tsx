@@ -57,7 +57,7 @@ export function KnowledgeGraphPanel() {
       data-user-model-count={userModelNodes.length}
       data-node-types={registry?.nodeTypes.length ?? 0}
       data-edge-types={registry?.edgeTypes.length ?? 0}
-      className="mb-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.4)] px-[18px] py-4"
+      className="mb-4 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.4)] px-[18px] py-4"
     >
       <div className="mb-3.5 flex items-start justify-between gap-3">
         <div>
@@ -92,7 +92,7 @@ export function KnowledgeGraphPanel() {
                 key={node.nodeId}
                 data-knowledge-node={node.nodeId}
                 data-bookmarked={node.bookmarked}
-                className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(8,16,28,0.35)] p-3"
+                className="rounded-[8px] border border-[var(--glass-border)] bg-[rgba(17,17,20,0.35)] p-3"
               >
                 <header className="mb-2 flex items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -135,7 +135,7 @@ export function KnowledgeGraphPanel() {
                 <p className="mb-2 text-[12px] leading-[1.45] text-[var(--text-secondary)]">{node.summary}</p>
                 {isEditing ? (
                   <textarea
-                    className="min-h-[118px] w-full rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.55)] p-2 text-[11.5px] leading-[1.45] text-[var(--text-primary)] outline-none"
+                    className="min-h-[118px] w-full rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.55)] p-2 text-[11.5px] leading-[1.45] text-[var(--text-primary)] outline-none"
                     value={draftContent}
                     onChange={(event) => setDraftContent(event.target.value)}
                   />
@@ -174,7 +174,7 @@ function IconButton({
       style={{
         borderColor: danger ? "rgba(217,85,85,0.28)" : "var(--border)",
         color: danger ? "var(--status-red)" : "var(--text-secondary)",
-        background: "rgba(8,16,28,0.42)",
+        background: "rgba(17,17,20,0.42)",
       }}
     >
       {children}

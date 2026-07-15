@@ -75,18 +75,18 @@ export function FirstRunFlow({ setActiveView }: { setActiveView: (view: FirstRun
   };
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[rgba(3,8,14,0.58)] px-5 backdrop-blur-[10px]">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[rgba(10,10,12,0.58)] px-5 backdrop-blur-[10px]">
       <section
         data-first-run-flow="true"
         data-embedding-step="true"
         data-nomic-offer={Boolean(nomicResult)}
         data-skip-setup="true"
         data-agent-name={preferences.agentName || "Agent"}
-        className="w-full max-w-[760px] overflow-hidden rounded-[8px] border border-[rgba(77,184,200,0.28)] bg-[rgba(8,16,28,0.94)] shadow-[0_22px_70px_rgba(0,0,0,0.45)]"
+        className="w-full max-w-[760px] overflow-hidden rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(17,17,20,0.94)] shadow-[0_22px_70px_rgba(0,0,0,0.45)]"
       >
         <div className="grid gap-0 md:grid-cols-[280px_minmax(0,1fr)]">
-          <div className="border-b border-[var(--glass-border)] bg-[rgba(77,184,200,0.055)] p-5 md:border-b-0 md:border-r">
-            <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-[8px] border border-[rgba(77,184,200,0.34)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]">
+          <div className="border-b border-[var(--glass-border)] bg-[rgba(231,229,224,0.065)] p-5 md:border-b-0 md:border-r">
+            <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]">
               <UserRound size={18} />
             </div>
             <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">First Run</h1>
@@ -100,7 +100,7 @@ export function FirstRunFlow({ setActiveView }: { setActiveView: (view: FirstRun
                   data-first-run-agent-name-input
                   value={agentName}
                   onChange={(event) => setAgentName(event.currentTarget.value)}
-                  className="h-9 rounded-[7px] border border-[var(--border)] bg-[rgba(13,27,46,0.76)] px-3 text-[13px] normal-case tracking-normal text-[var(--text-primary)] outline-none"
+                  className="h-9 rounded-[7px] border border-[var(--border)] bg-[rgba(22,22,25,0.76)] px-3 text-[13px] normal-case tracking-normal text-[var(--text-primary)] outline-none"
                 />
               </label>
               <label className="grid gap-1.5 text-[11px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">
@@ -109,14 +109,14 @@ export function FirstRunFlow({ setActiveView }: { setActiveView: (view: FirstRun
                   data-first-run-user-name-input
                   value={userName}
                   onChange={(event) => setUserName(event.currentTarget.value)}
-                  className="h-9 rounded-[7px] border border-[var(--border)] bg-[rgba(13,27,46,0.76)] px-3 text-[13px] normal-case tracking-normal text-[var(--text-primary)] outline-none"
+                  className="h-9 rounded-[7px] border border-[var(--border)] bg-[rgba(22,22,25,0.76)] px-3 text-[13px] normal-case tracking-normal text-[var(--text-primary)] outline-none"
                 />
               </label>
               <button
                 type="button"
                 onClick={() => void saveIdentity()}
                 disabled={busy}
-                className="inline-flex h-9 items-center justify-center gap-2 rounded-[7px] border border-[rgba(77,184,200,0.28)] bg-[rgba(77,184,200,0.1)] px-3 text-[12px] font-semibold text-[var(--accent-cyan)] disabled:opacity-60"
+                className="inline-flex h-9 items-center justify-center gap-2 rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] bg-[rgba(231,229,224,0.11)] px-3 text-[12px] font-semibold text-[var(--mode-accent)] disabled:opacity-60"
               >
                 <Check size={14} />
                 Save Names
@@ -125,7 +125,7 @@ export function FirstRunFlow({ setActiveView }: { setActiveView: (view: FirstRun
           </div>
           <div className="p-5" data-first-run-embedding-panel>
             <div className="mb-4 flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-[8px] border border-[rgba(58,123,213,0.32)] bg-[rgba(58,123,213,0.12)] text-[var(--accent-blue)]">
+              <div className="flex h-9 w-9 items-center justify-center rounded-[8px] border border-[rgba(79,157,217,0.32)] bg-[rgba(79,157,217,0.12)] text-[var(--accent-blue)]">
                 <Cpu size={17} />
               </div>
               <div>
@@ -139,7 +139,7 @@ export function FirstRunFlow({ setActiveView }: { setActiveView: (view: FirstRun
               Embeddings turn long notes, pasted files, and memory into searchable vectors. They help Code Dweller
               retrieve the right context without stuffing every document into the chat. The app works without one.
             </p>
-            <div className="mt-4 rounded-[8px] border border-[rgba(58,123,213,0.22)] bg-[rgba(58,123,213,0.06)] p-3">
+            <div className="mt-4 rounded-[8px] border border-[rgba(79,157,217,0.22)] bg-[rgba(79,157,217,0.06)] p-3">
               <div className="text-[12.5px] font-semibold text-[var(--text-primary)]" data-first-run-nomic-title>
                 {nomicResult?.name ?? "Nomic Embed Text"}
               </div>
@@ -153,7 +153,7 @@ export function FirstRunFlow({ setActiveView }: { setActiveView: (view: FirstRun
                 data-first-run-nomic-search="true"
                 onClick={() => void openNomicSearch()}
                 disabled={busy}
-                className="inline-flex h-9 items-center justify-center gap-2 rounded-[7px] border border-[rgba(58,123,213,0.3)] bg-[rgba(58,123,213,0.11)] px-3 text-[12px] font-semibold text-[var(--accent-blue)] disabled:opacity-60"
+                className="inline-flex h-9 items-center justify-center gap-2 rounded-[7px] border border-[rgba(79,157,217,0.3)] bg-[rgba(79,157,217,0.11)] px-3 text-[12px] font-semibold text-[var(--accent-blue)] disabled:opacity-60"
               >
                 <Search size={14} />
                 Find Nomic

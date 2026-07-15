@@ -32,13 +32,15 @@ describe("buildToolsDrawerItems", () => {
       "Viewport",
       "Project Root",
       "Terminal",
+      "Cave Painting",
       "Sessions",
     ]);
     expect(items.find((item) => item.title === "Terminal")?.meta).toBe("shell · project workspace");
     expect(items.find((item) => item.title === "Project Root")?.action).toBe("projectRoot");
     expect(items.find((item) => item.title === "Viewport")?.action).toBe("viewport");
     expect(items.find((item) => item.title === "Viewport")?.meta).toBe("status · diff · code · terminal · browser · reasoning");
-    expect(items.every((item) => item.keyHint === null)).toBe(true);
+    expect(items.filter((item) => item.title !== "Cave Painting").every((item) => item.keyHint === null)).toBe(true);
+    expect(items.find((item) => item.title === "Cave Painting")?.keyHint).toBe("Ctrl+Alt+P");
   });
 
   test("there is a single unified viewport action, not two identities", () => {
@@ -56,6 +58,7 @@ describe("buildToolsDrawerItems", () => {
       "Ctrl+\\",
       null,
       "Ctrl+`",
+      "Ctrl+Alt+P",
       "Ctrl+Shift+S",
     ]);
   });

@@ -8,7 +8,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -25,6 +25,11 @@ use tauri_plugin_shell::{
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
 const DEFAULT_CONTEXT_SIZE: u32 = 4096;
+/// Context sizes used to sample fit-print for the pre-load plan. Two samples
+/// let us separate the true per-token KV cost (slope) from llama.cpp's fixed
+/// context-buffer overhead (intercept), which dominates at small contexts.
+const FIT_PRINT_SAMPLE_CTX_LO: u32 = 8192;
+const FIT_PRINT_SAMPLE_CTX_HI: u32 = 32768;
 const REPAIR_LOAD_CONTEXT_SIZE: u32 = 512;
 const DEFAULT_FLASH_ATTENTION: bool = true;
 const DEFAULT_CACHE_TYPE: &str = "f16";
@@ -39,6 +44,7 @@ const MIN_PORT: u16 = 49152;
 const MAX_PORT: u16 = 65535;
 const HEALTH_TIMEOUT_MS: u64 = 120_000;
 const HEALTH_INTERVAL_MS: u64 = 500;
+pub(crate) const LOAD_CANCELLED_MESSAGE: &str = "Model load cancelled.";
 pub struct LlamaSidecarState {
     inner: Mutex<SidecarInner>,
     lifecycle_lock: AsyncMutex<()>,
@@ -96,6 +102,10 @@ struct SidecarInner {
     context_max: u32,
     health_ready: bool,
     unload_requested: bool,
+    // Set by cancel_model_load (which deliberately does NOT take the lifecycle
+    // lock — an in-flight load holds it). The load path polls this flag and
+    // aborts promptly, killing the launching llama-server process.
+    load_cancel_requested: bool,
     last_selected_port: Option<u16>,
     last_args: Vec<String>,
     last_model_path: String,
@@ -107,6 +117,9 @@ struct SidecarInner {
     last_chat_template_caps: Option<Value>,
     // Explicit vision capability from the profile the model was loaded with.
     last_vision: Option<bool>,
+    // Role the model was loaded for ("caveman" | "subagent" | "both"), from the
+    // profile at launch time. Drives the role-aware model pills.
+    last_role: Option<String>,
     last_placement: Option<MeasuredPlacement>,
     pending_devices: Vec<PlacementDevice>,
     // Ring buffer of recent llama-server error/failure stderr lines, used to
@@ -129,7 +142,8 @@ pub struct ModelProfile {
     /// Explicit vision capability of the model itself (native multimodal
     /// weights, e.g. embedded projector). `None` = unknown. This is the
     /// authoritative signal — vision support is never inferred from
-    /// `--mmproj` alone.
+    /// `--mmproj` alone; when unset, the loaded server's self-reported
+    /// `/props` modalities fill the unknown after a successful load.
     pub vision: Option<bool>,
     #[serde(alias = "embeddingModel", alias = "embedding_model")]
     pub embedding_model_id: Option<String>,
@@ -195,8 +209,11 @@ pub struct SidecarStatus {
     pub recommended_parallel: u32,
     pub chat_template: Option<String>,
     pub chat_template_caps: Option<Value>,
-    /// Explicit vision capability from the loaded profile; `None` = unknown.
+    /// Vision capability: explicit profile value, else the loaded server's
+    /// self-reported `/props` modalities; `None` = unknown.
     pub vision: Option<bool>,
+    /// Role the loaded model serves ("caveman" | "subagent" | "both").
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -262,6 +279,35 @@ struct RuntimeCommandPlan {
 struct SidecarProps {
     chat_template: Option<String>,
     chat_template_caps: Option<Value>,
+    modalities: Option<SidecarModalities>,
+}
+
+/// Server-reported input modalities from `/props` — ground truth for what the
+/// running llama-server actually accepts (present on current server builds;
+/// absent on older ones, in which case capability stays unknown).
+#[derive(Debug, Clone, Deserialize)]
+struct SidecarModalities {
+    vision: Option<bool>,
+}
+
+/// Abort an in-flight model load. Deliberately takes no lifecycle lock (the
+/// load holds it): sets a cancel flag the load path polls, and kills the
+/// launching llama-server process directly if it has already spawned.
+#[tauri::command]
+pub fn cancel_model_load(sidecar: State<'_, LlamaSidecarState>) {
+    let child = {
+        let mut inner = sidecar.inner.lock().unwrap();
+        if inner.loaded {
+            // Nothing in flight — never yank a fully loaded model from here.
+            return;
+        }
+        inner.load_cancel_requested = true;
+        inner.unload_requested = true;
+        inner.child.take()
+    };
+    if let Some(child) = child {
+        let _ = child.kill();
+    }
 }
 
 #[tauri::command]
@@ -397,81 +443,104 @@ pub async fn plan_fit_print(
     let ctx_size = profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE);
     let parallel_slots = runtime.parallel.max(1);
 
-    let mut args = vec![
-        "--fit-print".to_string(),
-        "on".to_string(),
-        "--fit".to_string(),
-        "off".to_string(),
-        "--model".to_string(),
-        model_path.to_string_lossy().to_string(),
-        "--ctx-size".to_string(),
-        ctx_size.to_string(),
-        "--n-gpu-layers".to_string(),
-        profile.n_gpu_layers.unwrap_or(0).to_string(),
-        "--flash-attn".to_string(),
-        if profile.flash_attention.unwrap_or(DEFAULT_FLASH_ATTENTION) {
-            "on".to_string()
+    // llama.cpp's context buffer carries a fixed overhead (allocation padding,
+    // per-slot bookkeeping) that dwarfs the true per-token KV cost at small
+    // contexts. Extrapolating `buffer / ctx` from a small-context plan inflates
+    // the per-token rate by an order of magnitude. Sample fit-print at two
+    // fixed context sizes instead and fit a line: the slope is the true
+    // per-token KV rate and the intercept is the fixed overhead.
+    let sample_ctx_hi = ctx_size.max(FIT_PRINT_SAMPLE_CTX_HI);
+    let sample_ctx_lo = FIT_PRINT_SAMPLE_CTX_LO.min(sample_ctx_hi / 2).max(1);
+
+    let build_args = |ctx: u32| -> Vec<String> {
+        let mut args = vec![
+            "--fit-print".to_string(),
+            "on".to_string(),
+            "--fit".to_string(),
+            "off".to_string(),
+            "--model".to_string(),
+            model_path.to_string_lossy().to_string(),
+            "--ctx-size".to_string(),
+            ctx.to_string(),
+            "--n-gpu-layers".to_string(),
+            profile.n_gpu_layers.unwrap_or(0).to_string(),
+            "--flash-attn".to_string(),
+            if profile.flash_attention.unwrap_or(DEFAULT_FLASH_ATTENTION) {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            },
+            "--cache-type-k".to_string(),
+            profile
+                .cache_type_k
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CACHE_TYPE.to_string()),
+            "--cache-type-v".to_string(),
+            profile
+                .cache_type_v
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CACHE_TYPE.to_string()),
+            "--batch-size".to_string(),
+            profile.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).to_string(),
+            "--ubatch-size".to_string(),
+            profile
+                .ubatch_size
+                .unwrap_or(DEFAULT_UBATCH_SIZE)
+                .to_string(),
+            "--parallel".to_string(),
+            parallel_slots.to_string(),
+        ];
+        if let Some(tensor_split) = tensor_split.as_ref() {
+            args.push("--tensor-split".to_string());
+            args.push(
+                tensor_split
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        args.push(if profile.mmap.unwrap_or(DEFAULT_MMAP) {
+            "--mmap".to_string()
         } else {
-            "off".to_string()
-        },
-        "--cache-type-k".to_string(),
-        profile
-            .cache_type_k
-            .clone()
-            .unwrap_or_else(|| DEFAULT_CACHE_TYPE.to_string()),
-        "--cache-type-v".to_string(),
-        profile
-            .cache_type_v
-            .clone()
-            .unwrap_or_else(|| DEFAULT_CACHE_TYPE.to_string()),
-        "--batch-size".to_string(),
-        profile.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).to_string(),
-        "--ubatch-size".to_string(),
-        profile
-            .ubatch_size
-            .unwrap_or(DEFAULT_UBATCH_SIZE)
-            .to_string(),
-        "--parallel".to_string(),
-        parallel_slots.to_string(),
-    ];
-    if let Some(tensor_split) = tensor_split {
-        args.push("--tensor-split".to_string());
-        args.push(
-            tensor_split
-                .iter()
-                .map(|value| value.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    args.push(if profile.mmap.unwrap_or(DEFAULT_MMAP) {
-        "--mmap".to_string()
-    } else {
-        "--no-mmap".to_string()
-    });
-    if profile.mlock.unwrap_or(false) {
-        args.push("--mlock".to_string());
-    }
+            "--no-mmap".to_string()
+        });
+        if profile.mlock.unwrap_or(false) {
+            args.push("--mlock".to_string());
+        }
+        args
+    };
 
     let path_env = sidecar_process_path(&app, Some(plan.path_prepend.as_path()))?;
     let executable_path = plan.executable_path.clone();
     let current_dir = plan.current_dir.clone();
     let cuda_visible_devices = runtime.cuda_visible_devices.clone();
+    let args_hi = build_args(sample_ctx_hi);
+    let args_lo = build_args(sample_ctx_lo);
 
-    let output = tauri::async_runtime::spawn_blocking(move || {
+    let run_fit_print = move |args: Vec<String>| {
         let mut command = StdCommand::new(&executable_path);
         command.args(&args).current_dir(&current_dir);
-        if let Some(path_env) = path_env {
+        if let Some(path_env) = path_env.as_ref() {
             command.env("PATH", path_env);
         }
-        if let Some(cuda_visible_devices) = cuda_visible_devices {
+        if let Some(cuda_visible_devices) = cuda_visible_devices.as_ref() {
             command.env("CUDA_VISIBLE_DEVICES", cuda_visible_devices);
         }
         command.output()
+    };
+
+    let (output, output_lo) = tauri::async_runtime::spawn_blocking(move || {
+        let hi = run_fit_print(args_hi);
+        let lo = run_fit_print(args_lo);
+        (hi, lo)
     })
     .await
-    .map_err(|error| CommandError::ModelLoadFailed(format!("fit-print task join error: {error}")))?
     .map_err(|error| {
+        CommandError::ModelLoadFailed(format!("fit-print task join error: {error}"))
+    })?;
+
+    let output = output.map_err(|error| {
         CommandError::ModelLoadFailed(format!("fit-print failed to launch: {error}"))
     })?;
 
@@ -484,7 +553,7 @@ pub async fn plan_fit_print(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let devices = parse_fit_print_output(&stdout);
+    let mut devices = parse_fit_print_output(&stdout);
     if !devices
         .iter()
         .any(|device| is_cuda_device_name(&device.name))
@@ -501,10 +570,19 @@ pub async fn plan_fit_print(
         )));
     }
 
+    // The low-context sample is a refinement; if it fails, keep the
+    // single-sample plan (context buffer taken at sample_ctx_hi).
+    let devices_lo = output_lo
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_fit_print_output(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default();
+    separate_kv_slope_from_overhead(&mut devices, &devices_lo, sample_ctx_lo, sample_ctx_hi);
+
     let mut kv_per_token_mi_b = None;
     let total_kv: f64 = devices.iter().filter_map(|d| d.context_buffer_mi_b).sum();
-    if total_kv > 0.0 && ctx_size > 0 {
-        kv_per_token_mi_b = Some(total_kv / ctx_size as f64);
+    if total_kv > 0.0 {
+        kv_per_token_mi_b = Some(total_kv / sample_ctx_hi as f64);
     }
 
     Ok(MeasuredPlacement {
@@ -513,7 +591,7 @@ pub async fn plan_fit_print(
         profile,
         devices,
         measured_at: Local::now().to_rfc3339(),
-        context_size: Some(ctx_size),
+        context_size: Some(sample_ctx_hi),
         kv_per_token_mi_b,
     })
 }
@@ -584,6 +662,11 @@ async fn load_model_inner(
     if matches!(kind, SidecarKind::Inference) {
         crate::inference::reset_tool_transport_state_for_app(app);
     }
+    {
+        // Fresh load: clear any stale cancel request from a previous attempt.
+        let mut inner = sidecar.inner.lock().unwrap();
+        inner.load_cancel_requested = false;
+    }
     if sidecar.inner.lock().unwrap().child.is_some() {
         let _ = unload_model_inner(app, paths, sidecar, kind).await?;
     }
@@ -605,6 +688,11 @@ async fn load_model_inner(
         }
     };
     let pre_load_vram = query_vram_snapshots();
+    if sidecar.inner.lock().unwrap().load_cancel_requested {
+        return Err(CommandError::ModelLoadFailed(
+            LOAD_CANCELLED_MESSAGE.to_string(),
+        ));
+    }
 
     let port = choose_random_port(sidecar.inner.lock().unwrap().last_selected_port)?;
     let mut args = resolved.args.clone();
@@ -683,18 +771,27 @@ async fn load_model_inner(
     spawn_sidecar_watcher(app.clone(), paths.clone(), pid, rx, kind);
 
     if let Err(error) = wait_for_ready(sidecar, pid, port, HEALTH_TIMEOUT_MS).await {
-        let message = format!(
-            "llama-server did not become ready: {}",
-            error_message(&error)
-        );
-        let child = {
+        let (child, cancelled) = {
             let mut inner = sidecar.inner.lock().unwrap();
             inner.unload_requested = true;
-            inner.child.take()
+            let cancelled = inner.load_cancel_requested;
+            inner.load_cancel_requested = false;
+            (inner.child.take(), cancelled)
         };
         if let Some(child) = child {
             let _ = child.kill();
         }
+        if cancelled {
+            // User-initiated cancel: kill the launching process quietly instead
+            // of surfacing a load-failure notification.
+            return Err(CommandError::ModelLoadFailed(
+                LOAD_CANCELLED_MESSAGE.to_string(),
+            ));
+        }
+        let message = format!(
+            "llama-server did not become ready: {}",
+            error_message(&error)
+        );
         emit_inference_error(
             app,
             paths,
@@ -710,12 +807,19 @@ async fn load_model_inner(
         inner.loaded = true;
         inner.health_ready = true;
         inner.context_max = resolved.ctx_size;
+        inner.last_role = profile.role.clone();
     }
 
     if let Some(props) = capture_sidecar_props(port).await {
         let mut inner = sidecar.inner.lock().unwrap();
         inner.last_chat_template = props.chat_template;
         inner.last_chat_template_caps = props.chat_template_caps;
+        // Explicit profile capability stays authoritative; the server's
+        // self-reported modalities only fill in unknown (covers auto-attached
+        // projectors and profiles that never set vision).
+        if inner.last_vision.is_none() {
+            inner.last_vision = props.modalities.and_then(|modalities| modalities.vision);
+        }
     }
 
     let post_load_vram = query_vram_snapshots();
@@ -724,6 +828,7 @@ async fn load_model_inner(
         inner.pending_devices.clone()
     };
     let measured_placement = build_measured_placement(
+        paths,
         &resolved.model_id,
         &profile,
         &pre_load_vram,
@@ -773,10 +878,18 @@ async fn load_model_inner(
         },
     )?;
 
-    // A local inference model is now live — drop any active frontier/subscription
-    // route so it can never shadow the local sidecar in resolve_route.
+    crate::task_executor::wake_from_app(
+        app,
+        crate::task_executor::QueueWakeTrigger::ModelLoaded,
+        "model loaded",
+    );
+    crate::reviewer_lane::start_reviewer_recovery_sweep(app);
+
+    // A local inference model is now live — drop the frontier/subscription
+    // route(s) for the role(s) it was loaded for, so it can never be shadowed
+    // in resolve_route while routes assigned to the other role survive.
     if matches!(kind, SidecarKind::Inference) {
-        crate::inference::clear_generation_routes_for_app(app);
+        crate::inference::note_local_model_loaded(app, profile.role.as_deref());
     }
 
     Ok(sidecar_status(sidecar))
@@ -810,8 +923,13 @@ async fn unload_model_inner(
         inner.last_recommended_parallel = 0;
         inner.last_chat_template = None;
         inner.last_chat_template_caps = None;
+        inner.last_role = None;
         (child, model_id, pid)
     };
+
+    if matches!(kind, SidecarKind::Inference) {
+        crate::inference::note_local_model_unloaded(app);
+    }
 
     let mut killed = false;
     if let Some(child) = child {
@@ -886,6 +1004,140 @@ fn tensor_split_for_launch(
     Ok(Some(values.to_vec()))
 }
 
+/// Filename markers that identify a GGUF as a multimodal projector (same
+/// predicate the model library scan uses for `is_mmproj`).
+fn is_mmproj_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("mmproj") || lower.contains("mm-proj")
+}
+
+/// True for the head of a quantization marker: `q4`, `iq2`, `f16`, `bf16`, …
+fn is_quant_head_token(token: &str) -> bool {
+    if matches!(token, "f16" | "f32" | "bf16" | "fp16" | "fp32") {
+        return true;
+    }
+    token
+        .strip_prefix("iq")
+        .or_else(|| token.strip_prefix('q'))
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Tokens that describe packaging rather than model identity.
+fn is_packaging_token(token: &str) -> bool {
+    matches!(
+        token,
+        "mmproj" | "mm" | "proj" | "gguf" | "model" | "it" | "instruct" | "chat" | "qat"
+    )
+}
+
+/// Identity tokens of a model file stem: lowercase alphanumeric runs minus
+/// projector/format/quant markers, so candidates are compared on family and
+/// size ("gemma", "12b") rather than packaging ("mmproj", "q4_0", "f16").
+fn model_identity_tokens(stem: &str) -> BTreeSet<String> {
+    let lower = stem.to_ascii_lowercase();
+    let raw: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut tokens = BTreeSet::new();
+    let mut index = 0;
+    while index < raw.len() {
+        let token = raw[index];
+        if is_quant_head_token(token) {
+            // Swallow the short suffix tokens of a split quant marker so
+            // `q4_K_M` ("q4" "k" "m") contributes nothing to identity.
+            index += 1;
+            while index < raw.len() && raw[index].len() <= 2 && !is_quant_head_token(raw[index]) {
+                index += 1;
+            }
+            continue;
+        }
+        if !is_packaging_token(token) {
+            tokens.insert(token.to_string());
+        }
+        index += 1;
+    }
+    tokens
+}
+
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+/// Choose a projector for a model among same-folder mmproj candidates.
+/// Conservative on purpose: attach on strong identity overlap (≥2 shared
+/// tokens, e.g. "gemma" + "12b"), or when the folder makes the pairing
+/// unambiguous (a lone projector next to a lone model). Never pairs across
+/// model families — a Qwen projector on a Gemma model fails at runtime.
+fn pick_mmproj_candidate(
+    model_stem: &str,
+    candidate_stems: &[String],
+    non_mmproj_sibling_count: usize,
+) -> Option<usize> {
+    let model_tokens = model_identity_tokens(model_stem);
+    let model_lower = model_stem.to_ascii_lowercase();
+    let mut best: Option<(usize, usize, usize)> = None; // (score, prefix, index)
+    for (index, stem) in candidate_stems.iter().enumerate() {
+        let score = model_identity_tokens(stem)
+            .intersection(&model_tokens)
+            .count();
+        let prefix = common_prefix_len(&stem.to_ascii_lowercase(), &model_lower);
+        let better = match best {
+            None => true,
+            Some((best_score, best_prefix, _)) => {
+                score > best_score || (score == best_score && prefix > best_prefix)
+            }
+        };
+        if better {
+            best = Some((score, prefix, index));
+        }
+    }
+    let (score, _, index) = best?;
+    if score >= 2 {
+        return Some(index);
+    }
+    if candidate_stems.len() == 1 && (score >= 1 || non_mmproj_sibling_count <= 1) {
+        return Some(index);
+    }
+    None
+}
+
+/// Scan the model's folder for a matching multimodal projector GGUF, for
+/// profiles that leave `mmproj` unset. Returns the projector path only when
+/// one candidate confidently matches per `pick_mmproj_candidate`.
+fn auto_locate_mmproj(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let model_stem = model_path.file_stem()?.to_str()?;
+    if is_mmproj_file_name(model_stem) {
+        return None;
+    }
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut non_mmproj_siblings = 0usize;
+    for entry in fs::read_dir(dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if is_mmproj_file_name(stem) {
+            candidates.push((stem.to_string(), path));
+        } else {
+            non_mmproj_siblings += 1;
+        }
+    }
+    let stems: Vec<String> = candidates.iter().map(|(stem, _)| stem.clone()).collect();
+    let index = pick_mmproj_candidate(model_stem, &stems, non_mmproj_siblings)?;
+    Some(candidates.swap_remove(index).1)
+}
+
 fn resolve_launch(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -902,20 +1154,37 @@ fn resolve_launch(
     } else {
         model_path.clone()
     };
-    let mmproj_path = profile
+    let mut mmproj_path = profile
         .mmproj
         .as_deref()
+        .filter(|mmproj| !mmproj.trim().is_empty())
         .map(|mmproj| resolve_model_file(paths, mmproj))
         .transpose()?;
+    // Auto-attach a sibling projector when the profile leaves mmproj unset.
+    // An explicit "text-only" profile opts out; embedding and repair loads
+    // never need image input and skip the extra VRAM.
+    if mmproj_path.is_none()
+        && !embedding_mode
+        && !profile.repair_load.unwrap_or(false)
+        && profile.vision != Some(false)
+    {
+        mmproj_path = auto_locate_mmproj(&model_path);
+    }
     let ctx_size = if profile.repair_load.unwrap_or(false) {
         REPAIR_LOAD_CONTEXT_SIZE
     } else {
         profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE)
     };
+    let mmproj_estimate_mb = mmproj_path
+        .as_ref()
+        .and_then(|path| path.metadata().ok())
+        .map(|metadata| metadata.len() / 1_048_576)
+        .unwrap_or(0);
     let model_estimate_mb = model_path
         .metadata()
         .map(|metadata| (metadata.len() / 1_048_576).saturating_add(512))
-        .unwrap_or(4096);
+        .unwrap_or(4096)
+        .saturating_add(mmproj_estimate_mb);
     let runtime = runtime_lanes::resolve_launch_runtime(
         app,
         paths,
@@ -1208,7 +1477,7 @@ fn runtime_command_plan_for_binaries(
 ) -> Option<RuntimeCommandPlan> {
     let runtime_dir = match lane {
         runtime_lanes::RuntimeLane::CudaBlackwell => binaries_dir.join("llama").join("cuda13"),
-        _ => return None,
+        _ => binaries_dir.to_path_buf(),
     };
     let executable_path = runtime_dir.join(binary_file);
     executable_path.is_file().then(|| RuntimeCommandPlan {
@@ -1234,6 +1503,13 @@ fn resolve_fit_print_command_plan(
 
 fn runtime_binaries_dirs(app: &AppHandle) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    // Prefer the opt-in installed runtime (data_root/deps/llama-runtime), which
+    // holds the same `llama/cuda13/` layout as the bundled tree. Purely
+    // additive: if it's absent or incomplete, resolution falls through to the
+    // bundled/dev candidates below exactly as before.
+    if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
+        dirs.push(crate::deps_install::component_dir(&paths, "llama-runtime"));
+    }
     if let Ok(resource_dir) = app.path().resource_dir() {
         dirs.push(resource_dir.join("binaries"));
     }
@@ -1365,6 +1641,11 @@ async fn wait_for_ready(
 ) -> CommandResult<()> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
+        if sidecar.inner.lock().unwrap().load_cancel_requested {
+            return Err(CommandError::ModelLoadFailed(
+                LOAD_CANCELLED_MESSAGE.to_string(),
+            ));
+        }
         if let Some(exit_message) = sidecar_exited_before_ready(sidecar, pid) {
             return Err(CommandError::ModelLoadFailed(format!(
                 "llama-server exited before health readiness: {exit_message}"
@@ -1476,6 +1757,7 @@ fn query_vram_snapshots() -> Vec<VramSnapshot> {
 }
 
 fn build_measured_placement(
+    paths: &CodeDwellerPaths,
     model_id: &str,
     profile: &ModelProfile,
     pre_load: &[VramSnapshot],
@@ -1543,9 +1825,39 @@ fn build_measured_placement(
     let context_size = profile.ctx_size.unwrap_or(DEFAULT_CONTEXT_SIZE);
     let mut kv_per_token_mi_b = None;
     if has_parsed_logs {
-        let total_kv: f64 = devices.iter().filter_map(|d| d.context_buffer_mi_b).sum();
-        if total_kv > 0.0 && context_size > 0 {
-            kv_per_token_mi_b = Some(total_kv / context_size as f64);
+        let all_placements = read_measured_placements(paths);
+        let profile_key = placement_profile_value(profile);
+        let fit_print_plan = all_placements.get(model_id).and_then(|entries| {
+            entries.iter().find(|p| {
+                p.source == "fit-print-preload"
+                    && placement_profile_value(&p.profile) == profile_key
+            })
+        });
+
+        if let Some(plan) = fit_print_plan {
+            kv_per_token_mi_b = plan.kv_per_token_mi_b;
+            for device in devices.iter_mut() {
+                if let (Some(plan_dev), Some(plan_ctx_size)) = (
+                    plan.devices.iter().find(|d| d.name == device.name),
+                    plan.context_size,
+                ) {
+                    if let (Some(plan_ctx_buf), Some(device_ctx_buf)) =
+                        (plan_dev.context_buffer_mi_b, device.context_buffer_mi_b)
+                    {
+                        let slope = (plan_ctx_buf / plan_ctx_size as f64).max(0.0);
+                        let pure_ctx_cost = slope * context_size as f64;
+                        let intercept = (device_ctx_buf - pure_ctx_cost).max(0.0);
+                        device.context_buffer_mi_b = Some(pure_ctx_cost);
+                        device.compute_buffer_mi_b =
+                            Some(device.compute_buffer_mi_b.unwrap_or(0.0) + intercept);
+                    }
+                }
+            }
+        } else {
+            let total_kv: f64 = devices.iter().filter_map(|d| d.context_buffer_mi_b).sum();
+            if total_kv > 0.0 && context_size > 0 {
+                kv_per_token_mi_b = Some(total_kv / context_size as f64);
+            }
         }
     }
 
@@ -1572,6 +1884,42 @@ fn is_cuda_device_name(name: &str) -> bool {
 /// `CUDA0 <model> <context> <compute>` (MiB) into placement devices, summing
 /// the three buffers into a single residency figure (`bufferSizeMiB`) that the
 /// allocator consumes the same way it consumes a measured nvidia-smi delta.
+/// Fit a line through two fit-print context-buffer samples per device: the
+/// slope is the true per-token KV cost, the intercept is llama.cpp's fixed
+/// context-buffer overhead (allocation padding, per-slot bookkeeping).
+/// Rewrites each device so `context_buffer / ctx_hi` recovers the pure slope
+/// and folds the intercept into the compute buffer, keeping the projected
+/// total at `ctx_hi` equal to what fit-print reported.
+fn separate_kv_slope_from_overhead(
+    devices: &mut [PlacementDevice],
+    devices_lo: &[PlacementDevice],
+    ctx_lo: u32,
+    ctx_hi: u32,
+) {
+    if devices_lo.is_empty() || ctx_lo >= ctx_hi {
+        return;
+    }
+    let ctx_span = (ctx_hi - ctx_lo) as f64;
+    for device in devices.iter_mut() {
+        let (Some(ctx_buf_hi), Some(lo_device)) = (
+            device.context_buffer_mi_b,
+            devices_lo.iter().find(|d| d.name == device.name),
+        ) else {
+            continue;
+        };
+        let Some(ctx_buf_lo) = lo_device.context_buffer_mi_b else {
+            continue;
+        };
+        let slope = ((ctx_buf_hi - ctx_buf_lo) / ctx_span).max(0.0);
+        let intercept = (ctx_buf_hi - slope * ctx_hi as f64).max(0.0);
+        device.context_buffer_mi_b = Some(slope * ctx_hi as f64);
+        device.compute_buffer_mi_b = Some(device.compute_buffer_mi_b.unwrap_or(0.0) + intercept);
+        device.buffer_size_mi_b = device.model_buffer_mi_b.unwrap_or(0.0)
+            + device.context_buffer_mi_b.unwrap_or(0.0)
+            + device.compute_buffer_mi_b.unwrap_or(0.0);
+    }
+}
+
 fn parse_fit_print_output(stdout: &str) -> Vec<PlacementDevice> {
     stdout
         .lines()
@@ -2121,6 +2469,7 @@ fn sidecar_status(sidecar: &LlamaSidecarState) -> SidecarStatus {
         chat_template: inner.last_chat_template.clone(),
         chat_template_caps: inner.last_chat_template_caps.clone(),
         vision: inner.last_vision,
+        role: inner.last_role.clone(),
     }
 }
 
@@ -2239,8 +2588,8 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::InferenceFailed(message)
         | CommandError::ModelProfileFailed(message)
         | CommandError::EmbeddingFailed(message)
-        | CommandError::ChatFailed(message)
         | CommandError::TaskBoardFailed(message)
+        | CommandError::SubagentExecutionUnavailable(message)
         | CommandError::CompactFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SlashCommandFailed(message)
@@ -2257,7 +2606,10 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::SecretVaultFailed(message)
         | CommandError::SecretSessionFailed(message)
         | CommandError::LogsFailed(message)
-        | CommandError::ParserProfileFailed(message) => message.clone(),
+        | CommandError::ParserProfileFailed(message)
+        | CommandError::SoulRegistryFailed(message)
+        | CommandError::SkillFailed(message)
+        | CommandError::McpFailed(message) => message.clone(),
     }
 }
 
@@ -2276,6 +2628,147 @@ mod tests {
             }
             other => panic!("expected ModelLoadFailed, got {other:?}"),
         }
+    }
+
+    // --- mmproj auto-attach: sibling projector matching ------------------------
+
+    fn stems(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn mmproj_match_prefers_same_family_and_size() {
+        let candidates = stems(&[
+            "mmproj-Qwen2.5-VL-7B-Instruct-f16",
+            "mmproj-google_gemma-3-12b-it-f16",
+        ]);
+        assert_eq!(
+            pick_mmproj_candidate("google_gemma-3-12b-it-qat-q4_0", &candidates, 5),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn mmproj_match_rejects_cross_family_even_when_lone_candidate() {
+        let candidates = stems(&["mmproj-Qwen2.5-VL-7B-Instruct-f16"]);
+        assert_eq!(
+            pick_mmproj_candidate("google_gemma-3-12b-it-qat-q4_0", &candidates, 5),
+            None
+        );
+    }
+
+    #[test]
+    fn mmproj_match_ignores_shared_quant_markers() {
+        // q4_0 appears in both names but is packaging, not identity.
+        let candidates = stems(&["mmproj-qwen2-vl-2b-q4_0"]);
+        assert_eq!(pick_mmproj_candidate("llama-3-8b-q4_0", &candidates, 4), None);
+    }
+
+    #[test]
+    fn mmproj_match_accepts_bare_projector_in_dedicated_folder() {
+        // HF repo layout: one model + one "mmproj-f16.gguf" in its own folder.
+        let candidates = stems(&["mmproj-f16"]);
+        assert_eq!(
+            pick_mmproj_candidate("gemma-3-12b-it-q4_0", &candidates, 1),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn mmproj_match_rejects_bare_projector_in_shared_folder() {
+        let candidates = stems(&["mmproj-f16"]);
+        assert_eq!(pick_mmproj_candidate("gemma-3-12b-it-q4_0", &candidates, 3), None);
+    }
+
+    #[test]
+    fn mmproj_match_picks_exact_size_variant_over_smaller_sibling() {
+        let candidates = stems(&[
+            "mmproj-gemma-3-4b-it-f16",
+            "mmproj-gemma-3-12b-it-f16",
+        ]);
+        assert_eq!(
+            pick_mmproj_candidate("gemma-3-12b-it-qat-q4_0", &candidates, 4),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn identity_tokens_strip_quant_and_packaging() {
+        let tokens = model_identity_tokens("google_gemma-3-12b-it-qat-q4_K_M");
+        assert!(tokens.contains("gemma"));
+        assert!(tokens.contains("12b"));
+        assert!(tokens.contains("3"));
+        assert!(!tokens.contains("q4"));
+        assert!(!tokens.contains("k"));
+        assert!(!tokens.contains("m"));
+        assert!(!tokens.contains("qat"));
+        assert!(!tokens.contains("it"));
+    }
+
+    // --- fit-print pre-load plan: KV slope/overhead separation ----------------
+
+    fn fit_device(name: &str, model: f64, context: f64, compute: f64) -> PlacementDevice {
+        PlacementDevice {
+            name: name.to_string(),
+            buffer_size_mi_b: model + context + compute,
+            raw_pre_load_used_mi_b: None,
+            raw_post_load_used_mi_b: None,
+            used_vram_mi_b: None,
+            vram_total_mi_b: None,
+            measured_delta_mi_b: None,
+            model_buffer_mi_b: Some(model),
+            context_buffer_mi_b: Some(context),
+            compute_buffer_mi_b: Some(compute),
+            recurrent_buffer_mi_b: None,
+        }
+    }
+
+    // Real fit-print samples (Qwythos-9B, q8_0 KV, parallel 5): the context
+    // buffer at 8192 tokens is padding-dominated; dividing it by ctx inflates
+    // the per-token rate ~25x. The two-point fit must recover the true slope.
+    #[test]
+    fn separate_kv_slope_strips_fixed_overhead() {
+        let mut hi = vec![
+            fit_device("CUDA0", 4605.0, 512.0, 228.0),
+            fit_device("CUDA1", 3464.0, 280.0, 501.0),
+        ];
+        let lo = vec![
+            fit_device("CUDA0", 4605.0, 260.0, 145.0),
+            fit_device("CUDA1", 3464.0, 129.0, 501.0),
+        ];
+        separate_kv_slope_from_overhead(&mut hi, &lo, 8192, 32768);
+
+        // Slopes: (512-260)/24576 and (280-129)/24576 MiB per token.
+        let kv0 = hi[0].context_buffer_mi_b.unwrap();
+        let kv1 = hi[1].context_buffer_mi_b.unwrap();
+        assert!((kv0 / 32768.0 - 252.0 / 24576.0).abs() < 1e-9);
+        assert!((kv1 / 32768.0 - 151.0 / 24576.0).abs() < 1e-9);
+        // Intercepts folded into compute; total at ctx_hi unchanged.
+        assert!((hi[0].buffer_size_mi_b - (4605.0 + 512.0 + 228.0)).abs() < 1e-6);
+        assert!((hi[1].buffer_size_mi_b - (3464.0 + 280.0 + 501.0)).abs() < 1e-6);
+        // Extrapolation to 1M context stays sane (~14 GiB on CUDA0, not 300+).
+        let projected_1m = kv0 / 32768.0 * 1_048_576.0;
+        assert!(projected_1m < 16_384.0, "got {projected_1m}");
+    }
+
+    #[test]
+    fn separate_kv_slope_keeps_plan_when_low_sample_missing() {
+        let mut hi = vec![fit_device("CUDA0", 4605.0, 512.0, 228.0)];
+        let original = hi[0].clone();
+        separate_kv_slope_from_overhead(&mut hi, &[], 8192, 32768);
+        assert_eq!(hi[0].context_buffer_mi_b, original.context_buffer_mi_b);
+        assert_eq!(hi[0].compute_buffer_mi_b, original.compute_buffer_mi_b);
+    }
+
+    #[test]
+    fn separate_kv_slope_clamps_negative_slope() {
+        // A noisy low sample larger than the high sample must not produce a
+        // negative per-token rate.
+        let mut hi = vec![fit_device("CUDA0", 4605.0, 200.0, 228.0)];
+        let lo = vec![fit_device("CUDA0", 4605.0, 260.0, 145.0)];
+        separate_kv_slope_from_overhead(&mut hi, &lo, 8192, 32768);
+        assert_eq!(hi[0].context_buffer_mi_b, Some(0.0));
+        assert_eq!(hi[0].compute_buffer_mi_b, Some(228.0 + 200.0));
     }
 
     // --- SEC-PATHSAFE-001: models-dir containment routed through path_safety ----
@@ -2451,6 +2944,26 @@ mod tests {
         assert_eq!(plan.executable_path, runtime_dir.join(binary_file));
         assert_eq!(plan.current_dir, runtime_dir);
         assert_eq!(plan.path_prepend, runtime_dir);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn non_blackwell_lanes_use_root_binaries_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "code-dweller-root-runtime-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create runtime dir");
+        let binary_file = RuntimeLane::CpuOnly.binary_file();
+        std::fs::write(root.join(binary_file), b"").expect("create runtime exe");
+
+        let plan = runtime_command_plan_for_binaries(RuntimeLane::CpuOnly, binary_file, &root)
+            .expect("non-blackwell lanes should resolve to root binaries");
+
+        assert_eq!(plan.executable_path, root.join(binary_file));
+        assert_eq!(plan.current_dir, root);
+        assert_eq!(plan.path_prepend, root);
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -3,10 +3,12 @@ import type { LogEventDetail, LogEventRecord } from "../src/ipc/logs";
 import {
   buildDetailModel,
   buildFacetOptions,
+  buildReadableActivityRow,
   buildReadableEventRow,
   buildSessionOption,
   categoryForEvent,
   queryFromFilters,
+  filtersRequireRawEvents,
 } from "../src/lib/runtimeLogsNavigator";
 
 function event(overrides: Partial<LogEventRecord> = {}): LogEventRecord {
@@ -124,5 +126,32 @@ describe("Runtime Logs navigator model", () => {
     expect(categoryForEvent(event({ status: "failed" }))).toBe("Errors");
     expect(categoryForEvent(event({ eventType: "permissionRequested", status: "pending" }))).toBe("Permissions");
     expect(categoryForEvent(event({ eventType: "planSurfaceUpdated", status: "ok" }))).toBe("Planner / Task Board");
+  });
+
+  test("Flint command activity is presented in plain language", () => {
+    const row = buildReadableActivityRow({
+      id: "tool|event-1",
+      kind: "toolExecution",
+      category: "Tools",
+      runtime: "flint",
+      title: "Tool executed: run_command",
+      summary: "run_command touched bun test · Permission: not needed · Status: success · Result: exited 0",
+      status: "success",
+      severity: "info",
+      primaryLabel: "Command",
+      primaryValue: "bun test tests/runtimeLogsNavigator.test.ts",
+      rawEventRefs: [{ eventId: "event-1" }],
+    });
+
+    expect(row.title).toBe("Flint ran a command");
+    expect(row.categoryLabel).toBe("Flint");
+    expect(row.runtimeLabel).toBe("Flint");
+    expect(row.primaryValue).toContain("bun test");
+    expect(row.description.startsWith("run_command")).toBe(false);
+  });
+
+  test("exact event filters switch the navigator to raw proof records", () => {
+    expect(filtersRequireRawEvents({ sessionId: "session-a", category: "tools", eventType: "toolExecuted", status: "", cause: "", text: "", logFile: "" })).toBe(true);
+    expect(filtersRequireRawEvents({ sessionId: "session-a", category: "tools", eventType: "", status: "", cause: "", text: "", logFile: "" })).toBe(false);
   });
 });

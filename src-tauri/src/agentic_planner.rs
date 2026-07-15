@@ -40,11 +40,14 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::fs;
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 const PLANNER_MAX_TOKENS: u32 = 4096;
+/// Generic JSON grammar shared by non-plan structured lanes. Plan generation
+/// itself uses `agentic_plan_grammar`, whose task productions are derived from
+/// the capability matrix and therefore cannot sample a missing/unsatisfiable
+/// evidence declaration.
 pub(crate) const AGENTIC_PLAN_JSON_GRAMMAR: &str = r#"root ::= object
 object ::= "{" ws (member (ws "," ws member)*)? ws "}"
 member ::= string ws ":" ws value
@@ -55,6 +58,113 @@ chars ::= ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))*
 number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
 hex ::= [0-9a-fA-F]
 ws ::= [ \t\n\r]*"#;
+
+const PLAN_EVIDENCE_KINDS: [crate::agentic_types::EvidenceKind; 5] = [
+    crate::agentic_types::EvidenceKind::FileArtifact,
+    crate::agentic_types::EvidenceKind::CommandOutput,
+    crate::agentic_types::EvidenceKind::BrowserObservation,
+    crate::agentic_types::EvidenceKind::WebCitation,
+    crate::agentic_types::EvidenceKind::InlineAnalysis,
+];
+
+/// G3/G4 local structured-output grammar. Every task alternative is generated
+/// from the canonical evidence+output resolver, so the grammar has no empty
+/// evidence array, no task-level soul field, and no union/output combination
+/// that lacks a qualifying worker. `phase_population` selects the smaller
+/// `{ "tasks": [...] }` envelope used by dynamic phase authoring.
+pub(crate) fn agentic_plan_grammar(phase_population: bool) -> String {
+    let mut alternatives = Vec::new();
+    let mut task_rules = Vec::new();
+    let mut evidence_rules = Vec::new();
+
+    for output_kind in ["the_cave", "source_root_write", "none"] {
+        for mask in 1_u8..(1_u8 << PLAN_EVIDENCE_KINDS.len()) {
+            let kinds: Vec<crate::agentic_types::EvidenceKind> = PLAN_EVIDENCE_KINDS
+                .iter()
+                .enumerate()
+                .filter_map(|(index, kind)| (mask & (1 << index) != 0).then_some(*kind))
+                .collect();
+            let Some(soul) =
+                crate::soul_capability_matrix::soul_for_task_requirements(&kinds, output_kind)
+            else {
+                continue;
+            };
+            let rule_suffix = format!("{}-{mask:02x}", output_kind.replace('_', "-"));
+            let task_rule = format!("task-{rule_suffix}");
+            let evidence_rule = format!("evidence-{rule_suffix}");
+            alternatives.push(task_rule.clone());
+            task_rules.push(format!(
+                "{task_rule} ::= \"{{\" ws \"\\\"description\\\"\" ws \":\" ws string ws \",\" ws \"\\\"completionCriteria\\\"\" ws \":\" ws string ws \",\" ws \"\\\"inputs\\\"\" ws \":\" ws inputs-{} ws \",\" ws \"\\\"output\\\"\" ws \":\" ws output-{} ws \",\" ws \"\\\"evidenceRequirements\\\"\" ws \":\" ws {evidence_rule} ws \"}}\"",
+                soul.to_ascii_lowercase(),
+                output_kind.replace('_', "-"),
+            ));
+            let entries = kinds
+                .iter()
+                .map(|kind| format!("evidence-{}", kind.as_str().replace('_', "-")))
+                .collect::<Vec<_>>()
+                .join(" ws \",\" ws ");
+            evidence_rules.push(format!("{evidence_rule} ::= \"[\" ws {entries} ws \"]\""));
+        }
+    }
+
+    let root = if phase_population {
+        "root ::= task-envelope\ntask-envelope ::= \"{\" ws \"\\\"tasks\\\"\" ws \":\" ws task-array ws \"}\""
+    } else {
+        "root ::= plan-envelope\nplan-envelope ::= \"{\" ws \"\\\"phases\\\"\" ws \":\" ws phase-array ws \"}\"\nphase-array ::= \"[\" ws (phase (ws \",\" ws phase)*)? ws \"]\"\nphase ::= \"{\" ws \"\\\"id\\\"\" ws \":\" ws string ws \",\" ws \"\\\"description\\\"\" ws \":\" ws string ws \",\" ws \"\\\"dependsOn\\\"\" ws \":\" ws (string | \"null\") ws \",\" ws \"\\\"tasks\\\"\" ws \":\" ws task-array ws \"}\""
+    };
+
+    let soul_input_rules = crate::soul_capability_matrix::SOUL_CAPABILITY_MATRIX
+        .iter()
+        .filter(|soul| soul.id != "REVIEWER")
+        .map(|soul| {
+            let choices = soul
+                .allowed_input_kinds
+                .iter()
+                .map(|kind| format!("input-{}", kind.replace('_', "-")))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            format!(
+                "inputs-{} ::= \"[\" ws (({}) (ws \",\" ws ({}))*)? ws \"]\"",
+                soul.id.to_ascii_lowercase(),
+                choices,
+                choices,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    format!(
+        r#"{root}
+task-array ::= "[" ws (task (ws "," ws task)*)? ws "]"
+task ::= {task_alternatives}
+{task_rules}
+{evidence_rules}
+{soul_input_rules}
+input-file-read ::= "{{" ws "\"kind\"" ws ":" ws "\"file_read\"" ws "," ws "\"path\"" ws ":" ws string ws "}}"
+input-codebase-search ::= "{{" ws "\"kind\"" ws ":" ws "\"codebase_search\"" ws "," ws "\"query\"" ws ":" ws string ws "}}"
+input-web-search ::= "{{" ws "\"kind\"" ws ":" ws "\"web_search\"" ws "," ws "\"query\"" ws ":" ws string ws "}}"
+input-dependency ::= "{{" ws "\"kind\"" ws ":" ws "\"dependency\"" ws "," ws "\"fromPhase\"" ws ":" ws string ws "," ws "\"deliverable\"" ws ":" ws string ws "}}"
+input-external-read ::= "{{" ws "\"kind\"" ws ":" ws "\"external_read\"" ws "," ws "\"path\"" ws ":" ws string ws "," ws "\"grantRequired\"" ws ":" ws "true" ws "}}"
+output-the-cave ::= "{{" ws "\"kind\"" ws ":" ws "\"the_cave\"" ws "," ws "\"path\"" ws ":" ws string ws "," ws "\"deliverables\"" ws ":" ws string-array ws "}}"
+output-source-root-write ::= "{{" ws "\"kind\"" ws ":" ws "\"source_root_write\"" ws "," ws "\"path\"" ws ":" ws string ws "}}"
+output-none ::= "{{" ws "\"kind\"" ws ":" ws "\"none\"" ws "," ws "\"reason\"" ws ":" ws string ws "}}"
+string-array ::= "[" ws string (ws "," ws string)* ws "]"
+evidence-file-artifact ::= evidence-prefix "\"file_artifact\"" evidence-suffix
+evidence-command-output ::= evidence-prefix "\"command_output\"" evidence-suffix
+evidence-browser-observation ::= evidence-prefix "\"browser_observation\"" evidence-suffix
+evidence-web-citation ::= evidence-prefix "\"web_citation\"" evidence-suffix
+evidence-inline-analysis ::= evidence-prefix "\"inline_analysis\"" evidence-suffix
+evidence-prefix ::= "{{" ws "\"id\"" ws ":" ws string ws "," ws "\"kind\"" ws ":" ws
+evidence-suffix ::= ws "," ws "\"checks\"" ws ":" ws string ws "}}"
+string ::= "\"" chars "\""
+chars ::= ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))*
+hex ::= [0-9a-fA-F]
+ws ::= [ \t\n\r]*"#,
+        task_alternatives = alternatives.join(" | "),
+        task_rules = task_rules.join("\n"),
+        evidence_rules = evidence_rules.join("\n"),
+    )
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,8 +246,12 @@ impl AgenticPlanResponse {
 
 /// The Agentic Planning Skill is always read from disk at inference time —
 /// never hardcoded here (Electron parity; the learning loop owns the file).
+/// Resolved through the skills scanner so a promoted/edited copy in the user
+/// dir always wins over a stale generated one.
 pub(crate) fn read_planning_skill(paths: &CodeDwellerPaths) -> String {
-    fs::read_to_string(paths.skills.join("agentic-planning-skill.md")).unwrap_or_default()
+    crate::skills::read_inner(paths, "agentic-planning-skill")
+        .map(|skill| skill.content)
+        .unwrap_or_default()
 }
 
 fn json_only_directive() -> String {
@@ -146,7 +260,8 @@ fn json_only_directive() -> String {
         "Return exactly one JSON object and nothing else.",
         "The JSON object must have a top-level \"phases\" array.",
         "Do not use markdown fences. Do not explain. Do not call tools. Do not describe what you would do.",
-        "Every task must use a worker soul such as RESEARCH, CODING, WRITER, or GENERALIST. Never assign CAVEMAN or REVIEWER as a worker.",
+        "Never include a \"soul\" or worker field on any task — a plan that assigns a worker is invalid. The backend derives each task's worker from its declared evidence kinds and output kind; the WORKER CAPABILITIES digest included below tells you what the workforce can serve.",
+        "Every task must declare an \"evidenceRequirements\" array, and every entry must declare a \"kind\" from: file_artifact, command_output, browser_observation, web_citation, inline_analysis. Declare only kind combinations a single worker can serve per the capability digest; if a task would need kinds no single worker serves, split it into dependent tasks.",
         "Do not create worker tasks whose only purpose is final completeness judgment, final verification, or deciding readiness for user review; CAVEMAN performs that review.",
         "Every task must declare its inputs as an \"inputs\" array (not \"sourceInputs\"). Each entry must have a \"kind\" field from: file_read, codebase_search, web_search, dependency, external_read.",
         "Complete input examples: { \"kind\": \"file_read\", \"path\": \"package.json\" }; { \"kind\": \"codebase_search\", \"query\": \"auth OR login OR token\" }; { \"kind\": \"web_search\", \"query\": \"current release notes\" }; { \"kind\": \"dependency\", \"fromPhase\": \"phase_1\", \"deliverable\": \"findings.md\" }; { \"kind\": \"external_read\", \"path\": \"E:\\\\outside-root\\\\context.txt\", \"grantRequired\": true }.",
@@ -168,12 +283,20 @@ pub(crate) fn build_planner_messages(
         boot::agentic_caveman_prompt_for_paths(paths)?
     };
     let skill = read_planning_skill(paths);
-    let user = [user_request.trim(), skill.trim(), &json_only_directive()]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    // G1: the model assigning work knows what the workforce can actually do —
+    // same matrix that scopes runtime grants.
+    let digest = crate::soul_capability_matrix::worker_capability_digest();
+    let user = [
+        user_request.trim(),
+        skill.trim(),
+        digest.as_str(),
+        &json_only_directive(),
+    ]
+    .iter()
+    .filter(|part| !part.is_empty())
+    .cloned()
+    .collect::<Vec<_>>()
+    .join("\n\n");
     Ok(vec![
         json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": user }),
@@ -358,7 +481,6 @@ fn synthesize_phase_identity(phase: &mut Map<String, Value>, index: usize) {
 fn normalize_task(task: &mut Map<String, Value>) {
     scrub_optional_array_entries(task, "expectedDeliverables");
     scrub_optional_array_entries(task, "deliverables");
-    scrub_optional_array_entries(task, "evidenceRequirements");
     scrub_optional_array_entries(task, "sourceInputs");
     scrub_optional_array_entries(task, "source_inputs");
     scrub_optional_array_entries(task, "dependencyInputs");
@@ -684,7 +806,6 @@ pub(crate) async fn repair_plan_loop<F, Fut>(
     original: PlanEnvelope,
     original_plan_json: String,
     user_request: &str,
-    souls: &[String],
     mode: Option<&str>,
     mut repair_infer: F,
 ) -> RepairOutcome
@@ -692,7 +813,7 @@ where
     F: FnMut(Vec<Value>) -> Fut,
     Fut: std::future::Future<Output = CommandResult<String>>,
 {
-    let validation = crate::agentic_plan::validate_and_preflight(&original, souls);
+    let validation = crate::task_board::validate_and_preflight_with_paths(paths, &original);
     if validation.is_valid() {
         return RepairOutcome {
             envelope: original,
@@ -726,7 +847,7 @@ where
             Ok(candidate) => candidate,
             Err(_) => continue,
         };
-        let revalidation = crate::agentic_plan::validate_and_preflight(&candidate, souls);
+        let revalidation = crate::task_board::validate_and_preflight_with_paths(paths, &candidate);
         if revalidation.is_valid() {
             return RepairOutcome {
                 envelope: candidate,
@@ -881,11 +1002,13 @@ pub async fn agentic_plan_request(
         metadata: None,
         allowed_tools: Vec::new(),
     };
+    // Planning is CAVEMAN's function (plans are stamped
+    // completionCriteriaSource: "CAVEMAN") — it rides the CAVEMAN route, not
+    // the sub-agent route (spec F2; commit 427cb4c had flagged it sub-agent).
     let params = GenerateParams {
         max_tokens: Some(PLANNER_MAX_TOKENS),
         temperature: Some(0.2),
-        is_subagent: true,
-        grammar: Some(AGENTIC_PLAN_JSON_GRAMMAR.to_string()),
+        grammar: Some(agentic_plan_grammar(false)),
         ..GenerateParams::default()
     };
     let outcome = inference::generate_internal(
@@ -1015,10 +1138,9 @@ async fn process_planner_output(
         ));
     }
 
-    // 3b. Validate, repairing through CAVEMAN up to MAX_PLAN_REPAIR_ATTEMPTS
-    // times before giving up. Repairs run isolated (no session history, tools
-    // off, planner-deterministic settings).
-    let souls = crate::soul_defaults::worker_soul_allowlist();
+    // 3b. Validate (including G3 soul derivation), repairing through CAVEMAN
+    // up to MAX_PLAN_REPAIR_ATTEMPTS times before giving up. Repairs run
+    // isolated (no session history, tools off, planner-deterministic settings).
     let original_plan_json = serde_json::to_string_pretty(&envelope).unwrap_or_default();
     let original_plan_checksum = crate::task_board::plan_checksum(&envelope);
     let app_for_repair = app.clone();
@@ -1027,7 +1149,6 @@ async fn process_planner_output(
         envelope,
         original_plan_json,
         user_request,
-        &souls,
         mode,
         move |messages| {
             let app = app_for_repair.clone();
@@ -1038,7 +1159,7 @@ async fn process_planner_output(
                     PLANNER_MAX_TOKENS,
                     0.2,
                     "plan-repair",
-                    Some(AGENTIC_PLAN_JSON_GRAMMAR.to_string()),
+                    Some(agentic_plan_grammar(false)),
                 )
                 .await
             }
@@ -1193,6 +1314,8 @@ mod tests {
         let paths =
             CodeDwellerPaths::from_roots(base.join("data"), "test".to_string(), base.join("src"));
         std::fs::create_dir_all(&paths.skills).unwrap();
+        std::fs::create_dir_all(&paths.source_root).unwrap();
+        std::fs::create_dir_all(&paths.the_cave).unwrap();
         std::fs::write(
             paths.skills.join("agentic-planning-skill.md"),
             "Plan in JSON.",
@@ -1221,11 +1344,16 @@ mod tests {
         }
     }
 
-    fn plan_task(description: &str, soul: &str, criteria_summary: &str) -> TaskPlan {
+    fn plan_task(description: &str, criteria_summary: &str) -> TaskPlan {
         TaskPlan {
             description: description.to_string(),
-            soul: soul.to_string(),
             completion_criteria: criteria(criteria_summary),
+            evidence_requirements: vec![crate::agentic_plan::EvidenceRequirement {
+                id: "proof".to_string(),
+                checks: Some("proof present".to_string()),
+                kind: Some("inline_analysis".to_string()),
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -1308,6 +1436,13 @@ mod tests {
         let envelope = normalize_plan_value(plan, "build a report").expect("envelope");
         assert_eq!(envelope.user_request, "build a report");
         assert_eq!(envelope.phases.len(), 2);
+        // A legacy-shaped declared soul still PARSES (normalization never
+        // mutates a model declaration) — validation then rejects it with
+        // DECLARED_SOUL, quoting exactly this value.
+        assert_eq!(
+            envelope.phases[0].tasks[0].declared_soul.as_deref(),
+            Some("CODING")
+        );
         assert_eq!(
             envelope.phases[0].tasks[0].completion_criteria.summary,
             "Report exists and renders"
@@ -1336,7 +1471,6 @@ mod tests {
                         {
                             "id": "t1",
                             "description": "Build the report",
-                            "soul": "CODING",
                             "completionCriteria": ["Report exists", "Renders cleanly"],
                             "dependsOn": []
                         }
@@ -1365,7 +1499,6 @@ mod tests {
                         {
                             "id": "t1",
                             "description": "Read manifests",
-                            "soul": "RESEARCH",
                             "completionCriteria": "Manifest files inspected",
                             "inputs": [
                                 { "kind": "file_read", "path": "package.json" },
@@ -1392,6 +1525,31 @@ mod tests {
     }
 
     #[test]
+    fn g3_normalization_never_scrubs_model_declared_evidence_entries() {
+        let plan = serde_json::json!({
+            "phases": [{
+                "id": "phase_1",
+                "description": "Inspect",
+                "dependsOn": null,
+                "tasks": [{
+                    "description": "Inspect the implementation",
+                    "completionCriteria": "Inspection is recorded",
+                    "inputs": [{ "kind": "file_read", "path": "src-tauri/src/lib.rs" }],
+                    "output": { "kind": "none", "reason": "inline result" },
+                    "evidenceRequirements": [
+                        { "id": "inspection", "kind": "inline_analysis", "checks": "inspection recorded" },
+                        null
+                    ]
+                }]
+            }]
+        });
+
+        let error = normalize_plan_value(plan, "inspect")
+            .expect_err("an authored evidence entry must never be silently removed");
+        assert!(command_error_text(&error).contains("invalid type: null"));
+    }
+
+    #[test]
     fn planner_length_finish_reason_is_truncation_failure() {
         assert!(planner_finish_reason_is_truncated(Some("length")));
         assert!(planner_finish_reason_is_truncated(Some("MAX_TOKENS")));
@@ -1406,7 +1564,6 @@ mod tests {
                 "id": "phase_1",
                 "tasks": [{
                     "description": "Search repo",
-                    "soul": "RESEARCH",
                     "completionCriteria": "Search is done",
                     "inputs": [{ "kind": "repo_search", "query": "auth" }]
                 }]
@@ -1428,7 +1585,6 @@ mod tests {
                     "tasks": [
                         {
                             "description": "Build",
-                            "soul": "CODING",
                             "completionCriteria": { "summary": "done", "mustHave": ["artifact"] }
                         }
                     ]
@@ -1442,10 +1598,57 @@ mod tests {
     }
 
     #[test]
-    fn json_directive_forbids_tools_and_worker_caveman() {
+    fn json_directive_forbids_tools_and_task_souls() {
         let directive = json_only_directive();
         assert!(directive.contains("Do not call tools"));
-        assert!(directive.contains("Never assign CAVEMAN or REVIEWER"));
+        // G3: the planner is never asked for a task soul — the directive
+        // forbids the field and demands evidence-kind declarations instead.
+        assert!(directive.contains("Never include a \"soul\""));
+        assert!(directive.contains("evidenceRequirements"));
+        assert!(directive.contains(
+            "file_artifact, command_output, browser_observation, web_citation, inline_analysis"
+        ));
+        assert!(!directive.contains("Every task must use a worker soul"));
+    }
+
+    #[test]
+    fn g3_local_plan_grammar_only_emits_matrix_satisfiable_tasks() {
+        let grammar = agentic_plan_grammar(false);
+        assert!(grammar.starts_with("root ::= plan-envelope"));
+        assert!(grammar.contains("evidenceRequirements"));
+        assert!(!grammar.contains("\\\"soul\\\""));
+
+        for output_kind in ["the_cave", "source_root_write", "none"] {
+            for mask in 1_u8..(1_u8 << PLAN_EVIDENCE_KINDS.len()) {
+                let kinds: Vec<crate::agentic_types::EvidenceKind> = PLAN_EVIDENCE_KINDS
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, kind)| (mask & (1 << index) != 0).then_some(*kind))
+                    .collect();
+                let rule = format!("task-{}-{mask:02x} ::=", output_kind.replace('_', "-"));
+                assert_eq!(
+                    grammar.contains(&rule),
+                    crate::soul_capability_matrix::soul_for_task_requirements(&kinds, output_kind,)
+                        .is_some(),
+                    "grammar/resolver drift for {output_kind} mask {mask:02x}"
+                );
+            }
+        }
+
+        // Canonical unsatisfiable unions are absent, while browser-only/none
+        // remains sampleable. Mask bits: file=01, command=02, browser=04.
+        assert!(!grammar.contains("task-none-06 ::="));
+        assert!(!grammar.contains("task-the-cave-05 ::="));
+        assert!(grammar.contains("task-none-04 ::="));
+    }
+
+    #[test]
+    fn g3_phase_population_grammar_uses_the_same_task_productions() {
+        let grammar = agentic_plan_grammar(true);
+        assert!(grammar.starts_with("root ::= task-envelope"));
+        assert!(grammar.contains("task-none-04 ::="));
+        assert!(!grammar.contains("task-none-06 ::="));
+        assert!(!grammar.contains("\\\"soul\\\""));
     }
 
     #[test]
@@ -1479,7 +1682,6 @@ mod tests {
                 "id": "phase_1",
                 "tasks": [{
                     "description": "Search auth code",
-                    "soul": "CODING",
                     "completionCriteria": "Findings are written",
                     "inputs": [{ "kind": "codebase_search", "keyword": "auth" }],
                     "output": { "kind": "the_cave", "path": "findings.md" }
@@ -1518,7 +1720,7 @@ mod tests {
                 phase_id: "phase_build".to_string(),
                 task_description: "Build it".to_string(),
             },
-            ValidationError::InvalidSoul {
+            ValidationError::DeclaredSoul {
                 phase_id: "phase_review".to_string(),
                 task_description: "Review it".to_string(),
                 soul: "CAVEMAN".to_string(),
@@ -1531,7 +1733,7 @@ mod tests {
         assert!(prompt.contains(original));
         assert!(prompt.contains("phase_write has dependsOn \"phase_missing\""));
         assert!(prompt.contains("has no completionCriteria"));
-        assert!(prompt.contains("uses invalid soul \"CAVEMAN\""));
+        assert!(prompt.contains("declares soul \"CAVEMAN\""));
         assert!(prompt.contains("Return only the corrected JSON"));
     }
 
@@ -1541,20 +1743,23 @@ mod tests {
         let original = envelope_with(vec![phase(
             "phase_build",
             None,
-            vec![plan_task("Build it", "CODING", "")],
+            vec![plan_task("Build it", "")],
         )]);
         let original_json = serde_json::to_string_pretty(&original).unwrap();
-        // The repaired plan must satisfy parser validation AND WS3 preflight, so
-        // the task carries a valid input (CODING may use codebase_search).
+        // The repaired plan must satisfy parser validation AND preflight
+        // (including G3 soul derivation), so the task declares an evidence
+        // kind, a valid input, and NO soul.
         let repaired = serde_json::json!({
             "phases": [{
                 "id": "phase_build",
                 "description": "phase phase_build",
                 "tasks": [{
                     "description": "Build it",
-                    "soul": "CODING",
                     "completionCriteria": "Report exists and renders",
-                    "inputs": [{ "kind": "codebase_search", "query": "report" }]
+                    "inputs": [{ "kind": "codebase_search", "query": "report" }],
+                    "evidenceRequirements": [
+                        { "id": "report", "kind": "inline_analysis", "checks": "report reviewed" }
+                    ]
                 }]
             }]
         })
@@ -1567,7 +1772,6 @@ mod tests {
             original,
             original_json,
             "Build a report",
-            &["CODING".to_string()],
             None,
             move |messages| {
                 let repaired = repaired.clone();
@@ -1600,24 +1804,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repair_plan_loop_repairs_missing_filesystem_input() {
+        let (base, paths) = temp_paths();
+        let missing = paths
+            .source_root
+            .join("src/components/paintings/paintingModel.ts");
+        let missing_text = missing.to_string_lossy().to_string();
+        let mut task = plan_task("Inspect the painting model", "Findings are reported");
+        task.inputs = vec![crate::agentic_plan::InputSpec::FileRead {
+            path: missing_text.clone(),
+        }];
+        let original = envelope_with(vec![phase("phase_inspect", None, vec![task])]);
+        let original_json = serde_json::to_string_pretty(&original).unwrap();
+        let repaired = serde_json::json!({
+            "phases": [{
+                "id": "phase_inspect",
+                "description": "Inspect the painting model",
+                "tasks": [{
+                    "description": "Inspect the painting model",
+                    "completionCriteria": "Findings are reported",
+                    "inputs": [{ "kind": "codebase_search", "query": "painting model" }],
+                    "evidenceRequirements": [
+                        { "id": "proof", "kind": "inline_analysis", "checks": "findings reported" }
+                    ]
+                }]
+            }]
+        })
+        .to_string();
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&prompts);
+
+        let outcome = repair_plan_loop(
+            &paths,
+            original,
+            original_json,
+            "Inspect the painting model",
+            None,
+            move |messages| {
+                let repaired = repaired.clone();
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(
+                        messages[1]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    Ok(repaired)
+                }
+            },
+        )
+        .await;
+
+        assert!(outcome.valid, "{:#?}", outcome.final_errors);
+        assert!(outcome.repair_attempted);
+        assert_eq!(outcome.repair_count, 1);
+        assert!(outcome.repair_succeeded);
+        let prompt = &prompts.lock().unwrap()[0];
+        assert!(prompt.contains("source input does not exist"));
+        assert!(prompt.contains(&missing_text));
+        assert!(matches!(
+            outcome.envelope.phases[0].tasks[0].inputs[0],
+            crate::agentic_plan::InputSpec::CodebaseSearch { .. }
+        ));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
     async fn repair_plan_loop_uses_original_code_mode_soul() {
         let (base, paths) = temp_paths();
         let original = envelope_with(vec![phase(
             "phase_build",
             None,
-            vec![plan_task("Build it", "CODING", "")],
+            vec![plan_task("Build it", "")],
         )]);
         let original_json = serde_json::to_string_pretty(&original).unwrap();
-        // Repaired plan must pass parser validation AND WS3 preflight.
+        // Repaired plan must pass parser validation AND preflight (G3 included).
         let repaired = serde_json::json!({
             "phases": [{
                 "id": "phase_build",
                 "description": "phase phase_build",
                 "tasks": [{
                     "description": "Build it",
-                    "soul": "CODING",
                     "completionCriteria": "Report exists and renders",
-                    "inputs": [{ "kind": "codebase_search", "query": "report" }]
+                    "inputs": [{ "kind": "codebase_search", "query": "report" }],
+                    "evidenceRequirements": [
+                        { "id": "report", "kind": "inline_analysis", "checks": "report reviewed" }
+                    ]
                 }]
             }]
         })
@@ -1630,7 +1903,6 @@ mod tests {
             original,
             original_json,
             "Build a report",
-            &["CODING".to_string()],
             Some("code"),
             move |messages| {
                 let repaired = repaired.clone();
@@ -1658,15 +1930,11 @@ mod tests {
     async fn repair_plan_loop_exhausts_three_invalid_repairs() {
         let (base, paths) = temp_paths();
         let original = envelope_with(vec![
-            phase(
-                "phase_build",
-                None,
-                vec![plan_task("Build it", "CODING", "done")],
-            ),
+            phase("phase_build", None, vec![plan_task("Build it", "done")]),
             phase(
                 "phase_write",
                 Some("phase_missing"),
-                vec![plan_task("Write it", "WRITER", "done")],
+                vec![plan_task("Write it", "done")],
             ),
         ]);
         let original_json = serde_json::to_string_pretty(&original).unwrap();
@@ -1678,8 +1946,10 @@ mod tests {
                 "dependsOn": "phase_missing",
                 "tasks": [{
                     "description": "Write it",
-                    "soul": "WRITER",
-                    "completionCriteria": "done"
+                    "completionCriteria": "done",
+                    "evidenceRequirements": [
+                        { "id": "proof", "kind": "inline_analysis", "checks": "proof present" }
+                    ]
                 }]
             }]
         })
@@ -1690,7 +1960,6 @@ mod tests {
             original,
             original_json,
             "Build a report",
-            &["CODING".to_string(), "WRITER".to_string()],
             None,
             move |_messages| {
                 let invalid_repair = invalid_repair.clone();
@@ -1725,7 +1994,6 @@ mod tests {
                 "id": "phase_1",
                 "tasks": [{
                     "description": "Old format task",
-                    "soul": "CODING",
                     "completionCriteria": "done",
                     "sourceInputs": [
                         { "kind": "path", "named": "src/lib.rs" },
@@ -1760,7 +2028,6 @@ mod tests {
                 "id": "phase_1",
                 "tasks": [{
                     "description": "Old dep format",
-                    "soul": "WRITER",
                     "completionCriteria": "done",
                     "dependencyInputs": [
                         { "fromPhase": "phase_0", "deliverable": "findings.md" }
@@ -1785,7 +2052,6 @@ mod tests {
                 "id": "phase_1",
                 "tasks": [{
                     "description": "Canonical task",
-                    "soul": "RESEARCH",
                     "completionCriteria": "done",
                     "inputs": [
                         { "kind": "file_read", "path": "src/main.rs" }

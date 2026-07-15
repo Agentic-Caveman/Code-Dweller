@@ -2,7 +2,7 @@ use crate::{
     agentic_types::{ExpectedDeliverableKind, ResolvedInputKind, ToolCoverageResult},
     commands::{CommandError, CommandResult},
     paths::CodeDwellerPaths,
-    task_board::{read_observations_raw, TaskBoardTask},
+    task_board::TaskBoardTask,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,9 +86,22 @@ pub fn sanitize_content(text: &str) -> String {
                 if let Some(at_pos) = rest.find('@') {
                     let credentials = &rest[..at_pos];
                     let host = &rest[at_pos..];
-                    if let Some(colon_pos) = credentials.find(':') {
-                        let user = &credentials[..colon_pos];
-                        sanitized_line = format!("{}{}:[REDACTED_PASSWORD]{}", proto, user, host);
+                    // URL userinfo can only appear in the authority, i.e. before
+                    // the first `/`, `?`, or `#`. An `@` past any of those (or
+                    // past whitespace) is not a credential — e.g. the Google
+                    // Fonts query `css2?family=Orbitron:wght@400` must survive.
+                    let in_authority = !credentials
+                        .chars()
+                        .any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace());
+                    if in_authority {
+                        if let Some(colon_pos) = credentials.find(':') {
+                            let user = &credentials[..colon_pos];
+                            let password = &credentials[colon_pos + 1..];
+                            if !user.is_empty() && !password.is_empty() {
+                                sanitized_line =
+                                    format!("{}{}:[REDACTED_PASSWORD]{}", proto, user, host);
+                            }
+                        }
                     }
                 }
             }
@@ -165,7 +178,30 @@ pub struct DerivedEvidence {
     pub unreadable_deliverables: Vec<String>,
     pub json_parse_errors: Vec<String>,
     pub unread_sources: Vec<String>,
+    /// Commands whose LATEST disposition is "ran and exited nonzero" (spec A2).
+    /// Gate-rejected or never-spawned commands are NOT here — they are
+    /// `commands_not_executed`.
     pub failed_commands: Vec<String>,
+    /// Commands whose LATEST disposition is "no exit code recorded" (input-gate
+    /// rejection, permission denial, spawn failure, killed before exit).
+    /// Factual disposition, not a failure. A command that eventually ran
+    /// erases its earlier not-executed attempts (spec A3 latest-wins).
+    #[serde(default)]
+    pub commands_not_executed: Vec<String>,
+    /// Compact per-command disposition progression across attempts (spec A3),
+    /// e.g. `bun test x.ts :: no exit code recorded @01:05; exit 0 @01:07`.
+    /// Lets the reviewer see progression without duplicate findings piling up.
+    #[serde(default)]
+    pub command_disposition_history: Vec<String>,
+    /// True when the task declares no expected deliverables at all (spec B3).
+    /// A task-SHAPE fact, deliberately separate from `missing_deliverables`
+    /// (which holds declared-but-absent paths).
+    #[serde(default)]
+    pub no_deliverables_declared: bool,
+    /// Observation-log lines that could not be parsed and were skipped
+    /// (spec A5). Non-zero means evidence below may be incomplete.
+    #[serde(default)]
+    pub unreadable_observation_lines: usize,
     pub skipped_large_files_unhandled: Vec<String>,
     pub missing_dependencies: Vec<String>,
     pub equivalent_deliverable_candidates: Vec<String>,
@@ -192,11 +228,18 @@ pub fn derive_evidence(
     let mut json_parse_errors = Vec::new();
     let mut unread_sources = Vec::new();
     let mut failed_commands = Vec::new();
+    let mut commands_not_executed = Vec::new();
+    let mut command_disposition_history = Vec::new();
+    let mut no_deliverables_declared = false;
     let mut skipped_large_files_unhandled = Vec::new();
     let mut missing_dependencies = Vec::new();
     let mut equivalent_deliverable_candidates = Vec::new();
 
-    let observations = read_observations_raw(paths, &task.task_id)?;
+    // A5: a torn/corrupt JSONL line is skipped and counted, never fatal —
+    // evidence derivation must survive log corruption or the reviewer can
+    // never run for this task again.
+    let (observations, unreadable_observation_lines) =
+        crate::task_board::read_observations_with_skips(paths, &task.task_id)?;
     if !observations.is_empty() {
         tool_logs_present = true;
     }
@@ -223,7 +266,11 @@ pub fn derive_evidence(
         deliverables_exist = true;
         claimed_artifacts_real = true;
     } else {
-        missing_deliverables.push("no expected deliverables declared".to_string());
+        // B3: a task that declares nothing is a task-SHAPE fact, not a
+        // missing-evidence path. The old sentinel string in
+        // `missing_deliverables` made healthy deliverable-less tasks (e.g.
+        // when intake drops output.deliverables) read as "artifact missing".
+        no_deliverables_declared = true;
     }
 
     // 1. Check expected deliverables (artifacts)
@@ -310,7 +357,8 @@ pub fn derive_evidence(
                             ]
                             .contains(&tool_name)
                             {
-                                if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
+                                if let Some(args) = obs.get("arguments").and_then(Value::as_object)
+                                {
                                     if let Some(arg_path) = args.get("path").and_then(Value::as_str)
                                     {
                                         let canon_arg =
@@ -335,36 +383,189 @@ pub fn derive_evidence(
         }
     }
 
-    // 3. Command exit codes
-    let mut command_ran = false;
-    let mut command_failed_found = false;
-    for obs in &observations {
-        if obs.get("type").and_then(Value::as_str) == Some("tool_executed") {
-            let tool_name = obs.get("toolName").and_then(Value::as_str).unwrap_or("");
-            if tool_name == "run_command" {
-                command_ran = true;
-                let ok = obs.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                let mut status_code = -1;
-                if let Some(output) = obs.get("output") {
-                    if let Some(code) = output.get("status").and_then(Value::as_i64) {
-                        status_code = code as i32;
-                    }
-                }
-                command_exit_codes.push(status_code);
-                if !ok || status_code != 0 {
-                    command_failed_found = true;
-                    if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
-                        let cmd_str = args
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        failed_commands.push(cmd_str.to_string());
-                    }
-                }
-            }
-        }
+    // 3. Command dispositions (spec A1/A2/A6). Three honest outcomes per
+    // command, derived from `commandRan` observations — the ONLY records that
+    // persist exit codes (the `tool_executed` observation compacts its output
+    // away at write time and NEVER carries one):
+    //   executed_ok      — commandRan status "succeeded" (exitCode, default 0)
+    //   executed_failed  — commandRan status "failed" with an integer exitCode
+    //   not_executed     — commandRan status "failed" with a null exitCode
+    //                      (spawn failure / killed), OR a run_command
+    //                      tool_executed with no paired commandRan at all
+    //                      (input-gate rejection before spawn); "never ran"
+    //                      must be indistinguishable from "exited -1" NOWHERE.
+    // Pairing is by toolCallId, with timestamp equality as the fallback for
+    // legacy logs — NEVER by command string (spec D5: the two records pass
+    // through different sanitizers and can diverge on secret-looking tokens).
+    // Latest-wins (spec A3): the observation log spans every attempt, so
+    // dispositions are grouped per command and only the latest one counts —
+    // a command that eventually ran erases its earlier blocked attempts. The
+    // full progression is kept in `command_disposition_history`.
+    // Relevance (spec A2/A3): command outcomes only affect readiness when the
+    // task declares `command_output` evidence — an incidental command on a
+    // findings task is noise. The declaration is the structured evidence-kind
+    // tag; criteria prose is never sniffed.
+    let declares_command_evidence = metadata
+        .evidence_checks
+        .iter()
+        .any(|check| check.kind == crate::agentic_types::EvidenceKind::CommandOutput);
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum CommandDisposition {
+        ExecutedOk(i32),
+        ExecutedFailed(i32),
+        NotExecuted,
     }
-    if command_ran && command_failed_found {
+    struct CommandAttempt {
+        // Observation-log position: the authoritative chronological order for
+        // latest-wins folding (gate rejections found in the second pass must
+        // interleave with execution records from the first).
+        log_index: usize,
+        command: String,
+        disposition: CommandDisposition,
+        timestamp: String,
+    }
+
+    // First pass: every commandRan is an authoritative execution record.
+    let mut command_ran_keys: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut attempts: Vec<CommandAttempt> = Vec::new();
+    for (obs_index, obs) in observations.iter().enumerate() {
+        if obs.get("type").and_then(Value::as_str) != Some("commandRan") {
+            continue;
+        }
+        let command = obs
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let status = obs.get("status").and_then(Value::as_str).unwrap_or("");
+        let exit_code = obs
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok());
+        let timestamp = obs
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        // A6: classify by status first, exitCode second — a killed process is
+        // status "failed" with a null exitCode and is a real (non-)run, not a
+        // gate rejection.
+        let disposition = match (status, exit_code) {
+            ("succeeded", code) => CommandDisposition::ExecutedOk(code.unwrap_or(0)),
+            ("failed", Some(code)) => CommandDisposition::ExecutedFailed(code),
+            ("failed", None) => CommandDisposition::NotExecuted,
+            // Unknown status string: trust the exit code if one exists.
+            (_, Some(code)) if code == 0 => CommandDisposition::ExecutedOk(code),
+            (_, Some(code)) => CommandDisposition::ExecutedFailed(code),
+            (_, None) => CommandDisposition::NotExecuted,
+        };
+        command_ran_keys.push((
+            obs.get("toolCallId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            obs.get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        ));
+        attempts.push(CommandAttempt {
+            log_index: obs_index,
+            command,
+            disposition,
+            timestamp,
+        });
+    }
+
+    // Second pass: a run_command tool_executed with no paired commandRan is a
+    // gate rejection before spawn — the request existed, no execution record
+    // does.
+    for (obs_index, obs) in observations.iter().enumerate() {
+        if obs.get("type").and_then(Value::as_str) != Some("tool_executed") {
+            continue;
+        }
+        if obs.get("toolName").and_then(Value::as_str) != Some("run_command") {
+            continue;
+        }
+        let tool_call_id = obs.get("toolCallId").and_then(Value::as_str);
+        let timestamp = obs.get("timestamp").and_then(Value::as_str);
+        let paired = command_ran_keys.iter().any(|(ran_call_id, ran_ts)| {
+            match (tool_call_id, ran_call_id.as_deref()) {
+                (Some(exec_id), Some(ran_id)) => exec_id == ran_id,
+                // Legacy fallback: both observations of one run share the
+                // same timestamp string at write time.
+                _ => matches!((timestamp, ran_ts.as_deref()), (Some(a), Some(b)) if a == b),
+            }
+        });
+        if paired {
+            continue;
+        }
+        let command = obs
+            .get("arguments")
+            .and_then(Value::as_object)
+            .and_then(|args| args.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        attempts.push(CommandAttempt {
+            log_index: obs_index,
+            command,
+            disposition: CommandDisposition::NotExecuted,
+            timestamp: obs
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    // Restore observation-log chronology across the two passes.
+    attempts.sort_by_key(|attempt| attempt.log_index);
+
+    // Fold per command, log order preserved: latest disposition decides,
+    // history records the progression.
+    let mut command_order: Vec<String> = Vec::new();
+    let mut per_command: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, attempt) in attempts.iter().enumerate() {
+        if !per_command.contains_key(&attempt.command) {
+            command_order.push(attempt.command.clone());
+        }
+        per_command
+            .entry(attempt.command.clone())
+            .or_default()
+            .push(index);
+    }
+    for command in &command_order {
+        let indices = &per_command[command];
+        let latest = &attempts[*indices.last().expect("non-empty attempt group")];
+        match latest.disposition {
+            CommandDisposition::ExecutedOk(code) => command_exit_codes.push(code),
+            CommandDisposition::ExecutedFailed(code) => {
+                command_exit_codes.push(code);
+                failed_commands.push(command.clone());
+            }
+            CommandDisposition::NotExecuted => commands_not_executed.push(command.clone()),
+        }
+        let progression = indices
+            .iter()
+            .map(|index| {
+                let attempt = &attempts[*index];
+                let label = match attempt.disposition {
+                    CommandDisposition::ExecutedOk(code) => format!("exit {code}"),
+                    CommandDisposition::ExecutedFailed(code) => format!("exit {code}"),
+                    CommandDisposition::NotExecuted => "no exit code recorded".to_string(),
+                };
+                if attempt.timestamp.is_empty() {
+                    label
+                } else {
+                    format!("{label} @ {}", attempt.timestamp)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let display_command: String = command.chars().take(160).collect();
+        command_disposition_history.push(format!("{display_command} :: {progression}"));
+    }
+    if declares_command_evidence && !failed_commands.is_empty() {
         command_evidence_exists = false;
     }
 
@@ -382,19 +583,22 @@ pub fn derive_evidence(
                     }
                 }
             }
-            if let Some(output) = obs.get("output") {
-                if let Some(cov_val) = output.get("coverage") {
-                    if let Ok(cov) = serde_json::from_value::<ToolCoverageResult>(cov_val.clone()) {
-                        if !cov.complete {
-                            search_coverage_complete = false;
-                        }
-                        for skip in cov.skips {
-                            if skip.reason.contains("large")
-                                || skip.size_bytes.unwrap_or(0) > 1_000_000
-                            {
-                                large_skips
-                                    .push(canonicalize_path(&resolve_path_string(&skip.path)));
-                            }
+            // A4: coverage lives as a compact TOP-LEVEL field on the persisted
+            // observation — the raw `output` object is compacted away at write
+            // time and never reaches this file. (Reading `output.coverage`
+            // here was dead code that silently failed open.)
+            let coverage_value = obs
+                .get("coverage")
+                .or_else(|| obs.get("output").and_then(|output| output.get("coverage")));
+            if let Some(cov_val) = coverage_value {
+                if let Ok(cov) = serde_json::from_value::<ToolCoverageResult>(cov_val.clone()) {
+                    if !cov.complete {
+                        search_coverage_complete = false;
+                    }
+                    for skip in cov.skips {
+                        if skip.reason.contains("large") || skip.size_bytes.unwrap_or(0) > 1_000_000
+                        {
+                            large_skips.push(canonicalize_path(&resolve_path_string(&skip.path)));
                         }
                     }
                 }
@@ -456,6 +660,10 @@ pub fn derive_evidence(
         json_parse_errors,
         unread_sources,
         failed_commands,
+        commands_not_executed,
+        command_disposition_history,
+        no_deliverables_declared,
+        unreadable_observation_lines,
         skipped_large_files_unhandled,
         missing_dependencies,
         equivalent_deliverable_candidates,
@@ -484,9 +692,8 @@ fn inline_source_search_observed(observations: &[Value], inline_text: &str) -> b
             .to_ascii_lowercase();
         let looks_like_search = tool_name.contains("search") || tool_name.contains("web");
         if let Some(args) = obs.get("arguments").and_then(Value::as_object) {
-            let has_query_arg = args.contains_key("query")
-                || args.contains_key("search")
-                || args.contains_key("q");
+            let has_query_arg =
+                args.contains_key("query") || args.contains_key("search") || args.contains_key("q");
             if !(looks_like_search || has_query_arg) {
                 continue;
             }
@@ -537,11 +744,18 @@ fn equivalent_deliverable_candidate(expected_path: &Path) -> Option<PathBuf> {
 // 6. Deterministic evidence-readiness verifier
 // ---------------------------------------------------------------------------
 
+/// Deterministic scanner output. ADVISORY ONLY (spec A1): nothing in this
+/// report may mandate a verdict or bind REVIEWER's judgment. `observations`
+/// are factual descriptions of what the scanner saw; the reviewer is told the
+/// scanner can be wrong and to verify claims itself. The only decision this
+/// report drives is `review_ready == false` — the A4 economizer gate, which
+/// fires solely when every declared file deliverable is missing (nothing to
+/// review), never on quality of evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifierReport {
     pub review_ready: bool,
-    pub hard_blockers: Vec<String>,
+    pub observations: Vec<String>,
     pub soft_findings: Vec<String>,
     pub evidence_summary: String,
     pub missing_evidence: Vec<String>,
@@ -550,11 +764,32 @@ pub struct VerifierReport {
 }
 
 pub fn verify_evidence(task: &TaskBoardTask, evidence: &DerivedEvidence) -> VerifierReport {
-    let mut hard_blockers = Vec::new();
+    let mut observations = Vec::new();
     let mut soft_findings = Vec::new();
     let mut missing_evidence = Vec::new();
 
-    // Missing output artifact
+    // Missing output artifact. Also drives the A4 economizer gate below —
+    // the ONLY thing in this report that short-circuits anything.
+    let mut any_file_deliverable_present_or_equivalent = false;
+    let mut file_deliverables_declared = 0usize;
+    if let Some(metadata) = &task.agentic {
+        for deliverable in &metadata.expected_deliverables {
+            if matches!(deliverable.kind, ExpectedDeliverableKind::File) {
+                file_deliverables_declared += 1;
+                let missing = evidence
+                    .missing_deliverables
+                    .iter()
+                    .any(|entry| entry == &deliverable.path);
+                let has_equivalent = evidence
+                    .equivalent_deliverable_candidates
+                    .iter()
+                    .any(|candidate| candidate.starts_with(&format!("{} -> ", deliverable.path)));
+                if !missing || has_equivalent {
+                    any_file_deliverable_present_or_equivalent = true;
+                }
+            }
+        }
+    }
     if !evidence.deliverables_exist {
         for missing in &evidence.missing_deliverables {
             let has_equivalent = evidence
@@ -563,11 +798,11 @@ pub fn verify_evidence(task: &TaskBoardTask, evidence: &DerivedEvidence) -> Veri
                 .any(|candidate| candidate.starts_with(&format!("{missing} -> ")));
             if has_equivalent {
                 soft_findings.push(format!(
-                    "Output artifact missing but candidate equivalent exists for reviewer decision: {}",
+                    "Declared artifact missing but a candidate equivalent exists: {}",
                     missing
                 ));
             } else {
-                hard_blockers.push(format!("Output artifact missing: {}", missing));
+                observations.push(format!("Declared artifact not found on disk: {}", missing));
             }
             missing_evidence.push(missing.clone());
         }
@@ -576,60 +811,122 @@ pub fn verify_evidence(task: &TaskBoardTask, evidence: &DerivedEvidence) -> Veri
     // Unreadable output artifact
     if !evidence.deliverables_readable {
         for unreadable in &evidence.unreadable_deliverables {
-            hard_blockers.push(format!("Output artifact unreadable: {}", unreadable));
+            observations.push(format!(
+                "Declared artifact was not readable: {}",
+                unreadable
+            ));
         }
     }
 
-    // Invalid JSON where JSON was required
+    // Invalid JSON where JSON was expected
     if !evidence.deliverables_parse_json_ok {
         for err in &evidence.json_parse_errors {
-            hard_blockers.push(format!("Deliverable JSON parsing failed: {}", err));
+            observations.push(format!("Artifact did not parse as JSON: {}", err));
         }
     }
 
     // Source input not read
     if !evidence.source_inputs_read {
         for unread in &evidence.unread_sources {
-            hard_blockers.push(format!("Source input not read: {}", unread));
+            observations.push(format!(
+                "No read of declared source input was observed: {}",
+                unread
+            ));
             missing_evidence.push(unread.clone());
         }
     }
 
-    // Expected command evidence missing or failed
+    // Command dispositions (spec A2/A3/B1/B2). Factual wording only — this
+    // scanner reports what the log shows and NEVER asserts a cause it cannot
+    // observe (the old "blocked before spawn; redirected to native tools"
+    // phrasing invented an explanation and poisoned reviewer verdicts).
+    // Dispositions are already deduped latest-wins upstream; the progression
+    // suffix gives the reviewer recency without duplicate findings.
+    let history_for = |cmd: &str| {
+        evidence
+            .command_disposition_history
+            .iter()
+            .find(|entry| {
+                entry
+                    .split(" :: ")
+                    .next()
+                    .is_some_and(|head| cmd.starts_with(head) || head.starts_with(cmd))
+            })
+            .and_then(|entry| entry.split(" :: ").nth(1))
+            .map(str::to_string)
+    };
     if !evidence.command_evidence_exists {
         for cmd in &evidence.failed_commands {
-            hard_blockers.push(format!("Required command failed: {}", cmd));
+            observations.push(format!(
+                "A command this task declared as evidence ran and exited nonzero: {}",
+                cmd
+            ));
         }
+    }
+    for cmd in &evidence.commands_not_executed {
+        let finding = match history_for(cmd) {
+            Some(progression) => format!(
+                "No exit code was recorded for a requested command: {} (dispositions: {})",
+                cmd, progression
+            ),
+            None => format!("No exit code was recorded for a requested command: {}", cmd),
+        };
+        soft_findings.push(finding);
+    }
+
+    // B3: task-shape note, distinct from missing evidence — the reviewer
+    // judges a deliverable-less task against its completion criteria alone.
+    if evidence.no_deliverables_declared {
+        observations.push(
+            "Task declares no expected deliverables — review against completion criteria only"
+                .to_string(),
+        );
+    }
+
+    // A5: torn/corrupt observation lines were skipped, so evidence above may
+    // be incomplete. Factual disclosure, never a gate.
+    if evidence.unreadable_observation_lines > 0 {
+        observations.push(format!(
+            "{} observation log line(s) were unreadable and skipped; derived evidence may be incomplete",
+            evidence.unreadable_observation_lines
+        ));
     }
 
     // Dependency evidence missing
     if !evidence.dependency_evidence_present {
         for missing in &evidence.missing_dependencies {
-            hard_blockers.push(format!("Dependency evidence missing: {}", missing));
+            observations.push(format!("Dependency evidence not found: {}", missing));
         }
     }
 
     // Incomplete search/retrieval coverage
     if !evidence.search_coverage_complete {
-        hard_blockers.push("Search or retrieval coverage was incomplete/truncated".to_string());
+        observations.push(
+            "A search/retrieval result reported incomplete or truncated coverage".to_string(),
+        );
     }
 
     // Skipped large file without follow-up large-file tool evidence
     if !evidence.skipped_large_file_handled {
         for skipped in &evidence.skipped_large_files_unhandled {
-            hard_blockers.push(format!(
-                "Large file was skipped during search without follow-up inspection: {}",
+            observations.push(format!(
+                "A large file was skipped during search without follow-up inspection: {}",
                 skipped
             ));
         }
     }
 
-    // Tool output was unavailable, truncated, or unsafely incomplete
+    // Tool output was unavailable entirely
     if !evidence.tool_logs_present {
-        hard_blockers.push("No tool execution logs found for this attempt".to_string());
+        observations.push("No tool execution logs found for this attempt".to_string());
     }
 
-    let review_ready = hard_blockers.is_empty();
+    // A4: the one gate. False ONLY when the task declared file deliverables
+    // and none of them (nor an equivalent candidate) exists — there is no
+    // artifact to review, so reviewer inference would be wasted. Inline
+    // summaries and coordination-only tasks always review.
+    let review_ready =
+        file_deliverables_declared == 0 || any_file_deliverable_present_or_equivalent;
 
     let evidence_summary = format!(
         "Verification complete. Deliverables Exist: {}, Readable: {}, Source Read: {}, Dependency Present: {}, Coverage Complete: {}",
@@ -661,7 +958,7 @@ pub fn verify_evidence(task: &TaskBoardTask, evidence: &DerivedEvidence) -> Veri
 
     VerifierReport {
         review_ready,
-        hard_blockers,
+        observations,
         soft_findings,
         evidence_summary,
         missing_evidence,
@@ -715,6 +1012,24 @@ mod tests {
         assert!(sanitized.contains("[REDACTED PRIVATE KEY]"));
         assert!(!sanitized.contains("secret-123"));
         assert!(!sanitized.contains("secret_key_data_here"));
+    }
+
+    #[test]
+    fn test_sanitize_content_url_userinfo_is_authority_aware() {
+        // An `@` in the query/path is not a credential: harmless CSS/code
+        // syntax must pass through byte-for-byte.
+        let css = "@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap');";
+        assert_eq!(sanitize_content(css), css);
+
+        // Real userinfo in the authority is still redacted.
+        assert_eq!(
+            sanitize_content("https://user:pass@example.com/path"),
+            "https://user:[REDACTED_PASSWORD]@example.com/path"
+        );
+
+        // Quoted URLs in code without authority userinfo stay unchanged.
+        let code = r#"    _ => format!("https://{}/v1/chat?user=a:b@c", host),"#;
+        assert_eq!(sanitize_content(code), code);
     }
 
     #[test]
@@ -784,9 +1099,7 @@ mod tests {
                 }],
                 output_root: ResolvedOutputRoot {
                     path: paths.source_root.to_string_lossy().to_string(),
-                    parent_exists: true,
                     approved_root: true,
-                    creatable: true,
                 },
                 dependency_inputs: vec![ResolvedDependencyInput {
                     from_phase: "1".to_string(),
@@ -844,18 +1157,36 @@ mod tests {
             },
             "ok": true
         });
-        let obs2 = json!({
-            "type": "tool_executed",
-            "toolName": "run_command",
-            "arguments": {
-                "command": "cargo test"
-            },
-            "ok": true,
-            "output": {
-                "status": 0
-            }
+        // Contract-shaped command records: built by the REAL writers, never
+        // hand-rolled (evidence-pipeline spec, testing strategy).
+        let mut cmd_args = std::collections::BTreeMap::new();
+        cmd_args.insert("command".to_string(), json!("cargo test"));
+        let cmd_output = json!({
+            "command": "cargo test",
+            "cwd": "E:\\repo",
+            "runtime": "powershell",
+            "exitCode": 0,
+            "stdout": "test result: ok",
+            "stderr": "",
         });
-        fs::write(&obs_file, format!("{}\n{}\n", obs1, obs2)).unwrap();
+        let obs2 = crate::tools::build_tool_observation(
+            "run_command",
+            "call-ok-1",
+            &cmd_args,
+            true,
+            Some(cmd_output.clone()),
+            None,
+            "2026-07-11T01:00:00Z",
+        );
+        let obs2_ran = crate::tools::build_command_observation(
+            "call-ok-1",
+            &cmd_args,
+            Some(&cmd_output),
+            true,
+            "2026-07-11T01:00:00Z",
+        )
+        .expect("command observation");
+        fs::write(&obs_file, format!("{}\n{}\n{}\n", obs1, obs2, obs2_ran)).unwrap();
 
         let evidence = derive_evidence(&paths, &task).unwrap();
         assert!(evidence.deliverables_exist);
@@ -863,17 +1194,23 @@ mod tests {
         assert!(evidence.deliverables_parse_json_ok);
         assert!(evidence.source_inputs_read);
         assert!(evidence.command_evidence_exists);
+        // A1: the exit code comes from the commandRan record — the executed
+        // command must NEVER read as not-executed (the incident regression).
+        assert_eq!(evidence.command_exit_codes, vec![0]);
+        assert!(evidence.commands_not_executed.is_empty());
+        assert!(evidence.failed_commands.is_empty());
         assert!(evidence.dependency_evidence_present);
 
         let report = verify_evidence(&task, &evidence);
         assert!(
             report.review_ready,
-            "Hard blockers: {:?}",
-            report.hard_blockers
+            "Observations: {:?}",
+            report.observations
         );
-        assert!(report.hard_blockers.is_empty());
+        assert!(report.observations.is_empty());
 
-        // 2. Missing deliverable blocks readiness
+        // 2. All declared file deliverables missing (no equivalent) is the ONE
+        // condition that gates review (A4): nothing exists to review.
         let mut task_missing_del = task.clone();
         if let Some(meta) = task_missing_del.agentic.as_mut() {
             meta.expected_deliverables[0].path = paths
@@ -887,34 +1224,35 @@ mod tests {
         let report_missing = verify_evidence(&task_missing_del, &evidence_missing);
         assert!(!report_missing.review_ready);
         assert!(report_missing
-            .hard_blockers
+            .observations
             .iter()
-            .any(|b| b.contains("missing")));
+            .any(|b| b.contains("not found on disk")));
 
-        // 3. Invalid JSON blocks readiness
+        // 3. Invalid JSON is an observation for the reviewer — it never gates
+        // review (A1: the artifact exists; judging it is REVIEWER's job).
         fs::write(&artifact_path, "not-valid-json").unwrap();
         let evidence_bad_json = derive_evidence(&paths, &task).unwrap();
         assert!(!evidence_bad_json.deliverables_parse_json_ok);
         let report_bad_json = verify_evidence(&task, &evidence_bad_json);
-        assert!(!report_bad_json.review_ready);
+        assert!(report_bad_json.review_ready);
         assert!(report_bad_json
-            .hard_blockers
+            .observations
             .iter()
             .any(|b| b.contains("JSON")));
 
         // Restore valid json
         fs::write(&artifact_path, "{}").unwrap();
 
-        // 4. Source input not read blocks readiness
+        // 4. Unread source input is an observation, not a gate.
         fs::write(&obs_file, "").unwrap();
         let evidence_unread = derive_evidence(&paths, &task).unwrap();
         assert!(!evidence_unread.source_inputs_read);
         let report_unread = verify_evidence(&task, &evidence_unread);
-        assert!(!report_unread.review_ready);
+        assert!(report_unread.review_ready);
         assert!(report_unread
-            .hard_blockers
+            .observations
             .iter()
-            .any(|b| b.contains("Source input not read")));
+            .any(|b| b.contains("No read of declared source input")));
 
         // 5. Dependency inline evidence passes but missing dependency path fails if checked
         let mut task_dep = task.clone();
@@ -939,11 +1277,11 @@ mod tests {
         let evidence_dep_missing = derive_evidence(&paths, &task_dep).unwrap();
         assert!(!evidence_dep_missing.dependency_evidence_present);
         let report_dep = verify_evidence(&task_dep, &evidence_dep_missing);
-        assert!(!report_dep.review_ready);
+        assert!(report_dep.review_ready);
         assert!(report_dep
-            .hard_blockers
+            .observations
             .iter()
-            .any(|b| b.contains("Dependency evidence missing")));
+            .any(|b| b.contains("Dependency evidence not found")));
 
         // 6. Incomplete tool coverage blocks readiness
         let task_cov = task.clone();
@@ -967,11 +1305,123 @@ mod tests {
         let evidence_cov = derive_evidence(&paths, &task_cov).unwrap();
         assert!(!evidence_cov.search_coverage_complete);
         let report_cov = verify_evidence(&task_cov, &evidence_cov);
-        assert!(!report_cov.review_ready);
+        assert!(report_cov.review_ready);
         assert!(report_cov
-            .hard_blockers
+            .observations
             .iter()
-            .any(|b| b.contains("coverage was incomplete")));
+            .any(|b| b.contains("incomplete or truncated coverage")));
+    }
+
+    #[test]
+    fn gate_blocked_command_is_disposition_not_failure() {
+        // Regression (2026-07-09): a run_command refused by the input gate
+        // (ok:false, no status) must never surface as a failed command or an
+        // exit code, and must never affect readiness — even when the task
+        // declares no command evidence at all.
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-gate-blocked";
+        let artifact_path = paths.the_cave.join("findings.md");
+        fs::write(&artifact_path, "# findings").unwrap();
+        let mut task = minimal_task(task_id, &artifact_path);
+        // A gate rejection is a run_command tool_executed with NO paired
+        // commandRan record — the exact shape the real writer produces when
+        // the input gate refuses the spawn. Built by the real writer.
+        let mut blocked_args = std::collections::BTreeMap::new();
+        blocked_args.insert("command".to_string(), json!("Get-ChildItem -Name boot*.rs"));
+        let obs_blocked = crate::tools::build_tool_observation(
+            "run_command",
+            "call-blocked-1",
+            &blocked_args,
+            false,
+            None,
+            Some("The requested run_command was not executed.".to_string()),
+            "2026-07-11T01:00:00Z",
+        );
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(
+            obs_dir.join(format!("{task_id}.jsonl")),
+            format!("{obs_blocked}\n"),
+        )
+        .unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert!(evidence.command_evidence_exists);
+        assert!(evidence.failed_commands.is_empty());
+        assert!(evidence.command_exit_codes.is_empty());
+        assert_eq!(evidence.commands_not_executed.len(), 1);
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(report.review_ready);
+        assert!(report
+            .observations
+            .iter()
+            .all(|entry| !entry.contains("command")));
+        // B1: factual wording only — the scanner may not invent a cause.
+        assert!(report
+            .soft_findings
+            .iter()
+            .any(|entry| entry.contains("No exit code was recorded")));
+        assert!(report
+            .soft_findings
+            .iter()
+            .all(|entry| !entry.contains("blocked before spawn")));
+
+        // Even when command evidence IS declared, a gate-blocked command is
+        // not an executed failure.
+        if let Some(meta) = task.agentic.as_mut() {
+            meta.evidence_checks
+                .push(crate::agentic_types::EvidenceCheck {
+                    id: "cmd".to_string(),
+                    description: "verification command output".to_string(),
+                    severity: crate::agentic_types::EvidenceSeverity::ReviewNote,
+                    satisfied: false,
+                    kind: crate::agentic_types::EvidenceKind::CommandOutput,
+                });
+        }
+        let evidence_declared = derive_evidence(&paths, &task).unwrap();
+        assert!(evidence_declared.command_evidence_exists);
+        assert!(evidence_declared.failed_commands.is_empty());
+    }
+
+    fn minimal_task(task_id: &str, artifact_path: &std::path::Path) -> TaskBoardTask {
+        TaskBoardTask {
+            id: task_id.to_string(),
+            task_id: task_id.to_string(),
+            description: "test task".to_string(),
+            status: TaskStatus::PendingAgentReview,
+            created: "2026-07-10T00:00:00Z".to_string(),
+            source: "test".to_string(),
+            host_message_id: None,
+            locked_at: None,
+            assigned_agent: Some("CODING".to_string()),
+            priority: None,
+            error: None,
+            task_type: None,
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: Some(AgenticTaskMetadata {
+                expected_deliverables: vec![ExpectedDeliverable {
+                    id: "findings".to_string(),
+                    kind: ExpectedDeliverableKind::File,
+                    path: artifact_path.to_string_lossy().to_string(),
+                    description: "findings".to_string(),
+                }],
+                ..AgenticTaskMetadata::default()
+            }),
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        }
     }
 
     #[test]
@@ -1046,7 +1496,7 @@ mod tests {
         assert!(
             report.review_ready,
             "equivalent artifact candidates go to REVIEWER, not a mechanical hard block: {:?}",
-            report.hard_blockers
+            report.observations
         );
         assert!(report
             .soft_findings
@@ -1091,17 +1541,20 @@ mod tests {
         let evidence = derive_evidence(&paths, &task).unwrap();
         assert!(!evidence.deliverables_exist);
         assert!(!evidence.claimed_artifacts_real);
-        assert_eq!(
-            evidence.missing_deliverables,
-            vec!["no expected deliverables declared".to_string()]
-        );
+        // B3: a task-SHAPE fact, not missing evidence — the sentinel string
+        // no longer pollutes the path-valued missing_deliverables list.
+        assert!(evidence.no_deliverables_declared);
+        assert!(evidence.missing_deliverables.is_empty());
 
+        // No FILE deliverables are declared, so the A4 economizer gate has
+        // nothing to gate on — the task reaches REVIEWER, who judges the
+        // absence with the observation in hand.
         let report = verify_evidence(&task, &evidence);
-        assert!(!report.review_ready);
+        assert!(report.review_ready);
         assert!(report
-            .hard_blockers
+            .observations
             .iter()
-            .any(|blocker| blocker.contains("no expected deliverables declared")));
+            .any(|entry| entry.contains("declares no expected deliverables")));
     }
 
     // An inline source input (a literal search query, not a file) is proven
@@ -1188,16 +1641,16 @@ mod tests {
         let report = verify_evidence(&task, &evidence);
         assert!(
             !report
-                .hard_blockers
+                .observations
                 .iter()
                 .any(|b| b.contains("Source input not read")),
             "no source-not-read blocker for inline query: {:?}",
-            report.hard_blockers
+            report.observations
         );
         assert!(
             report.review_ready,
             "inline search + deliverable => review ready: {:?}",
-            report.hard_blockers
+            report.observations
         );
     }
 
@@ -1268,7 +1721,335 @@ mod tests {
         assert!(
             report.review_ready,
             "coordination-only task must reach REVIEWER: {:?}",
-            report.hard_blockers
+            report.observations
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Evidence-pipeline spec contract tests: observations below are produced
+    // by the REAL writers (build_tool_observation / build_command_observation)
+    // so writer/reader schema drift fails here first, never in production.
+    // -----------------------------------------------------------------------
+
+    fn writer_command_pair(
+        tool_call_id: &str,
+        command: &str,
+        exit_code: Option<i64>,
+        ok: bool,
+        timestamp: &str,
+    ) -> (Value, Value) {
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), json!(command));
+        let mut output = json!({
+            "command": command,
+            "cwd": "E:\\repo",
+            "runtime": "powershell",
+            "stdout": "out",
+            "stderr": "",
+        });
+        if let (Some(code), Some(object)) = (exit_code, output.as_object_mut()) {
+            object.insert("exitCode".to_string(), json!(code));
+        }
+        let tool_obs = crate::tools::build_tool_observation(
+            "run_command",
+            tool_call_id,
+            &args,
+            ok,
+            Some(output.clone()),
+            None,
+            timestamp,
+        );
+        let command_obs = crate::tools::build_command_observation(
+            tool_call_id,
+            &args,
+            Some(&output),
+            ok,
+            timestamp,
+        )
+        .expect("command observation");
+        (tool_obs, command_obs)
+    }
+
+    fn command_task(task_id: &str, artifact_path: &std::path::Path) -> TaskBoardTask {
+        let mut task = minimal_task(task_id, artifact_path);
+        if let Some(meta) = task.agentic.as_mut() {
+            meta.evidence_checks
+                .push(crate::agentic_types::EvidenceCheck {
+                    id: "cmd".to_string(),
+                    description: "verification command output".to_string(),
+                    severity: crate::agentic_types::EvidenceSeverity::HardBlocker,
+                    satisfied: false,
+                    kind: crate::agentic_types::EvidenceKind::CommandOutput,
+                });
+        }
+        task
+    }
+
+    #[test]
+    fn executed_command_reads_as_executed_incident_regression() {
+        // THE incident (task-prereq-b15c65e7): `bun test`, exit 0, three runs —
+        // every one classified "not executed" because the extractor read a
+        // field the writer never persists. With writer-shaped records the
+        // exit code must land.
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-incident";
+        let artifact_path = paths.the_cave.join("out.md");
+        fs::write(&artifact_path, "# out").unwrap();
+        let task = command_task(task_id, &artifact_path);
+
+        let (tool_obs, command_obs) = writer_command_pair(
+            "call-1",
+            "bun test tests/gitDiffModel.test.ts",
+            Some(0),
+            true,
+            "2026-07-11T01:07:41Z",
+        );
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(
+            obs_dir.join(format!("{task_id}.jsonl")),
+            format!("{tool_obs}\n{command_obs}\n"),
+        )
+        .unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert_eq!(evidence.command_exit_codes, vec![0]);
+        assert!(evidence.commands_not_executed.is_empty());
+        assert!(evidence.failed_commands.is_empty());
+        assert!(evidence.command_evidence_exists);
+        assert_eq!(evidence.command_disposition_history.len(), 1);
+        assert!(evidence.command_disposition_history[0].contains("exit 0"));
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(
+            report.soft_findings.is_empty(),
+            "{:?}",
+            report.soft_findings
+        );
+    }
+
+    #[test]
+    fn incident_fixture_replays_clean_legacy_timestamp_pairing() {
+        // Checked-in trimmed copy of the REAL incident log
+        // (task-prereq-b15c65e7, 2026-07-11): `bun test`, exit 0, wrongly
+        // reported "not executed" for three straight reviews. The fixture's
+        // commandRan predates the toolCallId field, so this also pins the
+        // legacy timestamp-equality pairing fallback.
+        let fixture = include_str!("../tests/fixtures/observations/command-run-incident.jsonl");
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-incident-fixture";
+        let artifact_path = paths.the_cave.join("out.md");
+        fs::write(&artifact_path, "# out").unwrap();
+        let task = command_task(task_id, &artifact_path);
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(obs_dir.join(format!("{task_id}.jsonl")), fixture).unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert_eq!(evidence.command_exit_codes, vec![0]);
+        assert!(
+            evidence.commands_not_executed.is_empty(),
+            "the incident: a passing test run must never read as not-executed"
+        );
+        assert!(evidence.command_evidence_exists);
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(
+            report.soft_findings.is_empty(),
+            "no perjury: {:?}",
+            report.soft_findings
+        );
+    }
+
+    #[test]
+    fn nonzero_exit_is_a_failed_command_silent_accept_regression() {
+        // A2: the same schema bug also hid REAL failures — a nonzero exit must
+        // surface as a failed command and flip command_evidence_exists when
+        // the task declares command_output evidence.
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-failed-cmd";
+        let artifact_path = paths.the_cave.join("out.md");
+        fs::write(&artifact_path, "# out").unwrap();
+        let task = command_task(task_id, &artifact_path);
+
+        let (tool_obs, command_obs) =
+            writer_command_pair("call-1", "bun test", Some(1), false, "2026-07-11T01:00:00Z");
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(
+            obs_dir.join(format!("{task_id}.jsonl")),
+            format!("{tool_obs}\n{command_obs}\n"),
+        )
+        .unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert_eq!(evidence.command_exit_codes, vec![1]);
+        assert_eq!(evidence.failed_commands, vec!["bun test".to_string()]);
+        assert!(evidence.commands_not_executed.is_empty());
+        assert!(!evidence.command_evidence_exists);
+    }
+
+    #[test]
+    fn null_exit_code_on_failed_run_is_not_executed() {
+        // A6: killed/spawn-failed — commandRan status "failed" with a null
+        // exitCode. Classified by status first: not executed, never "exit -1".
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-null-exit";
+        let artifact_path = paths.the_cave.join("out.md");
+        fs::write(&artifact_path, "# out").unwrap();
+        let task = command_task(task_id, &artifact_path);
+
+        let (tool_obs, command_obs) =
+            writer_command_pair("call-1", "bun test", None, false, "2026-07-11T01:00:00Z");
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(
+            obs_dir.join(format!("{task_id}.jsonl")),
+            format!("{tool_obs}\n{command_obs}\n"),
+        )
+        .unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert!(evidence.command_exit_codes.is_empty());
+        assert!(evidence.failed_commands.is_empty());
+        assert_eq!(evidence.commands_not_executed, vec!["bun test".to_string()]);
+    }
+
+    #[test]
+    fn latest_disposition_wins_and_findings_do_not_snowball() {
+        // A3: a blocked attempt followed by a successful run of the same
+        // command reads as executed — one disposition, full history, no
+        // accumulating duplicate findings across derivations.
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-latest-wins";
+        let artifact_path = paths.the_cave.join("out.md");
+        fs::write(&artifact_path, "# out").unwrap();
+        let task = command_task(task_id, &artifact_path);
+
+        // Attempt 1: gate rejection — tool_executed only, no commandRan.
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("command".to_string(), json!("bun test"));
+        let blocked = crate::tools::build_tool_observation(
+            "run_command",
+            "call-1",
+            &args,
+            false,
+            None,
+            Some("not executed".to_string()),
+            "2026-07-11T01:05:00Z",
+        );
+        // Attempt 2: the same command runs and passes.
+        let (tool_obs, command_obs) =
+            writer_command_pair("call-2", "bun test", Some(0), true, "2026-07-11T01:07:00Z");
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(
+            obs_dir.join(format!("{task_id}.jsonl")),
+            format!("{blocked}\n{tool_obs}\n{command_obs}\n"),
+        )
+        .unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert_eq!(evidence.command_exit_codes, vec![0]);
+        assert!(
+            evidence.commands_not_executed.is_empty(),
+            "a command that eventually ran must erase its blocked attempts"
+        );
+        assert_eq!(evidence.command_disposition_history.len(), 1);
+        let history = &evidence.command_disposition_history[0];
+        assert!(history.contains("no exit code recorded"), "{history}");
+        assert!(history.contains("exit 0"), "{history}");
+
+        // Deriving twice yields identical dispositions — no snowballing.
+        let evidence_again = derive_evidence(&paths, &task).unwrap();
+        assert_eq!(
+            evidence.commands_not_executed,
+            evidence_again.commands_not_executed
+        );
+        assert_eq!(
+            evidence.command_disposition_history,
+            evidence_again.command_disposition_history
+        );
+    }
+
+    #[test]
+    fn corrupt_observation_line_is_skipped_and_disclosed() {
+        // A5: a torn JSONL line must not kill evidence derivation; it is
+        // skipped, counted, and disclosed in the verifier report.
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-corrupt-line";
+        let artifact_path = paths.the_cave.join("out.md");
+        fs::write(&artifact_path, "# out").unwrap();
+        let task = minimal_task(task_id, &artifact_path);
+
+        let (tool_obs, command_obs) =
+            writer_command_pair("call-1", "bun test", Some(0), true, "2026-07-11T01:00:00Z");
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(
+            obs_dir.join(format!("{task_id}.jsonl")),
+            format!("{tool_obs}\n{{\"type\":\"commandRan\",\"trunc\n{command_obs}\n"),
+        )
+        .unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert_eq!(evidence.unreadable_observation_lines, 1);
+        // The intact records still parse and count.
+        assert_eq!(evidence.command_exit_codes, vec![0]);
+
+        let report = verify_evidence(&task, &evidence);
+        assert!(report
+            .observations
+            .iter()
+            .any(|entry| entry.contains("unreadable and skipped")));
+        assert!(report.review_ready);
+    }
+
+    #[test]
+    fn coverage_round_trips_through_the_persisted_observation() {
+        // A4: incomplete retrieval coverage must survive the writer's output
+        // compaction and reach the extractor via the top-level coverage field.
+        let (_temp_dir, paths) = setup_temp_workspace();
+        let task_id = "task-coverage";
+        let artifact_path = paths.the_cave.join("out.md");
+        fs::write(&artifact_path, "# out").unwrap();
+        let task = minimal_task(task_id, &artifact_path);
+
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("path".to_string(), json!("src"));
+        args.insert("keyword".to_string(), json!("needle"));
+        let output = json!({
+            "matches": [],
+            "coverage": {
+                "ok": true,
+                "complete": false,
+                "skips": [{
+                    "path": "src/huge_generated.ts",
+                    "reason": "large file skipped",
+                    "sizeBytes": 2_000_000,
+                }],
+            },
+        });
+        let obs = crate::tools::build_tool_observation(
+            "search_files",
+            "call-1",
+            &args,
+            true,
+            Some(output),
+            None,
+            "2026-07-11T01:00:00Z",
+        );
+        assert!(
+            obs.get("coverage").is_some(),
+            "writer must persist compact coverage"
+        );
+        let obs_dir = paths.tasks.join("observations");
+        fs::create_dir_all(&obs_dir).unwrap();
+        fs::write(obs_dir.join(format!("{task_id}.jsonl")), format!("{obs}\n")).unwrap();
+
+        let evidence = derive_evidence(&paths, &task).unwrap();
+        assert!(!evidence.search_coverage_complete);
+        assert!(!evidence.skipped_large_file_handled);
+        assert_eq!(evidence.skipped_large_files_unhandled.len(), 1);
     }
 }

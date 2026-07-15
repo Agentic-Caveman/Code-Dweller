@@ -708,3 +708,113 @@ describe("model-facing payload excludes timeline artifacts", () => {
     }
   });
 });
+
+// --- plan artifact collapse ------------------------------------------------
+
+describe("planArtifactCreated collapse at gate-time", () => {
+  function setupHost(hostId: string): void {
+    resetToolTimelineAssemblerState();
+    useStreamingMessageStore.getState().clearStream();
+    useChatHistoryStore.setState({
+      activeRequestId: "plan-req-1",
+      activeAssistantMessageId: hostId,
+      messages: [{ id: hostId, role: "assistant", content: "", status: "streaming", createdAt: 1 }],
+      interactionMode: "agentic",
+    });
+  }
+
+  function hostMessage(hostId: string): ChatTimelineMessage {
+    return useChatHistoryStore.getState().messages.find((message) => message.id === hostId)!;
+  }
+
+  test("streaming path: exact prose match collapses to artifact link and clears model-facing content", () => {
+    const hostId = "assistant-plan-1";
+    setupHost(hostId);
+    
+    const planMarkdown = "# Implementation Plan\n\nHere are some very long details to ensure the length is well over 40 characters so it matches.";
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    streaming.appendContent(planMarkdown);
+    
+    // Simulate plan artifact creation event (which triggers the collapse)
+    ingestExecutionEvent({
+      type: "planArtifactCreated",
+      requestId: "plan-req-1",
+      payload: { markdown: planMarkdown, planId: "plan-123" }
+    });
+    
+    const message = hostMessage(hostId);
+    const timeline = message.toolTimeline!;
+    
+    // Timeline should have one artifact item, no progress items
+    expect(timeline.items).toHaveLength(1);
+    expect(timeline.items[0].kind).toBe("artifactLink");
+    if (timeline.items[0].kind === "artifactLink") {
+      expect(timeline.items[0].artifactType).toBe("implementation_plan");
+      expect(timeline.items[0].planId).toBe("plan-123");
+    }
+    
+    // Content should be removed from model-facing content
+    expect(streaming.modelFacingContent()).toBe("");
+    expect(message.content).toBe("");
+  });
+
+  test("finalized path: exact content match collapses to artifact link and clears finalized content", () => {
+    const hostId = "assistant-plan-2";
+    setupHost(hostId);
+    
+    const planMarkdown = "# Implementation Plan\n\nHere are some very long details to ensure the length is well over 40 characters so it matches.";
+    
+    // Finalize the message with the plan markdown
+    useChatHistoryStore.setState((state) => ({
+      messages: state.messages.map((message) =>
+        message.id === hostId ? { ...message, content: planMarkdown, status: "ready" } : message,
+      ),
+    }));
+    
+    // Ensure the stream is NOT active for this host
+    useStreamingMessageStore.getState().clearStream();
+    
+    // Simulate plan artifact creation event
+    ingestExecutionEvent({
+      type: "planArtifactCreated",
+      requestId: "plan-req-1",
+      payload: { markdown: planMarkdown, planId: "plan-456" }
+    });
+    
+    const message = hostMessage(hostId);
+    const timeline = message.toolTimeline!;
+    
+    expect(timeline.items).toHaveLength(1);
+    expect(timeline.items[0].kind).toBe("artifactLink");
+    if (timeline.items[0].kind === "artifactLink") {
+      expect(timeline.items[0].planId).toBe("plan-456");
+    }
+    
+    // The finalized content should be cleared out since it was fully subsumed by the plan link
+    expect(message.content).toBe("");
+  });
+
+  test("streaming path: no match keeps the prose as progress narration", () => {
+    const hostId = "assistant-plan-3";
+    setupHost(hostId);
+    
+    const prose = "I will now plan this out.";
+    const planMarkdown = "# Implementation Plan\n\nSome details.";
+    const streaming = useStreamingMessageStore.getState();
+    streaming.startStream(hostId);
+    streaming.appendContent(prose);
+    
+    ingestExecutionEvent({
+      type: "planArtifactCreated",
+      requestId: "plan-req-1",
+      payload: { markdown: planMarkdown, planId: "plan-789" }
+    });
+    
+    const message = hostMessage(hostId);
+    const timeline = message.toolTimeline!;
+    
+    expect(timeline.items).toHaveLength(1);
+    expect(timeline.items[0].kind).toBe("progress");
+  });
+});

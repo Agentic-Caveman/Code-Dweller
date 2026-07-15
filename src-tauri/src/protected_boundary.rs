@@ -217,11 +217,17 @@ pub fn classify_action(
             "Normal debug control.",
             "debug act tool",
         ),
-        "debug_eval" => ClassifiedAction::new(
+        "browser_eval" | "debug_eval" => ClassifiedAction::new(
             "action:debug-eval",
             "Debug code evaluation",
             "Review carefully — runs arbitrary code in the debug target.",
             "debug eval tool",
+        ),
+        name if name.starts_with("mcp__") => ClassifiedAction::new(
+            "action:mcp-tool",
+            "MCP server tool",
+            "Runs a tool on a user-configured third-party MCP server. Review the server and inputs.",
+            "user-configured MCP server tool",
         ),
         _ => ClassifiedAction::new(
             "action:reversible-local",
@@ -332,6 +338,28 @@ fn classify_protected_path(target: &str, paths: &CodeDwellerPaths) -> Option<Cla
             RISK_PROTECTED_APP,
             "app-log",
             "mutation under app-data logs/",
+        ));
+    }
+    // Messaging bridges: outbound-channel config and the WhatsApp session
+    // credentials. Carved out of the generic config boundary (both live under
+    // config/) so the user can set a dedicated policy for messaging in the
+    // protected-boundary panel.
+    let messaging_roots = [
+        normalize(
+            &paths
+                .config
+                .join("messaging-bridges.json")
+                .to_string_lossy(),
+        ),
+        normalize(&paths.config.join("whatsapp-auth").to_string_lossy()),
+    ];
+    if messaging_roots.iter().any(|root| is_within(target, root)) {
+        return Some(ClassifiedAction::protected(
+            "action:security-root-mutation",
+            "Protected messaging bridge change",
+            RISK_PROTECTED_APP,
+            "messaging-bridge",
+            "messaging bridge config / session credentials",
         ));
     }
     // Config authority: everything else under config/ (souls config, agent
@@ -1202,6 +1230,30 @@ mod tests {
                 "should prompt, not hard-deny: {target:?}"
             );
             assert!(classified.matched_boundary.is_some());
+        }
+    }
+
+    // Messaging bridge state gets its own boundary key (not generic app_config)
+    // so the panel can carry a dedicated policy for it.
+    #[test]
+    fn messaging_bridge_state_is_its_own_boundary() {
+        let paths = test_paths();
+        for target in [
+            paths.config.join("messaging-bridges.json"),
+            paths.config.join("whatsapp-auth").join("creds.json"),
+        ] {
+            let classified =
+                classify_action("write_file", &write_args(&target.to_string_lossy()), &paths);
+            assert!(
+                classified.protected_boundary,
+                "expected protected: {target:?}"
+            );
+            assert!(!classified.hard_deny);
+            assert_eq!(
+                classified.matched_boundary.as_deref(),
+                Some("messaging-bridge"),
+                "wrong boundary for {target:?}"
+            );
         }
     }
 

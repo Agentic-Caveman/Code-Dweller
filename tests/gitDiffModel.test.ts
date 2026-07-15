@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { gitDiffScopeForSelection, parseGitDiffLines } from "../src/lib/gitDiffModel";
+import { gitDiffScopeForSelection, parseGitDiffFiles, parseGitDiffLines } from "../src/lib/gitDiffModel";
 
 describe("gitDiffScopeForSelection", () => {
   test("maps no Project Root selection to the full working tree", () => {
@@ -52,5 +52,63 @@ describe("parseGitDiffLines", () => {
 
   test("returns no renderable lines for an empty diff body", () => {
     expect(parseGitDiffLines("\n\n")).toEqual([]);
+  });
+});
+
+describe("parseGitDiffFiles", () => {
+  test("models multiple files with independent counts and hidden metadata", () => {
+    const files = parseGitDiffFiles([
+      'diff --git "a/src/old name.ts" "b/src/new name.ts"',
+      "similarity index 91%",
+      "rename from src/old name.ts",
+      "rename to src/new name.ts",
+      '--- "a/src/old name.ts"',
+      '+++ "b/src/new name.ts"',
+      "@@ -1,2 +1,2 @@",
+      "-old",
+      "+new",
+      " same",
+      "diff --git a/src/new.ts b/src/new.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/src/new.ts",
+      "@@ -0,0 +1,2 @@",
+      "+one",
+      "+two",
+    ].join("\n"));
+
+    expect(files).toHaveLength(2);
+    expect(files[0]).toMatchObject({
+      path: "src/new name.ts",
+      oldPath: "src/old name.ts",
+      newPath: "src/new name.ts",
+      status: "renamed",
+      added: 1,
+      removed: 1,
+    });
+    expect(files[0].metadata.every((line) => line.type === "meta")).toBe(true);
+    expect(files[0].hunks.some((line) => line.type === "meta")).toBe(false);
+    expect(files[1]).toMatchObject({ path: "src/new.ts", oldPath: null, status: "added", added: 2, removed: 0 });
+  });
+
+  test("preserves deleted, binary, and mode-only sections without fabricating hunks", () => {
+    const files = parseGitDiffFiles([
+      "diff --git a/gone.txt b/gone.txt",
+      "deleted file mode 100644",
+      "--- a/gone.txt",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-gone",
+      "diff --git a/image.png b/image.png",
+      "Binary files a/image.png and b/image.png differ",
+      "diff --git a/run.sh b/run.sh",
+      "old mode 100644",
+      "new mode 100755",
+    ].join("\n"));
+
+    expect(files.map((file) => file.status)).toEqual(["deleted", "binary", "mode"]);
+    expect(files[0]).toMatchObject({ path: "gone.txt", newPath: null, removed: 1 });
+    expect(files[1].hunks).toEqual([]);
+    expect(files[2].hunks).toEqual([]);
   });
 });

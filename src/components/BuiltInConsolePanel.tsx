@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode
 import { CONSOLE_OUTPUT_EVENT_NAME, type ConsoleShell } from "../ipc/console";
 import { exitMarkerCommand, shellLabel } from "../lib/consoleCommands";
 import { useSessionUiStore } from "../stores/sessionUiStore";
+import { Dropdown } from "./ui/Dropdown";
 
 interface ConsoleOutputEvent {
   sessionId: string;
@@ -65,6 +66,9 @@ export function BuiltInConsolePanel({
   const setPreferences = useSessionUiStore((state) => state.setConsolePreferences);
 
   useEffect(() => {
+    // xterm themes need concrete colors — resolve the current accent variable.
+    const accentColor =
+      getComputedStyle(document.documentElement).getPropertyValue("--mode-accent").trim() || "#e8863c";
     const term = new XTerm({
       cursorBlink: true,
       convertEol: true,
@@ -74,22 +78,22 @@ export function BuiltInConsolePanel({
       fontSize: 12,
       lineHeight: 1.35,
       theme: {
-        background: "#03070d",
-        foreground: "#d4e4f7",
-        cursor: "#4db8c8",
-        selectionBackground: "#1e3352",
-        black: "#060d1a",
-        brightBlack: "#3d5a7a",
-        blue: "#3a7bd5",
+        background: "#0f0f11",
+        foreground: "#e7e5e0",
+        cursor: accentColor,
+        selectionBackground: "#33333a",
+        black: "#101012",
+        brightBlack: "#6c6a64",
+        blue: "#4f9dd9",
         brightBlue: "#6fa5ef",
-        cyan: "#4db8c8",
-        brightCyan: "#8bdde8",
+        cyan: "#57b0a8",
+        brightCyan: "#7fd0c8",
         green: "#3dba6e",
         brightGreen: "#74dc99",
         red: "#d95555",
         brightRed: "#ee8d8d",
-        white: "#d4e4f7",
-        brightWhite: "#ffffff",
+        white: "#e7e5e0",
+        brightWhite: "#f5f4f0",
         yellow: "#c9a84c",
         brightYellow: "#e7cd72",
       },
@@ -215,33 +219,27 @@ export function BuiltInConsolePanel({
         data-console-shortcut="Ctrl+`"
         data-console-distinct-from-terminal="true"
         data-console-dom-ready={domReady}
-        className="flex min-h-0 flex-1 flex-col bg-[rgba(3,7,13,0.82)]"
+        className="flex min-h-0 flex-1 flex-col bg-[rgba(15,15,17,0.82)]"
       >
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-3">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <Terminal size={13} className="shrink-0 text-[var(--accent-cyan)]" />
+            <Terminal size={13} className="shrink-0 text-[var(--mode-accent)]" />
             <div className="min-w-0">
-              <div className="mono truncate text-[10px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]">
+              <div className="mono truncate text-[10px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">
                 {shellLabel(activeShell)}
               </div>
               <div className="mono truncate text-[10px] text-[var(--text-muted)]">{cwd || "workspace"}</div>
             </div>
           </div>
-          <label
-            title="Choose the console shell."
-            className="relative h-7 rounded-[7px] border border-[var(--glass-border)] bg-[rgba(8,14,24,0.62)] px-2 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
-          >
-            <select
-              aria-label="Console shell"
-              value={requestedShell}
-              onChange={(event) => void switchShell(event.target.value as ConsoleShell).catch(() => undefined)}
-              className="h-full appearance-none bg-transparent pr-4 outline-none"
-            >
-              <option value="powerShell">PowerShell</option>
-              <option value="wslBash">WSL bash{wslAvailable ? "" : " (unavailable)"}</option>
-            </select>
-            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[9px]">▾</span>
-          </label>
+          <Dropdown
+            value={requestedShell}
+            onChange={(value) => void switchShell(value as ConsoleShell).catch(() => undefined)}
+            triggerClassName="h-7 rounded-[7px] px-2 text-[10px] text-[var(--text-secondary)] hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
+            options={[
+              { value: "powerShell", label: "PowerShell" },
+              { value: "wslBash", label: `WSL bash${wslAvailable ? "" : " (unavailable)"}` },
+            ]}
+          />
           <button
             type="button"
             title="Restart the console."
@@ -275,7 +273,7 @@ export function BuiltInConsolePanel({
           <div
             ref={containerRef}
             data-console-xterm="true"
-            className="h-full w-full overflow-hidden rounded-[7px] border border-[rgba(77,184,200,0.12)] bg-[#03070d] p-1"
+            className="h-full w-full overflow-hidden rounded-[7px] border border-[rgba(231,229,224,0.12)] bg-[#0a0a0c] p-1"
           />
         </div>
         <div className="mono flex h-8 shrink-0 items-center gap-3 border-t border-[var(--glass-border)] px-3 text-[10px] text-[var(--text-secondary)]">

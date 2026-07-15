@@ -1,0 +1,37 @@
+# image-mark-model
+
+## Status
+Complete. Durable image marks live in `paintingGeometry.ts` / `paintingModel.ts` without embedding raster bytes in painting JSON.
+
+## Type (`ImageMark`)
+- `kind: "image"`
+- Durable: `assetId`, `x`, `y`, `width`, `height`
+- Presentation metadata: `mimeType`, `naturalWidth`, `naturalHeight`
+- Raster bytes stay in the painting asset store under `assetId` only
+
+## Geometry & interaction
+| Operation | Behavior |
+| --- | --- |
+| `isImage` | kind guard |
+| `styleOf` | images use `DEFAULT_STYLE` (no stroke style on mark) |
+| `markBounds` | box `{x,y,width,height}` |
+| `translated` | shifts `x`/`y`; preserves asset fields |
+| `handlesFor` | four resize corners (with shape/redact) |
+| `resizedShape` | corner drag for image boxes; keeps assetId / natural size |
+| `markHit` / `hitTestMarks` | box hit with 4px pad (same as text/redact) |
+
+## Model / persistence
+| Surface | Behavior |
+| --- | --- |
+| `LABEL_PREFIX.image` | `"I"` |
+| `migrateMark` | normalizes layout numbers; defaults mime to `image/png`; returns only durable fields (drops data/base64/src/bytes) |
+| `describeObject` / `KIND_DESCRIPTION` | `I#: image asset=… (mime) at x=…` |
+| `buildPaintingManifest` | asset id + mime; no raster payload |
+
+## Tests
+`bun test tests/paintingModel.test.ts` — 44 pass, including image marks suite (bounds/translate/resize/hit, labels, migration strip, manifest). Exit code 0.
+
+## Evidence paths
+- `src/lib/paintingGeometry.ts` — `ImageMark`, `isImage`, bounds/translate/handles/resize/hit
+- `src/lib/paintingModel.ts` — labels, migrate, describe, manifest
+- `tests/paintingModel.test.ts` — `describe("image marks")`

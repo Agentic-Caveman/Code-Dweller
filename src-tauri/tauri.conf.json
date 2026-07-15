@@ -27,19 +27,14 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": [
-      "binaries/llama-server",
-      "binaries/llama-server-cuda-blackwell",
-      "binaries/llama-server-cuda-modern",
-      "binaries/llama-server-cuda-legacy",
-      "binaries/llama-server-cpu-only",
-      "binaries/llama-server-wsl2",
-      "binaries/chrome-headless-shell-win64/chromium-headless-shell"
-    ],
+    "externalBin": [],
     "resources": [
-      "binaries/*.dll",
-      "binaries/llama/cuda13",
-      "binaries/chrome-headless-shell-win64"
+      "../NOTICE.md",
+      "../THIRD_PARTY_NOTICES.md",
+      "resources/bridge/server.mjs",
+      "resources/bridge/package.json",
+      "resources/bridge/package-lock.json",
+      "resources/bridge/adapters"
     ],
     "icon": [
       "icons/32x32.png",

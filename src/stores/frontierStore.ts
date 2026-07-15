@@ -3,6 +3,7 @@ import {
   connectFrontierProvider,
   disconnectFrontierProvider,
   listFrontierProviders,
+  refreshFrontierProviderModels,
   setFrontierProviderEnabled,
   type FrontierProviderCard,
   type FrontierProviderId,
@@ -26,6 +27,7 @@ interface FrontierStore {
   connect: (provider: FrontierProviderId, apiKey: string) => Promise<FrontierProviderCard>;
   disconnect: (provider: FrontierProviderId) => Promise<FrontierProviderCard>;
   setEnabled: (provider: FrontierProviderId, enabled: boolean) => Promise<FrontierProviderCard>;
+  refreshModels: (provider: FrontierProviderId) => Promise<FrontierProviderCard>;
 }
 
 function replaceProvider(providers: FrontierProviderCard[], next: FrontierProviderCard) {
@@ -107,6 +109,22 @@ export const useFrontierStore = create<FrontierStore>((set, get) => ({
         statusMessage: `${next.label} disconnected`,
         error: null }));
       void get().refresh({ force: true }).catch(() => undefined);
+      return next;
+    } catch (error) {
+      set({ error: errorMessage(error) });
+      throw error;
+    }
+  },
+
+  refreshModels: async (provider) => {
+    try {
+      const next = await refreshFrontierProviderModels(provider);
+      // Patch the returned card directly (same rationale as setEnabled: a full
+      // refresh re-reads every provider's keyring state on the UI thread).
+      set((state) => ({
+        providers: replaceProvider(state.providers, next),
+        statusMessage: `${next.label} models refreshed (${next.modelCount})`,
+        error: null }));
       return next;
     } catch (error) {
       set({ error: errorMessage(error) });

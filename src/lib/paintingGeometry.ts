@@ -106,12 +106,31 @@ export type ArrowMark = LinearMarkBase & { kind: "arrow" };
 export type LineMark = LinearMarkBase & { kind: "line" };
 export type LinearMark = ArrowMark | LineMark;
 
+/**
+ * Placed image mark. Raster bytes live in the painting asset store under
+ * `assetId` — never embed base64 or other pixel payloads in painting JSON.
+ * `mimeType` / natural size are presentation metadata for decoding and UI;
+ * layout is `x,y,width,height` in frame CSS pixels.
+ */
+export type ImageMark = {
+  kind: "image";
+  assetId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  mimeType: string;
+  naturalWidth: number;
+  naturalHeight: number;
+};
+
 export type Mark =
   | { kind: "pen"; points: Point[]; seed: number; style: MarkStyle }
   | { kind: ShapeKind; x: number; y: number; width: number; height: number; seed: number; style: MarkStyle }
   | { kind: "redact"; x: number; y: number; width: number; height: number }
   | LinearMark
-  | { kind: "text"; x: number; y: number; text: string; containerId?: string; style: MarkStyle };
+  | { kind: "text"; x: number; y: number; text: string; containerId?: string; style: MarkStyle }
+  | ImageMark;
 
 export function isLinear(mark: Mark): mark is LinearMark {
   return mark.kind === "arrow" || mark.kind === "line";
@@ -121,8 +140,13 @@ export function isShape(mark: Mark): mark is Extract<Mark, { kind: ShapeKind }> 
   return mark.kind === "rect" || mark.kind === "ellipse" || mark.kind === "diamond";
 }
 
+/** True when the mark is a placed image (box geometry, no stroke style). */
+export function isImage(mark: Mark): mark is ImageMark {
+  return mark.kind === "image";
+}
+
 export function styleOf(mark: Mark): MarkStyle {
-  return mark.kind === "redact" ? DEFAULT_STYLE : mark.style ?? DEFAULT_STYLE;
+  return mark.kind === "redact" || mark.kind === "image" ? DEFAULT_STYLE : mark.style ?? DEFAULT_STYLE;
 }
 
 export function markBounds(mark: Mark): Rect {
@@ -414,7 +438,7 @@ export function handlesFor(mark: Mark, options?: { zoom?: number }): Handle[] {
     }
     return handles;
   }
-  if (isShape(mark) || mark.kind === "redact") {
+  if (isShape(mark) || mark.kind === "redact" || mark.kind === "image") {
     const box = markBounds(mark);
     return [
       { type: "resize", corner: "nw", at: { x: box.x, y: box.y } },
@@ -440,9 +464,9 @@ export function hitHandle(handles: Handle[], point: Point, tolerance: number): H
   return null;
 }
 
-/** Apply a resize-corner drag to a shape/redact mark. */
+/** Apply a resize-corner drag to a shape/redact/image mark. */
 export function resizedShape(mark: Mark, corner: "nw" | "ne" | "sw" | "se", to: Point): Mark {
-  if (!isShape(mark) && mark.kind !== "redact") return mark;
+  if (!isShape(mark) && mark.kind !== "redact" && mark.kind !== "image") return mark;
   let { x, y } = mark;
   let right = mark.x + mark.width;
   let bottom = mark.y + mark.height;
@@ -518,7 +542,7 @@ export function markHit(mark: Mark, point: Point): boolean {
     return polylineDistance(point, mark.points) <= Math.max(HIT_TOLERANCE, styleOf(mark).strokeWidth + 5);
   }
   const box = markBounds(mark);
-  if (mark.kind === "text" || mark.kind === "redact") {
+  if (mark.kind === "text" || mark.kind === "redact" || mark.kind === "image") {
     return (
       point.x >= box.x - 4 && point.x <= box.x + box.width + 4 && point.y >= box.y - 4 && point.y <= box.y + box.height + 4
     );

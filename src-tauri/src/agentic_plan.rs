@@ -115,8 +115,14 @@ pub struct PhasePlan {
 pub struct TaskPlan {
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
-    pub soul: String,
+    /// Captured ONLY to reject it (spec G3). Plan tasks never declare a
+    /// worker: the soul is derived from the declared evidence kinds and the
+    /// output kind against `SOUL_CAPABILITY_MATRIX`. A model-emitted `soul`
+    /// is invalid structured output (`DECLARED_SOUL`), never a hint. The field
+    /// round-trips on serialization so repair prompts echo exactly what the
+    /// model wrote; the backend itself never authors it.
+    #[serde(default, rename = "soul", skip_serializing_if = "Option::is_none")]
+    pub declared_soul: Option<String>,
     #[serde(default)]
     pub completion_criteria: CompletionCriteria,
     /// Canonical authored inputs (WS1). Old `sourceInputs`/`dependencyInputs`
@@ -178,6 +184,11 @@ pub struct EvidenceRequirement {
     pub requirement_type: Option<String>,
     #[serde(default)]
     pub checks: Option<String>,
+    /// Evidence-kind tag (spec G3): file_artifact | command_output |
+    /// browser_observation | web_citation | inline_analysis. Staffing and
+    /// review scope derive from this tag; absent/unknown → unspecified.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -199,11 +210,37 @@ pub enum ValidationError {
         phase_id: String,
         task_description: String,
     },
+    /// The model declared a task-level `soul`. Plan tasks never declare a
+    /// worker (spec G3) — the soul is derived from evidence kinds + output
+    /// kind. `soul` carries the value exactly as emitted, for the repair delta.
     #[serde(rename_all = "camelCase")]
-    InvalidSoul {
+    DeclaredSoul {
         phase_id: String,
         task_description: String,
         soul: String,
+    },
+    /// A task declared no usable evidence kinds: `evidenceRequirements` is
+    /// absent/empty, or an entry lacks a valid `kind`. There is no fallback —
+    /// this is invalid structured output. `invalid_kinds` holds any kind
+    /// strings the model DID emit that are not in the closed enum, exactly as
+    /// written (empty when the declaration was simply absent).
+    #[serde(rename_all = "camelCase")]
+    MissingEvidenceKinds {
+        phase_id: String,
+        task_description: String,
+        invalid_kinds: Vec<String>,
+    },
+    /// No single worker soul serves the union of the task's declared evidence
+    /// kinds and its output kind. The resolution is splitting the task — never
+    /// a partially-capable soul, never a tool grant. `declared_kinds` quotes
+    /// the kind strings exactly as the model emitted them; `output_kind` is
+    /// present only when the model emitted an output.
+    #[serde(rename_all = "camelCase")]
+    UnsatisfiableEvidenceKinds {
+        phase_id: String,
+        task_description: String,
+        declared_kinds: Vec<String>,
+        output_kind: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     CircularDependency { cycle: Vec<String> },
@@ -238,6 +275,38 @@ pub enum ValidationError {
         from_phase: String,
         deliverable: String,
     },
+    // --- Filesystem preflight codes (repairable R1) ---
+    #[serde(rename_all = "camelCase")]
+    SourceInputMissing {
+        phase_id: String,
+        task_description: String,
+        path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SourceInputUnreadable {
+        phase_id: String,
+        task_description: String,
+        path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SourceOutsideApprovedRoot {
+        phase_id: String,
+        task_description: String,
+        path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OutputOutsideApprovedRoot {
+        phase_id: String,
+        task_description: String,
+        path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OutputFileCannotContainDeliverable {
+        phase_id: String,
+        task_description: String,
+        path: String,
+        deliverable: String,
+    },
 }
 
 impl ValidationError {
@@ -247,14 +316,37 @@ impl ValidationError {
         match self {
             ValidationError::DanglingDependency { .. } => "DANGLING_DEPENDENCY",
             ValidationError::MissingCompletionCriteria { .. } => "MISSING_COMPLETION_CRITERIA",
-            ValidationError::InvalidSoul { .. } => "INVALID_SOUL",
+            ValidationError::DeclaredSoul { .. } => "DECLARED_SOUL",
+            ValidationError::MissingEvidenceKinds { .. } => "MISSING_EVIDENCE_KINDS",
+            ValidationError::UnsatisfiableEvidenceKinds { .. } => "UNSATISFIABLE_EVIDENCE_KINDS",
             ValidationError::CircularDependency { .. } => "CIRCULAR_DEPENDENCY",
             ValidationError::DuplicatePhaseId { .. } => "DUPLICATE_PHASE_ID",
             ValidationError::EmptyNonDependentPhase { .. } => "EMPTY_NON_DEPENDENT_PHASE",
             ValidationError::CapabilityMismatch { .. } => "CAPABILITY_MISMATCH",
             ValidationError::EmptyInputs { .. } => "EMPTY_INPUTS",
             ValidationError::DanglingDeliverable { .. } => "DANGLING_DELIVERABLE",
+            ValidationError::SourceInputMissing { .. } => "source_input_missing",
+            ValidationError::SourceInputUnreadable { .. } => "source_input_unreadable",
+            ValidationError::SourceOutsideApprovedRoot { .. } => "source_outside_approved_root",
+            ValidationError::OutputOutsideApprovedRoot { .. } => "output_outside_approved_root",
+            ValidationError::OutputFileCannotContainDeliverable { .. } => {
+                "output_file_cannot_contain_deliverable"
+            }
         }
+    }
+}
+
+/// The closed evidence-kind enum, spelled once for repair messages.
+const EVIDENCE_KIND_VALUES: &str =
+    "file_artifact, command_output, browser_observation, web_citation, inline_analysis";
+
+/// "a", "a and b", "a, b, and c" — the declared kinds exactly as emitted.
+fn join_kind_list(kinds: &[String]) -> String {
+    match kinds {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
 }
 
@@ -270,9 +362,48 @@ pub(crate) fn validation_error_message(error: &ValidationError) -> String {
         ValidationError::MissingCompletionCriteria { phase_id, task_description } => format!(
             "task \"{task_description}\" in {phase_id} has no completionCriteria.\n    Fix: add a specific, measurable completionCriteria string to that task."
         ),
-        ValidationError::InvalidSoul { phase_id, task_description, soul } => format!(
-            "task \"{task_description}\" in {phase_id} uses invalid soul \"{soul}\".\n    Fix: assign that task to a registered enabled worker soul. CAVEMAN is not a worker soul."
+        ValidationError::DeclaredSoul { phase_id, task_description, soul } => format!(
+            "task \"{task_description}\" in {phase_id} declares soul \"{soul}\".\n    Fix: remove the \"soul\" field — plan tasks never declare a worker. The worker is derived from the task's declared evidence kinds and output kind."
         ),
+        ValidationError::MissingEvidenceKinds { phase_id, task_description, invalid_kinds } => {
+            if invalid_kinds.is_empty() {
+                format!(
+                    "task \"{task_description}\" in {phase_id} does not declare evidence kinds.\n    Fix: give the task an evidenceRequirements array in which every entry declares \"kind\": one of {EVIDENCE_KIND_VALUES}. The worker is derived from these declared kinds."
+                )
+            } else {
+                let quoted = invalid_kinds
+                    .iter()
+                    .map(|kind| format!("\"{kind}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "task \"{task_description}\" in {phase_id} declares evidence kind(s) {quoted}, which are not valid evidence kinds.\n    Fix: every evidenceRequirements entry must declare \"kind\": one of {EVIDENCE_KIND_VALUES}."
+                )
+            }
+        }
+        ValidationError::UnsatisfiableEvidenceKinds { phase_id, task_description, declared_kinds, output_kind } => {
+            let kinds_list = join_kind_list(declared_kinds);
+            let parsed: Vec<crate::agentic_types::EvidenceKind> = declared_kinds
+                .iter()
+                .filter_map(|kind| crate::agentic_types::EvidenceKind::parse(kind))
+                .collect();
+            let kinds_alone_satisfiable =
+                crate::soul_capability_matrix::soul_for_evidence_kinds(&parsed).is_some();
+            if !kinds_alone_satisfiable {
+                let serves = if declared_kinds.len() == 2 { "both" } else { "all of them" };
+                format!(
+                    "task \"{task_description}\" in {phase_id} declares evidence kinds {kinds_list}; no worker serves {serves}; split the work into dependent tasks.\n    Fix: split into dependent tasks so each task declares only evidence kinds one worker can serve. A later task can consume an earlier task's deliverable through a dependency input."
+                )
+            } else if let Some(output_kind) = output_kind {
+                format!(
+                    "task \"{task_description}\" in {phase_id} declares evidence kinds {kinds_list} with output.kind \"{output_kind}\"; no worker serves that combination.\n    Fix: change output.kind to one a capable worker allows, or split the work into dependent tasks."
+                )
+            } else {
+                format!(
+                    "task \"{task_description}\" in {phase_id} declares evidence kinds {kinds_list} and no output; a task without an output defaults to an artifact output, which no worker can serve together with those evidence kinds.\n    Fix: declare output {{ \"kind\": \"none\" }} for observation-only work, or split the work into dependent tasks."
+                )
+            }
+        }
         ValidationError::CircularDependency { cycle } => format!(
             "phase dependency cycle detected: {}.\n    Fix: remove or correct one dependsOn value so phases do not depend on themselves directly or transitively.",
             cycle.join(" -> ")
@@ -284,13 +415,28 @@ pub(crate) fn validation_error_message(error: &ValidationError) -> String {
             "{phase_id} has dependsOn null or empty and no tasks.\n    Fix: add at least one task, or make it depend on another phase if it is intended to be populated dynamically."
         ),
         ValidationError::CapabilityMismatch { phase_id, task_description, reason } => format!(
-            "task \"{task_description}\" in {phase_id} cannot run with its assigned soul.\n    {reason}"
+            "task \"{task_description}\" in {phase_id} cannot run with the worker derived from its declared evidence kinds.\n    {reason}"
         ),
         ValidationError::EmptyInputs { phase_id, task_description } => format!(
             "task \"{task_description}\" in {phase_id} has no usable inputs.\n    Fix: add at least one input (file_read or codebase_search), or add a dependency input from a prior phase. Only a genuinely artifact-free task may instead declare output.kind \"none\" to mark itself coordination-only."
         ),
         ValidationError::DanglingDeliverable { phase_id, task_description, from_phase, deliverable } => format!(
             "task \"{task_description}\" in {phase_id} depends on deliverable \"{deliverable}\" from {from_phase}, but no task in {from_phase} declares it.\n    Fix: declare \"{deliverable}\" as an output deliverable of a task in {from_phase}, or correct the dependency reference."
+        ),
+        ValidationError::SourceInputMissing { phase_id, task_description, path } => format!(
+            "task \"{task_description}\" in {phase_id} names file_read path \"{path}\", but that source input does not exist.\n    Fix: replace \"{path}\" with the exact path of an existing source input, or remove that input if it is not needed."
+        ),
+        ValidationError::SourceInputUnreadable { phase_id, task_description, path } => format!(
+            "task \"{task_description}\" in {phase_id} names file_read path \"{path}\", but that source input is not readable.\n    Fix: replace \"{path}\" with the exact path of a readable source input."
+        ),
+        ValidationError::SourceOutsideApprovedRoot { phase_id, task_description, path } => format!(
+            "task \"{task_description}\" in {phase_id} names file_read path \"{path}\", but that source input is outside every approved root.\n    Fix: replace \"{path}\" with a source path inside the project source root or artifact workspace."
+        ),
+        ValidationError::OutputOutsideApprovedRoot { phase_id, task_description, path } => format!(
+            "task \"{task_description}\" in {phase_id} names output path \"{path}\", but that output is outside every approved root.\n    Fix: replace \"{path}\" with an output inside the project source root or artifact workspace."
+        ),
+        ValidationError::OutputFileCannotContainDeliverable { phase_id, task_description, path, deliverable } => format!(
+            "task \"{task_description}\" in {phase_id} names existing file \"{path}\" as its output root but also declares child deliverable \"{deliverable}\".\n    Fix: either make \"{path}\" the deliverable itself, or change output.path to its containing directory."
         ),
     }
 }
@@ -400,10 +546,10 @@ fn task_requires_deliverable_truth_condition(task: &TaskPlan) -> bool {
 }
 
 /// Run the six semantic checks on a normalized working copy and return a
-/// structured result. `registered_souls` is the set of valid worker souls
-/// (uppercased); CAVEMAN/REVIEWER and unknown souls are rejected by their
-/// absence from this set. See `soul_defaults::worker_soul_allowlist`.
-pub fn validate_plan(plan: &PlanEnvelope, registered_souls: &[String]) -> ValidationResult {
+/// structured result. Souls are never validated against an allowlist here —
+/// plan tasks may not declare a soul at all (`DECLARED_SOUL`); the worker is
+/// derived later from the declared evidence kinds (see `resolve_plan_souls`).
+pub fn validate_plan(plan: &PlanEnvelope) -> ValidationResult {
     let mut errors: Vec<ValidationError> = Vec::new();
 
     let normalized: Vec<NormalizedPhase> = plan.phases.iter().map(normalize_phase).collect();
@@ -441,11 +587,7 @@ pub fn validate_plan(plan: &PlanEnvelope, registered_souls: &[String]) -> Valida
         }
     }
 
-    // Checks 2 & 3 — completion criteria + soul, per task.
-    let allowed: HashSet<String> = registered_souls
-        .iter()
-        .map(|s| s.trim().to_uppercase())
-        .collect();
+    // Checks 2 & 3 — completion criteria + no declared soul, per task.
     for (phase, raw) in normalized.iter().zip(plan.phases.iter()) {
         for task in &raw.tasks {
             if !has_completion_criteria(&task.completion_criteria)
@@ -457,12 +599,14 @@ pub fn validate_plan(plan: &PlanEnvelope, registered_souls: &[String]) -> Valida
                     task_description: task.description.clone(),
                 });
             }
-            let soul = task.soul.trim().to_uppercase();
-            if !allowed.contains(&soul) {
-                errors.push(ValidationError::InvalidSoul {
+            // Spec G3: a task-level soul is invalid structured output. The
+            // emitted value is quoted verbatim; it is never used as a hint and
+            // never silently dropped.
+            if let Some(declared) = task.declared_soul.as_deref() {
+                errors.push(ValidationError::DeclaredSoul {
                     phase_id: phase.id.clone(),
                     task_description: task.description.clone(),
-                    soul: task.soul.trim().to_string(),
+                    soul: declared.to_string(),
                 });
             }
         }
@@ -532,35 +676,157 @@ fn input_is_structurally_valid(input: &InputSpec) -> bool {
     }
 }
 
-/// Deterministic repair instruction for a disallowed input kind on a soul.
-fn capability_input_reason(soul: &str, kind: &str) -> String {
+/// Deterministic repair instruction for an input kind the DERIVED worker
+/// cannot use. The instruction speaks in declarations the model owns (evidence
+/// kinds, inputs) — never "assign a different soul", which is no longer a
+/// field the model can write.
+fn capability_input_reason(kind: &str) -> String {
     match kind {
-        "web_search" => format!(
-            "Fix: input kind web_search requires a granted web tool, which {soul} does not have. Remove the web_search input, or assign a soul with a granted web tool (none is currently granted)."
-        ),
+        "web_search" => "Fix: input kind web_search requires a worker with a granted web tool, but the task's declared evidence kinds derive a worker without one. Declare a web_citation evidence requirement for the web-sourced claims, or remove the web_search input.".to_string(),
         other => format!(
-            "Fix: input kind {other} is not permitted for {soul}. Use one of {soul}'s allowed input kinds, or reassign the task to a capable soul."
+            "Fix: input kind {other} is not available to the worker derived from this task's declared evidence kinds. Align the inputs with the declared evidence kinds, or split the work into dependent tasks."
         ),
     }
 }
 
-/// Deterministic repair instruction for a disallowed output mode on a soul.
-fn capability_output_reason(soul: &str, kind: &str) -> String {
-    match kind {
-        "source_root_write" => format!(
-            "Fix: output.kind source_root_write requires source-root write capability, which {soul} lacks. Use output.kind \"the_cave\", or assign CODING for source edits."
-        ),
-        other => format!(
-            "Fix: output.kind {other} is not permitted for {soul}. Use one of {soul}'s allowed output kinds, or reassign the task."
-        ),
+// ---------------------------------------------------------------------------
+// G3 — Soul derivation. The model declares evidence kinds (closed enum) and an
+// output kind; the backend derives the worker soul from that declaration via
+// the canonical matrix resolver. There is exactly one assignment path:
+//
+//   model-declared evidence kinds
+//   → capability-matrix derivation      (resolve_task_soul)
+//   → validation                        (plan_preflight / validate_and_preflight)
+//   → accepted resolved plan            (resolve_validated_plan)
+//   → materialization                   (task_board::build_subtask, which only
+//                                        stamps the already-derived soul)
+//
+// No stage reads a model-declared soul (that is DECLARED_SOUL, rejected in
+// validate_plan), no stage mutates the evidence declaration, and no stage
+// picks a partially-capable soul for an unsatisfiable union.
+// ---------------------------------------------------------------------------
+
+/// A plan task paired with the soul derived for it by the canonical resolver.
+/// Produced ONLY by `resolve_plan_souls`; materialization consumes this type
+/// so an unresolved task cannot reach the board by construction.
+pub struct ResolvedTaskPlan<'a> {
+    pub plan: &'a TaskPlan,
+    /// Derived worker soul — a `SOUL_CAPABILITY_MATRIX` id.
+    pub soul: &'static str,
+}
+
+pub struct ResolvedPhasePlan<'a> {
+    pub plan: &'a PhasePlan,
+    pub tasks: Vec<ResolvedTaskPlan<'a>>,
+}
+
+/// A plan whose every task carries its derived soul. The evidence
+/// declarations are untouched — resolution reads them, never edits them.
+pub struct ResolvedPlan<'a> {
+    pub phases: Vec<ResolvedPhasePlan<'a>>,
+}
+
+/// Effective output kind for derivation: the authored kind, or the same
+/// the_cave default that materialization applies when `output` is omitted
+/// (`task_board::default_omitted_output_for_task`). Derivation and
+/// materialization must agree on output semantics or the derived soul could
+/// be incapable of the root it is later given.
+fn effective_output_kind(task: &TaskPlan) -> &'static str {
+    task.output
+        .as_ref()
+        .map(|output| output_kind_str(&output.kind))
+        .unwrap_or("the_cave")
+}
+
+/// Read the task's declared evidence kinds, exactly as emitted. Ok carries
+/// `(parsed kind, emitted string)` pairs deduplicated by parsed kind. Err
+/// means the declaration is missing or malformed and carries every emitted
+/// kind string that failed to parse (empty when the declaration was absent).
+/// This function only READS the declaration — nothing is inferred from prose
+/// and nothing is added or dropped.
+fn declared_evidence_kinds(
+    task: &TaskPlan,
+) -> Result<Vec<(crate::agentic_types::EvidenceKind, String)>, Vec<String>> {
+    let mut kinds: Vec<(crate::agentic_types::EvidenceKind, String)> = Vec::new();
+    let mut invalid: Vec<String> = Vec::new();
+    let mut missing = false;
+    for requirement in &task.evidence_requirements {
+        match requirement.kind.as_deref() {
+            Some(raw) => match crate::agentic_types::EvidenceKind::parse(raw) {
+                Some(kind) => {
+                    if !kinds.iter().any(|(existing, _)| *existing == kind) {
+                        kinds.push((kind, raw.to_string()));
+                    }
+                }
+                None => invalid.push(raw.to_string()),
+            },
+            None => missing = true,
+        }
+    }
+    if kinds.is_empty() || missing || !invalid.is_empty() {
+        return Err(invalid);
+    }
+    Ok(kinds)
+}
+
+/// Canonical per-task resolution: declared evidence kinds + output kind →
+/// derived soul, via `soul_capability_matrix::soul_for_task_requirements`.
+/// Errors are the structured validation deltas the repair loop sends back —
+/// they quote only fields the model emitted.
+fn resolve_task_soul(phase_id: &str, task: &TaskPlan) -> Result<&'static str, ValidationError> {
+    let task_description = task.description.trim().to_string();
+    let declared = declared_evidence_kinds(task).map_err(|invalid_kinds| {
+        ValidationError::MissingEvidenceKinds {
+            phase_id: phase_id.to_string(),
+            task_description: task_description.clone(),
+            invalid_kinds,
+        }
+    })?;
+    let kinds: Vec<crate::agentic_types::EvidenceKind> =
+        declared.iter().map(|(kind, _)| *kind).collect();
+    crate::soul_capability_matrix::soul_for_task_requirements(&kinds, effective_output_kind(task))
+        .ok_or_else(|| ValidationError::UnsatisfiableEvidenceKinds {
+            phase_id: phase_id.to_string(),
+            task_description,
+            declared_kinds: declared.iter().map(|(_, raw)| raw.clone()).collect(),
+            output_kind: task
+                .output
+                .as_ref()
+                .map(|output| output_kind_str(&output.kind).to_string()),
+        })
+}
+
+/// Derive a soul for every task in the plan. Pure lookup — the evidence
+/// declarations pass through unchanged. Err returns every task's resolution
+/// failure so the repair delta covers the whole plan in one round.
+pub fn resolve_plan_souls(plan: &PlanEnvelope) -> Result<ResolvedPlan<'_>, Vec<ValidationError>> {
+    let mut errors: Vec<ValidationError> = Vec::new();
+    let mut phases: Vec<ResolvedPhasePlan<'_>> = Vec::new();
+    for phase in &plan.phases {
+        let phase_id = phase.id.trim().to_string();
+        let mut tasks: Vec<ResolvedTaskPlan<'_>> = Vec::new();
+        for task in &phase.tasks {
+            match resolve_task_soul(&phase_id, task) {
+                Ok(soul) => tasks.push(ResolvedTaskPlan { plan: task, soul }),
+                Err(error) => errors.push(error),
+            }
+        }
+        phases.push(ResolvedPhasePlan { plan: phase, tasks });
+    }
+    if errors.is_empty() {
+        Ok(ResolvedPlan { phases })
+    } else {
+        Err(errors)
     }
 }
 
 /// Run plan preflight on an already-parsed, schema-valid plan. Returns a
-/// `ValidationResult` whose errors are the WS3 repairable codes. Pure: no I/O,
-/// no resolution, no side effects. Capability checks consult the WS2 soul
-/// capability matrix; a task whose soul is absent from the matrix is skipped for
-/// capability (that case is `INVALID_SOUL`, already reported by `validate_plan`).
+/// `ValidationResult` whose errors are the WS3/G3 repairable codes. Pure: no
+/// I/O, no side effects. Soul derivation runs here (spec G3): every task must
+/// resolve to a worker soul from its declared evidence kinds + output kind
+/// (`MISSING_EVIDENCE_KINDS` / `UNSATISFIABLE_EVIDENCE_KINDS`), and the
+/// authored input kinds are then validated against the DERIVED soul's matrix
+/// entry (`CAPABILITY_MISMATCH`) — there is no declared soul to validate.
 pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
     use crate::soul_capability_matrix::soul_capability;
     let mut errors: Vec<ValidationError> = Vec::new();
@@ -606,7 +872,6 @@ pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
         let phase_id = phase.id.trim().to_string();
         for task in &phase.tasks {
             let task_desc = task.description.trim().to_string();
-            let cap = soul_capability(task.soul.trim().to_uppercase().as_str());
 
             // --- EMPTY_INPUTS ---
             // An executable task must have at least one structurally-valid input,
@@ -629,38 +894,39 @@ pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
                 });
             }
 
-            // --- CAPABILITY_MISMATCH ---
-            if let Some(cap) = cap {
-                // WS2/§9.1 authoring invariant: the soul's declared scalar
-                // capabilities (source_root_write / may_use_web_search /
-                // may_run_commands / write_scope) must agree with the canonical
-                // closed lists. This is a developer-facing consistency guard on
-                // the production preflight path (not user-repairable), so a
-                // mis-authored matrix is caught in dev builds before it ships.
-                debug_assert!(
-                    crate::soul_capability_matrix::soul_capability_consistency_error(cap).is_none(),
-                    "soul capability matrix inconsistent: {}",
-                    crate::soul_capability_matrix::soul_capability_consistency_error(cap)
-                        .unwrap_or_default()
-                );
-                for input in &task.inputs {
-                    let kind = input_kind_str(input);
-                    if !cap.allowed_input_kinds.contains(&kind) {
-                        errors.push(ValidationError::CapabilityMismatch {
-                            phase_id: phase_id.clone(),
-                            task_description: task_desc.clone(),
-                            reason: capability_input_reason(cap.id, kind),
-                        });
-                    }
-                }
-                if let Some(output) = &task.output {
-                    let okind = output_kind_str(&output.kind);
-                    if !cap.allowed_output_kinds.contains(&okind) {
-                        errors.push(ValidationError::CapabilityMismatch {
-                            phase_id: phase_id.clone(),
-                            task_description: task_desc.clone(),
-                            reason: capability_output_reason(cap.id, okind),
-                        });
+            // --- G3 soul derivation + capability checks on the DERIVED soul ---
+            // Output-kind compatibility is inherent to derivation (the resolver
+            // only returns souls whose allowed_output_kinds include the task's
+            // effective output kind — source_root_write protection included),
+            // so no separate output check exists to disagree with it.
+            match resolve_task_soul(&phase_id, task) {
+                Err(error) => errors.push(error),
+                Ok(soul) => {
+                    let cap =
+                        soul_capability(soul).expect("derived soul always has a matrix entry");
+                    // WS2/§9.1 authoring invariant: the soul's declared scalar
+                    // capabilities (source_root_write / may_use_web_search /
+                    // may_run_commands / write_scope) must agree with the
+                    // canonical closed lists. Developer-facing consistency
+                    // guard on the production preflight path (not
+                    // user-repairable), so a mis-authored matrix is caught in
+                    // dev builds before it ships.
+                    debug_assert!(
+                        crate::soul_capability_matrix::soul_capability_consistency_error(cap)
+                            .is_none(),
+                        "soul capability matrix inconsistent: {}",
+                        crate::soul_capability_matrix::soul_capability_consistency_error(cap)
+                            .unwrap_or_default()
+                    );
+                    for input in &task.inputs {
+                        let kind = input_kind_str(input);
+                        if !cap.allowed_input_kinds.contains(&kind) {
+                            errors.push(ValidationError::CapabilityMismatch {
+                                phase_id: phase_id.clone(),
+                                task_description: task_desc.clone(),
+                                reason: capability_input_reason(kind),
+                            });
+                        }
                     }
                 }
             }
@@ -707,21 +973,36 @@ pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
     }
 }
 
-/// Parser/graph validation followed by plan preflight. Parser errors are
-/// returned first (preflight assumes a structurally-sound, soul-valid plan); a
-/// structurally-valid plan is then preflighted. This is the single entry the
-/// intake/materialization chokepoint and the repair loop call, so both stages'
-/// R1 errors are repairable and neither can let a capability/input/deliverable
-/// mistake reach materialization.
-pub fn validate_and_preflight(
-    plan: &PlanEnvelope,
-    registered_souls: &[String],
-) -> ValidationResult {
-    let base = validate_plan(plan, registered_souls);
+/// Parser/graph validation followed by plan preflight (which performs soul
+/// derivation). Parser errors are returned first (preflight assumes a
+/// structurally-sound plan); a structurally-valid plan is then preflighted.
+/// This is the single entry the intake/materialization chokepoint and the
+/// repair loop call, so both stages' R1 errors are repairable and neither can
+/// let a soul/evidence/input/deliverable mistake reach materialization.
+pub fn validate_and_preflight(plan: &PlanEnvelope) -> ValidationResult {
+    let base = validate_plan(plan);
     if !base.is_valid() {
         return base;
     }
     plan_preflight(plan)
+}
+
+/// The single plan-acceptance chokepoint (spec G3 order):
+///
+///   validate raw schema → derive souls → validate satisfiability/capability
+///   → accept resolved plan
+///
+/// Err carries the full `ValidationResult` for the needs-review/repair paths;
+/// Ok is the resolved plan materialization consumes. Because preflight already
+/// ran the same canonical resolver, the trailing `resolve_plan_souls` cannot
+/// fail — the defensive branch converts a would-be panic into a validation
+/// failure.
+pub fn resolve_validated_plan(plan: &PlanEnvelope) -> Result<ResolvedPlan<'_>, ValidationResult> {
+    let validation = validate_and_preflight(plan);
+    if !validation.is_valid() {
+        return Err(validation);
+    }
+    resolve_plan_souls(plan).map_err(ValidationResult::invalid)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -793,10 +1074,6 @@ mod tests {
     use super::*;
     use crate::agentic_types::CompletionCriteria;
 
-    fn souls() -> Vec<String> {
-        crate::soul_defaults::worker_soul_allowlist()
-    }
-
     fn criteria(summary: &str) -> CompletionCriteria {
         CompletionCriteria {
             summary: summary.to_string(),
@@ -804,11 +1081,20 @@ mod tests {
         }
     }
 
-    fn task(desc: &str, soul: &str, summary: &str) -> TaskPlan {
+    fn evidence(id: &str, kind: &str) -> EvidenceRequirement {
+        EvidenceRequirement {
+            id: id.to_string(),
+            checks: Some(format!("{id} is verifiably present")),
+            kind: Some(kind.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn task(desc: &str, summary: &str) -> TaskPlan {
         TaskPlan {
             description: desc.to_string(),
-            soul: soul.to_string(),
             completion_criteria: criteria(summary),
+            evidence_requirements: vec![evidence("proof", "inline_analysis")],
             ..Default::default()
         }
     }
@@ -829,12 +1115,12 @@ mod tests {
                 phase(
                     "phase_build",
                     None,
-                    vec![task("Build the artifact", "CODING", "Builds a thing")],
+                    vec![task("Build the artifact", "Builds a thing")],
                 ),
                 phase(
                     "phase_write",
                     Some("phase_build"),
-                    vec![task("Write the handoff", "WRITER", "Writes a thing")],
+                    vec![task("Write the handoff", "Writes a thing")],
                 ),
             ],
             ..Default::default()
@@ -847,7 +1133,7 @@ mod tests {
 
     #[test]
     fn valid_multi_phase_plan_passes() {
-        let result = validate_plan(&valid_plan(), &souls());
+        let result = validate_plan(&valid_plan());
         assert!(result.is_valid(), "expected valid, got {:?}", result.errors);
     }
 
@@ -855,7 +1141,7 @@ mod tests {
     fn dangling_dependency_fails() {
         let mut plan = valid_plan();
         plan.phases[1].depends_on = Some("phase_missing".to_string());
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(!result.is_valid());
         assert!(codes(&result).contains(&"DANGLING_DEPENDENCY".to_string()));
     }
@@ -864,7 +1150,7 @@ mod tests {
     fn missing_completion_criteria_fails() {
         let mut plan = valid_plan();
         plan.phases[0].tasks[0].completion_criteria = CompletionCriteria::default();
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(!result.is_valid());
         assert!(codes(&result).contains(&"MISSING_COMPLETION_CRITERIA".to_string()));
     }
@@ -878,7 +1164,7 @@ mod tests {
             deliverables: Vec::new(),
             reason: None,
         });
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(!result.is_valid());
         assert!(codes(&result).contains(&"MISSING_COMPLETION_CRITERIA".to_string()));
 
@@ -888,52 +1174,65 @@ mod tests {
             .unwrap()
             .deliverables
             .push("findings.md".to_string());
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(result.is_valid(), "got {:?}", result.errors);
     }
 
+    // Spec G3: a model-declared task soul is invalid structured output — even
+    // when the name is a real worker soul. There is no allowlist to satisfy.
     #[test]
-    fn invalid_soul_fails() {
-        let mut plan = valid_plan();
-        plan.phases[0].tasks[0].soul = "WIZARD".to_string();
-        let result = validate_plan(&plan, &souls());
-        assert!(!result.is_valid());
-        assert!(codes(&result).contains(&"INVALID_SOUL".to_string()));
+    fn any_declared_soul_fails_as_declared_soul() {
+        for declared in ["WIZARD", "CAVEMAN", "REVIEWER", "CODING"] {
+            let mut plan = valid_plan();
+            plan.phases[0].tasks[0].declared_soul = Some(declared.to_string());
+            let result = validate_plan(&plan);
+            assert!(!result.is_valid(), "{declared} must be rejected");
+            let has_declared_soul = result.errors.iter().any(
+                |e| matches!(e, ValidationError::DeclaredSoul { soul, .. } if soul == declared),
+            );
+            assert!(has_declared_soul, "{declared} must produce DECLARED_SOUL");
+            let message = validation_summary(&result.errors);
+            assert!(
+                message.contains(&format!("declares soul \"{declared}\"")),
+                "delta must quote the emitted soul: {message}"
+            );
+        }
     }
 
+    // The declared-soul rejection also fires from raw plan JSON — the wire
+    // shape a model actually emits.
     #[test]
-    fn caveman_and_reviewer_are_invalid_worker_souls() {
-        for bad in ["CAVEMAN", "REVIEWER"] {
-            let mut plan = valid_plan();
-            plan.phases[0].tasks[0].soul = bad.to_string();
-            let result = validate_plan(&plan, &souls());
-            assert!(!result.is_valid(), "{bad} must be rejected");
-            let has_invalid_soul = result
-                .errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidSoul { soul, .. } if soul == bad));
-            assert!(has_invalid_soul, "{bad} must produce INVALID_SOUL");
-        }
+    fn plan_json_with_soul_is_rejected() {
+        let task: TaskPlan = serde_json::from_str(
+            r#"{
+            "description": "Do the thing",
+            "soul": "CODING",
+            "completionCriteria": { "summary": "done" },
+            "evidenceRequirements": [ { "id": "e", "kind": "inline_analysis", "checks": "x" } ]
+        }"#,
+        )
+        .expect("task json");
+        assert_eq!(task.declared_soul.as_deref(), Some("CODING"));
+        let plan = PlanEnvelope {
+            phases: vec![phase("phase_1", None, vec![task])],
+            ..Default::default()
+        };
+        let result = validate_plan(&plan);
+        assert!(codes(&result).contains(&"DECLARED_SOUL".to_string()));
+        // And the acceptance chokepoint refuses to resolve it.
+        assert!(resolve_validated_plan(&plan).is_err());
     }
 
     #[test]
     fn circular_dependency_fails() {
         let plan = PlanEnvelope {
             phases: vec![
-                phase(
-                    "phase_a",
-                    Some("phase_b"),
-                    vec![task("a", "CODING", "does a")],
-                ),
-                phase(
-                    "phase_b",
-                    Some("phase_a"),
-                    vec![task("b", "CODING", "does b")],
-                ),
+                phase("phase_a", Some("phase_b"), vec![task("a", "does a")]),
+                phase("phase_b", Some("phase_a"), vec![task("b", "does b")]),
             ],
             ..Default::default()
         };
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(!result.is_valid());
         assert!(codes(&result).contains(&"CIRCULAR_DEPENDENCY".to_string()));
     }
@@ -941,14 +1240,10 @@ mod tests {
     #[test]
     fn self_dependency_is_circular() {
         let plan = PlanEnvelope {
-            phases: vec![phase(
-                "phase_a",
-                Some("phase_a"),
-                vec![task("a", "CODING", "does a")],
-            )],
+            phases: vec![phase("phase_a", Some("phase_a"), vec![task("a", "does a")])],
             ..Default::default()
         };
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(codes(&result).contains(&"CIRCULAR_DEPENDENCY".to_string()));
     }
 
@@ -956,16 +1251,12 @@ mod tests {
     fn duplicate_phase_ids_fail() {
         let plan = PlanEnvelope {
             phases: vec![
-                phase("phase_dup", None, vec![task("a", "CODING", "does a")]),
-                phase(
-                    "phase_dup",
-                    Some("phase_dup"),
-                    vec![task("b", "WRITER", "does b")],
-                ),
+                phase("phase_dup", None, vec![task("a", "does a")]),
+                phase("phase_dup", Some("phase_dup"), vec![task("b", "does b")]),
             ],
             ..Default::default()
         };
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(codes(&result).contains(&"DUPLICATE_PHASE_ID".to_string()));
     }
 
@@ -975,7 +1266,7 @@ mod tests {
             phases: vec![phase("phase_empty", None, vec![])],
             ..Default::default()
         };
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(!result.is_valid());
         assert!(codes(&result).contains(&"EMPTY_NON_DEPENDENT_PHASE".to_string()));
     }
@@ -986,12 +1277,12 @@ mod tests {
         // to be populated — not an error.
         let plan = PlanEnvelope {
             phases: vec![
-                phase("phase_build", None, vec![task("Build", "CODING", "builds")]),
+                phase("phase_build", None, vec![task("Build", "builds")]),
                 phase("phase_final_judgment", Some("phase_build"), vec![]),
             ],
             ..Default::default()
         };
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(result.is_valid(), "got {:?}", result.errors);
     }
 
@@ -1000,7 +1291,7 @@ mod tests {
         let mut plan = valid_plan();
         plan.phases[0].id = "phase_build ".to_string();
         plan.phases[1].depends_on = Some(" phase_build".to_string());
-        let result = validate_plan(&plan, &souls());
+        let result = validate_plan(&plan);
         assert!(
             result.is_valid(),
             "trimmed ids must match: {:?}",
@@ -1020,7 +1311,7 @@ mod tests {
     fn ws1_section2_coding_audit_deserializes() {
         let task = parse_task(
             r#"{
-            "id": "audit-ipc", "soul": "CODING",
+            "id": "audit-ipc",
             "description": "Audit Tauri IPC command handlers.",
             "completionCriteria": { "summary": "Every handler reviewed." },
             "inputs": [
@@ -1047,7 +1338,7 @@ mod tests {
     fn ws1_section3_research_local_deserializes() {
         let task = parse_task(
             r#"{
-            "id": "research-toolcall-emit", "soul": "RESEARCH",
+            "id": "research-toolcall-emit",
             "description": "Determine why native tool-call transport emits cleanly.",
             "completionCriteria": { "summary": "Explanation citing file:line." },
             "inputs": [
@@ -1065,7 +1356,7 @@ mod tests {
     fn ws1_section4_writer_dependency_deserializes() {
         let task = parse_task(
             r#"{
-            "id": "compile-report", "soul": "WRITER",
+            "id": "compile-report",
             "description": "Compile the penetration-test report.",
             "completionCriteria": { "summary": "Single report.md with severity table." },
             "inputs": [
@@ -1090,7 +1381,7 @@ mod tests {
     fn ws1_section5_generalist_synth_deserializes() {
         let task = parse_task(
             r#"{
-            "id": "synthesize-themes", "soul": "GENERALIST",
+            "id": "synthesize-themes",
             "description": "Cluster audit outputs into cross-cutting themes.",
             "completionCriteria": { "summary": "themes.md listing each theme." },
             "inputs": [
@@ -1107,7 +1398,7 @@ mod tests {
     fn ws1_section6_external_read_deserializes() {
         let task = parse_task(
             r#"{
-            "id": "compare-controller", "soul": "RESEARCH",
+            "id": "compare-controller",
             "description": "Compare tool-call emission between repos.",
             "completionCriteria": { "summary": "Diff with causal delta named." },
             "inputs": [
@@ -1128,7 +1419,7 @@ mod tests {
     fn ws1_section7_output_none_deserializes() {
         let task = parse_task(
             r#"{
-            "id": "gate-phase", "soul": "GENERALIST",
+            "id": "gate-phase",
             "description": "Confirm all phase-2 producers reported.",
             "completionCriteria": { "summary": "All phase_2 deliverables present." },
             "inputs": [
@@ -1194,14 +1485,17 @@ mod tests {
                 None,
                 vec![parse_task(
                     r#"{
-                    "soul": "CODING",
                     "description": "Audit Tauri IPC command handlers.",
                     "completionCriteria": { "summary": "Every handler reviewed." },
                     "inputs": [
                         { "kind": "codebase_search", "root": "source_root", "query": "tauri::command path traversal" },
                         { "kind": "file_read", "path": "src-tauri/src/sub_agents.rs" }
                     ],
-                    "output": { "kind": "the_cave", "path": "audits/ipc", "deliverables": ["findings.md", "evidence.json"] }
+                    "output": { "kind": "the_cave", "path": "audits/ipc", "deliverables": ["findings.md", "evidence.json"] },
+                    "evidenceRequirements": [
+                        { "id": "findings", "kind": "file_artifact", "checks": "findings.md cites file:line" },
+                        { "id": "coverage", "kind": "inline_analysis", "checks": "every handler reviewed" }
+                    ]
                 }"#,
                 )],
             ),
@@ -1211,14 +1505,16 @@ mod tests {
                 None,
                 vec![parse_task(
                     r#"{
-                    "soul": "RESEARCH",
                     "description": "Determine why native tool-call transport emits cleanly.",
                     "completionCriteria": { "summary": "Explanation citing file:line." },
                     "inputs": [
                         { "kind": "codebase_search", "root": "source_root", "query": "finishReason transport arbitration" },
                         { "kind": "file_read", "path": "src-tauri/src/messaging.rs" }
                     ],
-                    "output": { "kind": "the_cave", "path": "research/emit", "deliverables": ["research.md"] }
+                    "output": { "kind": "the_cave", "path": "research/emit", "deliverables": ["research.md"] },
+                    "evidenceRequirements": [
+                        { "id": "research", "kind": "file_artifact", "checks": "research.md cites file:line" }
+                    ]
                 }"#,
                 )],
             ),
@@ -1228,14 +1524,16 @@ mod tests {
                 Some("phase_1"),
                 vec![parse_task(
                     r#"{
-                    "soul": "WRITER",
                     "description": "Compile the penetration-test report.",
                     "completionCriteria": { "summary": "Single report.md with severity table." },
                     "inputs": [
                         { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
                         { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "evidence.json" }
                     ],
-                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] }
+                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] },
+                    "evidenceRequirements": [
+                        { "id": "report", "kind": "file_artifact", "checks": "report.md has a severity table" }
+                    ]
                 }"#,
                 )],
             ),
@@ -1245,14 +1543,16 @@ mod tests {
                 Some("phase_1"),
                 vec![parse_task(
                     r#"{
-                    "soul": "GENERALIST",
                     "description": "Cluster audit outputs into cross-cutting themes.",
                     "completionCriteria": { "summary": "themes.md listing each theme." },
                     "inputs": [
                         { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "findings.md" },
                         { "kind": "dependency", "fromPhase": "phase_2", "deliverable": "research.md" }
                     ],
-                    "output": { "kind": "the_cave", "path": "audits/synthesis", "deliverables": ["themes.md"] }
+                    "output": { "kind": "the_cave", "path": "audits/synthesis", "deliverables": ["themes.md"] },
+                    "evidenceRequirements": [
+                        { "id": "themes", "kind": "file_artifact", "checks": "themes.md lists each theme" }
+                    ]
                 }"#,
                 )],
             ),
@@ -1262,14 +1562,16 @@ mod tests {
                 None,
                 vec![parse_task(
                     r#"{
-                    "soul": "RESEARCH",
                     "description": "Compare tool-call emission between repos.",
                     "completionCriteria": { "summary": "Diff with causal delta named." },
                     "inputs": [
                         { "kind": "codebase_search", "root": "source_root", "query": "tool transport emit" },
                         { "kind": "external_read", "path": "E:\\code_dweller_controller", "grantRequired": true }
                     ],
-                    "output": { "kind": "the_cave", "path": "research/divergence", "deliverables": ["diff.md"] }
+                    "output": { "kind": "the_cave", "path": "research/divergence", "deliverables": ["diff.md"] },
+                    "evidenceRequirements": [
+                        { "id": "diff", "kind": "file_artifact", "checks": "diff.md names the causal delta" }
+                    ]
                 }"#,
                 )],
             ),
@@ -1279,13 +1581,15 @@ mod tests {
                 Some("phase_1"),
                 vec![parse_task(
                     r#"{
-                    "soul": "GENERALIST",
                     "description": "Confirm all phase_1 producers reported.",
                     "completionCriteria": { "summary": "All phase_1 deliverables present." },
                     "inputs": [
                         { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "evidence.json" }
                     ],
-                    "output": { "kind": "none", "reason": "coordination-only task; no worker artifact expected" }
+                    "output": { "kind": "none", "reason": "coordination-only task; no worker artifact expected" },
+                    "evidenceRequirements": [
+                        { "id": "presence", "kind": "inline_analysis", "checks": "each phase_1 deliverable confirmed present" }
+                    ]
                 }"#,
                 )],
             ),
@@ -1302,29 +1606,73 @@ mod tests {
             result.errors
         );
         // And the combined entry passes too (parser validation + preflight).
-        let combined = validate_and_preflight(&worked_examples_plan(), &souls());
+        let combined = validate_and_preflight(&worked_examples_plan());
         assert!(combined.is_valid(), "got {:?}", combined.errors);
     }
 
-    // Test B / §8.2 — source_root_write on WRITER → CAPABILITY_MISMATCH.
+    // The worked examples resolve to the expected least-privilege souls, and
+    // resolution leaves every evidence declaration untouched.
     #[test]
-    fn ws3_section82_source_write_on_writer_is_capability_mismatch() {
+    fn ws3_worked_examples_resolve_expected_souls() {
+        let plan = worked_examples_plan();
+        let resolved = resolve_validated_plan(&plan).expect("worked examples resolve");
+        let souls: Vec<&str> = resolved
+            .phases
+            .iter()
+            .flat_map(|phase| phase.tasks.iter().map(|task| task.soul))
+            .collect();
+        // file_artifact(+inline_analysis) with the_cave output → RESEARCH is
+        // the least-privilege artifact writer; inline_analysis with output
+        // none → RESEARCH as well.
+        assert_eq!(
+            souls,
+            vec!["RESEARCH", "RESEARCH", "RESEARCH", "RESEARCH", "RESEARCH", "RESEARCH"]
+        );
+        // Evidence declarations pass through resolution byte-for-byte: same
+        // count, same ids, same kind strings as authored.
+        for (resolved_phase, authored_phase) in resolved.phases.iter().zip(plan.phases.iter()) {
+            for (resolved_task, authored_task) in
+                resolved_phase.tasks.iter().zip(authored_phase.tasks.iter())
+            {
+                assert!(std::ptr::eq(resolved_task.plan, authored_task));
+                assert_eq!(
+                    resolved_task.plan.evidence_requirements.len(),
+                    authored_task.evidence_requirements.len()
+                );
+            }
+        }
+    }
+
+    // Test B / §8.2 rewritten for G3 — output-kind protection now lives in
+    // derivation: web-sourced evidence with a source_root_write output has no
+    // qualifying worker (RESEARCH is the only web soul and may not write
+    // source), so the union is unsatisfiable. No partially-capable soul is
+    // ever selected.
+    #[test]
+    fn ws3_section82_source_write_with_web_evidence_is_unsatisfiable() {
         let plan = envelope(vec![pf_phase(
             "phase_1",
             None,
             vec![parse_task(
                 r#"{
-                "soul": "WRITER",
-                "description": "Patch the parser.",
+                "description": "Patch the parser from upstream docs.",
                 "completionCriteria": { "summary": "Patch applied." },
                 "inputs": [ { "kind": "file_read", "path": "src/patch.ts" } ],
-                "output": { "kind": "source_root_write", "path": "src/patch.ts" }
+                "output": { "kind": "source_root_write", "path": "src/patch.ts" },
+                "evidenceRequirements": [
+                    { "id": "citation", "kind": "web_citation", "checks": "upstream doc cited" }
+                ]
             }"#,
             )],
         )]);
         let result = plan_preflight(&plan);
         assert!(!result.is_valid());
-        assert!(codes(&result).contains(&"CAPABILITY_MISMATCH".to_string()));
+        assert!(codes(&result).contains(&"UNSATISFIABLE_EVIDENCE_KINDS".to_string()));
+        let message = validation_summary(&result.errors);
+        assert!(
+            message.contains("web_citation") && message.contains("source_root_write"),
+            "delta must quote the emitted declaration: {message}"
+        );
     }
 
     // Test B / §8.3 — dependency on an undeclared deliverable → DANGLING_DELIVERABLE.
@@ -1336,11 +1684,11 @@ mod tests {
                 None,
                 vec![parse_task(
                     r#"{
-                    "soul": "CODING",
                     "description": "Audit handlers.",
                     "completionCriteria": { "summary": "Reviewed." },
                     "inputs": [ { "kind": "file_read", "path": "src-tauri/src/sub_agents.rs" } ],
-                    "output": { "kind": "the_cave", "path": "audits/ipc", "deliverables": ["findings.md"] }
+                    "output": { "kind": "the_cave", "path": "audits/ipc", "deliverables": ["findings.md"] },
+                    "evidenceRequirements": [ { "id": "findings", "kind": "file_artifact", "checks": "findings.md exists" } ]
                 }"#,
                 )],
             ),
@@ -1349,11 +1697,11 @@ mod tests {
                 Some("phase_1"),
                 vec![parse_task(
                     r#"{
-                    "soul": "WRITER",
                     "description": "Write report.",
                     "completionCriteria": { "summary": "report.md produced." },
                     "inputs": [ { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "summary.json" } ],
-                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] }
+                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] },
+                    "evidenceRequirements": [ { "id": "report", "kind": "file_artifact", "checks": "report.md exists" } ]
                 }"#,
                 )],
             ),
@@ -1372,14 +1720,14 @@ mod tests {
             None,
             vec![parse_task(
                 r#"{
-                "soul": "RESEARCH",
                 "description": "Compare repos.",
                 "completionCriteria": { "summary": "Diff named." },
                 "inputs": [
                     { "kind": "codebase_search", "root": "source_root", "query": "emit" },
                     { "kind": "external_read", "path": "E:\\code_dweller_controller", "grantRequired": true }
                 ],
-                "output": { "kind": "the_cave", "path": "research/diff", "deliverables": ["diff.md"] }
+                "output": { "kind": "the_cave", "path": "research/diff", "deliverables": ["diff.md"] },
+                "evidenceRequirements": [ { "id": "diff", "kind": "file_artifact", "checks": "diff.md exists" } ]
             }"#,
             )],
         )]);
@@ -1395,11 +1743,11 @@ mod tests {
             None,
             vec![parse_task(
                 r#"{
-                "soul": "RESEARCH",
                 "description": "Compare repos.",
                 "completionCriteria": { "summary": "Diff named." },
                 "inputs": [ { "kind": "external_read", "path": "   ", "grantRequired": true } ],
-                "output": { "kind": "the_cave", "path": "research/diff" }
+                "output": { "kind": "the_cave", "path": "research/diff" },
+                "evidenceRequirements": [ { "id": "diff", "kind": "file_artifact", "checks": "diff.md exists" } ]
             }"#,
             )],
         )]);
@@ -1421,10 +1769,10 @@ mod tests {
             None,
             vec![parse_task(
                 r#"{
-                "soul": "CODING",
                 "description": "Inspect a file.",
                 "completionCriteria": { "summary": "Inspected." },
-                "inputs": [ { "kind": "file_read", "path": "src-tauri/src/lib.rs" } ]
+                "inputs": [ { "kind": "file_read", "path": "src-tauri/src/lib.rs" } ],
+                "evidenceRequirements": [ { "id": "inspection", "kind": "inline_analysis", "checks": "file inspected" } ]
             }"#,
             )],
         )]);
@@ -1442,11 +1790,11 @@ mod tests {
             None,
             vec![parse_task(
                 r#"{
-                "soul": "CODING",
                 "description": "Do something.",
                 "completionCriteria": { "summary": "Done." },
                 "inputs": [],
-                "output": { "kind": "the_cave", "path": "audits/x" }
+                "output": { "kind": "the_cave", "path": "audits/x" },
+                "evidenceRequirements": [ { "id": "out", "kind": "file_artifact", "checks": "artifact exists" } ]
             }"#,
             )],
         )]);
@@ -1463,11 +1811,11 @@ mod tests {
             None,
             vec![parse_task(
                 r#"{
-                "soul": "GENERALIST",
                 "description": "Gate.",
                 "completionCriteria": { "summary": "Gate passed." },
                 "inputs": [],
-                "output": { "kind": "none", "reason": "coordination-only" }
+                "output": { "kind": "none", "reason": "coordination-only" },
+                "evidenceRequirements": [ { "id": "gate", "kind": "inline_analysis", "checks": "gate confirmed" } ]
             }"#,
             )],
         )]);
@@ -1485,11 +1833,11 @@ mod tests {
                 Some("phase_1"),
                 vec![parse_task(
                     r#"{
-                    "soul": "WRITER",
                     "description": "Write report.",
                     "completionCriteria": { "summary": "report.md produced." },
                     "inputs": [ { "kind": "dependency", "fromPhase": "phase_1", "deliverable": "anything.md" } ],
-                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] }
+                    "output": { "kind": "the_cave", "path": "audits", "deliverables": ["report.md"] },
+                    "evidenceRequirements": [ { "id": "report", "kind": "file_artifact", "checks": "report.md exists" } ]
                 }"#,
                 )],
             ),
@@ -1500,17 +1848,18 @@ mod tests {
         );
     }
 
-    // Guard (no WS3 over-reach): preflight does not touch the EMPTY_NON_DEPENDENT
-    // parser code or any non-WS3 code — those remain owned by validate_plan.
+    // Guard (no preflight over-reach): preflight does not touch the
+    // EMPTY_NON_DEPENDENT parser code or any parser-owned code — those remain
+    // owned by validate_plan. Preflight's vocabulary is the WS3 codes plus the
+    // G3 derivation codes.
     #[test]
-    fn ws3_preflight_emits_only_ws3_codes() {
-        // Build a plan that is parser-valid but preflight-invalid in three ways.
+    fn ws3_preflight_emits_only_preflight_codes() {
+        // Parser-valid but preflight-invalid: no evidence kinds declared.
         let plan = envelope(vec![pf_phase(
             "phase_1",
             None,
             vec![parse_task(
                 r#"{
-                    "soul": "RESEARCH",
                     "description": "Bad web research.",
                     "completionCriteria": { "summary": "x" },
                     "inputs": [ { "kind": "web_search", "query": "q" } ],
@@ -1522,34 +1871,196 @@ mod tests {
             "CAPABILITY_MISMATCH",
             "EMPTY_INPUTS",
             "DANGLING_DELIVERABLE",
+            "MISSING_EVIDENCE_KINDS",
+            "UNSATISFIABLE_EVIDENCE_KINDS",
         ]
         .into_iter()
         .collect();
-        for code in codes(&plan_preflight(&plan)) {
+        let result = plan_preflight(&plan);
+        assert!(codes(&result).contains(&"MISSING_EVIDENCE_KINDS".to_string()));
+        for code in codes(&result) {
             assert!(allowed.contains(code.as_str()), "unexpected code {code}");
         }
     }
 
-    // WS4 Test D — RESEARCH may not author output.kind source_root_write; the
-    // capability matrix forbids it, so preflight rejects it as CAPABILITY_MISMATCH
-    // (the write scope is never even derived for a forbidden output kind).
+    // -----------------------------------------------------------------------
+    // G3: soul derivation at the plan-acceptance chokepoint
+    // -----------------------------------------------------------------------
+
+    // Missing evidence kinds are invalid structured output — never rescued by
+    // any fallback, declared soul or otherwise.
     #[test]
-    fn ws4_research_source_root_write_is_capability_mismatch() {
+    fn g3_missing_evidence_kinds_are_rejected() {
+        assert_eq!(
+            crate::agentic_types::EvidenceKind::parse("COMMAND_OUTPUT"),
+            None,
+            "closed evidence kinds must not be case-folded or reinterpreted"
+        );
+        // Absent evidenceRequirements entirely.
         let plan = envelope(vec![pf_phase(
             "phase_1",
             None,
             vec![parse_task(
                 r#"{
-                "soul": "RESEARCH",
-                "description": "Try to patch source.",
-                "completionCriteria": { "summary": "patched" },
-                "inputs": [ { "kind": "file_read", "path": "src-tauri/src/lib.rs" } ],
-                "output": { "kind": "source_root_write", "path": "src/x.rs" }
+                "description": "Do work.",
+                "completionCriteria": { "summary": "done" },
+                "inputs": [ { "kind": "file_read", "path": "src/lib.rs" } ],
+                "output": { "kind": "the_cave", "path": "work", "deliverables": ["out.md"] }
             }"#,
             )],
         )]);
         let result = plan_preflight(&plan);
-        assert!(!result.is_valid());
+        assert!(codes(&result).contains(&"MISSING_EVIDENCE_KINDS".to_string()));
+        assert!(resolve_validated_plan(&plan).is_err());
+
+        // An entry with an out-of-enum kind is quoted exactly as emitted.
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "description": "Do work.",
+                "completionCriteria": { "summary": "done" },
+                "inputs": [ { "kind": "file_read", "path": "src/lib.rs" } ],
+                "output": { "kind": "the_cave", "path": "work", "deliverables": ["out.md"] },
+                "evidenceRequirements": [ { "id": "e", "kind": "shell_transcript", "checks": "x" } ]
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(codes(&result).contains(&"MISSING_EVIDENCE_KINDS".to_string()));
+        let message = validation_summary(&result.errors);
+        assert!(
+            message.contains("\"shell_transcript\""),
+            "delta must quote the emitted kind: {message}"
+        );
+    }
+
+    // The spec's canonical unsatisfiable union produces the exact repair delta.
+    #[test]
+    fn g3_unsatisfiable_union_is_rejected_with_exact_delta() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "description": "Run the build and verify the page renders.",
+                "completionCriteria": { "summary": "build passes and page renders" },
+                "inputs": [ { "kind": "file_read", "path": "package.json" } ],
+                "output": { "kind": "none", "reason": "observation only" },
+                "evidenceRequirements": [
+                    { "id": "build", "kind": "command_output", "checks": "build exits 0" },
+                    { "id": "render", "kind": "browser_observation", "checks": "page renders" }
+                ]
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(codes(&result).contains(&"UNSATISFIABLE_EVIDENCE_KINDS".to_string()));
+        let message = validation_summary(&result.errors);
+        assert!(
+            message.contains(
+                "declares evidence kinds command_output and browser_observation; no worker serves both; split the work into dependent tasks"
+            ),
+            "delta must match the spec shape: {message}"
+        );
+        assert!(resolve_validated_plan(&plan).is_err());
+    }
+
+    // BROWSER evidence plus a file artifact never grants BROWSER writes — the
+    // union is unsatisfiable at the plan chokepoint too.
+    #[test]
+    fn g3_browser_plus_file_artifact_is_unsatisfiable() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "description": "Screenshot the page and write findings.",
+                "completionCriteria": { "summary": "screenshot captured, findings written" },
+                "inputs": [ { "kind": "file_read", "path": "src/App.tsx" } ],
+                "output": { "kind": "the_cave", "path": "ui-audit", "deliverables": ["findings.md"] },
+                "evidenceRequirements": [
+                    { "id": "shot", "kind": "browser_observation", "checks": "screenshot captured" },
+                    { "id": "findings", "kind": "file_artifact", "checks": "findings.md exists" }
+                ]
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
+        assert!(codes(&result).contains(&"UNSATISFIABLE_EVIDENCE_KINDS".to_string()));
+        assert!(resolve_validated_plan(&plan).is_err());
+    }
+
+    // A browser-observation task with output none resolves to BROWSER, and the
+    // capability check runs against the DERIVED soul: BROWSER has no
+    // codebase_search input, so that input mismatches.
+    #[test]
+    fn g3_input_kinds_are_checked_against_the_derived_soul() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "description": "Verify console is clean.",
+                "completionCriteria": { "summary": "no console errors" },
+                "inputs": [ { "kind": "codebase_search", "query": "console.error" } ],
+                "output": { "kind": "none", "reason": "observation only" },
+                "evidenceRequirements": [
+                    { "id": "console", "kind": "browser_observation", "checks": "console inspected" }
+                ]
+            }"#,
+            )],
+        )]);
+        let result = plan_preflight(&plan);
         assert!(codes(&result).contains(&"CAPABILITY_MISMATCH".to_string()));
+
+        // Same task with a file_read input instead resolves cleanly to BROWSER.
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "description": "Verify console is clean.",
+                "completionCriteria": { "summary": "no console errors" },
+                "inputs": [ { "kind": "file_read", "path": "src/App.tsx" } ],
+                "output": { "kind": "none", "reason": "observation only" },
+                "evidenceRequirements": [
+                    { "id": "console", "kind": "browser_observation", "checks": "console inspected" }
+                ]
+            }"#,
+            )],
+        )]);
+        let resolved = resolve_validated_plan(&plan).expect("browser task resolves");
+        assert_eq!(resolved.phases[0].tasks[0].soul, "BROWSER");
+    }
+
+    // command_output evidence derives a shell-capable worker; the derived soul
+    // and the untouched evidence declaration ride the resolved plan together.
+    #[test]
+    fn g3_command_output_derives_shell_capable_worker() {
+        let plan = envelope(vec![pf_phase(
+            "phase_1",
+            None,
+            vec![parse_task(
+                r#"{
+                "description": "Run cargo check.",
+                "completionCriteria": { "summary": "cargo check exits 0" },
+                "inputs": [ { "kind": "file_read", "path": "src-tauri/Cargo.toml" } ],
+                "output": { "kind": "the_cave", "path": "check", "deliverables": ["check.log"] },
+                "evidenceRequirements": [
+                    { "id": "check", "kind": "command_output", "checks": "cargo check exits 0" }
+                ]
+            }"#,
+            )],
+        )]);
+        let resolved = resolve_validated_plan(&plan).expect("command task resolves");
+        let task = &resolved.phases[0].tasks[0];
+        assert_eq!(task.soul, "CODING");
+        assert_eq!(task.plan.evidence_requirements.len(), 1);
+        assert_eq!(
+            task.plan.evidence_requirements[0].kind.as_deref(),
+            Some("command_output")
+        );
     }
 }

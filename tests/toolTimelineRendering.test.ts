@@ -269,6 +269,12 @@ describe("ToolTimelineBlock rendering", () => {
     expect(waitingMarkup).toContain("waiting");
   });
 
+  test("row headlines use one concise action label and details do not duplicate status", () => {
+    const source = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
+    expect(source).toContain("const summary = tool.target.summary || toolTitle(tool.toolName)");
+    expect(source).not.toContain('maybeEntry("Result", STATUS_META[tool.status].label)');
+  });
+
   test("semantic repair-required rows render as needs correction, not active repairing", () => {
     const timeline = timelineFor("repairing");
     const tool = timeline.items.find((item) => item.kind === "toolGroup")!.tools[0];

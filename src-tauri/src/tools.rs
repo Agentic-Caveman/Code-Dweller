@@ -109,6 +109,7 @@ const TOOL_NAMES: &[&str] = &[
     "tavily_search",
     "read_json",
     "task_board_status",
+    "read_task_observations",
     "knowledge_search",
     "knowledge_query",
     "knowledge_write",
@@ -118,6 +119,7 @@ const TOOL_NAMES: &[&str] = &[
     "browser_search",
     "browser_screenshot",
     "browser_snapshot",
+    "browser_eval",
     "browser_click",
     "browser_fill",
     "browser_select",
@@ -133,6 +135,7 @@ const TOOL_NAMES: &[&str] = &[
     "debug_drive",
     "debug_detach",
     "echo_test",
+    "plan_task_update",
     "search_large_file",
     "read_large_file_range",
 ];
@@ -166,6 +169,7 @@ const BROWSER_TOOL_NAMES: &[&str] = &[
     "browser_search",
     "browser_screenshot",
     "browser_snapshot",
+    "browser_eval",
     "browser_click",
     "browser_fill",
     "browser_select",
@@ -502,6 +506,40 @@ struct ToolResultParts {
     recoverable: Option<bool>,
 }
 
+/// Remove and return the reserved semantics-view key a file-write executor may
+/// have embedded in its result. Must run before any consumer reads
+/// `parts.output` so the side channel never leaks into model-facing results,
+/// task observations, or logs.
+fn extract_semantics_view(parts: &mut ToolResultParts) -> Option<Value> {
+    parts
+        .output
+        .as_mut()?
+        .as_object_mut()?
+        .remove(crate::tool_semantics::SEMANTICS_RESULT_KEY)
+}
+
+fn extract_flint_evidence_output(parts: &mut ToolResultParts) -> Option<Value> {
+    let (raw_stdout, raw_stderr) = {
+        let object = parts.output.as_mut()?.as_object_mut()?;
+        (
+            object.remove("__flintRawStdout"),
+            object.remove("__flintRawStderr"),
+        )
+    };
+    if raw_stdout.is_none() && raw_stderr.is_none() {
+        return None;
+    }
+    let mut evidence = parts.output.clone()?;
+    let object = evidence.as_object_mut()?;
+    if let Some(stdout) = raw_stdout {
+        object.insert("stdout".to_string(), stdout);
+    }
+    if let Some(stderr) = raw_stderr {
+        object.insert("stderr".to_string(), stderr);
+    }
+    Some(evidence)
+}
+
 #[derive(Debug, Clone)]
 struct CommandFailureClassification {
     error_kind: String,
@@ -716,36 +754,6 @@ pub async fn tools_execute_call(
     .await
 }
 
-#[tauri::command]
-pub async fn search_large_file(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    args: BTreeMap<String, Value>,
-) -> Result<Value, String> {
-    search_large_file_inner(
-        &app,
-        paths.inner(),
-        &args,
-        &ToolExecutionMetadata::default(),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn read_large_file_range(
-    app: AppHandle,
-    paths: State<'_, CodeDwellerPaths>,
-    args: BTreeMap<String, Value>,
-) -> Result<Value, String> {
-    read_large_file_range_inner(
-        &app,
-        paths.inner(),
-        &args,
-        &ToolExecutionMetadata::default(),
-    )
-    .await
-}
-
 fn truncate_tool_output_value(value: Value) -> Value {
     match value {
         Value::String(text) => {
@@ -828,6 +836,34 @@ pub(crate) async fn execute_call(
                 native_tool_semantic_rejection(&tool_name, &call.arguments, paths)
             {
                 native_repair_required_tool_result_parts(&rejection)
+            } else if is_internal_progress_tool(&tool_name) {
+                // Permission-free internal progress tools (e.g. plan_task_update)
+                // never touch the filesystem/network and carry no completion
+                // criteria. Run them directly — no classification, no permission
+                // broker round-trip — so no permissionRequested/permissionGranted
+                // event is emitted (matching their permission-free contract). The
+                // same row still transitions pending -> running, and the outer
+                // toolExecuted event below finalizes it.
+                emit_tool_call_started(
+                    app,
+                    paths,
+                    &tool_name,
+                    &tool_call_id,
+                    &metadata,
+                    &target_view,
+                    "running",
+                )?;
+                run_allowed_tool_parts(
+                    app,
+                    paths,
+                    browser,
+                    &tool_name,
+                    &call.arguments,
+                    &metadata,
+                    vault,
+                    redirect_tracker.as_deref_mut(),
+                )
+                .await
             } else {
                 // SEC-CLASSIFY-001A: classify the precise protected-boundary
                 // meaning of this call before consulting the autonomous gate.
@@ -1080,6 +1116,17 @@ pub(crate) async fn execute_call(
         Err(error) => tool_result_parts_from_run_tool_result(&tool_name, Err(error.message), vault),
     };
 
+    // Semantic-evidence side channel (Flint Layer-2 seam): file-write executors
+    // embed a display-only semantics view in their result under a reserved key.
+    // Extract and strip it here — before observations, the model-facing result,
+    // or any other consumer sees the output — so it reaches exactly one place:
+    // the toolExecuted event's `semanticsView` field.
+    let semantics_view = extract_semantics_view(&mut parts);
+    // Flint presentation output is shaped, while verification must consume the
+    // unshaped semantic stream. Extract the reserved raw pair and strip it from
+    // the model-facing result alongside the semantics view.
+    let flint_evidence_output = extract_flint_evidence_output(&mut parts);
+
     // Surface transparent, schema-guided input repair to the model and telemetry.
     // Relational read-range defaults attach a non-error note to a successful
     // result; bounded redacted metrics are emitted regardless of outcome.
@@ -1123,8 +1170,9 @@ pub(crate) async fn execute_call(
     if let Some(task_id) = &metadata.task_id {
         if tool_name == "run_command" && parts.permission != "repair-required" {
             if let Some(command_obs) = build_command_observation(
+                &tool_call_id,
                 &call.arguments,
-                parts.output.as_ref(),
+                flint_evidence_output.as_ref().or(parts.output.as_ref()),
                 parts.ok,
                 &timestamp,
             ) {
@@ -1186,6 +1234,17 @@ pub(crate) async fn execute_call(
     );
     let terminal_status = terminal_tool_status(&parts);
 
+    // Bucket-2 projection: display/log/UI copies get the lossy redaction. The
+    // model-facing `parts` (and the `structured_failure` returned on the tool
+    // result) stay exact so edit round-trips never write `[REDACTED_*]` tokens.
+    let display_parts = display_redacted_parts(&parts);
+    let display_structured_failure = structured_failure_payload(
+        &display_parts,
+        &tool_name,
+        &tool_call_id,
+        FailureCorrelation::from_metadata(&metadata),
+    );
+
     emit_execution_event(
         app,
         paths,
@@ -1213,17 +1272,21 @@ pub(crate) async fn execute_call(
                 "permission": parts.permission,
                 "runtime": run_command_runtime(&tool_name, &call.arguments),
                 // Typed, sanitized display projection of the output.
-                "outputView": tool_output_view_json(&parts),
+                "outputView": tool_output_view_json(&display_parts),
+                // Typed per-operation semantic evidence (file-edit diff today;
+                // Flint per-command evidence later). Display-only: sanitized and
+                // capped at build time, never part of the model-facing result.
+                "semanticsView": semantics_view,
                 // Existing fields retained for current consumers (task
-                // observations, AgentViewportPanel). Already sanitized.
-                "output": parts.output,
-                "error": parts.error,
+                // observations, AgentViewportPanel). Display-redacted copies.
+                "output": display_parts.output.clone(),
+                "error": display_parts.error.clone(),
                 "errorKind": parts.error_kind,
                 "failedExecutable": parts.failed_executable,
                 "exitCode": parts.exit_code,
-                "stderr": parts.stderr,
+                "stderr": display_parts.stderr.clone(),
                 "recoverable": parts.recoverable,
-                "structuredFailure": structured_failure.clone(),
+                "structuredFailure": display_structured_failure.clone(),
                 "repairGroupId": repair_group_id,
                 "repairsToolCallId": repairs_tool_call_id,
                 "repairedByToolCallId": repaired_by_tool_call_id,
@@ -1261,7 +1324,10 @@ pub(crate) async fn execute_call(
             paths,
             metadata.request_id.as_deref(),
             terminal_status,
-            parts.error_kind.as_deref().or(parts.error.as_deref()),
+            parts
+                .error_kind
+                .as_deref()
+                .or(display_parts.error.as_deref()),
             Some(&tool_call_id),
         );
     }
@@ -1274,15 +1340,22 @@ pub(crate) async fn execute_call(
             tool_name: tool_name.clone(),
             ok: parts.ok,
             permission: parts.permission.clone(),
-            output_preview: output_preview_text(parts.output.as_ref(), parts.error.as_deref()),
-            structured_failure: structured_failure.clone(),
+            output_preview: output_preview_text(
+                display_parts.output.as_ref(),
+                display_parts.error.as_deref(),
+            ),
+            structured_failure: display_structured_failure,
         },
     );
 
     if tool_name == "run_command" && parts.permission != "repair-required" {
-        if let Some(command_payload) =
-            build_command_observation(&call.arguments, parts.output.as_ref(), parts.ok, &timestamp)
-        {
+        if let Some(command_payload) = build_command_observation(
+            &tool_call_id,
+            &call.arguments,
+            flint_evidence_output.as_ref().or(parts.output.as_ref()),
+            parts.ok,
+            &timestamp,
+        ) {
             let event_payload = observation_event_payload(command_payload);
             emit_execution_event(
                 app,
@@ -1945,7 +2018,7 @@ fn run_command_semantic_rejection(
         .get("runtime")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or("powershell");
+        .unwrap_or("flint");
     crate::tool_input_repair::validate_run_command_semantics(command, runtime)
 }
 
@@ -2192,7 +2265,7 @@ fn run_command_runtime(tool_name: &str, args: &BTreeMap<String, Value>) -> Optio
         args.get("runtime")
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or("powershell")
+            .unwrap_or("flint")
             .to_string(),
     )
 }
@@ -3229,6 +3302,94 @@ fn agent_subprocess_error_tool_result_parts(
     }
 }
 
+enum RunCommandError {
+    AgentSubprocess(crate::agent_subprocess::AgentSubprocessError),
+    Flint(crate::flint::FlintError),
+}
+
+impl From<crate::agent_subprocess::AgentSubprocessError> for RunCommandError {
+    fn from(error: crate::agent_subprocess::AgentSubprocessError) -> Self {
+        Self::AgentSubprocess(error)
+    }
+}
+
+fn flint_error_tool_result_parts(
+    error: crate::flint::FlintError,
+    vault: &crate::secret_vault::SecretVault,
+) -> ToolResultParts {
+    use crate::flint::FlintErrorCode;
+
+    let (permission, decision, error_kind, recoverable) = match error.code {
+        FlintErrorCode::ParseFailed | FlintErrorCode::UnsupportedConstruct => (
+            "repair-required",
+            "repair_required",
+            "flint-parse-rejected",
+            true,
+        ),
+        FlintErrorCode::ExpansionFailed => (
+            "repair-required",
+            "repair_required",
+            "flint-expansion-failed",
+            true,
+        ),
+        FlintErrorCode::PolicyDenied => (
+            "policy-denied",
+            "deny",
+            "flint-policy-denied",
+            false,
+        ),
+        FlintErrorCode::IoDenied => (
+            "containment-denied",
+            "deny",
+            "flint-io-denied",
+            error.retryable,
+        ),
+        FlintErrorCode::CapabilityDenied => (
+            "capability-denied",
+            "deny",
+            "flint-capability-denied",
+            error.retryable,
+        ),
+        FlintErrorCode::ExecutionFailed => (
+            "allowed",
+            "execution_failed",
+            "flint-execution-failed",
+            error.retryable,
+        ),
+    };
+    let message = error.to_string();
+    let safe_message = crate::secret_sanitizer::commit(&message, vault)
+        .map(|outcome| outcome.text)
+        .unwrap_or_else(|_| crate::secret_sanitizer::redact_detected(&message));
+    let safe_message = sanitize_content(&safe_message);
+    let mut output = json!({
+        "permission": permission,
+        "decision": decision,
+        "status": "not_completed",
+        "runtime": "flint",
+        "code": error.code,
+        "message": error.message,
+        "offset": error.offset,
+        "construct": error.construct,
+        "retryable": error.retryable,
+    });
+    if crate::secret_sanitizer::commit_json_value(&mut output, vault).is_err() {
+        crate::secret_sanitizer::redact_detected_json_value(&mut output);
+    }
+    sanitize_json_value(&mut output);
+    ToolResultParts {
+        ok: false,
+        output: Some(output),
+        error: Some(safe_message),
+        permission: permission.to_string(),
+        error_kind: Some(error_kind.to_string()),
+        failed_executable: None,
+        exit_code: None,
+        stderr: None,
+        recoverable: Some(recoverable),
+    }
+}
+
 /// Build the typed tool result returned to the model when a call is not
 /// approved. The original `tool_call_id` is preserved by the caller.
 fn denied_tool_result_parts(
@@ -3242,6 +3403,11 @@ fn denied_tool_result_parts(
         ToolPermissionDecision::Cancelled => "permission_cancelled",
         _ => "denied",
     };
+    let error_string = match context {
+        Some(ctx) if !ctx.is_empty() => format!("{reason} User context: {ctx}"),
+        _ => reason.to_string(),
+    };
+
     ToolResultParts {
         ok: false,
         output: Some(json!({
@@ -3252,7 +3418,7 @@ fn denied_tool_result_parts(
             "context": context,
             "instruction": "The user did not approve this action. Do not retry the same tool call unless the user explicitly grants permission.",
         })),
-        error: Some(reason.to_string()),
+        error: Some(error_string),
         permission: permission.to_string(),
         error_kind: Some("permission-denied".to_string()),
         failed_executable: None,
@@ -3269,22 +3435,23 @@ fn tool_result_parts_from_run_tool_result(
 ) -> ToolResultParts {
     match result {
         Ok(output_val) => {
-            // Order matters: run the legacy display redaction (keyword/PEM) FIRST,
-            // then F3-vault. The vault introduces opaque `{{secret:ref-...}}`
-            // handles; if the keyword redactor ran afterwards it would treat the
-            // `secret:` inside a handle as a key:value and mangle it. Vaulting last
-            // means the handle is the final form and is never re-processed. This is
-            // the F3 Tier-2 source boundary: every downstream sink (renderer events,
-            // execution stream, action log, task observations, session persistence,
-            // compact input, model-facing messages) reads this vaulted output.
-            let mut output = sanitize_tool_output(output_val);
+            // F3 Tier-2 source boundary, model-facing bucket: vault-only. Real
+            // secrets become opaque, reversible `{{secret:ref-...}}` handles
+            // (rehydrated at the authorized write boundary), so the model sees
+            // otherwise-exact text it can safely edit and write back. The lossy
+            // display redaction (`sanitize_content` keyword/URL pass) is
+            // deliberately NOT applied here: `[REDACTED_*]` tokens are not
+            // reversible, and a read→edit→write round-trip would persist them to
+            // disk. Display/log/evidence sinks apply the lossy pass at projection
+            // time instead (observations, execution events, previews, timelines).
+            let mut output = output_val;
             if crate::secret_sanitizer::commit_json_value(&mut output, vault).is_err() {
                 crate::secret_sanitizer::redact_detected_json_value(&mut output);
             }
             if tool_name == "run_command" {
                 if let Some(classification) = classify_command_failure(&output) {
                     // `classification` fields are extracted from the already
-                    // display-redacted + vaulted `output`, so they are safe as-is.
+                    // vaulted `output`, so they carry no raw secrets.
                     let error = classification
                         .stderr
                         .clone()
@@ -3322,11 +3489,11 @@ fn tool_result_parts_from_run_tool_result(
         }
         Err(error_msg) => {
             // Tool error text can echo a secret (e.g. a failing command line).
-            // Display-redact first, then vault, so any introduced handle stays intact.
-            let display = sanitize_tool_error(&error_msg);
-            let safe = crate::secret_sanitizer::commit(&display, vault)
+            // Model-facing bucket: vault-only, same as the Ok branch. Display
+            // sinks apply the lossy redaction on their own projections.
+            let safe = crate::secret_sanitizer::commit(&error_msg, vault)
                 .map(|outcome| outcome.text)
-                .unwrap_or_else(|_| crate::secret_sanitizer::redact_detected(&display));
+                .unwrap_or_else(|_| crate::secret_sanitizer::redact_detected(&error_msg));
             ToolResultParts {
                 ok: false,
                 output: None,
@@ -3365,6 +3532,9 @@ async fn run_tool(
             return Ok(result);
         }
     }
+    if tool_name.starts_with(crate::mcp::MCP_TOOL_PREFIX) {
+        return crate::mcp::call_tool(app, tool_name, args).await;
+    }
     match tool_name {
         "cave_tools_search" => cave_tools_search(args),
         "git_status" => git_status(app, paths),
@@ -3382,6 +3552,7 @@ async fn run_tool(
         "read_large_file_range" => read_large_file_range_inner(app, paths, args, metadata).await,
         "read_json" => read_json(args),
         "task_board_status" => task_board_status(paths, args),
+        "read_task_observations" => read_task_observations(paths, args, metadata),
         "knowledge_search" => {
             crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
         }
@@ -3393,7 +3564,7 @@ async fn run_tool(
         }
         "knowledge_get_registry" => crate::knowledge::tool_get_registry(paths),
         "browser_navigate" | "browser_scrape" | "browser_search" | "browser_screenshot"
-        | "browser_snapshot" | "browser_click" | "browser_fill" | "browser_select"
+        | "browser_snapshot" | "browser_eval" | "browser_click" | "browser_fill" | "browser_select"
         | "browser_scroll" | "browser_press_key" | "browser_wait_for" => {
             let browser = browser.ok_or_else(|| {
                 "Browser Controller state unavailable for browser tool execution".to_string()
@@ -3414,6 +3585,7 @@ async fn run_tool(
             .await
         }
         "echo_test" => Ok(json!({ "echo": args })),
+        "plan_task_update" => plan_task_update(app, paths, args),
         "watch_file" | "watch_directory" | "run_process_check" | "http_request" => Ok(
             json!({ "registered": true, "tool": tool_name, "available": "deferred-to-later-chunk" }),
         ),
@@ -3443,14 +3615,25 @@ fn code_mode_file_tool_override(
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
 ) -> Result<Option<Value>, String> {
-    if metadata.interaction_mode.as_deref() != Some("code") {
+    let code_mode = metadata.interaction_mode.as_deref() == Some("code");
+    let agentic_task_id = (!code_mode)
+        .then(|| metadata.task_id.as_deref())
+        .flatten()
+        .map(str::trim)
+        .filter(|task_id| !task_id.is_empty());
+    if !code_mode && agentic_task_id.is_none() {
         return Ok(None);
     }
     let state = app.state::<crate::code_mode::CodeModeState>();
-    let Some(root) = crate::code_mode::current_root(paths, &state)
-        .map_err(|error| command_error_message(error))?
-    else {
-        return Ok(None);
+    let root = if code_mode {
+        let Some(root) = crate::code_mode::current_root(paths, &state)
+            .map_err(command_error_message)?
+        else {
+            return Ok(None);
+        };
+        root
+    } else {
+        paths.source_root.clone()
     };
     let raw_path = string_arg(args, "path")?;
     let target = match crate::code_mode::path_inside_root(&root, &raw_path) {
@@ -3458,8 +3641,19 @@ fn code_mode_file_tool_override(
         Err(_) => return Ok(None),
     };
     let old_content = fs::read_to_string(&target).unwrap_or_default();
-    let policy = crate::code_mode::current_edit_policy(&state);
-    let proposed = proposed_workspace_content(tool_name, args, &target, &old_content, &state)?;
+    let policy = if code_mode {
+        crate::code_mode::current_edit_policy(&state)
+    } else {
+        crate::code_mode::EditPolicy::Ledger
+    };
+    let proposed = proposed_workspace_content(
+        tool_name,
+        args,
+        &target,
+        &old_content,
+        &state,
+        policy,
+    )?;
     match policy {
         crate::code_mode::EditPolicy::Staging => {
             let diff = crate::code_mode::register_pending_diff_for_target(
@@ -3484,6 +3678,10 @@ fn code_mode_file_tool_override(
             })))
         }
         crate::code_mode::EditPolicy::Ledger => {
+            let provenance = agentic_task_id
+                .map(str::to_string)
+                .or_else(|| metadata.host_message_id.clone())
+                .or_else(|| metadata.request_id.clone());
             let applied = crate::code_mode::apply_workspace_edit(
                 app,
                 paths,
@@ -3491,10 +3689,7 @@ fn code_mode_file_tool_override(
                 &root,
                 &target,
                 proposed,
-                metadata
-                    .host_message_id
-                    .clone()
-                    .or_else(|| metadata.request_id.clone()),
+                provenance,
             )
             .map_err(command_error_message)?;
             Ok(Some(json!({
@@ -3517,13 +3712,14 @@ fn proposed_workspace_content(
     target: &Path,
     old_content: &str,
     state: &crate::code_mode::CodeModeState,
+    policy: crate::code_mode::EditPolicy,
 ) -> Result<String, String> {
     match tool_name {
         "write_file" => string_arg(args, "content"),
         "write_file_chunked" => {
             let chunk = string_arg(args, "content")?;
             let mode = string_arg(args, "mode")?;
-            if crate::code_mode::current_edit_policy(state) == crate::code_mode::EditPolicy::Staging {
+            if policy == crate::code_mode::EditPolicy::Staging {
                 let key = target.to_string_lossy().to_string();
                 return crate::code_mode::assemble_staged_chunk(
                     state,
@@ -3580,8 +3776,8 @@ fn command_error_message(error: CommandError) -> String {
         | CommandError::InferenceFailed(message)
         | CommandError::ModelProfileFailed(message)
         | CommandError::EmbeddingFailed(message)
-        | CommandError::ChatFailed(message)
         | CommandError::TaskBoardFailed(message)
+        | CommandError::SubagentExecutionUnavailable(message)
         | CommandError::CompactFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SlashCommandFailed(message)
@@ -3598,7 +3794,10 @@ fn command_error_message(error: CommandError) -> String {
         | CommandError::SecretVaultFailed(message)
         | CommandError::SecretSessionFailed(message)
         | CommandError::LogsFailed(message)
-        | CommandError::ParserProfileFailed(message) => message,
+        | CommandError::ParserProfileFailed(message)
+        | CommandError::SoulRegistryFailed(message)
+        | CommandError::SkillFailed(message)
+        | CommandError::McpFailed(message) => message,
     }
 }
 
@@ -4582,7 +4781,10 @@ async fn run_command_tool_result_parts(
 ) -> ToolResultParts {
     match run_command(app, paths, args, metadata).await {
         Ok(output) => tool_result_parts_from_run_tool_result("run_command", Ok(output), vault),
-        Err(error) => agent_subprocess_error_tool_result_parts(error),
+        Err(RunCommandError::AgentSubprocess(error)) => {
+            agent_subprocess_error_tool_result_parts(error)
+        }
+        Err(RunCommandError::Flint(error)) => flint_error_tool_result_parts(error, vault),
     }
 }
 
@@ -4591,11 +4793,20 @@ async fn run_command(
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
-) -> Result<Value, crate::agent_subprocess::AgentSubprocessError> {
+) -> Result<Value, RunCommandError> {
     use tauri::Manager;
-    let command_line = string_arg(args, "command")
-        .map_err(crate::agent_subprocess::AgentSubprocessError::Runtime)?;
+    let command_line = string_arg(args, "command").map_err(|error| {
+        RunCommandError::AgentSubprocess(crate::agent_subprocess::AgentSubprocessError::Runtime(
+            error,
+        ))
+    })?;
     let cwd = effective_run_command_cwd(args, paths);
+    let requested_runtime = args
+        .get("runtime")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("flint")
+        .to_ascii_lowercase();
     // F3/18e: route this subprocess's network traffic through the loopback egress
     // checkpoint. The parent environment is inherited as-is; only the proxy vars
     // are added (empty until the proxy has bound a port).
@@ -4606,59 +4817,198 @@ async fn run_command(
     if crate::agent_subprocess::provenance_for_origin(metadata_origin(metadata))
         .is_agent_raw_shell()
     {
-        let output = crate::agent_subprocess::spawn_agent_shell(
-            command_line.clone(),
-            cwd.clone(),
-            proxy_env,
-        )
-        .await?;
+        if matches!(requested_runtime.as_str(), "powershell" | "pwsh") {
+            if metadata.user_explicit_verbatim_shell != Some(true) {
+                return Err(RunCommandError::AgentSubprocess(
+                    crate::agent_subprocess::AgentSubprocessError::Runtime(
+                        "PowerShell is an explicit fallback lane and requires a user-selected verbatim-shell action; Flint never falls through automatically".to_string(),
+                    ),
+                ));
+            }
+            let output = crate::agent_subprocess::spawn_agent_shell(
+                command_line.clone(), cwd.clone(), proxy_env,
+            ).await?;
+            let mut value = build_run_command_output(
+                &command_line, &output.runtime, &cwd, output.exit_code,
+                output.stdout, output.stderr,
+            );
+            if let Some(object) = value.as_object_mut() {
+                object.insert("containment".to_string(), json!(output.containment));
+                object.insert("nativeExitCode".to_string(), json!(output.native_exit_code));
+            }
+            return Ok(value);
+        }
+        let flint_command = command_line.clone();
+        let flint_cwd = cwd.clone();
+        let config_dir = paths.config.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            crate::flint::execute(&flint_command, &flint_cwd, &config_dir, &proxy_env)
+        })
+        .await
+        .map_err(|error| {
+            RunCommandError::AgentSubprocess(
+                crate::agent_subprocess::AgentSubprocessError::Runtime(format!(
+                    "Flint worker failed: {error}"
+                )),
+            )
+        })?
+        .map_err(RunCommandError::Flint)?;
+        let semantics = crate::tool_semantics::command_execution_view(&output.evidence);
         let mut value = build_run_command_output(
             &command_line,
-            &output.runtime,
+            "flint",
             &cwd,
-            output.exit_code,
+            Some(output.shell_exit_code),
             output.stdout,
             output.stderr,
         );
         if let Some(object) = value.as_object_mut() {
-            object.insert("containment".to_string(), json!(output.containment));
-            if let Some(warning) = output.containment_warning {
-                object.insert("containmentWarning".to_string(), json!(warning));
-            }
+            object.insert("containment".to_string(), json!("flint-effects+agent-default-windows-restricted-token"));
+            object.insert("nativeExitCode".to_string(), json!(output.native_exit_code));
+            object.insert("__flintRawStdout".to_string(), json!(output.raw_stdout));
+            object.insert("__flintRawStderr".to_string(), json!(output.raw_stderr));
+            object.insert(
+                crate::tool_semantics::SEMANTICS_RESULT_KEY.to_string(),
+                serde_json::to_value(semantics).unwrap_or(Value::Null),
+            );
         }
         return Ok(value);
     }
 
-    let mut parts = command_line.split_whitespace().collect::<Vec<_>>();
-    let Some(program) = parts.first().copied() else {
-        return Err(crate::agent_subprocess::AgentSubprocessError::Runtime(
-            "empty command".to_string(),
-        ));
-    };
-    let args_vec = parts
-        .drain(1..)
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
+    let (program, args_vec) = split_trusted_command_line(&command_line)?;
 
-    let output = tokio::process::Command::new(program)
+    let output = tokio::process::Command::new(&program)
         .args(&args_vec)
         .current_dir(&cwd)
         .envs(proxy_env)
         .output()
         .await
         .map_err(|error| {
-            crate::agent_subprocess::AgentSubprocessError::Runtime(format!(
-                "command failed: {error}"
-            ))
+            RunCommandError::AgentSubprocess(
+                crate::agent_subprocess::AgentSubprocessError::Runtime(format!(
+                    "command failed: {error}"
+                )),
+            )
         })?;
     Ok(build_run_command_output(
         &command_line,
-        program,
+        &program,
         &cwd,
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).to_string(),
         String::from_utf8_lossy(&output.stderr).to_string(),
     ))
+}
+
+fn split_trusted_command_line(
+    command_line: &str,
+) -> Result<(String, Vec<String>), crate::agent_subprocess::AgentSubprocessError> {
+    if command_line.trim().is_empty() {
+        return Err(crate::agent_subprocess::AgentSubprocessError::Runtime(
+            "empty command".to_string(),
+        ));
+    }
+    command_parts_from_vec(split_command_line_platform(command_line))
+}
+
+#[cfg(windows)]
+fn split_command_line_platform(command_line: &str) -> Vec<String> {
+    use std::{
+        ffi::{c_void, OsStr, OsString},
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+    use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
+
+    let wide = OsStr::new(command_line)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut argc = 0;
+    let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+    if argv.is_null() {
+        return portable_split_command_line(command_line);
+    }
+    let mut parts = Vec::with_capacity(argc as usize);
+    for index in 0..argc as isize {
+        let ptr = unsafe { *argv.offset(index) };
+        if ptr.is_null() {
+            continue;
+        }
+        let mut len = 0usize;
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        parts.push(OsString::from_wide(slice).to_string_lossy().to_string());
+    }
+    unsafe {
+        let _ = LocalFree(argv.cast::<c_void>());
+    }
+    parts
+}
+
+#[cfg(not(windows))]
+fn split_command_line_platform(command_line: &str) -> Vec<String> {
+    portable_split_command_line(command_line)
+}
+
+fn portable_split_command_line(command_line: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    let mut chars = command_line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(ch);
+                started = true;
+            }
+            ch if Some(ch) == quote => {
+                quote = None;
+                started = true;
+            }
+            '\\' if quote != Some('\'') => {
+                if let Some(next) = chars.peek().copied() {
+                    if next == '"' || next == '\'' || next == '\\' {
+                        current.push(next);
+                        chars.next();
+                    } else {
+                        current.push(ch);
+                    }
+                } else {
+                    current.push(ch);
+                }
+                started = true;
+            }
+            ch if ch.is_whitespace() && quote.is_none() => {
+                if started {
+                    parts.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            ch => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        parts.push(current);
+    }
+    parts
+}
+
+fn command_parts_from_vec(
+    mut parts: Vec<String>,
+) -> Result<(String, Vec<String>), crate::agent_subprocess::AgentSubprocessError> {
+    if parts.first().is_none_or(String::is_empty) {
+        return Err(crate::agent_subprocess::AgentSubprocessError::Runtime(
+            "empty command".to_string(),
+        ));
+    }
+    let program = parts.remove(0);
+    Ok((program, parts))
 }
 
 fn build_run_command_output(
@@ -4812,13 +5162,35 @@ fn build_tool_coverage_incomplete_payload(
     })
 }
 
+/// Lossy display redaction (keyword/URL pass) for tool output. Bucket 2 only:
+/// human/UI/log/evidence surfaces. Never feed the result back to the model —
+/// `[REDACTED_*]` tokens are irreversible and corrupt edit round-trips.
 fn sanitize_tool_output(mut output: Value) -> Value {
     sanitize_json_value(&mut output);
     output
 }
 
+/// Lossy display redaction for tool error text. Bucket 2 only (see
+/// `sanitize_tool_output`).
 fn sanitize_tool_error(error: &str) -> String {
     sanitize_content(error)
+}
+
+/// Clone tool-result parts and apply the lossy display redaction for
+/// human/UI/log/evidence sinks. The model-facing `parts` stay exact (vault
+/// handles only).
+fn display_redacted_parts(parts: &ToolResultParts) -> ToolResultParts {
+    let mut display = parts.clone();
+    display.output = display.output.take().map(sanitize_tool_output);
+    display.error = display
+        .error
+        .take()
+        .map(|error| sanitize_tool_error(&error));
+    display.stderr = display
+        .stderr
+        .take()
+        .map(|stderr| sanitize_tool_error(&stderr));
+    display
 }
 
 fn sanitized_tool_arguments(arguments: &BTreeMap<String, Value>) -> Value {
@@ -4827,7 +5199,11 @@ fn sanitized_tool_arguments(arguments: &BTreeMap<String, Value>) -> Value {
     value
 }
 
-fn build_tool_observation(
+/// D5 (evidence-pipeline spec): `arguments` below pass through
+/// `sanitize_json_value` while the sibling `commandRan` observation's
+/// `command` passes through `sanitize_content` — never join the two records
+/// by command string; use `toolCallId` (timestamp equality as legacy fallback).
+pub(crate) fn build_tool_observation(
     tool_name: &str,
     tool_call_id: &str,
     arguments: &BTreeMap<String, Value>,
@@ -4836,24 +5212,74 @@ fn build_tool_observation(
     error: Option<String>,
     timestamp: &str,
 ) -> Value {
-    let (output_summary, output_size_chars, output_truncated) = output
+    // Observations are persisted display/evidence records: apply the lossy
+    // display redaction here, at the sink — the model-facing result stays exact.
+    let display_output = output.map(sanitize_tool_output);
+    // A4 (evidence-pipeline spec): the raw `output` object is compacted away
+    // below, so retrieval-coverage evidence must be lifted out and persisted
+    // compactly or the evidence extractor can never see incomplete coverage.
+    let coverage_compact = display_output
+        .as_ref()
+        .and_then(|value| value.get("coverage"))
+        .map(compact_coverage_for_observation);
+    let (output_summary, output_size_chars, output_truncated) = display_output
         .as_ref()
         .map(compact_observation_output)
         .unwrap_or_default();
-    json!({
+    let mut observation = json!({
         "type": "tool_executed",
         "toolName": tool_name,
         "toolCallId": tool_call_id,
         "arguments": sanitized_tool_arguments(arguments),
         "ok": ok,
         "outputSummary": output_summary,
-        "errorSummary": error.map(|value| cap_observation_text(&value).0),
+        "errorSummary": error.map(|value| cap_observation_text(&sanitize_tool_error(&value)).0),
         "size": {
             "outputChars": output_size_chars,
             "outputTruncated": output_truncated,
         },
         "rawDetailRef": Value::Null,
         "timestamp": timestamp,
+    });
+    if let (Some(coverage), Some(object)) = (coverage_compact, observation.as_object_mut()) {
+        object.insert("coverage".to_string(), coverage);
+    }
+    observation
+}
+
+/// Compact projection of a `ToolCoverageResult` for the persisted observation:
+/// the completeness flag plus a capped list of skips (path/reason/size only —
+/// no payloads). Sized for JSONL, not display.
+fn compact_coverage_for_observation(coverage: &Value) -> Value {
+    const MAX_PERSISTED_SKIPS: usize = 20;
+    let complete = coverage
+        .get("complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let skips = coverage
+        .get("skips")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total_skips = skips.len();
+    let compact_skips = skips
+        .iter()
+        .take(MAX_PERSISTED_SKIPS)
+        .map(|skip| {
+            json!({
+                "path": skip.get("path").cloned().unwrap_or(Value::Null),
+                "reason": skip.get("reason").cloned().unwrap_or(Value::Null),
+                "sizeBytes": skip.get("sizeBytes").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        // `ok` is carried so the compact record round-trips into
+        // ToolCoverageResult (its `ok` field has no serde default).
+        "ok": coverage.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        "complete": complete,
+        "skips": compact_skips,
+        "skippedCount": total_skips,
     })
 }
 
@@ -4900,7 +5326,11 @@ fn build_status_update_observation(
     let message = if ok {
         format!("{tool_name} completed")
     } else {
-        format!("{tool_name} failed: {}", error.unwrap_or("unknown error"))
+        // Display/evidence sink: lossy-redact the (vault-handled) error text.
+        format!(
+            "{tool_name} failed: {}",
+            sanitize_content(error.unwrap_or("unknown error"))
+        )
     };
     json!({
         "type": "statusUpdate",
@@ -4911,7 +5341,14 @@ fn build_status_update_observation(
     })
 }
 
-fn build_command_observation(
+/// D5 (evidence-pipeline spec): `command` below passes through
+/// `sanitize_content` while the paired `tool_executed` observation's
+/// `arguments` pass through `sanitize_json_value` — the two strings can
+/// diverge on secret-looking tokens. NEVER join the two records by command
+/// string; `toolCallId` is the sanctioned join key (timestamp equality is the
+/// legacy fallback for logs written before toolCallId existed here).
+pub(crate) fn build_command_observation(
+    tool_call_id: &str,
     arguments: &BTreeMap<String, Value>,
     output: Option<&Value>,
     ok: bool,
@@ -4924,19 +5361,25 @@ fn build_command_observation(
     let output = output.unwrap_or(&Value::Null);
     let exit_code = command_exit_code(output);
     let failed = !ok || exit_code.is_some_and(|code| code != 0);
-    let stdout = output
-        .get("stdout")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let stderr = output
-        .get("stderr")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (stdout_summary, stdout_chars, stdout_truncated) = cap_observation_text(stdout);
-    let (stderr_summary, stderr_chars, stderr_truncated) = cap_observation_text(stderr);
+    // Display/evidence sink: lossy-redact the (vault-handled) stream text.
+    let stdout = sanitize_content(
+        output
+            .get("stdout")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let stderr = sanitize_content(
+        output
+            .get("stderr")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let (stdout_summary, stdout_chars, stdout_truncated) = cap_observation_text(&stdout);
+    let (stderr_summary, stderr_chars, stderr_truncated) = cap_observation_text(&stderr);
     Some(json!({
         "type": "commandRan",
         "origin": "agent",
+        "toolCallId": tool_call_id,
         "command": sanitize_content(command),
         "cwd": output.get("cwd").and_then(Value::as_str).unwrap_or_default(),
         "runtime": output.get("runtime").and_then(Value::as_str).unwrap_or_default(),
@@ -5294,13 +5737,20 @@ fn write_file(
 ) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let content = string_arg(args, "content")?;
-    let mode = if chunked { Some(string_arg(args, "mode")?) } else { None };
+    let mode = if chunked {
+        Some(string_arg(args, "mode")?)
+    } else {
+        None
+    };
     if chunked && !matches!(mode.as_deref(), Some("start" | "append" | "finish")) {
         return Err(format!(
             "write_file_chunked: unsupported mode {}",
             mode.unwrap_or_default()
         ));
     }
+    // Before-image for the semantic edit view (display-only diff card). A
+    // non-UTF8 or unreadable existing file simply yields no diff body.
+    let old_content = fs::read_to_string(&path).ok();
     if chunked && matches!(mode.as_deref(), Some("append" | "finish")) {
         fs::OpenOptions::new()
             .create(true)
@@ -5314,7 +5764,17 @@ fn write_file(
         }
         fs::write(&path, &content).map_err(|error| format!("write file: {error}"))?;
     }
-    Ok(json!({ "path": path, "bytesWritten": content.len() }))
+    let new_content = fs::read_to_string(&path).unwrap_or_else(|_| content.clone());
+    let semantics = crate::tool_semantics::file_edit_view(
+        &path.to_string_lossy(),
+        old_content.as_deref(),
+        &new_content,
+    );
+    Ok(json!({
+        "path": path,
+        "bytesWritten": content.len(),
+        crate::tool_semantics::SEMANTICS_RESULT_KEY: semantics,
+    }))
 }
 
 fn edit_file(_paths: &CodeDwellerPaths, args: &BTreeMap<String, Value>) -> Result<Value, String> {
@@ -5337,7 +5797,16 @@ fn edit_file(_paths: &CodeDwellerPaths, args: &BTreeMap<String, Value>) -> Resul
     }
     let updated = content.replacen(old_string.as_str(), new_string.as_str(), 1);
     fs::write(&path, &updated).map_err(|e| format!("write file: {e}"))?;
-    Ok(json!({ "path": path, "bytesWritten": updated.len() }))
+    let semantics = crate::tool_semantics::file_edit_view(
+        &path.to_string_lossy(),
+        Some(&content),
+        &updated,
+    );
+    Ok(json!({
+        "path": path,
+        "bytesWritten": updated.len(),
+        crate::tool_semantics::SEMANTICS_RESULT_KEY: semantics,
+    }))
 }
 
 fn list_directory(args: &BTreeMap<String, Value>) -> Result<Value, String> {
@@ -6046,11 +6515,217 @@ fn task_board_status(
     }))
 }
 
+/// C2 (evidence-pipeline spec): REVIEWER's window into a task's persisted
+/// observation log — the truthful `commandRan`/`tool_executed` records — so
+/// "verify claims with your own read tools" is a keepable promise for command
+/// evidence. Read-only; returns the renderer-compacted (summaries, never raw
+/// payloads) records, which were already display-redacted at write time.
+///
+/// Scope enforcement (never trusted from the model): the requested task must
+/// be the bound task itself or a task in its prerequisite/parent chain —
+/// the task it waits on, tasks waiting on it, its parent, or a sibling under
+/// the same parent (the failure lane reviews prereqs of siblings).
+fn read_task_observations(
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    const DEFAULT_TAIL: usize = 50;
+    const MAX_TAIL: usize = 200;
+
+    let requested_id = args
+        .get("task_id")
+        .or_else(|| args.get("taskId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "read_task_observations requires a task_id".to_string())?;
+    let bound_id = metadata
+        .task_id
+        .as_deref()
+        .ok_or_else(|| "read_task_observations requires a bound task context".to_string())?;
+
+    if requested_id != bound_id {
+        let tasks = crate::task_board::read_tasks(paths).map_err(|error| format!("{error:?}"))?;
+        let find = |id: &str| tasks.iter().find(|task| task.task_id == id);
+        let parent_of = |id: &str| -> Option<String> {
+            find(id)
+                .and_then(|task| task.agentic.as_ref())
+                .and_then(|meta| meta.parent_task_id.clone())
+        };
+        let bound_parent = parent_of(bound_id);
+        let requested_parent = parent_of(requested_id);
+        let bound_waits_on = find(bound_id).and_then(|task| task.waiting_for_prerequisite.clone());
+        let requested_waits_on =
+            find(requested_id).and_then(|task| task.waiting_for_prerequisite.clone());
+        let in_chain = bound_parent.as_deref() == Some(requested_id)
+            || requested_parent.as_deref() == Some(bound_id)
+            || (bound_parent.is_some() && bound_parent == requested_parent)
+            || bound_waits_on.as_deref() == Some(requested_id)
+            || requested_waits_on.as_deref() == Some(bound_id);
+        if !in_chain {
+            return Err(format!(
+                "read_task_observations: task {requested_id} is not in the review scope of {bound_id}"
+            ));
+        }
+    }
+
+    let type_filter = args
+        .get("types")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|types| !types.is_empty());
+    let tail = args
+        .get("tail")
+        .and_then(Value::as_u64)
+        .map(|value| (value as usize).min(MAX_TAIL))
+        .unwrap_or(DEFAULT_TAIL);
+
+    let all = crate::task_board::read_observations(paths, requested_id)
+        .map_err(|error| format!("{error:?}"))?;
+    let total = all.len();
+    let filtered = all
+        .into_iter()
+        .filter(|obs| match &type_filter {
+            Some(types) => obs
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|obs_type| types.iter().any(|wanted| wanted == obs_type)),
+            None => true,
+        })
+        .collect::<Vec<_>>();
+    let matched = filtered.len();
+    let tailed = filtered
+        .into_iter()
+        .skip(matched.saturating_sub(tail))
+        .collect::<Vec<_>>();
+
+    Ok(json!({
+        "taskId": requested_id,
+        "totalObservations": total,
+        "matchedObservations": matched,
+        "returnedObservations": tailed.len(),
+        "observations": tailed,
+    }))
+}
+
+/// Internal progress-only tools that never touch the filesystem or network and
+/// carry no completion criteria. They run directly, bypassing the permission
+/// classification/broker path entirely (see the run-tool dispatcher), so no
+/// permissionRequested/permissionGranted event is ever emitted for them.
+fn is_internal_progress_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "plan_task_update")
+}
+
+/// Validate one `{ taskId, status }` update from a field accessor. Accepts the
+/// `task_id` alias. Returns the normalized `(taskId, status)` or a descriptive
+/// error — callers validate every update before any event is emitted.
+fn validate_plan_task_update<'a>(
+    get: impl Fn(&str) -> Option<&'a Value>,
+) -> Result<(String, String), String> {
+    let task_id = get("taskId")
+        .or_else(|| get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "plan_task_update requires a taskId".to_string())?;
+    let status = get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !matches!(status, "in_progress" | "done") {
+        return Err(format!(
+            "plan_task_update status must be \"in_progress\" or \"done\", got \"{status}\""
+        ));
+    }
+    Ok((task_id.to_string(), status.to_string()))
+}
+
+/// PLAN-GATE-001: mark plan task(s) in_progress/done during the Implementing
+/// phase. Permission-free — its only effect is progress event(s) the Plan Tasks
+/// panel renders; it never touches the filesystem.
+///
+/// Accepts the single form `{ "taskId": "task-3", "status": "done" }` (with the
+/// `task_id` alias) or the batch form `{ "updates": [ { ... }, ... ] }`. Every
+/// update is validated up front; if any entry is invalid the whole call fails
+/// and no `planTaskUpdated` event is emitted.
+fn plan_task_update(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    let mut updates: Vec<(String, String)> = Vec::new();
+    if let Some(batch) = args.get("updates") {
+        let entries = batch
+            .as_array()
+            .ok_or_else(|| "plan_task_update `updates` must be an array".to_string())?;
+        if entries.is_empty() {
+            return Err("plan_task_update `updates` must not be empty".to_string());
+        }
+        for entry in entries {
+            let object = entry.as_object().ok_or_else(|| {
+                "each plan_task_update in `updates` must be an object".to_string()
+            })?;
+            updates.push(validate_plan_task_update(|key| object.get(key))?);
+        }
+    } else {
+        updates.push(validate_plan_task_update(|key| args.get(key))?);
+    }
+
+    // All updates validated — emit one incremental event per update so the
+    // existing store reducer applies them one at a time.
+    let plan_id_arg = args
+        .get("planId")
+        .or_else(|| args.get("plan_id"))
+        .and_then(Value::as_str);
+    let task_registry = app.state::<crate::plan_gate::PlanTaskRegistry>();
+    let plan_id = task_registry.resolve_plan_id(plan_id_arg)?;
+    let request_id = task_registry.request_id(&plan_id);
+    let tasks = task_registry.apply_updates(&plan_id, &updates)?;
+
+    for (task_id, status) in &updates {
+        let _ = emit_execution_event(
+            app,
+            paths,
+            &ExecutionEvent {
+                event_type: ExecutionEventType::PlanTaskUpdated,
+                payload: json!({
+                    "planId": &plan_id,
+                    "requestId": &request_id,
+                    "taskId": task_id,
+                    "status": status,
+                }),
+            },
+        );
+    }
+    let applied: Vec<Value> = updates
+        .iter()
+        .map(|(task_id, status)| json!({ "taskId": task_id, "status": status }))
+        .collect();
+    let remaining: Vec<Value> = tasks
+        .into_iter()
+        .filter(|task| task.status != "done")
+        .map(|task| json!({ "taskId": task.id, "label": task.label, "status": task.status }))
+        .collect();
+    Ok(json!({ "ok": true, "planId": plan_id, "updates": applied, "remainingTasks": remaining }))
+}
+
 pub(crate) fn registry() -> Vec<ToolDefinition> {
-    TOOL_NAMES
+    let mut definitions: Vec<ToolDefinition> = TOOL_NAMES
         .iter()
         .map(|name| tool_definition(name))
-        .collect()
+        .collect();
+    // MCP tools discovered from connected user-configured servers join the
+    // registry as first-class entries so the schema prompt, validation,
+    // repair, and permission pipeline all see them without special cases.
+    definitions.extend(crate::mcp::mcp_tool_definitions());
+    definitions
 }
 
 fn tool_definition(name: &str) -> ToolDefinition {
@@ -6216,29 +6891,23 @@ fn tool_definition(name: &str) -> ToolDefinition {
                 (
                     "command",
                     "string",
-                    r#"Shell command to execute in a Windows PowerShell session.
+                    r#"Command to execute in Flint, Code Dweller's deterministic batch shell.
 
-This environment is Windows - do NOT use bash syntax.
+Use the Bash/POSIX-shaped subset: pipelines, `&&`, `||`, `;`, `!`, `<`, `>`, `>>`, `2>`, `2>&1`, `&>`, single/double quotes, backslash escapes, `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:=default}`, `${VAR:+alternate}`, `${#VAR}`, `$(command)`, `$((arithmetic))`, and `*`/`?` globs.
 
-PowerShell differences from bash you must follow:
+Builtins include cd, pwd, echo, printf, test, export, unset, ls, cat, mkdir, rm, cp, mv, touch, head, tail, wc, sort, uniq, grep, sed substitution, and simple awk field printing. Manifested developer tools include git, cargo, rustc, bun, node, python, and rg when installed.
 
-* Chain commands with `;` or a newline, not `&&`
-* List files with `Get-ChildItem` or `dir`, not `ls`
-* Read files with `Get-Content`, not `cat`
-* Copy files with `Copy-Item`, not `cp`
-* Remove files with `Remove-Item`, not `rm`
-* Environment variables: `$env:VAR_NAME`, not `$VAR_NAME`
-* String escape character is backtick (`) inside double-quoted strings, not backslash
-* To check if the last command succeeded: `$LASTEXITCODE -eq 0`
-
-Write PowerShell cmdlets or CMD commands only.
-Do not use bash builtins, bash flags, POSIX-style paths, or Unix shell operators.
-Use Windows path separators unless the tool being invoked specifically expects forward slashes."#,
+Unsupported control flow, functions, arrays, here-documents, process substitution, eval, and advanced parameter patterns return a structured error; rewrite with supported syntax or separate tool calls. Never emit PowerShell or CMD syntax."#,
                 ),
                 (
                     "cwd",
                     "string",
                     "Absolute Windows path for the working directory.\nUse the current workspace root or one of its existing subdirectories.\nOmit only when the tool should use its default working directory.\nThe directory must already exist - this tool does not create it.",
+                ),
+                (
+                    "runtime",
+                    "string",
+                    r#"Optional execution lane. Omit or use "flint" for the deterministic agent shell. "powershell" is a user-selected verbatim fallback only and never receives automatic fallthrough from a Flint rejection."#,
                 ),
             ],
             "high",
@@ -6428,6 +7097,28 @@ Use Windows path separators unless the tool being invoked specifically expects f
             "low",
             false,
         ),
+        "read_task_observations" => (
+            vec!["task_id"],
+            vec![
+                (
+                    "task_id",
+                    "string",
+                    "Task id whose persisted observation log to read. Must be the task under review or a task in its prerequisite/parent chain.",
+                ),
+                (
+                    "types",
+                    "array",
+                    r#"Optional observation-type filter, e.g. ["commandRan"] for command execution records (command, exit code, output summaries) or ["tool_executed"] for tool call records. Omit for all types."#,
+                ),
+                (
+                    "tail",
+                    "number",
+                    "Maximum number of most-recent matching observations to return. Defaults to 50; capped at 200.",
+                ),
+            ],
+            "low",
+            false,
+        ),
         "knowledge_search" => (
             vec!["query"],
             vec![
@@ -6540,7 +7231,7 @@ Use Windows path separators unless the tool being invoked specifically expects f
             vec![(
                 "url",
                 "string",
-                "Full URL to navigate to, including protocol: https:// or http://.\nThe browser waits for the initial page load before returning.\nAfter navigation the DOM is new - all previous refs are invalid.\nAlways call browser_snapshot after navigating to get fresh refs before using any other browser tools.",
+                "Full URL to navigate to, including protocol: https:// or http://. Web pages only - file://, data:, javascript:, and other non-web schemes are refused (to read a local file, use the read_file tool instead).\nThe browser waits for the initial page load before returning.\nAfter navigation the DOM is new - all previous refs are invalid.\nAlways call browser_snapshot after navigating to get fresh refs before using any other browser tools.",
             )],
             "low",
             true,
@@ -6569,6 +7260,16 @@ To interact with a search input field already on a page, use browser_fill follow
             true,
         ),
         "browser_screenshot" | "browser_snapshot" => (Vec::new(), Vec::new(), "low", false),
+        "browser_eval" => (
+            vec!["expression"],
+            vec![(
+                "expression",
+                "string",
+                "JavaScript expression to evaluate in the current managed browser page.\nUse this when DOM refs are insufficient for inspecting runtime state or diagnosing a page.\nThe return value must be JSON-serializable.\nThis can execute arbitrary page-context code and therefore requires explicit debug-evaluation permission.\nExamples: 'document.title', 'document.querySelectorAll(\".card\").length', 'JSON.stringify(localStorage)'.",
+            )],
+            "high",
+            false,
+        ),
         "browser_click" => (
             vec!["ref"],
             vec![
@@ -6739,6 +7440,33 @@ Omit for non-keyboard actions (click, fill, select, scroll, hover)."#,
             false,
         ),
         "echo_test" => (Vec::new(), Vec::new(), "low", false),
+        "plan_task_update" => (
+            Vec::new(),
+            vec![
+                (
+                    "planId",
+                    "string",
+                    r#"Optional accepted plan id. Usually omit this: the runtime targets the active plan checklist. Provide only when asked to disambiguate."#,
+                ),
+                (
+                    "taskId",
+                    "string",
+                    r#"Single-update form: plan task id from the accepted plan's task list, e.g. "task-2". Provide alongside "status"."#,
+                ),
+                (
+                    "status",
+                    "string",
+                    r#"Single-update form: new status for the task, "in_progress" or "done"."#,
+                ),
+                (
+                    "updates",
+                    "array",
+                    r#"Batch form: an array of { "taskId": "task-N", "status": "in_progress" | "done" } objects. Use only to reconcile several tasks that were completed in one physical edit/build pass; prefer the single form for live per-task progress."#,
+                ),
+            ],
+            "low",
+            false,
+        ),
         _ => (Vec::new(), Vec::new(), "low", false),
     };
     let requires_permission = !matches!(
@@ -6747,8 +7475,10 @@ Omit for non-keyboard actions (click, fill, select, scroll, hover)."#,
             | "knowledge_query"
             | "knowledge_get_registry"
             | "task_board_status"
+            | "read_task_observations"
             | "cave_tools_search"
             | "echo_test"
+            | "plan_task_update"
     );
     let mut properties = properties;
     if requires_permission {
@@ -7144,6 +7874,147 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn edit_file_embeds_semantics_view_and_extraction_strips_it() {
+        let dir = std::env::temp_dir().join(format!("cd-sem-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+        let paths = CodeDwellerPaths::from_roots(dir.clone(), "test".to_string(), dir.clone());
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!(file.to_string_lossy()));
+        args.insert("old_string".to_string(), json!("beta"));
+        args.insert("new_string".to_string(), json!("BETA\nBETA2"));
+
+        let output = edit_file(&paths, &args).expect("edit succeeds");
+        let semantics = output
+            .get(crate::tool_semantics::SEMANTICS_RESULT_KEY)
+            .expect("semantics embedded in executor result");
+        assert_eq!(semantics["kind"], "fileEdit");
+        assert_eq!(semantics["op"], "modified");
+        assert_eq!(semantics["added"], 2);
+        assert_eq!(semantics["removed"], 1);
+        assert!(semantics["diff"].as_str().unwrap().contains("-beta"));
+        assert!(semantics["diff"].as_str().unwrap().contains("+BETA"));
+
+        // The pipeline strip: the reserved key leaves parts.output exactly once.
+        let mut parts = ToolResultParts {
+            ok: true,
+            output: Some(output),
+            error: None,
+            permission: "allowed".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+        };
+        let extracted = extract_semantics_view(&mut parts).expect("semantics extracted");
+        assert_eq!(extracted["kind"], "fileEdit");
+        assert!(parts
+            .output
+            .as_ref()
+            .unwrap()
+            .get(crate::tool_semantics::SEMANTICS_RESULT_KEY)
+            .is_none());
+        // Second extraction is a no-op (key really is gone).
+        assert!(extract_semantics_view(&mut parts).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn flint_raw_evidence_is_stripped_and_restored_only_for_observation() {
+        let mut parts = ToolResultParts {
+            ok: true,
+            output: Some(json!({
+                "stdout": "shaped",
+                "stderr": "",
+                "__flintRawStdout": "complete raw stream",
+                "__flintRawStderr": "raw diagnostic"
+            })),
+            error: None,
+            permission: "allowed".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: Some(0),
+            stderr: None,
+            recoverable: None,
+        };
+        let evidence = extract_flint_evidence_output(&mut parts).unwrap();
+        assert_eq!(evidence["stdout"], "complete raw stream");
+        assert_eq!(evidence["stderr"], "raw diagnostic");
+        let model = parts.output.unwrap();
+        assert_eq!(model["stdout"], "shaped");
+        assert!(model.get("__flintRawStdout").is_none());
+        assert!(model.get("__flintRawStderr").is_none());
+    }
+
+    #[test]
+    fn flint_typed_errors_are_vaulted_before_model_delivery() {
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let error = crate::flint::FlintError::runtime(
+            crate::flint::FlintErrorCode::IoDenied,
+            "FlintIo rejected token=secret-value-123456789",
+        );
+        let parts = flint_error_tool_result_parts(error, &vault);
+        let serialized = serde_json::to_string(&parts.output).unwrap();
+        assert!(!serialized.contains("secret-value-123456789"));
+        assert!(!parts.error.unwrap().contains("secret-value-123456789"));
+        assert_eq!(parts.error_kind.as_deref(), Some("flint-io-denied"));
+    }
+
+    #[test]
+    fn write_file_semantics_marks_new_file_created() {
+        let dir = std::env::temp_dir().join(format!("cd-sem-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fresh.txt");
+        let paths = CodeDwellerPaths::from_roots(dir.clone(), "test".to_string(), dir.clone());
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!(file.to_string_lossy()));
+        args.insert("content".to_string(), json!("one\ntwo\n"));
+
+        let output = write_file(&paths, &args, false).expect("write succeeds");
+        let semantics = &output[crate::tool_semantics::SEMANTICS_RESULT_KEY];
+        assert_eq!(semantics["kind"], "fileEdit");
+        assert_eq!(semantics["op"], "created");
+        assert_eq!(semantics["added"], 2);
+        assert_eq!(semantics["removed"], 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plan_task_update_single_validates_and_accepts_alias() {
+        let single = serde_json::json!({ "taskId": "task-3", "status": "done" });
+        let (id, status) = validate_plan_task_update(|k| single.get(k)).unwrap();
+        assert_eq!(id, "task-3");
+        assert_eq!(status, "done");
+
+        let aliased = serde_json::json!({ "task_id": " task-4 ", "status": "in_progress" });
+        let (id, status) = validate_plan_task_update(|k| aliased.get(k)).unwrap();
+        assert_eq!(id, "task-4");
+        assert_eq!(status, "in_progress");
+    }
+
+    #[test]
+    fn plan_task_update_rejects_bad_status_and_missing_id() {
+        let bad_status = serde_json::json!({ "taskId": "task-3", "status": "queued" });
+        assert!(validate_plan_task_update(|k| bad_status.get(k)).is_err());
+        let missing_id = serde_json::json!({ "status": "done" });
+        assert!(validate_plan_task_update(|k| missing_id.get(k)).is_err());
+    }
+
+    #[test]
+    fn plan_task_update_is_permission_free_and_internal() {
+        assert!(is_internal_progress_tool("plan_task_update"));
+        assert!(!is_internal_progress_tool("write_file"));
+        assert!(!tool_definition("plan_task_update").requires_permission);
+        // Neither single nor batch fields are required; the handler validates.
+        assert!(tool_definition("plan_task_update")
+            .input_schema
+            .required
+            .is_empty());
+    }
+
+    #[test]
     fn no_property_description_equals_key() {
         for tool_name in TOOL_NAMES {
             let definition = tool_definition(tool_name);
@@ -7193,6 +8064,14 @@ mod tests {
         assert!(click_ref.contains("stale"));
         assert!(click_ref.contains("fresh refs"));
 
+        let browser_eval = tool_definition("browser_eval");
+        assert!(BROWSER_TOOL_NAMES.contains(&"browser_eval"));
+        assert_eq!(browser_eval.permission_level, "high");
+        assert!(browser_eval.input_schema.required.contains(&"expression".to_string()));
+        assert!(browser_eval.input_schema.properties["expression"]
+            .description
+            .contains("explicit debug-evaluation permission"));
+
         let knowledge_write = tool_definition("knowledge_write");
         let node_id = &knowledge_write.input_schema.properties["nodeId"].description;
         assert!(node_id.contains("Unique identifier"));
@@ -7223,6 +8102,100 @@ mod tests {
         assert!(
             serialized.contains("{{secret:ref-"),
             "secret was not vaulted to a handle: {serialized}"
+        );
+    }
+
+    #[test]
+    fn model_facing_read_output_preserves_harmless_url_syntax() {
+        // Regression for the racing-os-sim.html corruption: harmless CSS/URL
+        // syntax in read_file output must reach the model-facing tool message
+        // byte-for-byte — no lossy `[REDACTED_*]` tokens.
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let content = "@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap');";
+        let output = json!({ "path": "racing-os-sim.html", "content": content });
+        let parts = tool_result_parts_from_run_tool_result("read_file", Ok(output), &vault);
+        let model_output = parts.output.expect("read_file output");
+        assert_eq!(
+            model_output.get("content").and_then(Value::as_str),
+            Some(content),
+            "model-facing content was altered"
+        );
+        assert!(
+            !serde_json::to_string(&model_output)
+                .unwrap()
+                .contains("[REDACTED"),
+            "lossy redaction token leaked into model-facing output"
+        );
+    }
+
+    #[test]
+    fn low_entropy_keyword_secret_is_vaulted_for_model_and_redacted_for_display() {
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let content = "const api_key = \"hunter2\";\nlet retries = 3;";
+        let output = json!({ "path": "config.js", "content": content });
+        let parts = tool_result_parts_from_run_tool_result("read_file", Ok(output), &vault);
+        let model_content = parts
+            .output
+            .as_ref()
+            .and_then(|value| value.get("content"))
+            .and_then(Value::as_str)
+            .expect("read_file content")
+            .to_string();
+        // Model-facing: reversible handle only — never the raw value, never a
+        // lossy `[REDACTED_*]` token; unrelated code is untouched.
+        assert!(model_content.contains("const api_key = \"{{secret:ref-"));
+        assert!(!model_content.contains("hunter2"));
+        assert!(!model_content.contains("[REDACTED"));
+        assert!(model_content.contains("let retries = 3;"));
+
+        // Display/evidence sink: the raw value never appears; an unvaulted
+        // assignment is lossy-redacted by the display pass.
+        let obs = build_tool_observation(
+            "read_file",
+            "call-1",
+            &BTreeMap::new(),
+            true,
+            parts.output.clone(),
+            None,
+            "2026-07-07T00:00:00Z",
+        );
+        assert!(!obs.to_string().contains("hunter2"));
+        let display = sanitize_tool_output(json!({ "content": "api_key = hunter2" }));
+        let display = display.to_string();
+        assert!(display.contains("[REDACTED_SECRET]"));
+        assert!(!display.contains("hunter2"));
+    }
+
+    #[test]
+    fn edit_flow_does_not_introduce_lossy_redaction_from_harmless_syntax() {
+        // The write/edit continuation path: a write_file result echoing the
+        // harmless syntax stays exact for the model, while the persisted
+        // observation built from it also carries no `[REDACTED_PASSWORD]`
+        // (the authority-aware scrubber leaves it alone).
+        let vault = crate::secret_vault::SecretVault::in_memory_for_test();
+        let content = "family=Orbitron:wght@400;500;700;900&display=swap";
+        let output = json!({ "path": "racing-os-sim.html", "written": true, "content": content });
+        let parts = tool_result_parts_from_run_tool_result("write_file", Ok(output), &vault);
+        assert!(
+            !format!("{:?}", parts).contains("[REDACTED"),
+            "lossy token in model-facing write_file result"
+        );
+
+        let mut args = BTreeMap::new();
+        args.insert("path".to_string(), json!("racing-os-sim.html"));
+        args.insert("new_string".to_string(), json!(content));
+        let obs = build_tool_observation(
+            "edit_file",
+            "call-1",
+            &args,
+            true,
+            parts.output.clone(),
+            None,
+            "2026-07-06T00:00:00Z",
+        );
+        assert!(
+            !obs.to_string().contains("[REDACTED_PASSWORD]"),
+            "observation corrupted harmless syntax"
         );
     }
 
@@ -7844,6 +8817,31 @@ mod tests {
             .contains("Binary"));
     }
 
+    #[test]
+    fn trusted_command_line_split_preserves_quoted_program_and_args() {
+        let (program, args) = split_trusted_command_line(
+            r#""C:\Program Files\Code Dweller\tool.exe" --name "alpha beta" "" C:\plain"#,
+        )
+        .expect("command parses");
+
+        assert_eq!(program, r"C:\Program Files\Code Dweller\tool.exe");
+        assert_eq!(
+            args,
+            vec![
+                "--name".to_string(),
+                "alpha beta".to_string(),
+                String::new(),
+                r"C:\plain".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn trusted_command_line_split_rejects_empty_command() {
+        let error = split_trusted_command_line("   ").expect_err("empty command rejected");
+        assert!(error.to_string().contains("empty command"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn test_run_command_missing_command() {
@@ -7990,14 +8988,14 @@ mod tests {
         args.insert("content".to_string(), json!("api_key=secret-123"));
         args.insert("password".to_string(), json!("secret-password"));
 
+        // Raw (vault-only, model-facing shaped) output goes in; the observation
+        // builder applies the lossy display redaction at the sink.
         let obs = build_tool_observation(
             "write_file",
             "call-1",
             &args,
             true,
-            Some(sanitize_tool_output(
-                json!({"stdout": "bearer_token: token-123"}),
-            )),
+            Some(json!({"stdout": "bearer_token: token-123"})),
             None,
             "2026-06-05T00:00:00Z",
         );
@@ -8325,7 +9323,7 @@ mod tests {
         let mut args = BTreeMap::new();
         assert_eq!(
             run_command_runtime("run_command", &args).as_deref(),
-            Some("powershell")
+            Some("flint")
         );
         args.insert("runtime".to_string(), json!("bash"));
         assert_eq!(
@@ -9226,9 +10224,16 @@ mod tests {
             "stderr": stderr.clone(),
         });
 
-        let obs = build_command_observation(&args, Some(&output), false, "2026-06-27T00:00:00Z")
-            .expect("command observation");
+        let obs = build_command_observation(
+            "call-1",
+            &args,
+            Some(&output),
+            false,
+            "2026-06-27T00:00:00Z",
+        )
+        .expect("command observation");
 
+        assert_eq!(obs["toolCallId"], "call-1");
         assert!(obs.get("stdout").is_none());
         assert!(obs.get("stderr").is_none());
         assert!(obs["stdoutSummary"].as_str().unwrap().len() < stdout.len());
@@ -9306,6 +10311,7 @@ mod tests {
             command_preview: None,
             url: None,
             query: Some(long_query),
+            agent_intent: None,
         };
         let risk_scope = permission_risk_scope(
             "knowledge_query",

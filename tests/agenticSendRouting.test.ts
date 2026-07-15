@@ -22,6 +22,16 @@ import {
 const storeSource = readFileSync("src/stores/chatHistoryStore.ts", "utf-8");
 
 describe("agentic send routing source contracts", () => {
+  test("a welcome-screen send establishes its session before live inference", () => {
+    const sendStart = storeSource.indexOf("sendMessage: async");
+    const ensureSession = storeSource.indexOf("if (!get().incognito) await get().ensureSession();", sendStart);
+    const liveInference = storeSource.indexOf(".startStream(payloadMessages, resolvedParams, requestId", sendStart);
+
+    expect(sendStart).toBeGreaterThanOrEqual(0);
+    expect(ensureSession).toBeGreaterThan(sendStart);
+    expect(liveInference).toBeGreaterThan(ensureSession);
+  });
+
   test("raw queued-task notice text is gone from the send path", () => {
     expect(storeSource).not.toContain("Queued agentic task");
     expect(storeSource).not.toContain('source: "chat-agentic"');
@@ -64,7 +74,8 @@ describe("agentic send routing source contracts", () => {
   test("stage-2 plan output always goes to backend intake", () => {
     expect(storeSource).toContain("buildPlanOnlyInstruction");
     expect(storeSource).toContain("enableTools: false");
-    expect(storeSource).toContain("grammar: AGENTIC_PLAN_JSON_GRAMMAR");
+    expect(storeSource).toContain("agenticPlan: true");
+    expect(storeSource).not.toContain("grammar: AGENTIC_PLAN_JSON_GRAMMAR");
     expect(storeSource).toContain("rawResponse: plannerRoute.kind === \"plan\" ? plannerRoute.planText : planRun.content");
     expect(storeSource).toContain("agenticPlanIntake({");
     expect(storeSource).toContain("describePlanResponse(planResponse)");
@@ -73,6 +84,23 @@ describe("agentic send routing source contracts", () => {
   test("stage-2 length finish is treated as truncation, not plan intake", () => {
     expect(storeSource).toContain("planFinishReason === \"length\" || planFinishReason === \"max_tokens\"");
     expect(storeSource).toContain("the planning inference was truncated before it completed");
+  });
+
+  test("the agentic planning skill enters the planning pipeline, not the attachment path", () => {
+    // AGENTIC-PLAN-ENTRY-001: /agentic-planning must never render planner JSON
+    // as a normal tool-enabled answer — it forces the hidden plan stream.
+    expect(storeSource).toContain("skill.id === AGENTIC_PLANNING_SKILL_ID");
+    expect(storeSource).toContain("forceAgenticPlanning: true");
+    expect(storeSource).toContain('planningMode: "plan" | "direct" = forcePlanning ? "plan" : "direct"');
+  });
+
+  test("plan-first arming is consumed in every mode and survives no-model turns", () => {
+    // PLAN-GATE-001: /plan used to arm, then silently discard the flag outside
+    // caveman mode. The gate is now mode-agnostic and only consumed when a
+    // model is loaded.
+    expect(storeSource).toContain("let planFirstRequested = status.loaded && !forcePlanning && planFirstArmedNow");
+    expect(storeSource).toContain("if (planFirstArmedNow && status.loaded) set({ planFirstArmed: false })");
+    expect(storeSource).not.toContain('mode === "caveman" &&\n      status.loaded &&\n      get().planFirstArmed');
   });
 
   test("status follow-ups append task-board context to the payload only", () => {

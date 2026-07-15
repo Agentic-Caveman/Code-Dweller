@@ -6,6 +6,7 @@ use crate::{
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -32,7 +33,9 @@ pub struct CodeModeState {
     // The active filesystem watcher, and the root it is currently watching.
     // Re-armed only when the watched root changes so a repeated
     // `workspace_tree` call from the same root never spawns a second watcher.
-    watcher: Mutex<Option<notify_debouncer_mini::Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>>>,
+    watcher: Mutex<
+        Option<notify_debouncer_mini::Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>>,
+    >,
     watched_root: Mutex<Option<PathBuf>>,
 }
 
@@ -78,6 +81,17 @@ pub struct WorkspaceTree {
     aggregate_removed: u32,
     truncated: bool,
     limit: usize,
+    total_files: usize,
+    directory_stats: Vec<WorkspaceDirectoryStat>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDirectoryStat {
+    path: String,
+    added: u32,
+    removed: u32,
+    pending: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -113,6 +127,10 @@ pub struct AppliedDiff {
     pub turn_id: Option<String>,
     pub applied_at: String,
     pub existed: bool,
+    #[serde(default)]
+    pub before_hash: String,
+    #[serde(default)]
+    pub after_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,10 +334,9 @@ pub fn reveal_workspace_path(
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let dir = target.parent().unwrap_or(&target);
-        Command::new("xdg-open")
-            .arg(dir)
-            .spawn()
-            .map_err(|error| CommandError::ToolFailed(format!("reveal in file manager: {error}")))?;
+        Command::new("xdg-open").arg(dir).spawn().map_err(|error| {
+            CommandError::ToolFailed(format!("reveal in file manager: {error}"))
+        })?;
     }
     Ok(())
 }
@@ -396,6 +413,85 @@ pub fn read_workspace_file(
     })
 }
 
+/// Reads a produced artifact by absolute path for the Artifacts-card preview.
+///
+/// Unlike `read_workspace_file`, this is deliberately NOT bound to the selected
+/// code-mode workspace root: deliverables live under the agentic output root
+/// (`the_cave`) or, for `source_root_write` tasks, under the source root — and
+/// either can sit outside a user-chosen workspace root, which is exactly the
+/// case where the in-card preview used to fail with "Preview unavailable".
+///
+/// Reads stay confined to those two app-owned output roots. Arbitrary absolute
+/// paths are rejected, so this widens the preview to the run's own output
+/// without opening a general "read any file" surface.
+#[tauri::command]
+pub fn read_output_artifact(
+    paths: State<'_, CodeDwellerPaths>,
+    path: String,
+) -> CommandResult<WorkspaceFileContent> {
+    let target = artifact_within_output_roots(&paths, &path)?;
+    let metadata = fs::metadata(&target)
+        .map_err(|error| CommandError::ToolFailed(format!("read artifact metadata: {error}")))?;
+    let label = target.to_string_lossy().replace('\\', "/");
+    if metadata.len() > MAX_WORKSPACE_PREVIEW_BYTES {
+        return Ok(WorkspaceFileContent {
+            path: label,
+            content: String::new(),
+            read_only: true,
+            too_large: true,
+            size_bytes: metadata.len(),
+            limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+            message: Some(
+                "File too large for full preview. Use \u{201c}Reveal\u{201d} to open it."
+                    .to_string(),
+            ),
+        });
+    }
+    let content = fs::read_to_string(&target)
+        .map_err(|error| CommandError::ToolFailed(format!("read artifact: {error}")))?;
+    Ok(WorkspaceFileContent {
+        path: label,
+        content,
+        read_only: true,
+        too_large: false,
+        size_bytes: metadata.len(),
+        limit_bytes: MAX_WORKSPACE_PREVIEW_BYTES,
+        message: None,
+    })
+}
+
+/// Canonicalizes an absolute artifact path and confirms it lives inside one of
+/// the app-owned output roots (`the_cave` or the source root). Rejects relative
+/// paths, missing files, and anything outside those roots.
+fn artifact_within_output_roots(paths: &CodeDwellerPaths, path: &str) -> CommandResult<PathBuf> {
+    let candidate = PathBuf::from(path);
+    if !candidate.is_absolute() {
+        return Err(CommandError::ToolFailed(
+            "artifact path must be absolute".to_string(),
+        ));
+    }
+    // Deliverables exist on disk, so canonicalize the file itself — this also
+    // collapses any `..` before the containment check (SEC-PATHSAFE-001).
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|error| CommandError::ToolFailed(format!("resolve artifact: {error}")))?;
+    let normalized_target = crate::path_safety::normalize(&canonical.to_string_lossy());
+    for root in [&paths.the_cave, &paths.source_root] {
+        let Ok(canonical_root) = root.canonicalize() else {
+            continue;
+        };
+        if crate::path_safety::is_within(
+            &normalized_target,
+            &crate::path_safety::normalize(&canonical_root.to_string_lossy()),
+        ) {
+            return Ok(canonical);
+        }
+    }
+    Err(CommandError::ToolFailed(
+        "artifact is outside the run output roots".to_string(),
+    ))
+}
+
 #[tauri::command]
 pub fn register_pending_diff(
     app: AppHandle,
@@ -406,7 +502,15 @@ pub fn register_pending_diff(
     let root = require_root(&paths, &state)?;
     let target = path_inside_root(&root, &input.path)?;
     // Manual (frontend-driven) registration carries no assistant turn context.
-    register_pending_diff_for_target(&app, &paths, &state, &root, &target, input.new_content, None)
+    register_pending_diff_for_target(
+        &app,
+        &paths,
+        &state,
+        &root,
+        &target,
+        input.new_content,
+        None,
+    )
 }
 
 pub(crate) fn current_edit_policy(state: &CodeModeState) -> EditPolicy {
@@ -490,12 +594,7 @@ pub(crate) fn pending_diff_for_target(
     target: &Path,
 ) -> Option<PendingDiff> {
     let relative = normalize_relative(root, target);
-    state
-        .pending_diffs
-        .lock()
-        .unwrap()
-        .get(&relative)
-        .cloned()
+    state.pending_diffs.lock().unwrap().get(&relative).cloned()
 }
 
 #[tauri::command]
@@ -585,7 +684,9 @@ pub fn applied_diff_preview(
     let raw = git_no_index_diff(Path::new(&applied.snapshot_path), &target);
     let truncated = raw.chars().count() > MAX_APPLIED_PREVIEW_CHARS;
     let diff = if truncated {
-        raw.chars().take(MAX_APPLIED_PREVIEW_CHARS).collect::<String>()
+        raw.chars()
+            .take(MAX_APPLIED_PREVIEW_CHARS)
+            .collect::<String>()
     } else {
         raw
     };
@@ -789,9 +890,11 @@ fn build_tree(
 ) -> CommandResult<WorkspaceTree> {
     let git_stats = git_diff_stats(root);
     let untracked = git_untracked_paths(root);
-    let (files, truncated) = collect_files(root, pending, &git_stats, &untracked);
+    let (files, total_files) = collect_files(root, pending, &git_stats, &untracked);
+    let truncated = total_files > files.len();
     let branch = git_branch(root);
     let (aggregate_added, aggregate_removed) = aggregate_diff_counts(&git_stats, pending);
+    let directory_stats = aggregate_directory_stats(&git_stats, pending);
     Ok(WorkspaceTree {
         root: root.to_string_lossy().to_string(),
         branch,
@@ -800,7 +903,43 @@ fn build_tree(
         aggregate_removed,
         truncated,
         limit: MAX_TREE_FILES,
+        total_files,
+        directory_stats,
     })
+}
+
+fn aggregate_directory_stats(
+    git_stats: &BTreeMap<String, (u32, u32)>,
+    pending: &BTreeMap<String, PendingDiff>,
+) -> Vec<WorkspaceDirectoryStat> {
+    let mut stats = BTreeMap::<String, (u32, u32, bool)>::new();
+    let mut merge_path = |path: &str, added: u32, removed: u32, is_pending: bool| {
+        let segments = path.split('/').filter(|segment| !segment.is_empty()).collect::<Vec<_>>();
+        for depth in 1..segments.len() {
+            let directory = segments[..depth].join("/");
+            let entry = stats.entry(directory).or_insert((0, 0, false));
+            entry.0 = entry.0.saturating_add(added);
+            entry.1 = entry.1.saturating_add(removed);
+            entry.2 |= is_pending;
+        }
+    };
+    for (path, (added, removed)) in git_stats {
+        merge_path(path, *added, *removed, pending.contains_key(path));
+    }
+    for (path, diff) in pending {
+        if !git_stats.contains_key(path) {
+            merge_path(path, diff.added, diff.removed, true);
+        }
+    }
+    stats
+        .into_iter()
+        .map(|(path, (added, removed, pending))| WorkspaceDirectoryStat {
+            path,
+            added,
+            removed,
+            pending,
+        })
+        .collect()
 }
 
 fn aggregate_diff_counts(
@@ -826,15 +965,15 @@ fn aggregate_diff_counts(
 /// same walker `ripgrep` uses). Directories that are never useful in a code
 /// viewport (`.git`, `node_modules`, `target`, `dist`) are always skipped,
 /// even outside a `.gitignore` rule; everything else defers to gitignore
-/// rules. Stops (and reports `truncated`) at `MAX_TREE_FILES` visible files.
+/// rules. Aggregation happens over the complete walk; only the returned render
+/// list is capped after stable sorting.
 fn collect_files(
     root: &Path,
     pending: &BTreeMap<String, PendingDiff>,
     git_stats: &BTreeMap<String, (u32, u32)>,
     untracked: &std::collections::HashSet<String>,
-) -> (Vec<WorkspaceFileEntry>, bool) {
+) -> (Vec<WorkspaceFileEntry>, usize) {
     let mut files = Vec::new();
-    let mut truncated = false;
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
@@ -858,24 +997,31 @@ fn collect_files(
         if relative.is_empty() {
             continue;
         }
-        if files.len() >= MAX_TREE_FILES {
-            truncated = true;
-            break;
-        }
         let pending_diff = pending.get(&relative);
         let git_diff = git_stats.get(&relative).copied().unwrap_or((0, 0));
+        let has_git_diff = git_stats.contains_key(&relative);
         let is_untracked = untracked.contains(&relative);
         files.push(WorkspaceFileEntry {
             path: relative,
-            added: git_diff.0 + pending_diff.map(|diff| diff.added).unwrap_or(0),
-            removed: git_diff.1 + pending_diff.map(|diff| diff.removed).unwrap_or(0),
+            added: if has_git_diff {
+                git_diff.0
+            } else {
+                pending_diff.map(|diff| diff.added).unwrap_or(0)
+            },
+            removed: if has_git_diff {
+                git_diff.1
+            } else {
+                pending_diff.map(|diff| diff.removed).unwrap_or(0)
+            },
             pending: pending_diff.is_some(),
             untracked: is_untracked,
             modified: !is_untracked && (git_diff.0 > 0 || git_diff.1 > 0),
         });
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
-    (files, truncated)
+    let total_files = files.len();
+    files.truncate(MAX_TREE_FILES);
+    (files, total_files)
 }
 
 /// Untracked file paths (root-relative, `/`-separated) via
@@ -947,7 +1093,8 @@ fn apply_diff(
     // Preserve the stored provenance from when the diff was staged, so a staged
     // edit accepted later still restores with its originating turn.
     let turn_id = diff.turn_id.clone();
-    let applied = apply_workspace_edit(app, paths, state, root, &target, diff.new_content, turn_id)?;
+    let applied =
+        apply_workspace_edit(app, paths, state, root, &target, diff.new_content, turn_id)?;
     emit_code_mode_event(
         app,
         paths,
@@ -974,6 +1121,8 @@ pub(crate) fn apply_workspace_edit(
     let relative = normalize_relative(root, target);
     let existed = target.exists();
     let old_bytes = fs::read(target).unwrap_or_default();
+    let before_hash = content_hash(&old_bytes);
+    let after_hash = content_hash(new_content.as_bytes());
     let old_content = String::from_utf8_lossy(&old_bytes);
     let (added, removed) = diff_counts(&old_content, &new_content);
     let snapshot_path = write_content_snapshot(paths, &relative, &old_bytes)?;
@@ -991,12 +1140,10 @@ pub(crate) fn apply_workspace_edit(
         turn_id,
         applied_at: Local::now().to_rfc3339(),
         existed,
+        before_hash,
+        after_hash,
     };
-    state
-        .applied_diffs
-        .lock()
-        .unwrap()
-        .push(applied.clone());
+    state.applied_diffs.lock().unwrap().push(applied.clone());
     emit_code_mode_event(
         app,
         paths,
@@ -1010,6 +1157,8 @@ pub(crate) fn apply_workspace_edit(
             "hostMessageId": applied.turn_id,
             "appliedAt": applied.applied_at,
             "existed": applied.existed,
+            "beforeHash": applied.before_hash,
+            "afterHash": applied.after_hash,
         }),
     )?;
     Ok(applied)
@@ -1023,14 +1172,21 @@ fn undo_applied_diff_inner(
     path: &str,
 ) -> CommandResult<AppliedDiff> {
     let applied = {
-        let mut applied = state.applied_diffs.lock().unwrap();
+        let applied = state.applied_diffs.lock().unwrap();
         let index = applied
             .iter()
             .rposition(|diff| diff.path == path)
             .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
-        applied.remove(index)
+        applied[index].clone()
     };
     let target = path_inside_root(root, &applied.path)?;
+    let current_bytes = fs::read(&target).unwrap_or_default();
+    if applied_undo_conflicts(&applied, &current_bytes) {
+        return Err(CommandError::ToolFailed(format!(
+            "refusing to undo {} because it changed after the recorded write",
+            applied.path
+        )));
+    }
     let snapshot_bytes = fs::read(&applied.snapshot_path)
         .map_err(|error| CommandError::ToolFailed(format!("read applied snapshot: {error}")))?;
     if applied.existed {
@@ -1038,12 +1194,22 @@ fn undo_applied_diff_inner(
             fs::create_dir_all(parent)
                 .map_err(|error| CommandError::ToolFailed(format!("create parent: {error}")))?;
         }
-        fs::write(&target, snapshot_bytes)
-            .map_err(|error| CommandError::ToolFailed(format!("restore applied snapshot: {error}")))?;
+        fs::write(&target, snapshot_bytes).map_err(|error| {
+            CommandError::ToolFailed(format!("restore applied snapshot: {error}"))
+        })?;
     } else if target.exists() {
-        fs::remove_file(&target)
-            .map_err(|error| CommandError::ToolFailed(format!("remove new file on undo: {error}")))?;
+        fs::remove_file(&target).map_err(|error| {
+            CommandError::ToolFailed(format!("remove new file on undo: {error}"))
+        })?;
     }
+    let mut records = state.applied_diffs.lock().unwrap();
+    let current_index = records
+        .iter()
+        .position(|record| record.snapshot_path == applied.snapshot_path);
+    if let Some(current_index) = current_index {
+        records.remove(current_index);
+    }
+    drop(records);
     emit_code_mode_event(
         app,
         paths,
@@ -1058,6 +1224,14 @@ fn undo_applied_diff_inner(
         }),
     )?;
     Ok(applied)
+}
+
+fn content_hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn applied_undo_conflicts(applied: &AppliedDiff, current_bytes: &[u8]) -> bool {
+    !applied.after_hash.is_empty() && content_hash(current_bytes) != applied.after_hash
 }
 
 fn write_content_snapshot(
@@ -1082,7 +1256,7 @@ fn write_content_snapshot(
             "contentPath": target.to_string_lossy(),
             "createdAt": Local::now().to_rfc3339(),
         }))
-            .map_err(|error| CommandError::ToolFailed(format!("serialize snapshot: {error}")))?,
+        .map_err(|error| CommandError::ToolFailed(format!("serialize snapshot: {error}")))?,
     )
     .map_err(|error| CommandError::ToolFailed(format!("write code snapshot metadata: {error}")))?;
     Ok(target)
@@ -1222,6 +1396,54 @@ mod tests {
 
         let _ = fs::remove_dir_all(data_root);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn undo_guard_allows_the_recorded_result_but_rejects_later_edits() {
+        let expected = b"agent result\n";
+        let applied = AppliedDiff {
+            path: "src/app.ts".to_string(),
+            snapshot_path: "snapshot".to_string(),
+            added: 1,
+            removed: 1,
+            turn_id: Some("task-1".to_string()),
+            applied_at: "2026-07-13T00:00:00Z".to_string(),
+            existed: true,
+            before_hash: content_hash(b"before\n"),
+            after_hash: content_hash(expected),
+        };
+
+        assert!(!applied_undo_conflicts(&applied, expected));
+        assert!(applied_undo_conflicts(&applied, b"user changed this later\n"));
+    }
+
+    #[test]
+    fn directory_stats_cover_changes_outside_the_visible_tree_slice() {
+        let git_stats = BTreeMap::from([
+            ("src/visible.ts".to_string(), (2, 1)),
+            ("src/deep/hidden.ts".to_string(), (100, 50)),
+            ("tests/hidden.test.ts".to_string(), (20, 0)),
+        ]);
+        let pending = BTreeMap::from([(
+            "tests/proposed.test.ts".to_string(),
+            PendingDiff {
+                path: "tests/proposed.test.ts".to_string(),
+                old_content: String::new(),
+                new_content: "test".to_string(),
+                added: 1,
+                removed: 0,
+                registered_at: "2026-07-13T00:00:00Z".to_string(),
+                turn_id: None,
+            },
+        )]);
+
+        let stats = aggregate_directory_stats(&git_stats, &pending);
+        let src = stats.iter().find(|stat| stat.path == "src").unwrap();
+        let deep = stats.iter().find(|stat| stat.path == "src/deep").unwrap();
+        let tests = stats.iter().find(|stat| stat.path == "tests").unwrap();
+        assert_eq!((src.added, src.removed), (102, 51));
+        assert_eq!((deep.added, deep.removed), (100, 50));
+        assert_eq!((tests.added, tests.removed, tests.pending), (21, 0, true));
     }
 
     #[test]

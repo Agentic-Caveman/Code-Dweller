@@ -26,7 +26,7 @@ function languageFromPath(path: string): string {
 function diffLineClass(line: string): string | undefined {
   if (line.startsWith("+")) return "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]";
   if (line.startsWith("-")) return "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]";
-  if (line.startsWith("@@")) return "text-[var(--accent-cyan)]";
+  if (line.startsWith("@@")) return "text-[var(--mode-accent)]";
   return "text-[var(--text-secondary)]";
 }
 
@@ -62,7 +62,7 @@ export function CenterStageCard() {
   return (
     <div
       data-center-stage-overlay="true"
-      className="fixed inset-0 z-[200] flex items-center justify-center bg-[rgba(4,8,14,0.62)] backdrop-blur-sm"
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-[rgba(11,11,13,0.62)] backdrop-blur-sm"
       onClick={close}
     >
       <div
@@ -71,11 +71,11 @@ export function CenterStageCard() {
         data-cd-entity="centerStage"
         data-cd-entity-id={`${payload.kind}:${payload.path}`}
         onClick={(event) => event.stopPropagation()}
-        className="flex h-[80vh] w-[86vw] max-w-[1100px] flex-col overflow-hidden rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(13,27,46,0.92)] shadow-[0_28px_64px_rgba(0,0,0,0.55)]"
+        className="flex h-[80vh] w-[86vw] max-w-[1100px] flex-col overflow-hidden rounded-[16px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.92)] shadow-[0_28px_64px_rgba(0,0,0,0.55)]"
       >
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--glass-border)] px-4">
           <span className="mono truncate text-[11px] font-semibold text-[var(--text-primary)]">{payload.path}</span>
-          <span className="mono ml-2 shrink-0 rounded-[4px] bg-[rgba(77,184,200,0.12)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--accent-cyan)]">
+          <span className="mono ml-2 shrink-0 rounded-[4px] bg-[rgba(231,229,224,0.12)] px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.5px] text-[var(--mode-accent)]">
             read-only
           </span>
           <button

@@ -12,10 +12,9 @@ export const INFERENCE_EVENTS = {
 export const INFERENCE_COMMANDS = {
   generate: "inference_generate",
   cancel: "inference_cancel",
+  steer: "inference_steer",
   getStatus: "inference_get_status",
-  setContextUsed: "inference_set_context_used",
   rebaseTokenCounter: "inference_rebase_token_counter",
-  guardGenerate: "guard_inference_generate",
   activateSubscriptionModel: "inference_activate_subscription_model",
   activateFrontierModel: "inference_activate_frontier_model",
   clearRoute: "inference_clear_route",
@@ -42,6 +41,15 @@ export interface GenerateParams {
   toolChoice?: unknown;
   returnOnToolCall?: boolean;
   grammar?: string;
+  /** Use the backend's capability-matrix-derived task-board plan grammar. */
+  agenticPlan?: boolean;
+  /** PLAN-GATE-001: run the plan-first workflow (plan -> accept -> implement ->
+   * review -> summary). Set by the caveman send path via /plan or the trigger net. */
+  planFirst?: boolean;
+  /** TITLE-GEN-001: background utility generation (session titles) — the backend
+   * skips all authoritative context-meter resets and boundary tokenCount
+   * emissions so the side prompt never clobbers the chat's displayed context. */
+  background?: boolean;
 }
 
 export type NoThinkMechanism =
@@ -58,9 +66,14 @@ export interface InferenceStatus {
   cumulativeInferredTokens: number;
   frontierCostUsd: number;
   noThink?: NoThinkMechanism;
+  /** Role of the reported main model: "caveman" (exclusive), "both" (shared
+   *  with sub-agents), or null when nothing serves the main agent. */
+  modelRole?: string | null;
   /** Set when a separate sub-agent route is active (different from the caveman route). */
   subagentModelId?: string | null;
   subagentRoute?: string | null;
+  /** Provider id for the sub-agent route ("chatgpt" | "xai" | api-key provider). */
+  subagentProviderId?: string | null;
   /** True when the active route can deliver images to the model (local mmproj,
    *  or a frontier provider whose request path preserves image parts). */
   supportsVision?: boolean;
@@ -106,26 +119,6 @@ export interface InferenceErrorPayload {
 
 
 
-export interface ImageTokenSourceBreakdown {
-  /** Accounting-rule label, e.g. "anthropic-formula" or "fallback-unparseable". */
-  source: string;
-  /** How many image parts this rule charged. */
-  images: number;
-  /** Summed image tokens attributed to this rule. */
-  tokens: number;
-}
-
-export interface ContextGuardResult {
-  allowed: boolean;
-  reason: string;
-  contextUsed: number;
-  contextMax: number;
-  payloadTokens: number;
-  percent: number;
-  autoCompactRecommended: boolean;
-  /** Per-rule attribution of the image tokens inside payloadTokens; empty when no images. */
-  imageTokenSources: ImageTokenSourceBreakdown[];
-}
 
 
 
@@ -167,6 +160,13 @@ export async function inferenceCancel(requestId: string): Promise<boolean> {
   return invoke<boolean>(INFERENCE_COMMANDS.cancel, { requestId });
 }
 
+/** STEER-001: inject user input into the in-flight turn without cancelling it.
+ *  Resolves false when the request is no longer active — callers should fall
+ *  back to a normal send. */
+export async function inferenceSteer(requestId: string, text: string): Promise<boolean> {
+  return invoke<boolean>(INFERENCE_COMMANDS.steer, { requestId, text });
+}
+
 export async function inferenceGetStatus(): Promise<InferenceStatus> {
   return invoke<InferenceStatus>(INFERENCE_COMMANDS.getStatus);
 }
@@ -176,8 +176,9 @@ export async function inferenceGetStatus(): Promise<InferenceStatus> {
 export async function inferenceActivateSubscriptionModel(
   modelId: string,
   role?: "caveman" | "subagent" | "both",
+  providerId = "chatgpt",
 ): Promise<InferenceStatus> {
-  return invoke<InferenceStatus>(INFERENCE_COMMANDS.activateSubscriptionModel, { modelId, role: role ?? "both" });
+  return invoke<InferenceStatus>(INFERENCE_COMMANDS.activateSubscriptionModel, { modelId, providerId, role: role ?? "both" });
 }
 
 // Activate a connected API-key frontier provider model as the active chat route.
@@ -194,10 +195,6 @@ export async function inferenceActivateFrontierModel(
 // local sidecar (used when selecting a local model).
 export async function inferenceClearRoute(): Promise<InferenceStatus> {
   return invoke<InferenceStatus>(INFERENCE_COMMANDS.clearRoute);
-}
-
-export async function inferenceSetContextUsed(tokens: number): Promise<InferenceStatus> {
-  return invoke<InferenceStatus>(INFERENCE_COMMANDS.setContextUsed, { tokens });
 }
 
 export async function inferenceRebaseTokenCounter(
@@ -218,18 +215,6 @@ export async function inferenceRebaseTokenCounter(
       frontierCostUsd: 0,
     };
   }
-}
-
-export async function guardInferenceGenerate(
-  messages: ChatMessage[],
-  contextUsed: number,
-  contextMax: number,
-): Promise<ContextGuardResult> {
-  return invoke<ContextGuardResult>(INFERENCE_COMMANDS.guardGenerate, {
-    messages,
-    contextUsed,
-    contextMax,
-  });
 }
 
 export async function listenInferenceTokens(

@@ -84,7 +84,7 @@ export function HelpTooltipLayer() {
       data-help-tooltip="true"
       data-placement={position?.placement ?? "top"}
       data-help-text={activeHelp.text}
-      className="pointer-events-none fixed z-[135] max-w-[280px] rounded-[7px] border border-[rgba(77,184,200,0.34)] bg-[rgba(8,16,28,0.96)] px-3 py-2 text-[11.5px] font-semibold leading-5 text-[var(--text-primary)] shadow-[0_14px_38px_rgba(0,0,0,0.42)] backdrop-blur-[18px]"
+      className="pointer-events-none fixed z-[135] max-w-[280px] rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(17,17,20,0.96)] px-3 py-2 text-[11.5px] font-semibold leading-5 text-[var(--text-primary)] shadow-[0_14px_38px_rgba(0,0,0,0.42)] backdrop-blur-[18px]"
       style={{
         left: position?.left ?? -9999,
         top: position?.top ?? -9999,

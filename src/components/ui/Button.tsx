@@ -8,7 +8,7 @@ export function Button({
   children,
   variant = "ghost",
   size = "sm",
-  tone = "cyan",
+  tone = "accent",
   className = "",
   style,
   ...props

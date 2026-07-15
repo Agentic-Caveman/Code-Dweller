@@ -1,18 +1,27 @@
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { Brain, Cpu, Download, Eye, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Pause, Play, Power, QrCode, Search, ShieldCheck, Star, Volume2, Wrench, X } from "lucide-react";
+import { Fragment, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { Brain, Cpu, Download, Eye, ExternalLink, Folder, KeyRound, LogIn, MessageCircle, Mic, Pause, Play, Power, QrCode, RefreshCw, Search, ShieldCheck, Star, Volume2, Wrench, X } from "lucide-react";
 import { useFavoritesStore } from "../stores/favoritesStore";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ActiveModelIndicator } from "./ActiveModelIndicator";
+import { Dropdown } from "./ui/Dropdown";
 import type { FrontierProviderCard, FrontierProviderId } from "../ipc/frontier";
-import { planFitPrint } from "../ipc/modelControl";
+import { deleteLocalModel, planFitPrint } from "../ipc/modelControl";
 import type { HuggingFaceExplorerResult, MeasuredModelPlacement, ModelDownloadProgress } from "../ipc/modelControl";
-import type { MessagingBridgeCard as MessagingBridge } from "../ipc/messaging";
+import { WhatsappQrCanvas } from "./messaging/WhatsappQrCanvas";
+import type { MessagingBridgeCard as MessagingBridge, MessagingBridgeId } from "../ipc/messaging";
+import { cancelModelLoad } from "../ipc/sidecar";
 import type { ModelProfile } from "../ipc/sidecar";
-import type { TtsProviderCard as TtsProvider } from "../ipc/tts";
+import type { TtsProviderCard as TtsProvider, VoiceInstallProgress } from "../ipc/tts";
 import { useFrontierStore } from "../stores/frontierStore";
 import { usePreferencesStore } from "../stores/preferencesStore";
-import type { ChatGptSubscriptionReasoningEffort } from "../ipc/boot";
+import {
+  displayReasoningEffort,
+  REASONING_EFFORT_LABELS,
+  reasoningEffortsForRoute,
+  type ReasoningEffort,
+} from "../lib/reasoningEfforts";
 import { useModelControlStore, useModelPoller } from "../stores/modelControlStore";
+import { useActiveModelStore } from "../stores/activeModelStore";
 import { useMessagingStore } from "../stores/messagingStore";
 import { useChatHistoryStore } from "../stores/chatHistoryStore";
 import { useSubscription } from "../hooks/useSubscription";
@@ -21,10 +30,14 @@ import { useTransitionLifecycle } from "../diagnostics/transitionInstrumentation
 import { buildVramMeterRows, vramPanelCopy, isComponentizedPlacement } from "./modelVramProjection";
 import { MAX_SPEC_DRAFT_N_MAX, MIN_SPEC_DRAFT_N_MAX, normalizeOptionalInteger, normalizeSpecDraftNMax, SPEC_TYPE_OPTIONS } from "./modelControlSettings";
 import { ParserProfilesPanel } from "./mcc/ParserProfilesPanel";
+import { McpServersSection } from "./McpServersPanel";
 import { inferenceActivateFrontierModel, inferenceActivateSubscriptionModel, inferenceClearRoute, inferenceGetStatus } from "../ipc/inference";
 import type { FrontierPrice } from "../ipc/frontier";
 import { connectTavily, disconnectTavily, getTavilyState, type TavilyIntegrationState } from "../ipc/tavily";
 import { connectBrave, disconnectBrave, getBraveState, getDuckDuckGoState, installDuckDuckGo, type WebSearchIntegrationState } from "../ipc/webSearch";
+import { messagingInstallBridge } from "../ipc/messaging";
+import { dependencyAttributions, installDependency, uninstallDependency, type DepAttribution, type DepInstallProgress } from "../ipc/deps";
+import { useDependencyInstall, formatDepProgress } from "../hooks/useDependencyInstall";
 
 type ModelControlTab = "Local" | "Explorer" | "Frontier" | "Integrations" | "Parser";
 type ModelRole = "caveman" | "subagent" | "both";
@@ -42,15 +55,16 @@ interface UnifiedFrontierModel {
 
 const DEFAULT_MODEL_ROLE: ModelRole = "both";
 
-const MODEL_ROLE_OPTIONS: Array<{ value: ModelRole; label: string; description: string }> = [
-  { value: "caveman", label: "CAVEMAN", description: "Main chat model with CAVEMAN.md injected as system prompt." },
+// The main-agent role is labeled with the user's chosen agent name.
+const modelRoleOptions = (agentName: string): Array<{ value: ModelRole; label: string; description: string }> => [
+  { value: "caveman", label: agentName, description: "Main chat model with CAVEMAN.md injected as system prompt." },
   { value: "subagent", label: "Sub-agent", description: "Reserved for spawned sub-agent work." },
   { value: "both", label: "Both", description: "Main chat and sub-agents share this model." },
 ];
-type Tone = "cyan" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
+type Tone = "accent" | "blue" | "gold" | "green" | "red" | "amber" | "muted";
 
 const toneVar: Record<Tone, string> = {
-  cyan: "var(--accent-cyan)",
+  accent: "var(--mode-accent)",
   blue: "var(--accent-blue)",
   gold: "var(--accent-gold)",
   green: "var(--status-green)",
@@ -60,8 +74,8 @@ const toneVar: Record<Tone, string> = {
 };
 
 const toneRgb: Record<Tone, string> = {
-  cyan: "77, 184, 200",
-  blue: "58, 123, 213",
+  accent: "var(--mode-accent-rgb)",
+  blue: "79, 157, 217",
   gold: "201, 168, 76",
   green: "61, 186, 110",
   red: "217, 85, 85",
@@ -106,7 +120,7 @@ export function ModelControlCenter() {
   return (
     <div className="absolute inset-y-0 left-[60px] right-0 z-10 flex min-h-0 overflow-hidden bg-[var(--bg-base)]" data-model-control-center>
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-[72px] shrink-0 items-center gap-7 bg-[rgba(8,14,24,0.35)] px-6">
+        <header className="flex h-[72px] shrink-0 items-center gap-7 bg-[rgba(16,16,18,0.35)] px-6">
           <div data-session-title="Model Control Center" className="min-w-[260px] text-[14.5px] font-semibold text-[var(--text-primary)]">
             Model Control Center
           </div>
@@ -166,9 +180,9 @@ function RuntimeLanePill() {
       data-runtime-binary={runtime.resolved.binaryFile}
       data-ffmpeg-available={runtime.ffmpegAvailable}
       title={runtime.resolved.reason}
-      className="mono flex h-12 items-center gap-3 rounded-[11px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] px-4 text-[12px] font-semibold text-[var(--text-secondary)]"
+      className="mono flex h-12 items-center gap-3 rounded-[11px] border border-[var(--border)] bg-[rgba(22,22,25,0.5)] px-4 text-[12px] font-semibold text-[var(--text-secondary)]"
     >
-      <span className="text-[var(--accent-cyan)]">{runtime.resolved.laneLabel}</span>
+      <span className="text-[var(--mode-accent)]">{runtime.resolved.laneLabel}</span>
       <span className={ffmpegMissing ? "text-[var(--status-amber)]" : "text-[var(--status-green)]"}>
         ffmpeg {ffmpegMissing ? "missing" : "ok"}
       </span>
@@ -180,7 +194,7 @@ function RuntimeLanePill() {
 function TabSwitcher({ activeTab, onChange }: { activeTab: ModelControlTab; onChange: (tab: ModelControlTab) => void }) {
   const tabs: ModelControlTab[] = ["Local", "Explorer", "Frontier", "Integrations", "Parser"];
   return (
-    <div data-model-switcher className="grid h-12 w-[525px] grid-cols-5 rounded-[14px] border border-[var(--border)] bg-[rgba(8,14,24,0.5)] p-1">
+    <div data-model-switcher className="grid h-12 w-[525px] grid-cols-5 rounded-[14px] border border-[var(--border)] bg-[rgba(16,16,18,0.5)] p-1">
       {tabs.map((tab) => (
         <button
           key={tab}
@@ -190,7 +204,7 @@ function TabSwitcher({ activeTab, onChange }: { activeTab: ModelControlTab; onCh
           onClick={() => onChange(tab)}
           className={`rounded-[10px] border-0 bg-transparent text-[14px] font-semibold transition ${
             activeTab === tab
-              ? "bg-[rgba(20,34,54,0.78)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_rgba(77,184,200,0.2)]"
+              ? "bg-[rgba(28,28,32,0.78)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_rgba(var(--mode-accent-rgb),0.2)]"
               : "text-[var(--text-muted)]"
           }`}
         >
@@ -223,6 +237,12 @@ function LocalModelPanel() {
   const [rolePromptOpen, setRolePromptOpen] = useState(false);
   const [pendingLoadRole, setPendingLoadRole] = useState<ModelRole>(DEFAULT_MODEL_ROLE);
   const [loadedModelRole, setLoadedModelRole] = useState<ModelRole>(DEFAULT_MODEL_ROLE);
+  // Profile snapshot captured on a successful load, used for Reload-Model
+  // dirty detection (parity with the Electron build's loadedProfileDirty).
+  const [loadedProfileSnapshot, setLoadedProfileSnapshot] = useState<string | null>(null);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleteMmproj, setDeleteMmproj] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [selectedFrontierModelId, setSelectedFrontierModelId] = useState<string | null>(null);
   const [frontierActivating, setFrontierActivating] = useState(false);
   const [frontierRolePromptModel, setFrontierRolePromptModel] = useState<UnifiedFrontierModel | null>(null);
@@ -230,8 +250,13 @@ function LocalModelPanel() {
   const frontierProviders = useFrontierStore((store) => store.providers);
   const refreshFrontier = useFrontierStore((store) => store.refresh);
   const { status: subscriptionStatus, models: subscriptionModels } = useSubscription();
-  const reasoningEffort = usePreferencesStore((store) => store.preferences?.chatgptSubscriptionReasoningEffort ?? "medium");
+  const { status: xaiSubscriptionStatus, models: xaiSubscriptionModels } = useSubscription("xai");
+  const activeModelStatus = useActiveModelStore((store) => store.status);
+  const cavemanReasoningEffort = usePreferencesStore((store) => store.preferences?.cavemanReasoningEffort ?? "medium");
+  const subagentReasoningEffort = usePreferencesStore((store) => store.preferences?.subagentReasoningEffort ?? "medium");
   const updatePreferences = usePreferencesStore((store) => store.updatePreferences);
+  const agentName = usePreferencesStore((store) => store.preferences?.agentName?.trim() || "Caveman");
+  const roleOptions = modelRoleOptions(agentName);
 
   const { favorites, toggle: toggleFavorite } = useFavoritesStore();
 
@@ -348,6 +373,65 @@ function LocalModelPanel() {
     setRolePromptOpen(true);
   };
 
+  const loadedProfileDirty = selectedModelLoaded
+    && loadedProfileSnapshot !== null
+    && loadedProfileSnapshot !== JSON.stringify(profile);
+  const loadButtonLabel = loading
+    ? "Loading…"
+    : selectedModelLoaded
+      ? loadedProfileDirty ? "Reload Model" : "Loaded"
+      : "Load Model";
+
+  const ejectModel = async () => {
+    await unloadActiveModel();
+    setLoadedProfileSnapshot(null);
+    setLoadedModelRole(DEFAULT_MODEL_ROLE);
+  };
+
+  // Cancel an in-flight load. cancel_model_load skips the lifecycle lock (the
+  // load holds it) and kills the launching sidecar process immediately; the
+  // pending loadSelectedModel() call then rejects and clears the busy state.
+  const cancelLoad = async () => {
+    await cancelModelLoad().catch(() => undefined);
+    setLoadedProfileSnapshot(null);
+    setLoadedModelRole(DEFAULT_MODEL_ROLE);
+  };
+
+  // Associated mmproj projector file living next to the selected model, parity
+  // with the Electron build's isMmprojCandidate matcher.
+  const associatedMmproj = selected
+    ? models.find((model) => {
+        if (!model.isMmproj || model.id === selected.id) return false;
+        const dir = selected.id.includes("/") ? selected.id.slice(0, selected.id.lastIndexOf("/") + 1) : "";
+        return model.id.startsWith(dir) && /mmproj/i.test(model.id);
+      })
+    : undefined;
+
+  const openDeleteModal = () => {
+    setDeleteMmproj(false);
+    setDeleteModalOpen(true);
+  };
+
+  const confirmDelete = async () => {
+    if (!selected || deleting) return;
+    setDeleting(true);
+    try {
+      if (selectedModelLoaded) {
+        await ejectModel();
+      }
+      await deleteLocalModel(selected.id, {
+        deleteMmproj: deleteMmproj && Boolean(associatedMmproj),
+        mmprojId: associatedMmproj?.id ?? null,
+      });
+      await refresh(false);
+      setDeleteModalOpen(false);
+    } catch {
+      // The persistent notification system surfaces backend errors.
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const loadWithRole = async (role: ModelRole) => {
     setRolePromptOpen(false);
     setPendingLoadRole(role);
@@ -361,6 +445,7 @@ function LocalModelPanel() {
       updateProfile({ role });
       await loadSelectedModel();
       setLoadedModelRole(role);
+      setLoadedProfileSnapshot(JSON.stringify({ ...profile, role }));
       setLoadProgress(100);
     } catch {
       setLoadProgress(100);
@@ -378,7 +463,7 @@ function LocalModelPanel() {
   // mirroring how the chat composer surfaces these models.
   const connectedFrontierModels: UnifiedFrontierModel[] = [
     ...frontierProviders.flatMap((p) =>
-      p.connected && p.id !== "chatgpt"
+      p.connected && p.kind === "api-key"
         ? p.models.map((m) => ({
             fmId: `frontier:${p.id}:${m.id}`,
             id: m.id,
@@ -398,6 +483,18 @@ function LocalModelPanel() {
           name: m.label,
           providerId: "chatgpt",
           providerLabel: "ChatGPT Subscription",
+          contextWindow: m.context_window,
+          kind: "subscription" as const,
+          pricing: undefined,
+        }))
+      : []),
+    ...(xaiSubscriptionStatus?.connected
+      ? xaiSubscriptionModels.map((m) => ({
+          fmId: `frontier:xai:${m.id}`,
+          id: m.id,
+          name: m.label,
+          providerId: "xai" as const,
+          providerLabel: "Grok Subscription",
           contextWindow: m.context_window,
           kind: "subscription" as const,
           pricing: undefined,
@@ -435,7 +532,7 @@ function LocalModelPanel() {
     setFrontierActivating(true);
     try {
       if (model.kind === "subscription") {
-        await inferenceActivateSubscriptionModel(model.id, role);
+        await inferenceActivateSubscriptionModel(model.id, role, model.providerId);
       } else {
         await inferenceActivateFrontierModel(model.providerId, model.id, model.contextWindow || 128000, role);
       }
@@ -484,7 +581,7 @@ function LocalModelPanel() {
           <div id="frontier-role-title" className="mb-1 text-[15px] font-bold text-[var(--text-primary)]">Activate model for</div>
           <div className="mono mb-4 text-[11px] text-[var(--text-muted)]">{frontierRolePromptModel.name}</div>
           <div className="flex flex-col gap-2">
-            {MODEL_ROLE_OPTIONS.map((option) => (
+            {roleOptions.map((option) => (
               <button
                 key={`frontier-role-${option.value}`}
                 type="button"
@@ -492,14 +589,14 @@ function LocalModelPanel() {
                 onClick={() => void activateFrontierWithRole(frontierRolePromptModel, option.value)}
                 className={`rounded-[8px] border px-4 py-3 text-left transition ${
                   frontierPendingRole === option.value
-                    ? "border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.1)]"
-                    : "border-[var(--border)] bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                    ? "border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.11)]"
+                    : "border-[var(--border)] bg-transparent hover:bg-[rgba(231,229,224,0.05)]"
                 }`}
               >
                 <div className="flex items-center gap-2">
                   <span className="text-[13px] font-semibold text-[var(--text-primary)]">{option.label}</span>
                   {option.value === DEFAULT_MODEL_ROLE && (
-                    <span className="mono rounded-[4px] bg-[rgba(77,184,200,0.15)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]">Default</span>
+                    <span className="mono rounded-[4px] bg-[rgba(var(--mode-accent-rgb),0.15)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">Default</span>
                   )}
                 </div>
                 <div className="mono mt-0.5 text-[10.5px] text-[var(--text-muted)]">{option.description}</div>
@@ -508,6 +605,48 @@ function LocalModelPanel() {
           </div>
           <div className="mt-4 flex justify-end">
             <button type="button" onClick={() => setFrontierRolePromptModel(null)} className="mono rounded-[6px] border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)]">Cancel</button>
+          </div>
+        </div>
+      </div>
+    )}
+    {deleteModalOpen && selected && (
+      <div
+        role="presentation"
+        style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.55)" }}
+        onClick={() => !deleting && setDeleteModalOpen(false)}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="model-delete-title"
+          data-model-delete-modal
+          style={{ width: 460, maxWidth: "calc(100vw - 32px)" }}
+          className="rounded-[12px] border border-[var(--glass-border-hi)] bg-[var(--bg-base)] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div id="model-delete-title" className="mb-1 text-[15px] font-bold text-[var(--text-primary)]">Permanently delete from your hard drive</div>
+          <div className="mono mb-1 text-[11px] text-[var(--text-secondary)]">{selected.name}</div>
+          <div className="mono mb-4 text-[10.5px] text-[var(--text-muted)]">{formatBytes(selected.sizeBytes)} on disk · this cannot be undone</div>
+          {associatedMmproj && (
+            <label className="mb-4 flex cursor-pointer items-center gap-2">
+              <input type="checkbox" checked={deleteMmproj} onChange={(event) => setDeleteMmproj(event.currentTarget.checked)} />
+              <span className="text-[11.5px] text-[var(--text-secondary)]">
+                Also delete projector file <span className="mono text-[10px] text-[var(--text-muted)]">({associatedMmproj.id.split(/[\\/]/).pop()})</span>
+              </span>
+            </label>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => setDeleteModalOpen(false)}
+              className="mono rounded-[6px] border border-[var(--border)] bg-transparent px-3 py-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[rgba(255,255,255,0.04)] disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <SmallButton tone="red" filled disabled={deleting} onClick={() => void confirmDelete()} data-model-delete-confirm>
+              {deleting ? "Deleting…" : "Delete"}
+            </SmallButton>
           </div>
         </div>
       </div>
@@ -529,21 +668,21 @@ function LocalModelPanel() {
           <div id="model-role-title" className="mb-1 text-[15px] font-bold text-[var(--text-primary)]">Load model for</div>
           <div className="mono mb-4 text-[11px] text-[var(--text-muted)]">{selected.name}</div>
           <div className="flex flex-col gap-2">
-            {MODEL_ROLE_OPTIONS.map((option) => (
+            {roleOptions.map((option) => (
               <button
                 key={`role-${option.value}`}
                 type="button"
                 onClick={() => void loadWithRole(option.value)}
                 className={`rounded-[8px] border px-4 py-3 text-left transition ${
                   pendingLoadRole === option.value
-                    ? "border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.1)]"
-                    : "border-[var(--border)] bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                    ? "border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.11)]"
+                    : "border-[var(--border)] bg-transparent hover:bg-[rgba(231,229,224,0.05)]"
                 }`}
               >
                 <div className="flex items-center gap-2">
                   <span className="text-[13px] font-semibold text-[var(--text-primary)]">{option.label}</span>
                   {option.value === DEFAULT_MODEL_ROLE && (
-                    <span className="mono rounded-[4px] bg-[rgba(77,184,200,0.15)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--accent-cyan)]">Default</span>
+                    <span className="mono rounded-[4px] bg-[rgba(var(--mode-accent-rgb),0.15)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[1px] text-[var(--mode-accent)]">Default</span>
                   )}
                 </div>
                 <div className="mono mt-0.5 text-[10.5px] text-[var(--text-muted)]">{option.description}</div>
@@ -558,15 +697,15 @@ function LocalModelPanel() {
     )}
     <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)] overflow-hidden" data-model-control-local>
       <aside className="min-h-0 p-2">
-        <div className="flex h-full flex-col overflow-hidden rounded-[10px] border border-[var(--glass-border-hi)] bg-[rgba(20,34,54,0.5)] shadow-[0_18px_44px_rgba(0,0,0,0.28)]">
+        <div className="flex h-full flex-col overflow-hidden rounded-[10px] border border-[var(--glass-border-hi)] bg-[rgba(28,28,32,0.5)] shadow-[0_18px_44px_rgba(0,0,0,0.28)]">
           <div className="flex items-center gap-2 px-3 py-3">
-            <Folder size={13} className="text-[var(--accent-cyan)]" />
+            <Folder size={13} className="text-[var(--mode-accent)]" />
             <span className="mono text-[10px] font-semibold uppercase tracking-[2px] text-[var(--text-secondary)]">Local Models</span>
             <span data-model-library-count className="mono ml-auto text-[10px] text-[var(--text-muted)]">
               {models.length}
             </span>
           </div>
-          <label className="mx-2 mb-2 flex h-9 items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.34)] px-3">
+          <label className="mx-2 mb-2 flex h-9 items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.34)] px-3">
             <Search size={12} className="shrink-0 text-[var(--text-muted)]" />
             <input
               value={query}
@@ -587,8 +726,8 @@ function LocalModelPanel() {
                     onClick={() => { setSelectedFrontierModelId(null); void selectModel(model.id); }}
                     className={`w-full rounded-[8px] border px-3 py-2.5 text-left transition ${
                       model.id === selected?.id && !selectedFrontierModelId
-                        ? "border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.08)]"
-                        : "border-transparent bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                        ? "border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(231,229,224,0.09)]"
+                        : "border-transparent bg-transparent hover:bg-[rgba(231,229,224,0.05)]"
                     }`}
                   >
                     <div className="flex items-center gap-2 pr-4">
@@ -603,7 +742,7 @@ function LocalModelPanel() {
                       <span>{formatBytes(model.sizeBytes)}</span>
                       <span>
                         {state?.inferenceStatus.loaded && model.id.replace(/\\/g, "/") === state.inferenceStatus.modelId.replace(/\\/g, "/")
-                          ? (MODEL_ROLE_OPTIONS.find((o) => o.value === loadedModelRole)?.label ?? "Both")
+                          ? (roleOptions.find((o) => o.value === loadedModelRole)?.label ?? "Both")
                           : formatDate(model.lastModified)}
                       </span>
                     </div>
@@ -621,7 +760,7 @@ function LocalModelPanel() {
             })}
             {connectedFrontierModels.length > 0 && (
               <>
-                <div className="mono mx-1 mb-2 mt-4 text-[9px] font-semibold uppercase tracking-[2px] text-[var(--accent-cyan)] opacity-70">Frontier</div>
+                <div className="mono mx-1 mb-2 mt-4 text-[9px] font-semibold uppercase tracking-[2px] text-[var(--mode-accent)] opacity-70">Frontier</div>
                 {connectedFrontierModels.map((model) => {
                   const isActive = activeFrontierFmId === model.fmId;
                   const isSelected = selectedFrontierModelId === model.fmId;
@@ -633,14 +772,14 @@ function LocalModelPanel() {
                       onClick={() => setSelectedFrontierModelId(model.fmId)}
                       className={`mb-1.5 w-full rounded-[8px] border px-3 py-2.5 text-left transition ${
                         isSelected
-                          ? "border-[rgba(77,184,200,0.3)] bg-[rgba(77,184,200,0.08)]"
-                          : "border-transparent bg-transparent hover:bg-[rgba(77,184,200,0.04)]"
+                          ? "border-[rgba(var(--mode-accent-rgb),0.3)] bg-[rgba(231,229,224,0.09)]"
+                          : "border-transparent bg-transparent hover:bg-[rgba(231,229,224,0.05)]"
                       }`}
                     >
                       <div className="flex items-center gap-2">
                         <StatusDot tone={isActive ? "green" : "muted"} pulse={isActive} />
                         <span className="mono min-w-0 flex-1 truncate text-[11px] font-bold text-[var(--text-primary)]">{model.name}</span>
-                        <Badge tone={model.kind === "subscription" ? "gold" : "cyan"}>{model.kind === "subscription" ? "SUB" : "API"}</Badge>
+                        <Badge tone={model.kind === "subscription" ? "gold" : "accent"}>{model.kind === "subscription" ? "SUB" : "API"}</Badge>
                       </div>
                       <div className="mono mt-1.5 text-[9.5px] text-[var(--text-muted)]">{model.providerLabel}</div>
                     </button>
@@ -661,7 +800,7 @@ function LocalModelPanel() {
             <div>
               <div className="mb-5 flex items-center gap-3">
                 <h1 className="m-0 min-w-0 truncate text-[18px] font-bold text-[var(--text-primary)]">{model.name}</h1>
-                <Badge tone={isSub ? "gold" : "cyan"}>{isSub ? "Subscription" : "API"}</Badge>
+                <Badge tone={isSub ? "gold" : "accent"}>{isSub ? "Subscription" : "API"}</Badge>
                 <span className="mono text-[10px] text-[var(--text-muted)]">
                   {model.providerLabel} · {(model.contextWindow ?? 0).toLocaleString()} ctx
                 </span>
@@ -671,7 +810,7 @@ function LocalModelPanel() {
                     Deactivate
                   </SmallButton>
                 )}
-                <SmallButton tone={isSub ? "gold" : "cyan"} filled onClick={() => void handleActivateFrontierModel(model)} disabled={frontierActivating || isActive}>
+                <SmallButton tone={isSub ? "gold" : "accent"} filled onClick={() => void handleActivateFrontierModel(model)} disabled={frontierActivating || isActive}>
                   {frontierActivating ? "Activating…" : isActive ? "Active" : "Activate"}
                 </SmallButton>
               </div>
@@ -698,26 +837,59 @@ function LocalModelPanel() {
                       <span className="mono text-[10px] text-[var(--text-secondary)]">${model.pricing.outputPerMillion.toFixed(2)} / M tokens</span>
                     </>
                   )}
-                  {isSub && (
-                    <>
-                      <span className="mono text-[10px] text-[var(--text-muted)]">Reasoning</span>
-                      <select
-                        data-subscription-reasoning-effort={reasoningEffort}
-                        aria-label="ChatGPT subscription reasoning effort"
-                        value={reasoningEffort}
-                        onChange={(event) =>
-                          void updatePreferences({
-                            chatgptSubscriptionReasoningEffort: event.currentTarget.value as import("../ipc/boot").ChatGptSubscriptionReasoningEffort,
-                          }).catch(() => undefined)
-                        }
-                        className="h-7 rounded-[6px] border border-[var(--border)] bg-[#16243b] px-2 text-[11px] font-semibold text-[var(--text-primary)] outline-none"
-                      >
-                        {REASONING_EFFORT_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value} className="bg-[#16243b] text-[var(--text-primary)]">{opt.label}</option>
-                        ))}
-                      </select>
-                    </>
-                  )}
+                  {(() => {
+                    // Reasoning effort is a per-role preference clamped to this
+                    // model's documented effort set; the dropdowns appear for
+                    // whichever agent role this model currently serves.
+                    const efforts = reasoningEffortsForRoute(
+                      isSub ? "subscription" : "frontier",
+                      model.providerId,
+                      model.id,
+                    );
+                    if (efforts.length === 0) return null;
+                    const servesCaveman = Boolean(activeModelStatus?.loaded) && activeModelStatus?.modelId === model.id;
+                    const servesSubagent = activeModelStatus?.subagentModelId === model.id;
+                    const roleRows = [
+                      ...(servesCaveman
+                        ? [{ role: "caveman" as const, label: agentName, stored: cavemanReasoningEffort }]
+                        : []),
+                      ...(servesSubagent
+                        ? [{ role: "subagent" as const, label: "Sub-agent", stored: subagentReasoningEffort }]
+                        : []),
+                    ];
+                    if (roleRows.length === 0) {
+                      return (
+                        <>
+                          <span className="mono text-[10px] text-[var(--text-muted)]">Reasoning</span>
+                          <span className="mono text-[10px] text-[var(--text-secondary)]">
+                            {efforts.map((value) => REASONING_EFFORT_LABELS[value]).join(" · ")}
+                          </span>
+                        </>
+                      );
+                    }
+                    return roleRows.map((row) => {
+                      const effort = displayReasoningEffort(efforts, row.stored, model.id);
+                      return (
+                        <Fragment key={row.role}>
+                          <span className="mono text-[10px] text-[var(--text-muted)]">{row.label} reasoning</span>
+                          <div data-role-reasoning-effort={row.role} data-role-reasoning-value={effort}>
+                            <Dropdown
+                              value={effort}
+                              triggerClassName="h-7 rounded-[6px] px-2 text-[11px]"
+                              onChange={(value) =>
+                                void updatePreferences(
+                                  row.role === "subagent"
+                                    ? { subagentReasoningEffort: value as ReasoningEffort }
+                                    : { cavemanReasoningEffort: value as ReasoningEffort },
+                                ).catch(() => undefined)
+                              }
+                              options={efforts.map((value) => ({ value, label: REASONING_EFFORT_LABELS[value] }))}
+                            />
+                          </div>
+                        </Fragment>
+                      );
+                    });
+                  })()}
                 </div>
               </PanelCard>
             </div>
@@ -733,15 +905,30 @@ function LocalModelPanel() {
               </span>
               {selectedModelLoaded && (
                 <span className="mono text-[10px] text-[var(--text-secondary)]">
-                  · {MODEL_ROLE_OPTIONS.find((o) => o.value === loadedModelRole)?.label ?? "Both"}
+                  · {roleOptions.find((o) => o.value === loadedModelRole)?.label ?? "Both"}
                 </span>
               )}
               <span className="ml-auto" />
-              <SmallButton tone="amber" onClick={() => void unloadActiveModel()}>
-                Unload
+              <SmallButton tone="red" onClick={openDeleteModal} data-model-delete-button>
+                Delete
               </SmallButton>
-              <SmallButton tone="gold" filled onClick={handleLoad} disabled={loading || selectedModelLoaded || Boolean(splitError)}>
-                {loading ? "Loading" : selectedModelLoaded ? "Loaded" : "Load Model"}
+              {loading && (
+                <SmallButton tone="amber" onClick={() => void cancelLoad()} data-model-load-cancel>
+                  Cancel
+                </SmallButton>
+              )}
+              {!loading && selectedModelLoaded && (
+                <SmallButton tone="amber" onClick={() => void ejectModel()}>
+                  Eject Model
+                </SmallButton>
+              )}
+              <SmallButton
+                tone="gold"
+                filled
+                onClick={handleLoad}
+                disabled={loading || (selectedModelLoaded && !loadedProfileDirty) || Boolean(splitError)}
+              >
+                {loadButtonLabel}
               </SmallButton>
             </div>
             <div className="mono mb-5 truncate text-[10px] text-[var(--text-secondary)]">{selected.path}</div>
@@ -823,7 +1010,7 @@ function LocalModelPanel() {
                     label="MMProj"
                     value={profile.mmproj ?? ""}
                     options={["", ...(state?.mmprojModels.map((model) => model.id) ?? [])]}
-                    labels={["None", ...(state?.mmprojModels.map((model) => model.name) ?? [])]}
+                    labels={["Auto (match in model folder)", ...(state?.mmprojModels.map((model) => model.name) ?? [])]}
                     onChange={(mmproj) => updateProfile({ mmproj: mmproj || null })}
                   />
                   <SelectRow
@@ -839,17 +1026,17 @@ function LocalModelPanel() {
                   label="Vision capability"
                   value={profile.vision === true ? "yes" : profile.vision === false ? "no" : ""}
                   options={["", "yes", "no"]}
-                  labels={["Unknown", "Vision-capable (native multimodal)", "Text-only"]}
+                  labels={["Auto (detect on load)", "Vision-capable (native multimodal)", "Text-only (never auto-attach projector)"]}
                   onChange={(value) => updateProfile({ vision: value === "" ? null : value === "yes" })}
                 />
-                <div className="my-1 h-px bg-[rgba(77,184,200,0.08)]" />
+                <div className="my-1 h-px bg-[rgba(231,229,224,0.09)]" />
                 {splitError && (
                   <p data-tensor-split-error className="mono m-0 text-[10px] font-semibold text-[var(--status-red)]">
                     {splitError}
                   </p>
                 )}
                 <TensorSplitControls value={tensorSplit} onChange={setTensorSplitText} />
-                <div className="my-1 h-px bg-[rgba(77,184,200,0.08)]" />
+                <div className="my-1 h-px bg-[rgba(231,229,224,0.09)]" />
                 <CollapsibleRow label="Advanced Settings" open={advancedOpen} onToggle={() => setAdvancedOpen((open) => !open)} />
                 {advancedOpen && (
                   <div data-advanced-settings-panel className="grid grid-cols-2 gap-5 pt-1">
@@ -921,14 +1108,14 @@ function LocalModelPanel() {
                   value={(generationParams.stop ?? []).join(", ")}
                   onChange={(event) => updateGenerationParams({ stop: event.currentTarget.value.split(",").map((item) => item.trim()).filter(Boolean) })}
                   placeholder="Stop strings, comma separated"
-                  className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                  className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.72)] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
                 />
               </PanelCard>
             </div>
           </>
         ) : (
           !selectedFrontierModelId && (
-            <div className="rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-8 text-[13px] text-[var(--text-secondary)]">
+            <div className="rounded-[10px] border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-8 text-[13px] text-[var(--text-secondary)]">
               No GGUF models found under the configured data root.
             </div>
           )
@@ -1019,7 +1206,7 @@ function TensorSplitControls({ value, onChange }: { value: string; onChange: (va
                   event.currentTarget.blur();
                 }
               }}
-              className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+              className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.72)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
             />
           </label>
         ))}
@@ -1061,7 +1248,7 @@ function ExplorerPanel() {
 
   return (
     <section className="min-h-0 flex-1 overflow-auto px-6 py-5" data-model-control-explorer>
-      <div className="mb-4 flex items-center gap-3 rounded-[10px] border border-[rgba(58,123,213,0.22)] bg-[rgba(58,123,213,0.05)] px-4 py-3">
+      <div className="mb-4 flex items-center gap-3 rounded-[10px] border border-[rgba(79,157,217,0.22)] bg-[rgba(79,157,217,0.05)] px-4 py-3">
         <Cpu size={13} className="text-[var(--accent-blue)]" />
         <SectionLabel tone="blue">Detected VRAM · {formatMb(totalVramMb)}</SectionLabel>
         <span data-hf-result-count={results.length} className="ml-auto inline-flex items-center gap-1.5 mono text-[10px] text-[var(--text-muted)]">
@@ -1070,7 +1257,7 @@ function ExplorerPanel() {
         </span>
       </div>
       <div className="mb-4 grid grid-cols-[minmax(0,1fr)_180px] gap-3">
-        <label className="flex h-10 min-w-0 items-center gap-2 rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.6)] px-3">
+        <label className="flex h-10 min-w-0 items-center gap-2 rounded-[10px] border border-[var(--border)] bg-[rgba(22,22,25,0.6)] px-3">
           <Search size={13} className="shrink-0 text-[var(--text-muted)]" />
           <input
             value={draft}
@@ -1088,8 +1275,8 @@ function ExplorerPanel() {
           onClick={() => void searchExplorer(draft, !fitVramOnly)}
           className={`rounded-[9px] border px-3 text-[12px] font-semibold transition ${
             fitVramOnly
-              ? "border-[rgba(77,184,200,0.4)] bg-[rgba(77,184,200,0.12)] text-[var(--accent-cyan)]"
-              : "border-[var(--border)] bg-[rgba(13,27,46,0.6)] text-[var(--text-secondary)]"
+              ? "border-[rgba(var(--mode-accent-rgb),0.4)] bg-[rgba(231,229,224,0.12)] text-[var(--mode-accent)]"
+              : "border-[var(--border)] bg-[rgba(22,22,25,0.6)] text-[var(--text-secondary)]"
           }`}
         >
           Fits VRAM
@@ -1191,14 +1378,14 @@ function ExplorerModelCard({ model }: { model: HuggingFaceExplorerResult }) {
   };
 
   return (
-    <article data-hf-result-row={model.id} className="rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.52)] p-4">
+    <article data-hf-result-row={model.id} className="rounded-[12px] border border-[var(--border)] bg-[rgba(22,22,25,0.52)] p-4">
       <div className="grid grid-cols-[44px_minmax(0,1fr)_auto] items-start gap-4">
         {logo && !logoFailed ? (
           <img
             src={logo}
             alt=""
             onError={() => setLogoFailed(true)}
-            className="h-11 w-11 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.4)] object-contain p-1.5"
+            className="h-11 w-11 rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.4)] object-contain p-1.5"
           />
         ) : (
           <div className="flex h-11 w-11 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha("blue", 0.45), background: toneAlpha("blue", 0.14), color: toneVar.blue }}>
@@ -1246,14 +1433,14 @@ function ExplorerModelCard({ model }: { model: HuggingFaceExplorerResult }) {
         <button
           type="button"
           onClick={openFiles}
-          className="mt-3 text-[11px] font-semibold text-[var(--accent-cyan)] hover:underline"
+          className="mt-3 text-[11px] font-semibold text-[var(--mode-accent)] hover:underline"
         >
           {filesOpen ? "Hide GGUF files" : "Show GGUF files"}
         </button>
       )}
 
       {filesOpen && (
-        <div className="mt-2 flex flex-col gap-1.5 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.35)] p-3" data-gguf-file-list>
+        <div className="mt-2 flex flex-col gap-1.5 rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.35)] p-3" data-gguf-file-list>
           {fileLoading && <div className="mono text-[10.5px] text-[var(--text-muted)]">Loading GGUF files…</div>}
           {fileError && <div className="mono text-[10.5px] text-[var(--status-red)]">{fileError}</div>}
           {!fileLoading && files.length > 0
@@ -1276,19 +1463,20 @@ function ExplorerModelCard({ model }: { model: HuggingFaceExplorerResult }) {
       {downloadOpen && (
         <div className="mt-2 flex flex-wrap items-center gap-3 rounded-[8px] border border-[rgba(201,168,76,0.2)] bg-[rgba(201,168,76,0.05)] p-3" data-download-panel>
           {files.length > 0 ? (
-            <select
+            <Dropdown
+              className="min-w-[260px] flex-1"
               value={selectedFile?.path ?? ""}
-              onChange={(event) => setSelectedPath(event.currentTarget.value)}
-              aria-label="Choose quantization"
-              className="h-8 min-w-[260px] flex-1 rounded-[7px] border border-[var(--border)] bg-[#16243b] px-2 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none"
-            >
-              <option value="" className="bg-[#16243b] text-[var(--text-primary)]">Choose a quantization…</option>
-              {files.map((file) => (
-                <option key={file.path} value={file.path} className="bg-[#16243b] text-[var(--text-primary)]">
-                  {ggufDescriptor(file.quantization, file.name)} · {formatBytes(file.sizeBytes)}
-                </option>
-              ))}
-            </select>
+              onChange={setSelectedPath}
+              placeholder="Choose a quantization…"
+              triggerClassName="h-8 rounded-[7px] px-2 text-[11.5px]"
+              options={[
+                { value: "", label: "Choose a quantization…" },
+                ...files.map((file) => ({
+                  value: file.path,
+                  label: `${ggufDescriptor(file.quantization, file.name)} · ${formatBytes(file.sizeBytes)}`,
+                })),
+              ]}
+            />
           ) : fileLoading ? (
             <span className="mono text-[10.5px] text-[var(--text-muted)]">Loading GGUF file list…</span>
           ) : (
@@ -1321,7 +1509,7 @@ function DownloadViewer({ downloads }: { downloads: ModelDownloadProgress[] }) {
   const cancelDownload = useModelControlStore((store) => store.cancelDownload);
 
   return (
-    <aside className="sticky top-0 h-fit rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.62)] p-4">
+    <aside className="sticky top-0 h-fit rounded-[12px] border border-[var(--border)] bg-[rgba(22,22,25,0.62)] p-4">
       <SectionLabel tone="gold">Download Viewer</SectionLabel>
       <div className="mt-3 flex flex-col gap-2" data-download-queue>
         {downloads.length === 0 ? (
@@ -1378,7 +1566,7 @@ function IconButton({ title, onClick, children }: { title: string; onClick: () =
       title={title}
       aria-label={title}
       onClick={onClick}
-      className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--border)] bg-[rgba(20,34,54,0.6)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+      className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[var(--border)] bg-[rgba(28,28,32,0.6)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
     >
       {children}
     </button>
@@ -1423,21 +1611,33 @@ function FrontierPanel() {
       <div className="grid max-w-[1180px] grid-cols-[minmax(0,1fr)_320px] gap-5">
         <div className="flex min-w-0 flex-col gap-3">
           {providers.length === 0 ? (
-            <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-frontier-empty-state>
+            <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-frontier-empty-state>
               {isLoading ? "Loading frontier providers..." : "No frontier providers available."}
             </div>
           ) : (
-            providers.map((provider) => (
-              <ProviderCard key={provider.id} provider={provider} />
-            ))
+            [
+              { key: "subscription", label: "Subscriptions", cards: providers.filter((p) => p.kind === "subscription") },
+              { key: "api-key", label: "API Keys", cards: providers.filter((p) => p.kind !== "subscription") },
+            ]
+              .filter((group) => group.cards.length > 0)
+              .map((group) => (
+                <div key={group.key} className="flex min-w-0 flex-col gap-3" data-frontier-group={group.key}>
+                  <div className="mono mt-1 text-[9px] font-semibold uppercase tracking-[2px] text-[var(--mode-accent)] opacity-70 first:mt-0">
+                    {group.label}
+                  </div>
+                  {group.cards.map((provider) => (
+                    <ProviderCard key={provider.id} provider={provider} />
+                  ))}
+                </div>
+              ))
           )}
         </div>
         <PanelCard title="Routing Policy">
           <SelectRow label="Default" value="local-first" options={["local-first", "frontier-first"]} labels={["Local first", "Frontier first"]} onChange={() => undefined} />
           <SelectRow label="Fallback" value="openrouter" options={["openrouter", "none"]} labels={["OpenRouter", "None"]} onChange={() => undefined} />
-          <div className="rounded-[8px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3" data-frontier-key-storage="keyring">
+          <div className="rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.16)] bg-[rgba(231,229,224,0.06)] p-3" data-frontier-key-storage="keyring">
             <div className="flex items-center gap-2">
-              <ShieldCheck size={13} className="text-[var(--accent-cyan)]" />
+              <ShieldCheck size={13} className="text-[var(--mode-accent)]" />
               <span className="text-[12px] font-semibold text-[var(--text-primary)]">Key Storage</span>
             </div>
             <p className="m-0 mt-2 text-[11.5px] leading-5 text-[var(--text-secondary)]">Provider credentials are surfaced here only as connection state.</p>
@@ -1449,7 +1649,25 @@ function FrontierPanel() {
 }
 
 function IntegrationsPanel() {
-  const { state: ttsState, providers, refresh: refreshTts, selectEngine, connectCloud, disconnectCloud, statusMessage: ttsStatusMessage, isLoading: ttsLoading, isRefreshing: ttsRefreshing } = useTts();
+  const { state: ttsState, providers, sttProviders, ttsProviders, installProgress, refresh: refreshTts, selectEngine, installEngine, connectCloud, disconnectCloud, statusMessage: ttsStatusMessage, error: ttsError, isLoading: ttsLoading, isRefreshing: ttsRefreshing } = useTts();
+  const [voiceKeyModalOpen, setVoiceKeyModalOpen] = useState(false);
+  const [voiceApiKey, setVoiceApiKey] = useState("");
+  const [voiceKeyBusy, setVoiceKeyBusy] = useState(false);
+  const [voiceKeyError, setVoiceKeyError] = useState<string | null>(null);
+
+  const handleVoiceKeyConnect = async () => {
+    setVoiceKeyBusy(true);
+    try {
+      await connectCloud("gpt-realtime-2", voiceApiKey.trim());
+      setVoiceApiKey("");
+      setVoiceKeyModalOpen(false);
+      setVoiceKeyError(null);
+    } catch (error) {
+      setVoiceKeyError(formatErrorMessage(error, "OpenAI Realtime connect failed."));
+    } finally {
+      setVoiceKeyBusy(false);
+    }
+  };
   const messagingState = useMessagingStore((store) => store.state);
   const messagingBridges = useMessagingStore((store) => store.bridges);
   const messagingLoading = useMessagingStore((store) => store.isLoading);
@@ -1458,6 +1676,14 @@ function IntegrationsPanel() {
   const connectMessaging = useMessagingStore((store) => store.connect);
   const disconnectMessaging = useMessagingStore((store) => store.disconnect);
   const messagingStatusMessage = useMessagingStore((store) => store.statusMessage);
+  const setMessagingDmPolicy = useMessagingStore((store) => store.setDmPolicy);
+  const respondMessagingPairing = useMessagingStore((store) => store.respondPairing);
+  const setConversationalVoice = useMessagingStore((store) => store.setConversationalVoice);
+  const conversationalVoiceReplies = useMessagingStore((store) => store.state?.conversationalVoiceReplies ?? true);
+  const [bridgeTokenModal, setBridgeTokenModal] = useState<MessagingBridgeId | null>(null);
+  const [bridgeToken, setBridgeToken] = useState("");
+  const [bridgeBusy, setBridgeBusy] = useState<MessagingBridgeId | null>(null);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
   const [tavilyState, setTavilyState] = useState<TavilyIntegrationState | null>(null);
   const [tavilyLoading, setTavilyLoading] = useState(false);
   const [tavilyApiKey, setTavilyApiKey] = useState("");
@@ -1470,10 +1696,13 @@ function IntegrationsPanel() {
   const [braveModalOpen, setBraveModalOpen] = useState(false);
   const [webSearchBusy, setWebSearchBusy] = useState<string | null>(null);
   const [webSearchError, setWebSearchError] = useState<string | null>(null);
+  const bridgeInstall = useDependencyInstall("messaging-bridge");
+  const [depAttributions, setDepAttributions] = useState<DepAttribution[]>([]);
 
   useEffect(() => {
     void refreshTts().catch(() => undefined);
     void refreshMessaging().catch(() => undefined);
+    void dependencyAttributions().then(setDepAttributions).catch(() => undefined);
     setTavilyLoading(true);
     void getTavilyState()
       .then((state) => {
@@ -1494,6 +1723,60 @@ function IntegrationsPanel() {
         setWebSearchError(formatErrorMessage(error, "Failed to load web search integrations."));
       });
   }, [refreshMessaging, refreshTts]);
+
+  const handleBridgeInstall = async () => {
+    setBridgeError(null);
+    bridgeInstall.beginInstall();
+    try {
+      await messagingInstallBridge();
+    } catch (error) {
+      setBridgeError(formatErrorMessage(error, "Bridge install failed."));
+    }
+  };
+
+  const handleBridgeAction = async (bridge: MessagingBridge) => {
+    setBridgeError(null);
+    if (bridge.connected) {
+      setBridgeBusy(bridge.id);
+      try {
+        await disconnectMessaging(bridge.id);
+      } catch (error) {
+        setBridgeError(formatErrorMessage(error, "Bridge disconnect failed."));
+      } finally {
+        setBridgeBusy(null);
+      }
+      return;
+    }
+    if (bridge.requiresToken) {
+      setBridgeToken("");
+      setBridgeTokenModal(bridge.id);
+      return;
+    }
+    // WhatsApp: Pair — starts the Baileys QR flow; QR arrives via events.
+    setBridgeBusy(bridge.id);
+    try {
+      await connectMessaging(bridge.id);
+    } catch (error) {
+      setBridgeError(formatErrorMessage(error, "Bridge pairing failed."));
+    } finally {
+      setBridgeBusy(null);
+    }
+  };
+
+  const handleBridgeTokenConnect = async () => {
+    if (!bridgeTokenModal || !bridgeToken.trim()) return;
+    setBridgeBusy(bridgeTokenModal);
+    setBridgeError(null);
+    try {
+      await connectMessaging(bridgeTokenModal, bridgeToken.trim());
+      setBridgeTokenModal(null);
+      setBridgeToken("");
+    } catch (error) {
+      setBridgeError(formatErrorMessage(error, "Token validation failed."));
+    } finally {
+      setBridgeBusy(null);
+    }
+  };
 
   const handleTavilyConnect = async () => {
     setTavilyBusy(true);
@@ -1574,8 +1857,8 @@ function IntegrationsPanel() {
       data-tts-loading={ttsLoading}
       data-tts-refreshing={ttsRefreshing}
       data-tts-ffmpeg={ttsState?.ffmpegAvailable ?? false}
-      data-tts-recommended-engine={ttsState?.recommendedEngine ?? ""}
-      data-tts-managed-spawn-count={ttsState?.managedSpawnCount ?? 0}
+      data-tts-stt-engine={ttsState?.settings.selectedSttEngine ?? ""}
+      data-tts-tts-engine={ttsState?.settings.selectedTtsEngine ?? ""}
       data-messaging-panel="true"
       data-messaging-bridge-count={messagingBridges.length}
       data-messaging-loading={messagingLoading}
@@ -1589,13 +1872,13 @@ function IntegrationsPanel() {
           <h1 className="m-0 text-[18px] font-semibold text-[var(--text-primary)]">Integrations</h1>
           <p className="m-0 mt-1 max-w-[760px] text-[12.5px] leading-5 text-[var(--text-muted)]">{ttsState?.hardwareRecommendation ?? "Voice engines and messaging bridges load through managed sidecars."}</p>
         </div>
-        <div className="mono rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.45)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
+        <div className="mono rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.45)] px-3 py-2 text-[10px] text-[var(--text-secondary)]">
           ffmpeg {ttsState?.ffmpegAvailable ? "ok" : "missing"} · bridge {messagingState?.sidecar.started ? "online" : "idle"}
         </div>
       </div>
-      {(ttsStatusMessage || messagingStatusMessage || tavilyError || tavilyState?.error || webSearchError || braveState?.error || duckDuckGoState?.error) && (
-        <div className={`mb-3 text-[11.5px] font-semibold ${tavilyError || tavilyState?.error || webSearchError || braveState?.error || duckDuckGoState?.error ? "text-[var(--status-amber)]" : "text-[var(--status-green)]"}`}>
-          {webSearchError ?? braveState?.error ?? duckDuckGoState?.error ?? tavilyError ?? tavilyState?.error ?? messagingStatusMessage ?? ttsStatusMessage}
+      {(ttsStatusMessage || ttsError || bridgeError || messagingStatusMessage || tavilyError || tavilyState?.error || webSearchError || braveState?.error || duckDuckGoState?.error) && (
+        <div className={`mb-3 text-[11.5px] font-semibold ${ttsError || bridgeError || tavilyError || tavilyState?.error || webSearchError || braveState?.error || duckDuckGoState?.error ? "text-[var(--status-amber)]" : "text-[var(--status-green)]"}`}>
+          {ttsError ?? bridgeError ?? webSearchError ?? braveState?.error ?? duckDuckGoState?.error ?? tavilyError ?? tavilyState?.error ?? messagingStatusMessage ?? ttsStatusMessage}
         </div>
       )}
       <div className="grid max-w-[1320px] grid-cols-[minmax(0,1fr)_360px] gap-5">
@@ -1605,7 +1888,7 @@ function IntegrationsPanel() {
             <article
               data-tavily-card="true"
               data-tavily-connected={tavilyState?.connected ?? false}
-              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
             >
               <div className="flex items-start gap-3">
                 <div
@@ -1640,7 +1923,7 @@ function IntegrationsPanel() {
             <article
               data-brave-card="true"
               data-brave-connected={braveState?.connected ?? false}
-              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
             >
               <div className="flex items-start gap-3">
                 <div
@@ -1675,7 +1958,7 @@ function IntegrationsPanel() {
             <article
               data-duckduckgo-card="true"
               data-duckduckgo-connected={duckDuckGoState?.connected ?? false}
-              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+              className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
             >
               <div className="flex items-start gap-3">
                 <div
@@ -1711,9 +1994,29 @@ function IntegrationsPanel() {
             </article>
           </div>
           <div className="flex min-w-0 flex-col gap-3">
+            <SectionLabel>Local Runtime & Engines</SectionLabel>
+            <DependencyInstallCard
+              componentId="llama-runtime"
+              title="Local Inference Runtime (llama.cpp)"
+              description="Code Dweller's patched llama.cpp build for local model inference. Fresh installs ship logic only; this downloads the vetted runtime into app data."
+              downloadLabel="~658 MB download"
+              icon={<Cpu size={15} />}
+              attribution={depAttributions.find((entry) => entry.component === "llama-runtime")}
+            />
+            <DependencyInstallCard
+              componentId="chrome-headless"
+              title="Headless Browser Engine"
+              description="chrome-headless-shell, powering the browser-automation tools. Opt-in download into app data."
+              downloadLabel="~270 MB download"
+              icon={<Eye size={15} />}
+              attribution={depAttributions.find((entry) => entry.component === "chrome-headless")}
+            />
+          </div>
+          <McpServersSection />
+          <div className="flex min-w-0 flex-col gap-3">
             <SectionLabel>Messaging Bridges</SectionLabel>
             {messagingBridges.length === 0 ? (
-              <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-messaging-empty-state>
+              <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-messaging-empty-state>
                 {messagingLoading ? "Loading messaging bridges..." : "No messaging bridges available."}
               </div>
             ) : (
@@ -1721,50 +2024,104 @@ function IntegrationsPanel() {
                 <MessagingBridgeCard
                   key={bridge.id}
                   bridge={bridge}
-                  onConnect={() => void connectMessaging(bridge.id, bridge.requiresToken ? `${bridge.id}-ui-token` : undefined)}
-                  onDisconnect={() => void disconnectMessaging(bridge.id)}
+                  busy={bridgeBusy === bridge.id}
+                  installed={bridgeInstall.installed}
+                  installing={bridgeInstall.installing}
+                  installProgress={bridgeInstall.progress}
+                  attribution={depAttributions.find((entry) => entry.name === BRIDGE_LIBRARY[bridge.id])}
+                  onInstall={() => void handleBridgeInstall()}
+                  onAction={() => void handleBridgeAction(bridge)}
+                  onSetPolicy={(policy) => void setMessagingDmPolicy(bridge.id, policy).catch(() => undefined)}
+                  onRespondPairing={(code, approve) => void respondMessagingPairing(bridge.id, code, approve).catch(() => undefined)}
                 />
               ))
             )}
+            <button
+              type="button"
+              data-messaging-conversational-voice={conversationalVoiceReplies}
+              onClick={() => void setConversationalVoice(!conversationalVoiceReplies).catch(() => undefined)}
+              className="flex items-center justify-between gap-3 rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.42)] px-3 py-2 text-left"
+            >
+              <div className="min-w-0">
+                <div className="text-[12px] font-semibold text-[var(--text-primary)]">Conversational voice replies</div>
+                <div className="mono mt-0.5 text-[10px] text-[var(--text-muted)]">
+                  Voice notes: rewrite the answer into natural speech before synthesis (falls back to plain text-to-speech).
+                </div>
+              </div>
+              <span
+                className="shrink-0 rounded-[6px] px-2 py-1 text-[10px] font-semibold"
+                style={{
+                  color: conversationalVoiceReplies ? toneVar.green : toneVar.muted,
+                  background: toneAlpha(conversationalVoiceReplies ? "green" : "muted", 0.12),
+                  border: `1px solid ${toneAlpha(conversationalVoiceReplies ? "green" : "muted", 0.42)}`,
+                }}
+              >
+                {conversationalVoiceReplies ? "On" : "Off"}
+              </span>
+            </button>
           </div>
           <div className="flex min-w-0 flex-col gap-3">
-            <SectionLabel>Voice Engines</SectionLabel>
+            <SectionLabel>Voice Engines · Speech to Text</SectionLabel>
             {providers.length === 0 ? (
-              <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(13,27,46,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-tts-empty-state>
+              <div className="rounded-[8px] border border-[var(--border)] bg-[rgba(22,22,25,0.5)] p-4 text-[12px] font-semibold text-[var(--text-secondary)]" data-tts-empty-state>
                 {ttsLoading ? "Loading voice engines..." : "No voice engines available."}
               </div>
             ) : (
-              providers.map((provider) => (
+              sttProviders.map((provider) => (
                 <TtsProviderCard
-                  key={provider.id}
+                  key={`${provider.group}:${provider.id}`}
                   provider={provider}
-                  onSelect={() => void selectEngine(provider.id)}
-                  onConnect={() =>
-                    void (provider.requiresApiKey
-                      ? connectCloud(provider.id, "tts-ui-placeholder-key")
-                      : selectEngine(provider.id))
-                  }
+                  progress={installProgress[provider.id]}
+                  attribution={depAttributions.find((entry) => entry.component === provider.id)}
+                  onSelect={() => void selectEngine(provider.id, provider.group)}
+                  onInstall={() => void installEngine(provider.id)}
+                  onConnect={() => {
+                    setVoiceKeyError(null);
+                    setVoiceKeyModalOpen(true);
+                  }}
                   onDisconnect={() => void disconnectCloud(provider.id)}
                 />
               ))
             )}
           </div>
+          <div className="flex min-w-0 flex-col gap-3">
+            <SectionLabel>Voice Engines · Text to Speech</SectionLabel>
+            {ttsProviders.map((provider) => (
+              <TtsProviderCard
+                key={`${provider.group}:${provider.id}`}
+                provider={provider}
+                progress={installProgress[provider.id]}
+                attribution={depAttributions.find((entry) => entry.component === provider.id)}
+                onSelect={() => void selectEngine(provider.id, provider.group)}
+                onInstall={() => void installEngine(provider.id)}
+                onConnect={() => {
+                  setVoiceKeyError(null);
+                  setVoiceKeyModalOpen(true);
+                }}
+                onDisconnect={() => void disconnectCloud(provider.id)}
+              />
+            ))}
+          </div>
         </div>
         <PanelCard title="Runtime">
-          <div className="rounded-[8px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3" data-messaging-runtime-card="true">
+          <div className="rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.16)] bg-[rgba(231,229,224,0.06)] p-3" data-messaging-runtime-card="true">
             <div className="flex items-center gap-2">
-              <MessageCircle size={14} className="text-[var(--accent-cyan)]" />
+              <MessageCircle size={14} className="text-[var(--mode-accent)]" />
               <span className="text-[12px] font-semibold text-[var(--text-primary)]">Node Bridge Sidecar</span>
             </div>
             <div className="mono mt-2 text-[10px] text-[var(--text-muted)]">
-              {messagingState?.sidecar.localChannel ?? "127.0.0.1:0"} · Rust orchestrated
+              {messagingState?.sidecar.localChannel ?? "127.0.0.1:0"} · Rust orchestrated · {messagingState?.sidecar.started ? "online" : "idle"} · spawns {messagingState?.sidecar.managedSpawnCount ?? 0}
             </div>
           </div>
-          <div className="flex items-center gap-2 rounded-[8px] border border-[rgba(77,184,200,0.16)] bg-[rgba(77,184,200,0.05)] p-3">
-            <Volume2 size={14} className="text-[var(--accent-cyan)]" />
+          <div className="flex items-center gap-2 rounded-[8px] border border-[rgba(var(--mode-accent-rgb),0.16)] bg-[rgba(231,229,224,0.06)] p-3">
+            <Volume2 size={14} className="text-[var(--mode-accent)]" />
             <div className="min-w-0">
-              <div className="text-[12px] font-semibold text-[var(--text-primary)]">{ttsState?.settings.selectedEngine ?? "kokoro"}</div>
-              <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">{ttsState?.settings.ttsRoute ?? "cpu"} route</div>
+              <div className="text-[12px] font-semibold text-[var(--text-primary)]">
+                STT {ttsState?.settings.selectedSttEngine ?? "parakeet"} · TTS {ttsState?.settings.selectedTtsEngine ?? "kokoro"}
+              </div>
+              <div className="mono mt-1 text-[10px] text-[var(--text-muted)]">
+                voice {ttsState?.settings.selectedVoice ?? "kokoro-0"} · {ttsState?.settings.speed?.toFixed(2) ?? "1.00"}× speed
+              </div>
             </div>
           </div>
           <div className="rounded-[8px] border border-[rgba(201,168,76,0.18)] bg-[rgba(201,168,76,0.06)] p-3" data-tts-key-storage="keyring">
@@ -1776,9 +2133,74 @@ function IntegrationsPanel() {
           </div>
         </PanelCard>
       </div>
+      {bridgeTokenModal && (
+        <div
+          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
+          onClick={() => {
+            if (!bridgeBusy) {
+              setBridgeTokenModal(null);
+              setBridgeError(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(17,17,20,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
+            onClick={(event) => event.stopPropagation()}
+            data-messaging-token-modal={bridgeTokenModal}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  Connect {bridgeTokenModal === "telegram" ? "Telegram" : "Discord"} bot
+                </div>
+                <div className="mt-1 text-[12px] leading-5 text-[var(--text-secondary)]">
+                  {bridgeTokenModal === "telegram"
+                    ? "Message @BotFather → /newbot → name it → copy the token (123456789:ABC…). The token is validated against Telegram before it is stored in the secure keyring."
+                    : "Developer Portal → New Application → Bot → Reset Token (copy) → enable Message Content Intent → OAuth2 URL Generator (bot scope) → invite it or just DM the bot. The token is validated against Discord before it is stored in the secure keyring."}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="rounded-[8px] border border-[var(--border)] p-2 text-[var(--text-muted)]"
+                onClick={() => {
+                  if (!bridgeBusy) {
+                    setBridgeTokenModal(null);
+                    setBridgeError(null);
+                  }
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <label className="mt-4 block">
+              <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--text-muted)]">Bot Token</div>
+              <input
+                type="password"
+                value={bridgeToken}
+                onChange={(event) => setBridgeToken(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void handleBridgeTokenConnect();
+                }}
+                placeholder={bridgeTokenModal === "telegram" ? "123456789:ABC…" : "MTA…"}
+                className="w-full rounded-[8px] border border-[var(--border)] bg-[rgba(12,12,14,0.85)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none"
+                autoFocus
+              />
+            </label>
+            {bridgeError && <div className="mt-2 text-[11.5px] font-semibold text-[var(--status-amber)]">{bridgeError}</div>}
+            <div className="mt-4 flex justify-end gap-2">
+              <SmallButton tone="muted" onClick={() => { if (!bridgeBusy) { setBridgeTokenModal(null); setBridgeError(null); } }}>
+                Cancel
+              </SmallButton>
+              <SmallButton tone="amber" onClick={() => void handleBridgeTokenConnect()}>
+                {bridgeBusy ? "Validating..." : "Validate & Connect"}
+              </SmallButton>
+            </div>
+          </div>
+        </div>
+      )}
       {tavilyModalOpen && (
         <div
-          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(5,10,18,0.72)] px-4"
+          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
           onClick={() => {
             if (!tavilyBusy) {
               setTavilyModalOpen(false);
@@ -1787,7 +2209,7 @@ function IntegrationsPanel() {
           }}
         >
           <div
-            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(9,16,29,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
+            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(17,17,20,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -1821,7 +2243,7 @@ function IntegrationsPanel() {
                 }}
                 placeholder="tvly-..."
                 autoFocus
-                className="w-full rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.55)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none"
+                className="w-full rounded-[10px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none"
               />
             </label>
             {(tavilyError || tavilyState?.error) && (
@@ -1848,7 +2270,7 @@ function IntegrationsPanel() {
       )}
       {braveModalOpen && (
         <div
-          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(5,10,18,0.72)] px-4"
+          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
           onClick={() => {
             if (webSearchBusy !== "brave") {
               setBraveModalOpen(false);
@@ -1857,7 +2279,7 @@ function IntegrationsPanel() {
           }}
         >
           <div
-            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(9,16,29,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
+            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(17,17,20,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -1891,7 +2313,7 @@ function IntegrationsPanel() {
                 }}
                 placeholder="BSA..."
                 autoFocus
-                className="w-full rounded-[10px] border border-[var(--border)] bg-[rgba(13,27,46,0.55)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none"
+                className="w-full rounded-[10px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none"
               />
             </label>
             {(webSearchError || braveState?.error) && (
@@ -1916,20 +2338,233 @@ function IntegrationsPanel() {
           </div>
         </div>
       )}
+      {voiceKeyModalOpen && (
+        <div
+          className="absolute inset-0 z-20 flex items-center justify-center bg-[rgba(13,13,15,0.72)] px-4"
+          onClick={() => {
+            if (!voiceKeyBusy) {
+              setVoiceKeyModalOpen(false);
+              setVoiceKeyError(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-[14px] border border-[var(--glass-border)] bg-[rgba(17,17,20,0.98)] p-5 shadow-[0_20px_80px_rgba(0,0,0,0.45)]"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-[15px] font-semibold text-[var(--text-primary)]">Connect OpenAI gpt-realtime-2</div>
+                <div className="mt-1 text-[12px] leading-5 text-[var(--text-secondary)]">
+                  One OpenAI API key powers both the cloud STT and TTS lanes. We validate access to the realtime model first, then store the key in secure keyring storage.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="rounded-[8px] border border-[var(--border)] p-2 text-[var(--text-muted)]"
+                onClick={() => {
+                  if (!voiceKeyBusy) {
+                    setVoiceKeyModalOpen(false);
+                    setVoiceKeyError(null);
+                  }
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <label className="mt-4 block">
+              <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--text-muted)]">API Key</div>
+              <input
+                type="password"
+                value={voiceApiKey}
+                onChange={(event) => {
+                  setVoiceApiKey(event.target.value);
+                  if (voiceKeyError) setVoiceKeyError(null);
+                }}
+                placeholder="sk-..."
+                autoFocus
+                className="w-full rounded-[10px] border border-[var(--border)] bg-[rgba(22,22,25,0.55)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            {voiceKeyError && (
+              <div className="mt-3 text-[11.5px] font-semibold text-[var(--status-amber)]">{voiceKeyError}</div>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <SmallButton
+                tone="muted"
+                onClick={() => {
+                  setVoiceKeyModalOpen(false);
+                  setVoiceKeyError(null);
+                }}
+              >
+                Cancel
+              </SmallButton>
+              <SmallButton tone="amber" onClick={() => void handleVoiceKeyConnect()}>
+                {voiceKeyBusy ? "Connecting..." : "Validate & Save"}
+              </SmallButton>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
+  );
+}
+
+// Which upstream library powers each bridge — for the per-card credit line.
+const BRIDGE_LIBRARY: Record<string, string> = {
+  whatsapp: "Baileys",
+  telegram: "grammY",
+  discord: "discord.js",
+};
+
+/** Curated, visible credit for an opt-in dependency. Links back to the maker
+ * (and their sponsor page if any) so installs route traffic to the author. */
+function AttributionLine({ attribution }: { attribution: DepAttribution }) {
+  return (
+    <div
+      className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-[var(--text-muted)]"
+      data-attribution={attribution.component}
+    >
+      <span>Powered by</span>
+      <button
+        type="button"
+        className="text-[var(--mode-accent)] underline-offset-2 hover:underline"
+        onClick={() => void openUrl(attribution.repoUrl).catch(() => undefined)}
+        title={attribution.repoUrl}
+      >
+        {attribution.name}
+      </button>
+      <span>by {attribution.author}</span>
+      <span className="opacity-70">· {attribution.license}</span>
+      {attribution.sourceKind === "registry" && <span className="opacity-70">· pulled from source</span>}
+      {attribution.sponsorUrl && (
+        <button
+          type="button"
+          className="text-[var(--accent-gold)] hover:underline"
+          onClick={() => void openUrl(attribution.sponsorUrl as string).catch(() => undefined)}
+        >
+          ♥ sponsor
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Opt-in install card for a self-hosted manifest dependency (llama-runtime,
+ * chrome-headless). Downloads from the pinned R2 manifest via the shared
+ * install manager; mirrors the OmniVoice card's install→progress→installed flow. */
+function DependencyInstallCard({
+  componentId,
+  title,
+  description,
+  downloadLabel,
+  icon,
+  attribution,
+}: {
+  componentId: string;
+  title: string;
+  description: string;
+  downloadLabel: string;
+  icon: ReactNode;
+  attribution?: DepAttribution;
+}) {
+  const dep = useDependencyInstall(componentId);
+  const tone: Tone = dep.installed ? "green" : "muted";
+  const handleInstall = () => {
+    dep.beginInstall();
+    void installDependency(componentId).catch(() => undefined);
+  };
+  const handleRemove = () => {
+    void uninstallDependency(componentId)
+      .then(() => dep.refresh())
+      .catch(() => undefined);
+  };
+  return (
+    <article
+      data-dependency-card={componentId}
+      data-dependency-installed={dep.installed}
+      data-dependency-installing={dep.installing}
+      className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
+    >
+      <div className="flex items-start gap-3">
+        <div
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border"
+          style={{ borderColor: toneAlpha(tone, 0.42), background: toneAlpha(tone, 0.12), color: toneVar[tone] }}
+        >
+          {icon}
+        </div>
+        <div className="min-w-0 flex-1">
+          <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{title}</h3>
+          <div className="mono mt-1 text-[10px]" style={{ color: toneVar[tone] }}>
+            {dep.installed ? `installed${dep.state?.version ? ` · ${dep.state.version}` : ""}` : "not installed"}
+            {!dep.installed && downloadLabel ? ` · ${downloadLabel}` : ""}
+          </div>
+          <p className="m-0 mt-2 text-[12px] leading-5 text-[var(--text-secondary)]">{description}</p>
+          {dep.installing && dep.progress && (
+            <div className="mono mt-2 truncate text-[10px] text-[var(--mode-accent)]" data-dependency-progress={componentId}>
+              {formatDepProgress(dep.progress)}
+            </div>
+          )}
+          {dep.progress?.phase === "failed" && (
+            <div className="mono mt-2 truncate text-[10px] text-[var(--status-red)]">
+              {dep.progress.message ?? "Install failed."}
+            </div>
+          )}
+          {attribution && <AttributionLine attribution={attribution} />}
+        </div>
+        <div className="flex shrink-0 gap-1">
+          {dep.installed ? (
+            <SmallButton tone="red" onClick={handleRemove}>
+              Remove
+            </SmallButton>
+          ) : (
+            <SmallButton tone="gold" onClick={dep.installing ? () => undefined : handleInstall}>
+              {dep.installing ? "Installing…" : "Install"}
+            </SmallButton>
+          )}
+        </div>
+      </div>
+    </article>
   );
 }
 
 function MessagingBridgeCard({
   bridge,
-  onConnect,
-  onDisconnect,
+  busy,
+  installed,
+  installing,
+  installProgress,
+  attribution,
+  onInstall,
+  onAction,
+  onSetPolicy,
+  onRespondPairing,
 }: {
   bridge: MessagingBridge;
-  onConnect: () => void;
-  onDisconnect: () => void;
+  busy: boolean;
+  installed: boolean;
+  installing: boolean;
+  installProgress: DepInstallProgress | null;
+  attribution?: DepAttribution;
+  onInstall: () => void;
+  onAction: () => void;
+  onSetPolicy: (policy: "allowlist" | "pairing") => void;
+  onRespondPairing: (code: string, approve: boolean) => void;
 }) {
-  const tone: Tone = bridge.connected ? "green" : bridge.requiresToken ? "amber" : "cyan";
+  const pairing = bridge.status === "pairing";
+  const loggedOut = bridge.status === "logged_out";
+  const tone: Tone = bridge.connected ? "green" : pairing ? "accent" : bridge.requiresToken ? "amber" : "accent";
+  const actionLabel = busy
+    ? "Working..."
+    : bridge.connected
+      ? "Disconnect"
+      : bridge.id === "whatsapp"
+        ? loggedOut
+          ? "Re-pair"
+          : pairing
+            ? "Pairing…"
+            : "Pair"
+        : "Connect";
   return (
     <article
       data-messaging-bridge-card={bridge.id}
@@ -1943,7 +2578,9 @@ function MessagingBridgeCard({
       data-messaging-managed-sidecar={bridge.managedSidecar}
       data-messaging-sidecar-localhost={bridge.sidecarBoundToLocalhost}
       data-messaging-secondary-state={bridge.secondaryStateSignal}
-      className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+      data-messaging-dm-policy={bridge.dmPolicy}
+      data-messaging-pending-pairings={bridge.pendingPairings.length}
+      className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
     >
       <div className="flex items-start gap-3">
         <div
@@ -1955,74 +2592,195 @@ function MessagingBridgeCard({
         <div className="min-w-0 flex-1">
           <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{bridge.label}</h3>
           <div className="mono mt-1 text-[10px]" style={{ color: toneVar[tone] }}>
-            {bridge.status} · {bridge.secondaryStateSignal}
+            {installed ? bridge.secondaryStateSignal : "not installed"}
+            {bridge.connected ? ` · ${bridge.account}` : ""}
           </div>
-          <div className="mt-2 flex flex-wrap gap-1">
+          {!installed && (
+            <p className="m-0 mt-2 text-[11px] leading-4 text-[var(--text-muted)]" data-bridge-install-note={bridge.id}>
+              Opt-in: installs the bridge sidecar dependencies (npm) into app data. Connect unlocks once installed.
+            </p>
+          )}
+          {!installed && installing && installProgress && (
+            <div className="mono mt-2 truncate text-[10px] text-[var(--mode-accent)]" data-bridge-install-progress={bridge.id}>
+              {formatDepProgress(installProgress)}
+            </div>
+          )}
+          {!installed && installProgress?.phase === "failed" && (
+            <div className="mono mt-2 truncate text-[10px] text-[var(--status-red)]">
+              {installProgress.message ?? "Install failed."}
+            </div>
+          )}
+          {pairing && bridge.id === "whatsapp" && bridge.whatsappQr && (
+            <div className="mt-3 flex items-start gap-3" data-messaging-qr-visible="true">
+              <WhatsappQrCanvas payload={bridge.whatsappQr} />
+              <p className="m-0 max-w-[260px] text-[11.5px] leading-5 text-[var(--text-secondary)]">
+                On your phone: WhatsApp → Settings → Linked Devices → Link a Device → scan this code. It rotates every ~20 seconds.
+              </p>
+            </div>
+          )}
+          {loggedOut && bridge.id === "whatsapp" && (
+            <p className="m-0 mt-2 text-[11.5px] leading-5 text-[var(--status-amber)]">
+              WhatsApp invalidated this session. Re-pair to link again.
+            </p>
+          )}
+          {bridge.id === "whatsapp" && bridge.dedicatedNumberRecommended && !bridge.connected && (
+            <p className="m-0 mt-2 text-[11px] leading-4 text-[var(--text-muted)]">
+              Unofficial bridge — small ban risk. A dedicated number is recommended; never use it for bulk or outbound-first messaging.
+            </p>
+          )}
+          {bridge.id === "telegram" && (
+            <p className="m-0 mt-2 text-[11px] leading-4 text-[var(--text-muted)]">
+              Allowlist entries are numeric Telegram user IDs (ask @userinfobot for yours).
+            </p>
+          )}
+          <div className="mt-2 flex flex-wrap items-center gap-1">
             {bridge.allowlist.map((account) => (
               <span key={account} className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
                 {account}
               </span>
             ))}
+            <button
+              type="button"
+              data-messaging-policy-toggle={bridge.id}
+              className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--mode-accent)]"
+              onClick={() => onSetPolicy(bridge.dmPolicy === "pairing" ? "allowlist" : "pairing")}
+              title="allowlist: only listed senders are processed. pairing: unknown senders receive a code you can approve here."
+            >
+              policy: {bridge.dmPolicy}
+            </button>
           </div>
+          {bridge.pendingPairings.length > 0 && (
+            <div className="mt-2 flex flex-col gap-1" data-messaging-pending-list={bridge.id}>
+              {bridge.pendingPairings.map((pending) => (
+                <div key={pending.code} className="flex items-center gap-2 rounded-[6px] border border-[rgba(201,168,76,0.3)] bg-[rgba(201,168,76,0.08)] px-2 py-1">
+                  <span className="mono text-[10px] text-[var(--accent-gold)]">{pending.code}</span>
+                  <span className="min-w-0 flex-1 truncate text-[10.5px] text-[var(--text-secondary)]">
+                    {pending.senderDisplay} ({pending.senderId})
+                  </span>
+                  <SmallButton tone="green" onClick={() => onRespondPairing(pending.code, true)}>
+                    Approve
+                  </SmallButton>
+                  <SmallButton tone="red" onClick={() => onRespondPairing(pending.code, false)}>
+                    Deny
+                  </SmallButton>
+                </div>
+              ))}
+            </div>
+          )}
+          {(bridge.lastInboundMessage || bridge.lastOutboundMessage) && (
+            <div className="mono mt-2 truncate text-[10px] text-[var(--text-muted)]">
+              {bridge.lastInboundMessage ? `in: ${bridge.lastInboundMessage}` : ""}
+              {bridge.lastInboundMessage && bridge.lastOutboundMessage ? " · " : ""}
+              {bridge.lastOutboundMessage ? `out: ${bridge.lastOutboundMessage}` : ""}
+            </div>
+          )}
+          {attribution && <AttributionLine attribution={attribution} />}
         </div>
-        <SmallButton tone={bridge.connected ? "red" : tone} onClick={bridge.connected ? onDisconnect : onConnect}>
-          {bridge.connected ? "Disconnect" : bridge.id === "whatsapp" ? "Pair" : "Connect"}
-        </SmallButton>
+        {installed ? (
+          <SmallButton tone={bridge.connected ? "red" : tone} onClick={onAction}>
+            {actionLabel}
+          </SmallButton>
+        ) : (
+          <SmallButton tone="gold" onClick={installing ? () => undefined : onInstall}>
+            {installing ? "Installing…" : "Install"}
+          </SmallButton>
+        )}
       </div>
     </article>
   );
 }
 
+function formatInstallProgress(progress: VoiceInstallProgress): string {
+  if (progress.phase === "downloading") {
+    const downloaded = (progress.downloadedBytes / (1024 * 1024)).toFixed(0);
+    const total = progress.totalBytes ? ` / ${(progress.totalBytes / (1024 * 1024)).toFixed(0)} MB` : " MB";
+    return `Downloading ${downloaded}${progress.totalBytes ? total : total}`;
+  }
+  if (progress.message) return progress.message;
+  return progress.phase;
+}
+
 function TtsProviderCard({
   provider,
+  progress,
+  attribution,
   onSelect,
+  onInstall,
   onConnect,
   onDisconnect,
 }: {
   provider: TtsProvider;
+  progress?: VoiceInstallProgress;
+  attribution?: DepAttribution;
   onSelect: () => void;
+  onInstall: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
 }) {
-  const tone: Tone = provider.selected ? "cyan" : provider.connected ? "green" : provider.requiresApiKey ? "amber" : "muted";
+  const tone: Tone = provider.selected ? "accent" : provider.connected ? "green" : provider.requiresApiKey ? "amber" : "muted";
+  const installing = Boolean(progress && progress.phase !== "ready" && progress.phase !== "failed");
+  const installable = provider.kind === "local" && !provider.connected;
+  const installPct =
+    progress?.phase === "downloading" && progress.totalBytes
+      ? Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100))
+      : null;
   return (
     <article
       data-tts-provider-card={provider.id}
+      data-tts-provider-group={provider.group}
       data-tts-provider-kind={provider.kind}
       data-tts-connected={provider.connected}
       data-tts-selected={provider.selected}
-      data-tts-managed-sidecar={provider.managedSidecar}
-      data-tts-keyring-only={!provider.secretsReturnedToRenderer}
+      data-tts-installing={installing}
       data-tts-allows-clone={provider.allowsClone}
-      className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(13,27,46,0.42)] p-4"
+      className="rounded-[11px] border border-[var(--glass-border)] bg-[rgba(22,22,25,0.42)] p-4"
     >
       <div className="flex items-start gap-3">
         <div
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold"
           style={{ borderColor: toneAlpha(tone, 0.42), background: toneAlpha(tone, 0.12), color: toneVar[tone] }}
         >
-          {provider.kind === "local" ? <Mic size={15} /> : <KeyRound size={15} />}
+          {provider.group === "stt" ? <Mic size={15} /> : provider.kind === "local" ? <Volume2 size={15} /> : <KeyRound size={15} />}
         </div>
         <div className="min-w-0 flex-1">
           <h3 className="m-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">{provider.label}</h3>
           <div className="mono mt-1 text-[10px]" style={{ color: toneVar[tone] }}>
-            {provider.status} · {provider.recommendation}
+            {provider.status}
+            {provider.downloadLabel ? ` · ${provider.downloadLabel}` : ""}
           </div>
-          <div className="mt-2 flex flex-wrap gap-1">
-            {provider.voices.map((voice) => (
-              <span key={voice} className="rounded-[6px] border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-secondary)]">
-                {voice}
-              </span>
-            ))}
-          </div>
+          <p className="m-0 mt-2 text-[12px] leading-5 text-[var(--text-secondary)]">{provider.recommendation}</p>
+          {installing && progress && (
+            <div className="mono mt-2 truncate text-[10px] text-[var(--mode-accent)]" data-tts-install-progress={provider.id}>
+              {formatInstallProgress(progress)}
+              {installPct !== null ? ` · ${installPct}%` : ""}
+            </div>
+          )}
+          {progress?.phase === "failed" && (
+            <div className="mono mt-2 truncate text-[10px] text-[var(--status-red)]">{progress.message ?? "Install failed."}</div>
+          )}
+          {provider.voices.length > 1 && (
+            <div className="mono mt-2 text-[10px] text-[var(--text-muted)]">
+              {provider.voices.length} voices — pick one under Settings → Voice.
+            </div>
+          )}
+          {attribution && <AttributionLine attribution={attribution} />}
         </div>
         <div className="flex shrink-0 gap-1">
-          <SmallButton tone={provider.selected ? "green" : "cyan"} onClick={onSelect}>
-            {provider.selected ? "Active" : "Use"}
-          </SmallButton>
-          <SmallButton tone={provider.connected ? "red" : "gold"} onClick={provider.connected && provider.requiresApiKey ? onDisconnect : onConnect}>
-            {provider.connected ? "Disconnect" : "Connect"}
-          </SmallButton>
+          {provider.connected && (
+            <SmallButton tone={provider.selected ? "green" : "accent"} onClick={onSelect}>
+              {provider.selected ? "Active" : "Use"}
+            </SmallButton>
+          )}
+          {installable && (
+            <SmallButton tone="gold" onClick={installing ? () => undefined : onInstall}>
+              {installing ? "Installing…" : "Install"}
+            </SmallButton>
+          )}
+          {provider.requiresApiKey && (
+            <SmallButton tone={provider.connected ? "red" : "gold"} onClick={provider.connected ? onDisconnect : onConnect}>
+              {provider.connected ? "Disconnect" : "Connect"}
+            </SmallButton>
+          )}
         </div>
       </div>
     </article>
@@ -2031,7 +2789,8 @@ function TtsProviderCard({
 
 const frontierTone: Record<FrontierProviderId, Tone> = {
   openai: "green",
-  chatgpt: "cyan",
+  chatgpt: "accent",
+  xai: "gold",
   anthropic: "amber",
   google: "blue",
   openrouter: "gold",
@@ -2040,6 +2799,7 @@ const frontierTone: Record<FrontierProviderId, Tone> = {
 const frontierLetter: Record<FrontierProviderId, string> = {
   openai: "O",
   chatgpt: "C",
+  xai: "X",
   anthropic: "A",
   google: "G",
   openrouter: "R",
@@ -2050,22 +2810,15 @@ const frontierLetter: Record<FrontierProviderId, string> = {
 const frontierLogoOrg: Record<FrontierProviderId, string> = {
   openai: "openai",
   chatgpt: "openai",
+  xai: "xai",
   anthropic: "anthropic",
   google: "googleai",
   openrouter: "openrouter",
 };
 
-const REASONING_EFFORT_OPTIONS: { value: ChatGptSubscriptionReasoningEffort; label: string }[] = [
-  { value: "none", label: "None" },
-  { value: "minimal", label: "Minimal" },
-  { value: "low", label: "Low" },
-  { value: "medium", label: "Medium" },
-  { value: "high", label: "High" },
-  { value: "xhigh", label: "xHigh" },
-];
-
 function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
   const [apiKey, setApiKey] = useState("");
+  const [manualCode, setManualCode] = useState("");
   const [busy, setBusy] = useState(false);
   const logos = useModelControlStore((state) => state.logos);
   const loadLogo = useModelControlStore((state) => state.loadLogo);
@@ -2078,11 +2831,11 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
   }, [loadLogo, logoKey, logoOrg]);
   const connect = useFrontierStore((state) => state.connect);
   const disconnect = useFrontierStore((state) => state.disconnect);
-  const reasoningEffort = usePreferencesStore((state) => state.preferences?.chatgptSubscriptionReasoningEffort ?? "medium");
-  const updatePreferences = usePreferencesStore((state) => state.updatePreferences);
-  const { status: subscriptionStatus, startDeviceFlow: startSubscriptionDeviceFlow, cancelDeviceFlow: cancelSubscriptionDeviceFlow, disconnect: disconnectSubscription } = useSubscription();
+  const refreshProviderModels = useFrontierStore((state) => state.refreshModels);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const isSubscription = provider.kind === "subscription";
+  const { status: subscriptionStatus, startDeviceFlow: startSubscriptionDeviceFlow, cancelDeviceFlow: cancelSubscriptionDeviceFlow, completeManualCode: completeSubscriptionManualCode, disconnect: disconnectSubscription } = useSubscription(isSubscription ? provider.id : "chatgpt");
   const tone = frontierTone[provider.id];
-  const isSubscription = provider.kind === "subscription" && provider.id === "chatgpt";
   const subscriptionPending = Boolean(isSubscription && subscriptionStatus?.pendingAuth);
   const subscriptionConnected = Boolean(isSubscription && subscriptionStatus?.connected);
   const subscriptionNeedsReauth = Boolean(isSubscription && subscriptionStatus?.needsReauth);
@@ -2106,7 +2859,10 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
     setBusy(true);
     try {
       if (isSubscription) {
-        await startSubscriptionDeviceFlow();
+        const status = await startSubscriptionDeviceFlow();
+        if (status.pending?.verificationUriComplete) {
+          void openUrl(status.pending.verificationUriComplete).catch(() => undefined);
+        }
       } else {
         await connect(provider.id, apiKey);
         setApiKey("");
@@ -2133,20 +2889,43 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
     }
   };
 
+  const handleRefreshModels = async () => {
+    setRefreshingModels(true);
+    try {
+      await refreshProviderModels(provider.id);
+    } catch {
+      // Store surfaces the error banner.
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
+  const handleManualCodeSubmit = async () => {
+    const code = manualCode.trim();
+    if (!code) return;
+    setBusy(true);
+    try {
+      await completeSubscriptionManualCode(code, subscriptionStatus?.pending?.manualExchange);
+      setManualCode("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <article
       data-frontier-card={provider.id}
       data-provider-kind={provider.kind}
       data-provider-connected={connected}
       data-model-count={subscriptionModelCount}
-      data-subscription-oauth-card={isSubscription ? "chatgpt" : undefined}
+      data-subscription-oauth-card={isSubscription ? provider.id : undefined}
       data-subscription-connected={isSubscription ? connected : undefined}
       data-subscription-pending={isSubscription ? subscriptionPending : undefined}
       data-subscription-reauth={isSubscription ? subscriptionNeedsReauth : undefined}
       data-subscription-model-count={isSubscription ? subscriptionModelCount : undefined}
       data-subscription-responses-endpoint={isSubscription ? subscriptionEndpoint : undefined}
       className="rounded-[8px] border p-4"
-      style={{ borderColor: connected || subscriptionPending ? toneAlpha(statusTone, 0.32) : "var(--border)", background: connected || subscriptionPending ? toneAlpha(statusTone, 0.06) : "rgba(13,27,46,0.5)" }}
+      style={{ borderColor: connected || subscriptionPending ? toneAlpha(statusTone, 0.32) : "var(--border)", background: connected || subscriptionPending ? toneAlpha(statusTone, 0.06) : "rgba(22,22,25,0.5)" }}
     >
       <div className="flex items-start gap-3">
         {logo && !logoFailed ? (
@@ -2154,7 +2933,7 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
             src={logo}
             alt=""
             onError={() => setLogoFailed(true)}
-            className="h-9 w-9 shrink-0 rounded-[8px] border border-[var(--border)] bg-[rgba(8,14,24,0.4)] object-contain p-1"
+            className="h-9 w-9 shrink-0 rounded-[8px] border border-[var(--border)] bg-[rgba(16,16,18,0.4)] object-contain p-1"
           />
         ) : (
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border text-[15px] font-bold" style={{ borderColor: toneAlpha(tone, 0.45), background: toneAlpha(tone, 0.14), color: toneVar[tone] }}>
@@ -2164,7 +2943,7 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">{provider.label}</h2>
-            <Badge tone={provider.kind === "subscription" ? "cyan" : tone}>{provider.kind === "subscription" ? "subscription" : "api key"}</Badge>
+            <Badge tone={provider.kind === "subscription" ? "accent" : tone}>{provider.kind === "subscription" ? "subscription" : "api key"}</Badge>
             {isSubscription && <Badge tone="muted">Expert Setup</Badge>}
           </div>
           <p className="m-0 mt-1 text-[11.5px] leading-5 text-[var(--text-muted)]">{provider.description}</p>
@@ -2175,44 +2954,45 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
             <span className="mono text-[10.5px] text-[var(--text-secondary)]">{subscriptionModelCount} models</span>
           </div>
           {isSubscription && subscriptionStatus?.pending && (
-            <div
-              className="mt-3 flex max-w-[560px] flex-wrap items-center gap-2 rounded-[8px] border border-[rgba(217,144,58,0.22)] bg-[rgba(217,144,58,0.07)] px-3 py-2"
-              data-subscription-pending-code={subscriptionStatus.pending.userCode}
-            >
-              <span className="mono text-[11px] font-semibold text-[var(--status-amber)]">{subscriptionStatus.pending.userCode}</span>
-              <button
-                type="button"
-                onClick={() => void openUrl(subscriptionStatus.pending!.verificationUriComplete).catch(() => undefined)}
-                className="inline-flex items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--accent-cyan)] hover:underline"
+            <div className="mt-3 flex max-w-[720px] flex-col gap-2 rounded-[8px] border border-[rgba(217,144,58,0.22)] bg-[rgba(217,144,58,0.07)] px-3 py-2">
+              <div
+                className="flex flex-wrap items-center gap-2"
+                data-subscription-pending-code={subscriptionStatus.pending.userCode}
               >
-                <ExternalLink size={10} /> Open
-              </button>
-            </div>
-          )}
-          {isSubscription && (
-            <div className="mt-3 flex flex-wrap items-center gap-2" data-subscription-reasoning>
-              <span className="mono text-[10.5px] text-[var(--text-secondary)]">Reasoning</span>
-              <select
-                data-subscription-reasoning-effort={reasoningEffort}
-                aria-label="ChatGPT subscription reasoning effort"
-                value={reasoningEffort}
-                onChange={(event) =>
-                  void updatePreferences({
-                    chatgptSubscriptionReasoningEffort: event.currentTarget.value as ChatGptSubscriptionReasoningEffort,
-                  }).catch(() => undefined)
-                }
-                className="h-8 rounded-[7px] border border-[var(--border)] bg-[#16243b] px-2 text-[11.5px] font-semibold text-[var(--text-primary)] outline-none"
-              >
-                {REASONING_EFFORT_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value} className="bg-[#16243b] text-[var(--text-primary)]">{option.label}</option>
-                ))}
-              </select>
-              <span className="mono text-[9.5px] text-[var(--text-muted)]">applied to reasoning-capable subscription models</span>
+                <span className="mono text-[11px] font-semibold text-[var(--status-amber)]">{subscriptionStatus.pending.userCode}</span>
+                <button
+                  type="button"
+                  onClick={() => void openUrl(subscriptionStatus.pending!.verificationUriComplete).catch(() => undefined)}
+                  className="inline-flex items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-semibold text-[var(--mode-accent)] hover:underline"
+                >
+                  <ExternalLink size={10} /> Open
+                </button>
+              </div>
+              {provider.id === "xai" && (
+                <div className="flex flex-wrap items-center gap-2" data-subscription-manual-code>
+                  <div className="relative min-w-[260px] flex-1">
+                    <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      value={manualCode}
+                      spellCheck={false}
+                      placeholder="Paste Grok Build code"
+                      onChange={(event) => setManualCode(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void handleManualCodeSubmit();
+                      }}
+                      className="h-9 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.72)] pl-8 pr-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                    />
+                  </div>
+                  <SmallButton tone="accent" filled disabled={busy || manualCode.trim().length === 0} onClick={handleManualCodeSubmit}>
+                    Submit code
+                  </SmallButton>
+                </div>
+              )}
             </div>
           )}
           {provider.error && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{provider.error}</div>}
           {isSubscription && subscriptionStatus?.lastError && <div className="mt-2 text-[11px] font-semibold text-[var(--status-red)]">{subscriptionStatus.lastError}</div>}
-          {provider.kind === "api-key" && (
+          {provider.kind === "api-key" && !connected && (
             <div className="mt-3 flex max-w-[560px] flex-wrap items-center gap-2">
               <div className="relative min-w-[220px] flex-1">
                 <KeyRound size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -2224,7 +3004,7 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
                   spellCheck={false}
                   placeholder={`${provider.label} key`}
                   onChange={(event) => setApiKey(event.currentTarget.value)}
-                  className="h-9 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.72)] pl-8 pr-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+                  className="h-9 w-full rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.72)] pl-8 pr-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
                 />
               </div>
               <SmallButton tone={tone} filled disabled={busy || apiKey.trim().length === 0} onClick={handleConnect}>
@@ -2234,12 +3014,19 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
           )}
         </div>
         {provider.kind === "api-key" ? (
-          <SmallButton tone={connected ? "red" : tone} disabled={busy || !connected} onClick={handleDisconnect}>
-            <span className="inline-flex items-center gap-1.5"><Power size={11} /> Disconnect</span>
-          </SmallButton>
+          connected ? (
+            <span className="flex shrink-0 items-center gap-2">
+              <SmallButton tone="accent" disabled={busy || refreshingModels} onClick={handleRefreshModels} data-frontier-refresh-models={provider.id}>
+                <span className="inline-flex items-center gap-1.5"><RefreshCw size={11} className={refreshingModels ? "animate-spin" : undefined} /> {refreshingModels ? "Refreshing…" : "Refresh models"}</span>
+              </SmallButton>
+              <SmallButton tone="red" disabled={busy} onClick={handleDisconnect}>
+                <span className="inline-flex items-center gap-1.5"><Power size={11} /> Disconnect</span>
+              </SmallButton>
+            </span>
+          ) : null
         ) : (
           <SmallButton
-            tone={subscriptionPending ? "amber" : connected ? "red" : "cyan"}
+            tone={subscriptionPending ? "amber" : connected ? "red" : "accent"}
             filled={!subscriptionPending && !connected}
             disabled={busy}
             onClick={subscriptionPending || connected ? handleDisconnect : handleConnect}
@@ -2260,7 +3047,7 @@ function ProviderCard({ provider }: { provider: FrontierProviderCard }) {
 
 function PanelCard({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="rounded-[12px] border border-[var(--border)] bg-[rgba(13,27,46,0.58)] p-4">
+    <section className="rounded-[12px] border border-[var(--border)] bg-[rgba(22,22,25,0.58)] p-4">
       <div className="mono mb-4 text-[10px] font-semibold uppercase tracking-[1.5px] text-[var(--text-muted)]">{title}</div>
       <div className="flex flex-col gap-3">{children}</div>
     </section>
@@ -2309,7 +3096,7 @@ function ContextWindowControl({ value, max, onChange, withheld }: { value: numbe
               event.currentTarget.blur();
             }
           }}
-          className="h-8 w-[110px] rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+          className="h-8 w-[110px] rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
         />
       </div>
       <input
@@ -2325,7 +3112,7 @@ function ContextWindowControl({ value, max, onChange, withheld }: { value: numbe
           onChange(next);
           setDraft(String(next));
         }}
-        className="w-full accent-[var(--accent-cyan)]"
+        className="w-full accent-[var(--mode-accent)]"
       />
       <p className="mono m-0 pt-1 text-[10px] text-[var(--text-muted)]">
         {withheld ? "Fit verdict withheld · " : ""}model context up to {clampedMax.toLocaleString()} tokens
@@ -2364,7 +3151,7 @@ function MaxTokensControl({
             const v = Math.max(0, Math.floor(Number(event.currentTarget.value) || 0));
             onMaxTokensChange(v);
           }}
-          className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+          className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
         />
       </label>
       <div className="mt-1 flex items-center justify-between">
@@ -2377,7 +3164,7 @@ function MaxTokensControl({
           <button
             type="button"
             onClick={() => onMaxTokensChange(0)}
-            className="mono text-[10px] text-[var(--accent-cyan)] hover:underline"
+            className="mono text-[10px] text-[var(--mode-accent)] hover:underline"
           >
             Reset to auto
           </button>
@@ -2399,7 +3186,7 @@ function RangeNumber({ label, value, min, max, step, onChange }: { label: string
         step={step}
         value={Number.isFinite(value) ? value : min}
         onChange={(event) => onChange(Number(event.currentTarget.value))}
-        className="mt-2 w-full accent-[var(--accent-cyan)]"
+        className="mt-2 w-full accent-[var(--mode-accent)]"
       />
     </div>
   );
@@ -2418,7 +3205,7 @@ function FieldNumber({ label, value, min, max, step, onChange }: { label: string
         step={step}
         type="number"
         onChange={(event) => onChange(Number(event.currentTarget.value))}
-        className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(20,34,54,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
+        className="h-8 rounded-[7px] border border-[var(--border)] bg-[rgba(28,28,32,0.75)] px-2 text-right text-[12px] font-semibold text-[var(--text-primary)] outline-none"
       />
     </label>
   );
@@ -2443,18 +3230,14 @@ function SelectRow({ label, value, options, labels, onChange, dataKey }: { label
   return (
     <label className="block">
       <span className="mono mb-1.5 block text-[10px] font-semibold uppercase tracking-[1.2px] text-[var(--text-muted)]">{label}</span>
-      <select
-        data-model-control-select={dataKey ?? label}
-        value={value}
-        onChange={(event) => onChange(event.currentTarget.value)}
-        className="h-9 w-full rounded-[8px] border border-[var(--border)] bg-[#16243b] px-3 text-[12px] font-semibold text-[var(--text-primary)] outline-none"
-      >
-        {options.map((option, index) => (
-          <option key={`${label}-${option || "none"}`} value={option} className="bg-[#16243b] text-[var(--text-primary)]">
-            {labels?.[index] ?? option}
-          </option>
-        ))}
-      </select>
+      <div data-model-control-select={dataKey ?? label}>
+        <Dropdown
+          value={value}
+          onChange={onChange}
+          triggerClassName="h-9 rounded-[8px] px-3 text-[12px]"
+          options={options.map((option, index) => ({ value: option, label: labels?.[index] ?? option }))}
+        />
+      </div>
     </label>
   );
 }
@@ -2490,7 +3273,7 @@ function Meter({ label, value, pct, tone = "gold" }: { label: string; value: str
   );
 }
 
-function Badge({ children, tone = "cyan" }: { children: ReactNode; tone?: Tone }) {
+function Badge({ children, tone = "accent" }: { children: ReactNode; tone?: Tone }) {
   return (
     <span className="mono inline-flex h-5 items-center rounded-[6px] border px-2 text-[9px] font-semibold uppercase tracking-[0.8px]" style={{ borderColor: toneAlpha(tone, 0.34), color: toneVar[tone], background: toneAlpha(tone, 0.08) }}>
       {children}
@@ -2504,7 +3287,7 @@ type SmallButtonProps = {
   filled?: boolean;
 } & Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children" | "type">;
 
-function SmallButton({ children, tone = "cyan", filled = false, disabled = false, onClick, ...buttonProps }: SmallButtonProps) {
+function SmallButton({ children, tone = "accent", filled = false, disabled = false, onClick, ...buttonProps }: SmallButtonProps) {
   return (
     <button
       {...buttonProps}
@@ -2527,7 +3310,7 @@ function StatusDot({ tone = "green", pulse = false }: { tone?: Tone; pulse?: boo
   return <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${pulse ? "animate-pulse" : ""}`} style={{ background: toneVar[tone], boxShadow: pulse ? `0 0 8px ${toneVar[tone]}` : undefined }} />;
 }
 
-function SectionLabel({ children, tone = "cyan" }: { children: ReactNode; tone?: Tone }) {
+function SectionLabel({ children, tone = "accent" }: { children: ReactNode; tone?: Tone }) {
   return <span className="mono text-[10px] font-semibold uppercase tracking-[1.3px]" style={{ color: toneVar[tone] }}>{children}</span>;
 }
 

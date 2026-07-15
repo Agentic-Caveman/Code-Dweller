@@ -124,7 +124,7 @@ export function TokenCounter({ surface = "composer" }: TokenCounterProps) {
   const rootClass =
     surface === "popover"
       ? "w-full"
-      : "mb-2 rounded-[10px] border border-[rgba(77,184,200,0.18)] bg-[rgba(4,10,18,0.34)] px-3 py-2";
+      : "mb-2 rounded-[10px] border border-[rgba(var(--mode-accent-rgb),0.18)] bg-[rgba(12,12,14,0.34)] px-3 py-2";
 
   return (
     <div
@@ -142,7 +142,7 @@ export function TokenCounter({ surface = "composer" }: TokenCounterProps) {
       className={rootClass}
     >
       <div className="flex min-w-0 items-center gap-2">
-        <Cpu size={12} className="shrink-0 text-[var(--accent-cyan)]" />
+        <Cpu size={12} className="shrink-0 text-[var(--mode-accent)]" />
         <div
           role="progressbar"
           aria-valuemin={0}

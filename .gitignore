@@ -31,6 +31,10 @@ src-tauri/binaries/**
 !src-tauri/binaries/
 !src-tauri/binaries/.gitkeep
 !src-tauri/binaries/README.md
+src-tauri/vendor/**
+!src-tauri/vendor/
+!src-tauri/vendor/.gitkeep
+!src-tauri/vendor/README.md
 src-tauri/target/
 target/
 

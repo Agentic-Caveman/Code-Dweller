@@ -1,0 +1,17 @@
+{
+  "name": "codedweller-bridge-sidecar",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Code Dweller messaging bridge sidecar: one gateway process hosting WhatsApp (Baileys), Telegram (grammY) and Discord (discord.js) adapters, orchestrated by the Rust backend over localhost.",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.9",
+    "discord.js": "^14.16.3",
+    "grammy": "^1.30.0",
+    "pino": "^9.5.0"
+  }
+}

@@ -118,8 +118,12 @@ pub fn tokens_for_data_url(url: &str, spec: &ImageTokenSpec) -> ImageTokenOutcom
 
 pub fn tokens_for_dimensions(width: u32, height: u32, spec: &ImageTokenSpec) -> u32 {
     match spec {
-        ImageTokenSpec::OpenAiTile { detail_high } => openai_tile_tokens(width, height, *detail_high),
-        ImageTokenSpec::OpenAiPatch { multiplier } => openai_patch_tokens(width, height, *multiplier),
+        ImageTokenSpec::OpenAiTile { detail_high } => {
+            openai_tile_tokens(width, height, *detail_high)
+        }
+        ImageTokenSpec::OpenAiPatch { multiplier } => {
+            openai_patch_tokens(width, height, *multiplier)
+        }
         ImageTokenSpec::Anthropic => anthropic_tokens(width, height),
         ImageTokenSpec::Gemini => gemini_tokens(width, height),
         ImageTokenSpec::LocalGeneric | ImageTokenSpec::Generic => generic_tokens(width, height),
@@ -167,7 +171,8 @@ pub fn openai_patch_tokens(width: u32, height: u32, multiplier: f64) -> u32 {
         w *= shrink;
         h *= shrink;
     }
-    let patches = ((w / OPENAI_PATCH_SIZE).ceil() * (h / OPENAI_PATCH_SIZE).ceil()).min(OPENAI_PATCH_BUDGET);
+    let patches =
+        ((w / OPENAI_PATCH_SIZE).ceil() * (h / OPENAI_PATCH_SIZE).ceil()).min(OPENAI_PATCH_BUDGET);
     (patches * multiplier).round() as u32
 }
 
@@ -202,7 +207,8 @@ pub fn gemini_tokens(width: u32, height: u32) -> u32 {
     if width <= 384 && height <= 384 {
         return GEMINI_FLAT_TOKENS;
     }
-    let tiles = (width as f64 / GEMINI_TILE).ceil() as u32 * (height as f64 / GEMINI_TILE).ceil() as u32;
+    let tiles =
+        (width as f64 / GEMINI_TILE).ceil() as u32 * (height as f64 / GEMINI_TILE).ceil() as u32;
     GEMINI_FLAT_TOKENS * tiles.max(1)
 }
 
@@ -264,7 +270,9 @@ pub fn data_url_dimensions(url: &str) -> Option<(u32, u32)> {
         return Some(dims);
     }
     if prefix.starts_with(&[0xFF, 0xD8]) && data.len() > 4096 {
-        let full = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+        let full = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?;
         return sniff_dimensions(&full);
     }
     None
@@ -292,7 +300,10 @@ pub fn sniff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             b"VP8L" => {
                 let b = &bytes[21..25];
                 let width = 1 + (((b[1] as u32 & 0x3F) << 8) | b[0] as u32);
-                let height = 1 + (((b[3] as u32 & 0x0F) << 10) | ((b[2] as u32) << 2) | ((b[1] as u32 & 0xC0) >> 6));
+                let height = 1
+                    + (((b[3] as u32 & 0x0F) << 10)
+                        | ((b[2] as u32) << 2)
+                        | ((b[1] as u32 & 0xC0) >> 6));
                 return Some((width, height));
             }
             b"VP8 " => {
@@ -375,7 +386,10 @@ mod tests {
     fn openai_patch_counts_patches_before_multiplier() {
         // 1024/32 = 32 → 32*32 = 1024 patches, under the 1536 budget.
         assert_eq!(openai_patch_tokens(1024, 1024, 1.0), 1024);
-        assert_eq!(openai_patch_tokens(1024, 1024, 1.62), (1024.0_f64 * 1.62).round() as u32);
+        assert_eq!(
+            openai_patch_tokens(1024, 1024, 1.62),
+            (1024.0_f64 * 1.62).round() as u32
+        );
     }
 
     #[test]
@@ -442,8 +456,14 @@ mod tests {
 
     #[test]
     fn route_mapping_picks_provider_rules() {
-        assert_eq!(ImageTokenSpec::for_route("frontier", Some("anthropic"), "claude-x"), ImageTokenSpec::Anthropic);
-        assert_eq!(ImageTokenSpec::for_route("frontier", Some("google"), "gemini-x"), ImageTokenSpec::Gemini);
+        assert_eq!(
+            ImageTokenSpec::for_route("frontier", Some("anthropic"), "claude-x"),
+            ImageTokenSpec::Anthropic
+        );
+        assert_eq!(
+            ImageTokenSpec::for_route("frontier", Some("google"), "gemini-x"),
+            ImageTokenSpec::Gemini
+        );
         assert_eq!(
             ImageTokenSpec::for_route("frontier", Some("openai"), "gpt-4.1-nano"),
             ImageTokenSpec::OpenAiPatch { multiplier: 2.46 }
@@ -452,18 +472,27 @@ mod tests {
             ImageTokenSpec::for_route("frontier", Some("openai"), "gpt-4o"),
             ImageTokenSpec::OpenAiTile { detail_high: true }
         );
-        assert_eq!(ImageTokenSpec::for_route("local", None, "qwen-vl"), ImageTokenSpec::LocalGeneric);
+        assert_eq!(
+            ImageTokenSpec::for_route("local", None, "qwen-vl"),
+            ImageTokenSpec::LocalGeneric
+        );
     }
 
     #[test]
     fn outcome_reports_accounting_provenance() {
         let url = png_data_url(640, 480);
-        assert_eq!(tokens_for_data_url(&url, &ImageTokenSpec::Anthropic).source, "anthropic-formula");
+        assert_eq!(
+            tokens_for_data_url(&url, &ImageTokenSpec::Anthropic).source,
+            "anthropic-formula"
+        );
         assert_eq!(
             tokens_for_data_url(&url, &ImageTokenSpec::OpenAiTile { detail_high: true }).source,
             "openai-tile-formula"
         );
-        assert_eq!(tokens_for_data_url("data:image/png;base64,notreal", &ImageTokenSpec::Generic).source, "fallback-unparseable");
+        assert_eq!(
+            tokens_for_data_url("data:image/png;base64,notreal", &ImageTokenSpec::Generic).source,
+            "fallback-unparseable"
+        );
     }
 
     #[test]

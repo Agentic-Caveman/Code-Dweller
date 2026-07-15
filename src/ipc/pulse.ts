@@ -16,7 +16,8 @@ export type PulseBehaviorId =
   | "task_board_cleanup"
   | "local_project_status_summary"
   | "browser_research_pulse"
-  | "custom_task";
+  | "custom_task"
+  | "skill_sandbox_cleanup";
 
 export type PulseIntervalUnit = "minutes" | "hours" | "days";
 export type PulseMissedRunBehavior = "run_on_startup" | "skip";

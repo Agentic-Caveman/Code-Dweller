@@ -34,12 +34,23 @@ export function isAgenticStatusFollowUp(text: string): boolean {
   if (!normalized) return false;
   const interrogative = /\b(what'?s|what is|where'?s|where is|how'?s|how is|hows|any|is there|give me an?)\b/;
   const statusNoun = /\b(status|progress|update)\b/;
+  const localStatusQuestion =
+    /\b(what'?s|what is|where'?s|where is|how'?s|how is|hows|any|is there|give me an?)\b[^.!?\n]{0,80}\b(status|progress|update)\b/.test(
+      normalized,
+    ) ||
+    /\b(status|progress|update)\b[^.!?\n]{0,80}\b(what'?s|what is|where'?s|where is|how'?s|how is|hows|any|is there|give me an?)\b/.test(
+      normalized,
+    );
   return (
     /\b(how'?s|how is)\s+(it|that|this)\s+(going|coming|doing|progressing)\b/.test(normalized) ||
     /\bwhat'?s happening\b/.test(normalized) ||
     /\bwhere are we\b/.test(normalized) ||
     /\b(did it start|is it stuck|is anything running|what happened)\b/.test(normalized) ||
-    (interrogative.test(normalized) && statusNoun.test(normalized))
+    // Keep the generic "any update/status?" suppressor local and short. Long
+    // pasted implementation plans often contain unrelated "any" and "update"
+    // tokens in distant sections; combining them suppresses real work.
+    (normalized.length <= 320 && interrogative.test(normalized) && statusNoun.test(normalized)) ||
+    localStatusQuestion
   );
 }
 
@@ -81,6 +92,9 @@ const ARTIFACT_SIGNAL =
 const STATE_SIGNAL =
   /\b(broken|error|errors|bug|bugs|issue|issues|failing|missing|wrong|slow|crash|crashes|warning|warnings|exception|undefined|null|empty|duplicate)\b|\bnot working\b/;
 
+const PLAN_DOCUMENT_SIGNAL =
+  /\b(implementation plan|execution plan|agentic plan|acceptance criteria|completion criteria|verification plan|awaiting implementation review)\b|^\s*plan\s*:/m;
+
 /**
  * Recall-biased work-signal net. Fires when ANY work verb, soft verb, artifact,
  * or state/problem signal is present — meaning "this MIGHT be work to build,"
@@ -96,7 +110,13 @@ export function looksLikeAgenticWorkRequest(text: string): boolean {
   const hasSoftVerb = SOFT_WORK_VERB.test(normalized);
   // Definitional openers converse — but a real work verb overrides the opener.
   if (isDefinitionalOpener(normalized) && !hasDirectVerb && !hasSoftVerb) return false;
-  return hasDirectVerb || hasSoftVerb || ARTIFACT_SIGNAL.test(normalized) || STATE_SIGNAL.test(normalized);
+  return (
+    hasDirectVerb ||
+    hasSoftVerb ||
+    ARTIFACT_SIGNAL.test(normalized) ||
+    STATE_SIGNAL.test(normalized) ||
+    PLAN_DOCUMENT_SIGNAL.test(normalized)
+  );
 }
 
 /** A question about prior task state/artifacts (not a new work request). */
@@ -121,6 +141,20 @@ export interface AgenticPlanningGateOptions {
  * Caveman or Code Dweller mode AND a fired work-signal net. A fire does not
  * force a plan — it presses the model toward one; the model may still converse.
  */
+/**
+ * PLAN-GATE-001: whether a CAVEMAN-mode turn should run the forced-choice
+ * plan/direct classifier. A fire does not force plan-first; only the classifier
+ * may promote the turn to the backend plan-first workflow.
+ */
+export function shouldRunPlanDirectClassifier(options: { mode: string; message: string }): boolean {
+  if (options.mode !== "caveman") return false;
+  return looksLikeAgenticWorkRequest(options.message);
+}
+
+export function shouldUsePlanFirstWorkflow(options: { mode: string; message: string }): boolean {
+  return shouldRunPlanDirectClassifier(options);
+}
+
 export function shouldUseAgenticPlanning(options: AgenticPlanningGateOptions): boolean {
   if (options.mode !== "agentic" && options.mode !== "code") return false;
   if (options.tasks?.some(isNonTerminalAgenticParentTask)) return false;
@@ -148,6 +182,7 @@ const NON_TERMINAL_AGENTIC_PARENT_STATUSES = new Set([
   "needs_planning_review",
   "pending_agent_review",
   "failed_pending_review",
+  "awaiting_user_review",
   "pending_user_review",
   "blocked_pending_external_read_grant",
 ]);

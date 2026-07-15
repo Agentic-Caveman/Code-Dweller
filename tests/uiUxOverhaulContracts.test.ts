@@ -13,6 +13,7 @@ const bootRsSource = readFileSync(new URL("../src-tauri/src/boot.rs", import.met
 const agentViewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 const toolTimelineSource = readFileSync(new URL("../src/components/chat/ToolTimelineBlock.tsx", import.meta.url), "utf8");
 const permissionPromptSource = readFileSync(new URL("../src/components/PermissionPrompt.tsx", import.meta.url), "utf8");
+const planTasksPanelSource = readFileSync(new URL("../src/components/PlanTasksPanel.tsx", import.meta.url), "utf8");
 const activeModelIndicatorSource = readFileSync(new URL("../src/components/ActiveModelIndicator.tsx", import.meta.url), "utf8");
 const tauriConfigSource = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
 const popMotionSource = readFileSync(new URL("../src/components/ui/PopMotion.tsx", import.meta.url), "utf8");
@@ -30,11 +31,15 @@ describe("Phase 0 placeholder convention", () => {
     expect(source).toContain("PLACEHOLDER");
   });
 
-  test("dead personalization controls stay placeholders while no-think is wired to model support", () => {
-    expect(appSource).toContain("<PlaceholderBadge");
+  test("theme/accent/density controls are wired to preferences while no-think is wired to model support", () => {
+    // The settings controls became real (wired to updatePreferences) and dropped
+    // their placeholder badge; the wiring assertions below are the live contract.
     expect(appSource).toContain("Theme");
     expect(appSource).toContain("Accent");
     expect(appSource).toContain("Information density");
+    // Theme control was removed with light mode; accent + density remain wired.
+    expect(appSource).toContain("updatePreferences({ accentColor:");
+    expect(appSource).toContain("updatePreferences({ density:");
     expect(appSource).toContain("activeModelStatus.noThink && activeModelStatus.noThink.kind !== \"none\"");
     expect(appSource).toContain("Suppress reasoning");
     expect(appSource).toContain("Reasoning suppressed");
@@ -141,13 +146,13 @@ describe("Phase 2 token system", () => {
     expect(appCssSource).toContain("--font-body: 14px");
     expect(appCssSource).toContain("--font-ui: 12px");
     expect(appCssSource).toContain("--font-label: 10.5px");
-    expect(appCssSource).toContain("--text-muted: #5a7fa7");
-    expect(appCssSource).toContain("--status-amber: #e08230");
-    expect(appCssSource).toContain("--glass-bg-faint: rgba(13, 27, 46, 0.30)");
+    expect(appCssSource).toContain("--text-muted: #7b7871");
+    expect(appCssSource).toContain("--status-amber: #d9a53a");
+    expect(appCssSource).toContain("--glass-bg-faint: rgba(22, 22, 25, 0.30)");
     expect(appCssSource).toContain("--r-sm: 7px");
     expect(appCssSource).toContain("--r-md: 12px");
     expect(appCssSource).toContain("--r-lg: 20px");
-    expect(appCssSource).toContain("outline: 2px solid var(--accent-cyan)");
+    expect(appCssSource).toContain("outline: 2px solid var(--mode-accent)");
   });
 
   test("legacy camelCase CSS token aliases are removed from the root token block", () => {
@@ -268,7 +273,9 @@ describe("Phase 5 surface redesigns", () => {
   test("small fixes expose the requested user-facing labels", () => {
     expect(permissionPromptSource).toContain("queuePosition");
     expect(permissionPromptSource).toContain("of {queueTotal}");
-    expect(activeModelIndicatorSource).toContain("no local model · idle");
+    // Role-aware pills (subscription/model-role work) renamed the idle label:
+    // the indicator now covers frontier routes too, so "local" was dropped.
+    expect(activeModelIndicatorSource).toContain("no model · idle");
     expect(tauriConfigSource).toContain('"title": "Code Dweller"');
   });
 });
@@ -301,9 +308,20 @@ describe("Phase 6 motion and layout reflow", () => {
     expect(permissionPromptSource).not.toContain("left-[calc(60px+min(18vw,360px))]");
   });
 
-  test("streaming rows keep a visible caret and new messages ease in", () => {
+  test("plan tasks panel sizes to content and caps at the docked-panel bottom inset", () => {
+    expect(planTasksPanelSource).toContain("fixed top-16");
+    expect(planTasksPanelSource).toContain("max-h-[calc(100vh-5rem)]");
+    expect(planTasksPanelSource).toContain("overflow-hidden rounded-[18px]");
+    expect(planTasksPanelSource).toContain("min-h-0 flex-1 overflow-y-auto");
+    expect(planTasksPanelSource).not.toContain("fixed bottom-4 top-16");
+    expect(planTasksPanelSource).not.toContain("max-h-[calc(100vh-8rem)] overflow-y-auto");
+  });
+
+  test("streaming rows show the agent activity indicator and new messages ease in", () => {
     expect(appSource).toContain("<motion.article");
     expect(appSource).toContain("initial={{ opacity: 0, y: 6 }}");
-    expect(appSource).toContain("animate-[blink_1s_infinite]");
+    // The blink caret was replaced by the animated agent indicator: the working
+    // frame streams while the reply generates, the idle frame once it settles.
+    expect(appSource).toContain("src={working ? agentWorkingGif : agentIdleFrame}");
   });
 });

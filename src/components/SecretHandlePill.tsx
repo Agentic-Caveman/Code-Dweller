@@ -11,7 +11,7 @@ export function SecretHandlePill({ handle, preview }: { handle: string; preview?
     <span
       data-secret-handle={handle}
       title={`Vaulted secret (${handle})`}
-      className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(120,170,255,0.4)] bg-[rgba(120,170,255,0.12)] px-1.5 py-0.5 align-middle text-[11px] font-semibold text-[var(--text-primary)]"
+      className="mono inline-flex items-center gap-1 rounded-[6px] border border-[rgba(95,168,220,0.4)] bg-[rgba(95,168,220,0.12)] px-1.5 py-0.5 align-middle text-[11px] font-semibold text-[var(--text-primary)]"
     >
       <Lock size={11} className="shrink-0 opacity-80" />
       {preview ? preview : "Vaulted Secret"}

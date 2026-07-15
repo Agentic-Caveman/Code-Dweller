@@ -49,6 +49,103 @@ pub fn clear_run_seq(run_id: &str) {
     run_seq_table().lock().unwrap().remove(run_id);
 }
 
+// ---------------------------------------------------------------------------
+// Run → session correlation (LOGS-SESSION-001)
+//
+// Log lines historically carried requestId/runId but no session identity, which
+// made the Runtime Logs workspace unable to answer "what happened in this
+// chat?". Inference registers request_id → session_id at run start, and every
+// line written through the emit paths below is stamped with `sessionId` before
+// it reaches disk or the webview. The registry is bounded FIFO: entries beyond
+// the cap are evicted oldest-first, which is safe because a run only emits
+// while it is recent.
+// ---------------------------------------------------------------------------
+
+const RUN_SESSION_CAP: usize = 1024;
+
+struct RunSessionRegistry {
+    by_run: HashMap<String, String>,
+    order: std::collections::VecDeque<String>,
+}
+
+fn run_session_registry() -> &'static Mutex<RunSessionRegistry> {
+    static REGISTRY: OnceLock<Mutex<RunSessionRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        Mutex::new(RunSessionRegistry {
+            by_run: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+/// Bind a run/request id to the chat session it belongs to, so every log line
+/// emitted for that run carries `sessionId`.
+pub fn register_run_session(run_or_request_id: &str, session_id: &str) {
+    if run_or_request_id.trim().is_empty() || session_id.trim().is_empty() {
+        return;
+    }
+    let mut registry = run_session_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.by_run.get(run_or_request_id).map(String::as_str) == Some(session_id) {
+        return;
+    }
+    if registry.by_run.len() >= RUN_SESSION_CAP {
+        if let Some(oldest) = registry.order.pop_front() {
+            registry.by_run.remove(&oldest);
+        }
+    }
+    registry
+        .by_run
+        .insert(run_or_request_id.to_string(), session_id.to_string());
+    registry.order.push_back(run_or_request_id.to_string());
+}
+
+/// Resolve the session for an event value by trying every correlation id the
+/// two log-line families carry. `hostRequestId` first: permission-broker lines
+/// reuse `requestId` for the permission id, so host correlation must win.
+fn registered_session_for(value: &Value) -> Option<String> {
+    let candidates = [
+        value.get("hostRequestId"),
+        value.get("requestId"),
+        value.get("runId"),
+        value
+            .get("correlationIds")
+            .and_then(|ids| ids.get("requestId")),
+        value.get("payload").and_then(|p| p.get("requestId")),
+        value.get("payload").and_then(|p| p.get("runId")),
+    ];
+    let registry = run_session_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(|id| registry.by_run.get(id).cloned())
+}
+
+/// Stamp `sessionId` onto an event value (idempotent: an existing non-empty
+/// stamp is kept). Applied before both disk append and webview emit.
+fn stamp_session_id(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let already_stamped = object
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(|existing| !existing.trim().is_empty())
+        .unwrap_or(false);
+    if already_stamped {
+        return;
+    }
+    if let Some(session_id) = registered_session_for(value) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("sessionId".to_string(), Value::String(session_id));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RuntimeEventType {
@@ -436,6 +533,7 @@ pub fn current_provenance_log_path(paths: &CodeDwellerPaths) -> std::path::PathB
     ))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn append_provenance_record(
     paths: &CodeDwellerPaths,
     event: &RuntimeEvent,
@@ -443,13 +541,20 @@ pub fn append_provenance_record(
     if !is_durable_provenance_event(event) {
         return Ok(());
     }
+    let mut value = serde_json::to_value(event)
+        .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    stamp_session_id(&mut value);
+    append_provenance_value(paths, &value)
+}
+
+fn append_provenance_value(paths: &CodeDwellerPaths, value: &Value) -> CommandResult<()> {
     let path = current_provenance_log_path(paths);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             CommandError::ExecutionLogWriteFailed(format!("provenance log mkdir: {error}"))
         })?;
     }
-    append_json_line(&path, event, "provenance log")
+    append_json_line(&path, value, "provenance log")
 }
 
 pub fn emit_runtime_event<R: tauri::Runtime>(
@@ -457,13 +562,14 @@ pub fn emit_runtime_event<R: tauri::Runtime>(
     paths: &CodeDwellerPaths,
     event: &RuntimeEvent,
 ) -> CommandResult<()> {
-    let value = serde_json::to_value(event)
+    let mut value = serde_json::to_value(event)
         .map_err(|error| CommandError::SerializationFailed(error.to_string()))?;
+    stamp_session_id(&mut value);
     if is_durable_runtime_event(event) {
         append_daily_log_line(paths, &value)?;
     }
     if is_durable_provenance_event(event) {
-        append_provenance_record(paths, event)?;
+        append_provenance_value(paths, &value)?;
     }
     app.emit(EXECUTION_EVENT_NAME, &value)
         .map_err(|error| CommandError::EventEmitFailed(error.to_string()))?;
@@ -501,24 +607,10 @@ fn execution_event_run_id(payload: &Value) -> Option<&str> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExecutionEventType {
-    #[serde(rename = "agenticStatus")]
-    AgenticStatus,
     #[serde(rename = "autonomousActionLogged")]
     AutonomousActionLogged,
     #[serde(rename = "autonomousStateChanged")]
     AutonomousStateChanged,
-    #[serde(rename = "benchmarkCaseCompleted")]
-    BenchmarkCaseCompleted,
-    #[serde(rename = "benchmarkCompleted")]
-    BenchmarkCompleted,
-    #[serde(rename = "benchmarkFailed")]
-    BenchmarkFailed,
-    #[serde(rename = "benchmarkStarted")]
-    BenchmarkStarted,
-    #[serde(rename = "bindingRecovered")]
-    BindingRecovered,
-    #[serde(rename = "bindingRejected")]
-    BindingRejected,
     #[serde(rename = "browserNavigated")]
     BrowserNavigated,
     #[serde(rename = "browserActionBlocked")]
@@ -535,8 +627,6 @@ pub enum ExecutionEventType {
     BrowserSnapshotCaptured,
     #[serde(rename = "chatPlaintextSecretApproved")]
     ChatPlaintextSecretApproved,
-    #[serde(rename = "chatSecretVaulted")]
-    ChatSecretVaulted,
     #[serde(rename = "codeWritten")]
     CodeWritten,
     #[serde(rename = "commandRan")]
@@ -549,10 +639,6 @@ pub enum ExecutionEventType {
     ConsoleSessionStarted,
     #[serde(rename = "consoleSessionStopped")]
     ConsoleSessionStopped,
-    #[serde(rename = "compactAttemptDiagnosed")]
-    CompactAttemptDiagnosed,
-    #[serde(rename = "compactBoundedTailPolicyDecision")]
-    CompactBoundedTailPolicyDecision,
     #[serde(rename = "compactCheckpointFallbackInstalled")]
     CompactCheckpointFallbackInstalled,
     #[serde(rename = "compactCheckpointFilesWritten")]
@@ -563,22 +649,10 @@ pub enum ExecutionEventType {
     CompactCheckpointStarted,
     #[serde(rename = "compactCheckpointValidationFailed")]
     CompactCheckpointValidationFailed,
-    #[serde(rename = "compactContinuationAppended")]
-    CompactContinuationAppended,
-    #[serde(rename = "compactContinuationDuplicateTrimmed")]
-    CompactContinuationDuplicateTrimmed,
-    #[serde(rename = "compactContinuationFailed")]
-    CompactContinuationFailed,
-    #[serde(rename = "compactContinuationStarted")]
-    CompactContinuationStarted,
     #[serde(rename = "compactFired")]
     CompactFired,
     #[serde(rename = "contextPreflightBlocked")]
     ContextPreflightBlocked,
-    #[serde(rename = "compactQualityFailed")]
-    CompactQualityFailed,
-    #[serde(rename = "compactQualityRejected")]
-    CompactQualityRejected,
     #[serde(rename = "deliverableAccepted")]
     DeliverableAccepted,
     #[serde(rename = "deliverableRejected")]
@@ -601,32 +675,18 @@ pub enum ExecutionEventType {
     DebugScreenshotCaptured,
     #[serde(rename = "errorOccurred")]
     ErrorOccurred,
-    #[serde(rename = "fileModified")]
-    FileModified,
-    #[serde(rename = "frontierCost")]
-    FrontierCost,
     #[serde(rename = "hintTriggered")]
     HintTriggered,
-    #[serde(rename = "inferenceIdle")]
-    InferenceIdle,
     #[serde(rename = "intakeCompleted")]
     IntakeCompleted,
     #[serde(rename = "intakeFailed")]
     IntakeFailed,
-    #[serde(rename = "intakeSkipped")]
-    IntakeSkipped,
     #[serde(rename = "intakeStarted")]
     IntakeStarted,
-    #[serde(rename = "laneClosed")]
-    LaneClosed,
-    #[serde(rename = "laneOpened")]
-    LaneOpened,
     #[serde(rename = "lockAcquired")]
     LockAcquired,
     #[serde(rename = "lockReleased")]
     LockReleased,
-    #[serde(rename = "modelConfigChanged")]
-    ModelConfigChanged,
     #[serde(rename = "modelLoaded")]
     ModelLoaded,
     #[serde(rename = "modelPlacement")]
@@ -647,8 +707,6 @@ pub enum ExecutionEventType {
     PermissionTimedOut,
     #[serde(rename = "permissionStandingRevoked")]
     PermissionStandingRevoked,
-    #[serde(rename = "permissionStandingSet")]
-    PermissionStandingSet,
     #[serde(rename = "persistenceRequested")]
     PersistenceRequested,
     #[serde(rename = "persistenceResolved")]
@@ -665,6 +723,8 @@ pub enum ExecutionEventType {
     FinalSynthesisStarted,
     #[serde(rename = "finalSynthesisFailed")]
     FinalSynthesisFailed,
+    #[serde(rename = "finalSynthesisDeduplicated")]
+    FinalSynthesisDeduplicated,
     #[serde(rename = "parentPendingUserReview")]
     ParentPendingUserReview,
     #[serde(rename = "planMaterialized")]
@@ -703,12 +763,8 @@ pub enum ExecutionEventType {
     QueueWake,
     #[serde(rename = "reasoningStep")]
     ReasoningStep,
-    #[serde(rename = "recoveryComplete")]
-    RecoveryComplete,
     #[serde(rename = "reviewerBlockerClassified")]
     ReviewerBlockerClassified,
-    #[serde(rename = "reviewSubmitted")]
-    ReviewSubmitted,
     #[serde(rename = "reviewRetryExhausted")]
     ReviewRetryExhausted,
     #[serde(rename = "reviewRetryScheduled")]
@@ -725,48 +781,43 @@ pub enum ExecutionEventType {
     SynthesisTurnRejected,
     #[serde(rename = "segmentAnchorCreated")]
     SegmentAnchorCreated,
-    #[serde(rename = "segmentAnchorSkipped")]
-    SegmentAnchorSkipped,
     #[serde(rename = "anchorChainCarriedThroughCompact")]
     AnchorChainCarriedThroughCompact,
     #[serde(rename = "finalAnswerFromAnchors")]
     FinalAnswerFromAnchors,
-    #[serde(rename = "securityDestructiveActionCancelled")]
-    SecurityDestructiveActionCancelled,
-    #[serde(rename = "securityDestructiveActionExecuted")]
-    SecurityDestructiveActionExecuted,
-    #[serde(rename = "securityDestructiveActionPending")]
-    SecurityDestructiveActionPending,
+    // PLAN-GATE-001: mode-aware plan/artifact workflow lifecycle.
+    #[serde(rename = "planArtifactCreated")]
+    PlanArtifactCreated,
+    #[serde(rename = "planAccepted")]
+    PlanAccepted,
+    #[serde(rename = "planRejected")]
+    PlanRejected,
+    #[serde(rename = "planRevisionRequested")]
+    PlanRevisionRequested,
+    #[serde(rename = "planTaskListCreated")]
+    PlanTaskListCreated,
+    #[serde(rename = "planTaskUpdated")]
+    PlanTaskUpdated,
+    #[serde(rename = "planTaskGateBlocked")]
+    PlanTaskGateBlocked,
+    #[serde(rename = "implementationSummaryCreated")]
+    ImplementationSummaryCreated,
     #[serde(rename = "securityRecovery")]
     SecurityRecovery,
     #[serde(rename = "securityTamperDetected")]
     SecurityTamperDetected,
-    #[serde(rename = "slotEraseFailed")]
-    SlotEraseFailed,
+    #[serde(rename = "slashRuntimeEvent")]
+    SlashRuntimeEvent,
     #[serde(rename = "snapshotCreated")]
     SnapshotCreated,
-    #[serde(rename = "steerConsumed")]
-    SteerConsumed,
     #[serde(rename = "steerInjected")]
     SteerInjected,
     #[serde(rename = "steerQueued")]
     SteerQueued,
     #[serde(rename = "subAgentSpawned")]
     SubAgentSpawned,
-    #[serde(rename = "subscriptionAuthPersistence")]
-    SubscriptionAuthPersistence,
-    #[serde(rename = "subscriptionFirstDelta")]
-    SubscriptionFirstDelta,
-    #[serde(rename = "subscriptionHttpResponse")]
-    SubscriptionHttpResponse,
-    #[serde(rename = "subscriptionRequestFailed")]
-    SubscriptionRequestFailed,
-    #[serde(rename = "subscriptionRequestStarted")]
-    SubscriptionRequestStarted,
     #[serde(rename = "subscriptionStatusChanged")]
     SubscriptionStatusChanged,
-    #[serde(rename = "subscriptionStreamStarted")]
-    SubscriptionStreamStarted,
     #[serde(rename = "subtaskFailedReview")]
     SubtaskFailedReview,
     #[serde(rename = "subtaskFailureDecision")]
@@ -785,12 +836,8 @@ pub enum ExecutionEventType {
     TaskCompleted,
     #[serde(rename = "taskFailed")]
     TaskFailed,
-    #[serde(rename = "taskInterruptIntent")]
-    TaskInterruptIntent,
     #[serde(rename = "taskQueued")]
     TaskQueued,
-    #[serde(rename = "taskReordered")]
-    TaskReordered,
     #[serde(rename = "taskRequeuedForRework")]
     TaskRequeuedForRework,
     #[serde(rename = "taskResumedAfterPrerequisite")]
@@ -801,8 +848,6 @@ pub enum ExecutionEventType {
     TaskStateChanged,
     #[serde(rename = "tokenCount")]
     TokenCount,
-    #[serde(rename = "toolCallCompleted")]
-    ToolCallCompleted,
     #[serde(rename = "toolCallStarted")]
     ToolCallStarted,
     #[serde(rename = "toolCriterionCleared")]
@@ -839,8 +884,6 @@ pub enum ExecutionEventType {
     ToolWorkspaceCheckpointSkipped,
     #[serde(rename = "userRejectedTask")]
     UserRejectedTask,
-    #[serde(rename = "visionStateChanged")]
-    VisionStateChanged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -865,6 +908,7 @@ pub fn emit_execution_event<R: tauri::Runtime>(
             object.insert("seq".to_string(), Value::from(next_run_seq(&run_id)));
         }
     }
+    stamp_session_id(&mut value);
 
     if is_durable_execution_event_value(&value) {
         append_daily_log_line(paths, &value)?;

@@ -16,7 +16,8 @@ export const SESSION_COMMANDS = {
   emptyTrash: "empty_session_trash",
   getTrashSettings: "get_session_trash_settings",
   setTrashSettings: "set_session_trash_settings",
-  runTrashAutoPurge: "run_session_trash_auto_purge",} as const;
+  runTrashAutoPurge: "run_session_trash_auto_purge",
+  inferTitle: "infer_session_title",} as const;
 
 export interface SessionData {
   sessionId: string;
@@ -30,6 +31,7 @@ export interface SessionData {
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
   editPolicy?: EditPolicy | null;
+  sessionGoal?: string | null;
 }
 
 export interface SessionSaveInput {
@@ -42,6 +44,7 @@ export interface SessionSaveInput {
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
   editPolicy?: EditPolicy | null;
+  sessionGoal?: string | null;
 }
 
 export interface SessionMetadata {
@@ -139,6 +142,21 @@ async function fetchDevSessionJson<T>(path: string, init?: RequestInit): Promise
   });
   if (!response.ok) throw new Error(`Session fallback unavailable: ${path}`);
   return response.json() as Promise<T>;
+}
+
+export interface SessionTitleInference {
+  title: string;
+}
+
+/** TITLE-GEN-001: model-generated session title from the first exchange. Runs
+ * as a background generation on the backend (no context-meter side effects).
+ * Rejects when the model produces nothing usable — callers keep the derived
+ * first-message title. */
+export async function inferSessionTitle(
+  userText: string,
+  assistantText: string,
+): Promise<SessionTitleInference> {
+  return invoke<SessionTitleInference>(SESSION_COMMANDS.inferTitle, { userText, assistantText });
 }
 
 export async function createSession(): Promise<SessionData> {

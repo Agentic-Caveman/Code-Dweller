@@ -21,6 +21,7 @@ import {
 import { listSessions, type SessionMetadata } from "../ipc/sessions";
 import {
   emptyRuntimeLogsFilters,
+  filtersRequireRawEvents,
   queryFromFilters,
   type RuntimeLogsFilters,
 } from "../lib/runtimeLogsNavigator";
@@ -49,6 +50,8 @@ interface LogsStore {
   detail: LogEventDetail | null;
   relatedEvents: LogEventRecord[];
   filters: LogsFilters;
+  activityCount: number;
+  activityHasMore: boolean;
   loading: boolean;
   resultsLoadState: ResultsLoadState;
   detailLoadState: DetailLoadState;
@@ -82,6 +85,8 @@ export const useLogsStore = create<LogsStore>((set, get) => ({
   detail: null,
   relatedEvents: [],
   filters: emptyRuntimeLogsFilters,
+  activityCount: 0,
+  activityHasMore: false,
   loading: false,
   resultsLoadState: "idle",
   detailLoadState: "none",
@@ -104,12 +109,18 @@ export const useLogsStore = create<LogsStore>((set, get) => ({
     })),
   loadInitial: async () => {
     set({ loadingMeta: true, error: null });
-    try {
-      const [files, sessions] = await Promise.all([logsListFiles(), listSessions()]);
-      set({ files, sessions, loadingMeta: false, error: null });
-    } catch (error) {
-      set({ loadingMeta: false, error: errorText(error) });
-    }
+    const [filesResult, sessionsResult] = await Promise.allSettled([logsListFiles(), listSessions()]);
+    const files = filesResult.status === "fulfilled" ? filesResult.value : null;
+    const sessions = sessionsResult.status === "fulfilled" ? sessionsResult.value : [];
+    const failures = [filesResult, sessionsResult]
+      .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+      .map((result) => errorText(result.reason));
+    set({
+      files,
+      sessions,
+      loadingMeta: false,
+      error: failures.length ? failures.join(" · ") : null,
+    });
   },
   loadFiles: async () => {
     try {
@@ -164,12 +175,14 @@ export const useLogsStore = create<LogsStore>((set, get) => ({
     }
     set({ loading: true, resultsLoadState: "loading", error: null });
     try {
-      if (query.category === "raw_events") {
+      if (filtersRequireRawEvents(get().filters)) {
         const result = await logsQueryEvents(query as LogsQuery);
         set({
           activities: [],
           events: result.events,
           warnings: result.warnings,
+          activityCount: result.events.length,
+          activityHasMore: false,
           loading: false,
           resultsLoadState: result.events.length ? "loaded" : "empty",
           selectedActivityId: null,
@@ -192,6 +205,8 @@ export const useLogsStore = create<LogsStore>((set, get) => ({
         activities: result.items,
         events: [],
         warnings: result.warnings,
+        activityCount: result.count,
+        activityHasMore: result.hasMore,
         loading: false,
         resultsLoadState: result.items.length ? "loaded" : "empty",
         selectedActivityId: null,
@@ -211,6 +226,10 @@ export const useLogsStore = create<LogsStore>((set, get) => ({
       const report = await logsRebuildIndex();
       const files = await logsListFiles();
       set({ rebuilding: false, lastRebuild: report, warnings: report.warnings, files });
+      // Refresh whatever the user is looking at with the rebuilt index.
+      if (queryFromFilters(get().filters)) {
+        await get().query();
+      }
     } catch (error) {
       set({ rebuilding: false, error: errorText(error) });
     }

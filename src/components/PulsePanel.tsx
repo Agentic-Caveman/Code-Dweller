@@ -99,7 +99,7 @@ export function PulsePanel() {
           type="button"
           title="Refresh"
           onClick={() => void loadSnapshot()}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(77,184,200,0.28)] text-[var(--accent-cyan)]"
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] text-[var(--mode-accent)]"
         >
           <RotateCw size={13} />
         </button>
@@ -107,7 +107,7 @@ export function PulsePanel() {
           type="button"
           title="New pulse"
           onClick={() => setCreating((value) => !value)}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(77,184,200,0.28)] text-[var(--accent-cyan)]"
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.28)] text-[var(--mode-accent)]"
         >
           <Plus size={14} />
         </button>
@@ -141,7 +141,7 @@ export function PulsePanel() {
               type="button"
               onClick={() => void submitCreate()}
               disabled={!description.trim() || busy === "create"}
-              className="rounded-[7px] border border-[rgba(77,184,200,0.34)] px-3 py-1 text-[11px] font-semibold text-[var(--accent-cyan)] disabled:opacity-40"
+              className="rounded-[7px] border border-[rgba(var(--mode-accent-rgb),0.34)] px-3 py-1 text-[11px] font-semibold text-[var(--mode-accent)] disabled:opacity-40"
             >
               Save
             </button>

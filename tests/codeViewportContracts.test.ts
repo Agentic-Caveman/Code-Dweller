@@ -6,7 +6,10 @@ describe("Code Viewport git diff contracts", () => {
     const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
 
     expect(source).toContain('needs_planning_review: { label: "Planning Review"');
-    expect(source).toContain('failed_pending_review: { label: "Failure Review"');
+    // Spec I2: `failed_pending_review` = automated triage; the user-decision
+    // state is the separate `awaiting_user_review`.
+    expect(source).toContain('failed_pending_review: { label: "Failure Triage"');
+    expect(source).toContain('awaiting_user_review: { label: "Incomplete · Pending User Review"');
     expect(source).not.toContain('needs_planning_review: { label: "Pending Agent Review"');
     expect(source).not.toContain('failed_pending_review: { label: "Pending User Review"');
   });
@@ -19,6 +22,9 @@ describe("Code Viewport git diff contracts", () => {
     expect(source).toContain("void loadGitDiff(diffScope);");
     expect(source).toContain("buildLiveDiffRenderState({");
     expect(source).toContain('data-live-diff-git-body="true"');
+    expect(source).toContain("data-live-diff-git-file={file.path}");
+    expect(source).toContain("data-git-metadata-disclosure={file.path}");
+    expect(source).toContain("<LiveDiffFileHeader");
     expect(source).toContain("data-git-diff-line-type={line.type}");
     expect(source).not.toContain("Do not fake");
   });
@@ -92,7 +98,19 @@ describe("Code Viewport git diff contracts", () => {
     expect(backendSource).toContain("let (aggregate_added, aggregate_removed) = aggregate_diff_counts(&git_stats, pending);");
     expect(backendSource).toContain('run_git(root, &["diff", "HEAD", "--numstat", "--"])');
     expect(backendSource).toContain("fn aggregate_diff_counts(");
+    expect(backendSource).toContain("fn aggregate_directory_stats(");
+    expect(backendSource).toContain("files.truncate(MAX_TREE_FILES)");
+    expect(backendSource).not.toContain("if files.len() >= MAX_TREE_FILES");
     expect(backendSource).not.toContain("let aggregate_added = files.iter().map(|file| file.added).sum();");
+  });
+
+  test("proposal controls are shown only when they control real Code Mode staged proposals", () => {
+    const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const viewportSource = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+
+    expect(appSource).toContain('workspaceRoot && interactionMode === "code"');
+    expect(viewportSource).toContain('interactionMode === "code" && codePendingDiffs.length > 0');
+    expect(viewportSource).toContain('status={diff.turnId?.startsWith("task-") ? "agentic ledger" : "applied"}');
   });
 });
 
@@ -147,5 +165,22 @@ describe("unified viewport detached parity contracts", () => {
     expect(tabs).toContain('id: "browser"');
     expect(tabs).toContain('id: "reasoning"');
     expect(source).toContain('interactionMode === "code" ? "live_diff" : "status"');
+  });
+
+  test("viewport activity badges use the same observation predicates as tab bodies", () => {
+    const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+
+    expect(source).toContain("function activityTabForEvent(event: ExecutionEvent): ViewportTabId | null");
+    expect(source).toContain("const tab = observationTab(observation);");
+    expect(source).toContain('if (tab === "status" && !isMeaningfulStatusObservation(observation)) return null;');
+    expect(source).toContain("if (current.selectedTaskId && !eventTargetsTask(event, current.selectedTaskId)) return;");
+    expect(source).not.toContain("const tab = eventTab(event);\n      const current = liveRef.current;");
+  });
+
+  test("terminal tab renders persisted command summaries as output", () => {
+    const source = readFileSync(new URL("../src/components/AgentViewportPanel.tsx", import.meta.url), "utf8");
+
+    expect(source).toContain('obsString(observation, "stdout") || obsString(observation, "stdoutSummary")');
+    expect(source).toContain('obsString(observation, "stderr") || obsString(observation, "stderrSummary")');
   });
 });

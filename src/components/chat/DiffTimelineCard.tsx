@@ -47,14 +47,14 @@ function InlineDiffPreview({ diff }: { diff: PendingDiff }) {
 function gitLineClass(type: GitDiffLineType): string {
   if (type === "add") return "bg-[rgba(61,186,110,0.1)] text-[rgba(155,220,182,0.9)]";
   if (type === "rem") return "bg-[rgba(217,85,85,0.1)] text-[rgba(232,165,165,0.9)]";
-  if (type === "hunk") return "bg-[rgba(77,184,200,0.08)] text-[var(--accent-cyan)]";
+  if (type === "hunk") return "bg-[rgba(231,229,224,0.09)] text-[var(--mode-accent)]";
   if (type === "meta") return "text-[var(--text-muted)]";
   return "text-[var(--text-secondary)]";
 }
 
-// Applied/ledger preview: a bounded unified diff reconstructed by the backend
-// from snapshot + current file, rendered with the shared git-diff parser.
-function AppliedDiffPreviewBody({ lines }: { lines: GitDiffLine[] }) {
+// Bounded unified-diff body rendered with the shared git-diff parser. Used by
+// the applied/ledger preview here and by the tool timeline's file-edit rows.
+export function GitDiffBody({ lines }: { lines: GitDiffLine[] }) {
   return (
     <div className="mono min-w-full overflow-x-auto py-1 text-[10px] leading-[1.55]">
       {lines.map((line, index) => (
@@ -187,7 +187,7 @@ export function DiffTimelineCard({
         state === "staged" ? "A R E" : state === "applied" && !kept ? "K U E" : undefined
       }
       onKeyDown={onKeyDown}
-      className="overflow-hidden rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.05)] outline-none focus-visible:border-[var(--accent-cyan)] focus-visible:ring-1 focus-visible:ring-[var(--accent-cyan)]"
+      className="overflow-hidden rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.05)] outline-none focus-visible:border-[var(--mode-accent)] focus-visible:ring-1 focus-visible:ring-[var(--mode-accent)]"
     >
       <div className="flex min-w-0 items-center gap-2 px-3 py-2">
         <button
@@ -221,7 +221,7 @@ export function DiffTimelineCard({
                     .join("\n"),
                 })
               }
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--accent-cyan)]"
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-transparent text-[var(--text-secondary)] transition hover:border-[var(--glass-border-hi)] hover:text-[var(--mode-accent)]"
             >
               <Maximize2 size={9} />
             </button>
@@ -294,7 +294,7 @@ export function DiffTimelineCard({
           ) : appliedPreview.length === 0 ? (
             <div className="px-3 py-2 text-[10px] text-[var(--text-muted)]">No line-level changes to preview.</div>
           ) : (
-            <AppliedDiffPreviewBody lines={appliedPreview} />
+            <GitDiffBody lines={appliedPreview} />
           )}
         </div>
       )}

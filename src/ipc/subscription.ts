@@ -5,6 +5,7 @@ export const SUBSCRIPTION_COMMANDS = {
   listModels: "subscription_list_models",
   startDeviceFlow: "subscription_start_device_flow",
   cancelDeviceFlow: "subscription_cancel_device_flow",
+  completeManualCode: "subscription_complete_manual_code",
   disconnect: "subscription_disconnect",} as const;
 
 export interface ChatGptSubscriptionModel {
@@ -18,11 +19,20 @@ export interface SubscriptionPendingStatus {
   verificationUri: string;
   verificationUriComplete: string;
   expiresAt: string;
+  manualExchange?: ManualCodeExchange | null;
+}
+
+export interface ManualCodeExchange {
+  tokenEndpoint: string;
+  redirectUri: string;
+  codeVerifier: string;
 }
 
 export interface SubscriptionStatus {
   chunk: "T-19";
   dataRoot: string;
+  providerId: string;
+  providerLabel: string;
   connected: boolean;
   pendingAuth: boolean;
   needsReauth: boolean;
@@ -49,27 +59,27 @@ async function fetchDevSubscriptionJson<T>(path: string, init?: RequestInit): Pr
   return response.json() as Promise<T>;
 }
 
-export async function getSubscriptionStatus(): Promise<SubscriptionStatus> {
+export async function getSubscriptionStatus(providerId = "chatgpt"): Promise<SubscriptionStatus> {
   try {
-    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.getStatus);
+    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.getStatus, { providerId });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevSubscriptionJson<SubscriptionStatus>("/__codedweller/subscription-status");
   }
 }
 
-export async function listSubscriptionModels(): Promise<ChatGptSubscriptionModel[]> {
+export async function listSubscriptionModels(providerId = "chatgpt"): Promise<ChatGptSubscriptionModel[]> {
   try {
-    return await invoke<ChatGptSubscriptionModel[]>(SUBSCRIPTION_COMMANDS.listModels);
+    return await invoke<ChatGptSubscriptionModel[]>(SUBSCRIPTION_COMMANDS.listModels, { providerId });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevSubscriptionJson<ChatGptSubscriptionModel[]>("/__codedweller/subscription-models");
   }
 }
 
-export async function startSubscriptionDeviceFlow(): Promise<SubscriptionStatus> {
+export async function startSubscriptionDeviceFlow(providerId = "chatgpt"): Promise<SubscriptionStatus> {
   try {
-    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.startDeviceFlow);
+    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.startDeviceFlow, { providerId });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevSubscriptionJson<SubscriptionStatus>("/__codedweller/subscription-start-device-flow", {
@@ -78,9 +88,9 @@ export async function startSubscriptionDeviceFlow(): Promise<SubscriptionStatus>
   }
 }
 
-export async function cancelSubscriptionDeviceFlow(): Promise<SubscriptionStatus> {
+export async function cancelSubscriptionDeviceFlow(providerId = "chatgpt"): Promise<SubscriptionStatus> {
   try {
-    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.cancelDeviceFlow);
+    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.cancelDeviceFlow, { providerId });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevSubscriptionJson<SubscriptionStatus>("/__codedweller/subscription-cancel-device-flow", {
@@ -89,9 +99,22 @@ export async function cancelSubscriptionDeviceFlow(): Promise<SubscriptionStatus
   }
 }
 
-export async function disconnectSubscription(): Promise<SubscriptionStatus> {
+export async function completeSubscriptionManualCode(providerId = "chatgpt", code: string, manualExchange?: ManualCodeExchange | null): Promise<SubscriptionStatus> {
   try {
-    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.disconnect);
+    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.completeManualCode, { providerId, code, manualExchange });
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    return fetchDevSubscriptionJson<SubscriptionStatus>("/__codedweller/subscription-complete-manual-code", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ providerId, code, manualExchange }),
+    });
+  }
+}
+
+export async function disconnectSubscription(providerId = "chatgpt"): Promise<SubscriptionStatus> {
+  try {
+    return await invoke<SubscriptionStatus>(SUBSCRIPTION_COMMANDS.disconnect, { providerId });
   } catch (error) {
     if (hasTauriRuntime()) throw error;
     return fetchDevSubscriptionJson<SubscriptionStatus>("/__codedweller/subscription-disconnect", {

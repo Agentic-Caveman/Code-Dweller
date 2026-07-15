@@ -187,7 +187,12 @@ impl SecretSessionState {
         proof_text: &str,
         vault: &SecretVault,
     ) -> bool {
-        if !vault.scan_for_known_secrets(proof_text).is_empty() {
+        // Clearing taint certifies the replacement context is clean of known
+        // secrets. A blind scan (unverified > 0) cannot certify that, so it is a
+        // failed proof and must not clear taint (F3-1: never treat "couldn't
+        // check" as "clean").
+        let scan = vault.scan_for_known_secrets(proof_text);
+        if !scan.hits.is_empty() || scan.unverified > 0 {
             return false;
         }
         {
@@ -354,7 +359,7 @@ pub struct SessionSecurityView {
     pub session_id: String,
     pub tainted: bool,
     pub taint_reason: Option<String>,
-    pub unresolved_handles: Vec<crate::secret_vault::VaultedHandle>,
+    pub unresolved_handles: Vec<crate::secret_vault::UnresolvedHandle>,
 }
 
 /// Detect-only scan summary for the renderer's pre-send warning. Carries counts

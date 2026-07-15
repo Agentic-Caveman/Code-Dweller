@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { toneAlpha, toneVar, type Tone } from "./tones";
 
 export function Chip({
-  tone = "cyan",
+  tone = "accent",
   icon,
   label,
   onClick,

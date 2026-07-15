@@ -53,14 +53,14 @@ export function AutonomousPreApprovalPanel() {
   if (!loaded) return null;
 
   return (
-    <div data-autonomous-preapproval-panel="true" className="mt-3 rounded-[10px] border border-[rgba(58,123,213,0.22)] bg-[rgba(58,123,213,0.05)] p-3">
+    <div data-autonomous-preapproval-panel="true" className="mt-3 rounded-[10px] border border-[rgba(79,157,217,0.22)] bg-[rgba(79,157,217,0.05)] p-3">
       <div className="mb-3 flex items-center gap-2">
         <Shield size={13} className="text-[var(--accent-blue)]" />
         <span className="mono text-[10px] font-semibold uppercase tracking-[1.3px] text-[var(--accent-blue)]">Autonomous Pre-Approval</span>
       </div>
       <div className="grid grid-cols-2 gap-2">
         {preApprovable.map((actionClass) => (
-          <label key={actionClass} className="flex items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(20,34,54,0.42)] px-3 py-2 text-[12px] font-semibold text-[var(--text-primary)]">
+          <label key={actionClass} className="flex items-center gap-2 rounded-[8px] border border-[var(--border)] bg-[rgba(28,28,32,0.42)] px-3 py-2 text-[12px] font-semibold text-[var(--text-primary)]">
             <input
               type="checkbox"
               data-preapproval-toggle={actionClass}

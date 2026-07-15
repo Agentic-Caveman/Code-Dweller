@@ -1,8 +1,9 @@
 {
-  "version": 3,
+  "version": 4,
   "providers": {
     "chatgpt": {
       "id": "chatgpt",
+      "catalog_version": 1,
       "label": "ChatGPT Subscription",
       "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
       "scope": "openid profile email offline_access",
@@ -13,15 +14,43 @@
       "device_redirect_uri": "https://auth.openai.com/deviceauth/callback",
       "verification_uri": "https://auth.openai.com/codex/device",
       "responses_endpoint": "https://chatgpt.com/backend-api/codex/responses",
-      "default_model": "gpt-5.5",
+      "default_model": "gpt-5.6-sol",
       "available_models": [
-        { "id": "gpt-5.5", "label": "GPT-5.5", "context_window": 200000 },
-        { "id": "gpt-5.4", "label": "GPT-5.4", "context_window": 200000 },
-        { "id": "gpt-4o", "label": "GPT-4o", "context_window": 128000 },
-        { "id": "gpt-4o-mini", "label": "GPT-4o-mini", "context_window": 128000 },
-        { "id": "o1", "label": "o1", "context_window": 200000 }
+        { "id": "gpt-5.6-sol", "label": "GPT-5.6 Sol", "context_window": 1047576 },
+        { "id": "gpt-5.6-terra", "label": "GPT-5.6 Terra", "context_window": 1047576 },
+        { "id": "gpt-5.6-luna", "label": "GPT-5.6 Luna", "context_window": 1047576 },
+        { "id": "gpt-5.5", "label": "GPT-5.5", "context_window": 200000 }
       ],
       "default_poll_interval_seconds": 5,
+      "default_expires_in_seconds": 900
+    },
+    "xai": {
+      "id": "xai",
+      "catalog_version": 1,
+      "label": "Grok Subscription",
+      "oauth_flow": "pkce_browser_callback",
+      "discovery_endpoint": "https://auth.x.ai/.well-known/openid-configuration",
+      "authorization_endpoint": "https://auth.x.ai/oauth2/authorize",
+      "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+      "scope": "openid profile email offline_access grok-cli:access api:access",
+      "audience": null,
+      "device_authorization_endpoint": "",
+      "token_poll_endpoint": "",
+      "token_endpoint": "https://auth.x.ai/oauth2/token",
+      "device_redirect_uri": "http://127.0.0.1:56121/callback",
+      "verification_uri": "https://auth.x.ai",
+      "responses_endpoint": "https://api.x.ai/v1/responses",
+      "default_model": "grok-4.5",
+      "available_models": [
+        { "id": "grok-4.5", "label": "Grok 4.5", "context_window": 500000 },
+        { "id": "grok-4.3", "label": "Grok 4.3", "context_window": 1000000 },
+        { "id": "grok-build", "label": "Grok Build", "context_window": 512000 },
+        { "id": "grok-composer-2.5-fast", "label": "Composer 2.5 Fast", "context_window": 200000 },
+        { "id": "grok-4.20-0309-reasoning", "label": "Grok 4.20 Reasoning", "context_window": 2000000 },
+        { "id": "grok-4.20-0309-non-reasoning", "label": "Grok 4.20 Non-Reasoning", "context_window": 2000000 },
+        { "id": "grok-4.20-multi-agent-0309", "label": "Grok 4.20 Multi-Agent", "context_window": 2000000 }
+      ],
+      "default_poll_interval_seconds": 1,
       "default_expires_in_seconds": 900
     }
   }

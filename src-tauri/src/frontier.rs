@@ -14,9 +14,10 @@ const FRONTIER_CONFIG_FILE: &str = "frontier-providers.json";
 const OAUTH_CONFIG_FILE: &str = "oauth-providers.json";
 const BUNDLED_OAUTH_PROVIDERS: &str = include_str!("../../config/oauth-providers.json");
 
-const CARD_ORDER: [FrontierProviderId; 5] = [
+const CARD_ORDER: [FrontierProviderId; 6] = [
     FrontierProviderId::Openai,
     FrontierProviderId::Chatgpt,
+    FrontierProviderId::Xai,
     FrontierProviderId::Anthropic,
     FrontierProviderId::Google,
     FrontierProviderId::Openrouter,
@@ -27,6 +28,7 @@ const CARD_ORDER: [FrontierProviderId; 5] = [
 pub enum FrontierProviderId {
     Openai,
     Chatgpt,
+    Xai,
     Anthropic,
     Google,
     Openrouter,
@@ -37,6 +39,7 @@ impl FrontierProviderId {
         match self {
             Self::Openai => "openai",
             Self::Chatgpt => "chatgpt",
+            Self::Xai => "xai",
             Self::Anthropic => "anthropic",
             Self::Google => "google",
             Self::Openrouter => "openrouter",
@@ -47,6 +50,7 @@ impl FrontierProviderId {
         match self {
             Self::Openai => "OpenAI API",
             Self::Chatgpt => "ChatGPT Subscription",
+            Self::Xai => "Grok Subscription",
             Self::Anthropic => "Anthropic",
             Self::Google => "Google",
             Self::Openrouter => "OpenRouter",
@@ -57,6 +61,7 @@ impl FrontierProviderId {
         match self {
             Self::Openai => "GPT models through an OpenAI API key.",
             Self::Chatgpt => "Existing ChatGPT subscription through OAuth device flow.",
+            Self::Xai => "Existing xAI/Grok subscription through configured OAuth session flow.",
             Self::Anthropic => "Claude models through an Anthropic API key.",
             Self::Google => "Gemini models through a Google AI Studio API key.",
             Self::Openrouter => "Hosted frontier router with unified model access.",
@@ -65,7 +70,7 @@ impl FrontierProviderId {
 
     fn kind(self) -> FrontierProviderKind {
         match self {
-            Self::Chatgpt => FrontierProviderKind::Subscription,
+            Self::Chatgpt | Self::Xai => FrontierProviderKind::Subscription,
             _ => FrontierProviderKind::ApiKey,
         }
     }
@@ -168,6 +173,7 @@ struct OAuthProvidersFile {
 #[derive(Debug, Clone, Deserialize)]
 struct OAuthProviderMap {
     chatgpt: Option<ChatGptProviderConfig>,
+    xai: Option<ChatGptProviderConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -186,6 +192,7 @@ struct ChatGptSubscriptionModel {
 #[derive(Debug, Clone)]
 struct OAuthConfigLoad {
     chatgpt: ChatGptProviderConfig,
+    xai: Option<ChatGptProviderConfig>,
     source: String,
 }
 
@@ -211,9 +218,10 @@ pub async fn frontier_connect_provider(
     let paths = paths.inner().clone();
     let provider = request.provider;
     let target = provider.production_keyring_target().ok_or_else(|| {
-        CommandError::FrontierProviderFailed(
-            "ChatGPT subscription uses OAuth in T-19, not API-key connect.".to_string(),
-        )
+        CommandError::FrontierProviderFailed(format!(
+            "{} subscription uses OAuth, not API-key connect.",
+            provider.label()
+        ))
     })?;
     let api_key = request.api_key.trim().to_string();
     if api_key.is_empty() {
@@ -243,15 +251,54 @@ pub async fn frontier_connect_provider(
     provider_card(&paths, &config, provider)
 }
 
+/// Re-fetch the live model list for a connected API-key provider using the
+/// stored key, replacing the connect-time cache so newly released models show
+/// up without a disconnect/reconnect cycle.
+#[tauri::command]
+pub async fn frontier_refresh_provider_models(
+    paths: State<'_, CodeDwellerPaths>,
+    provider: FrontierProviderId,
+) -> CommandResult<FrontierProviderCard> {
+    let paths = paths.inner().clone();
+    let target = provider.production_keyring_target().ok_or_else(|| {
+        CommandError::FrontierProviderFailed(format!(
+            "{} subscription models come from oauth-providers.json, not a live model list.",
+            provider.label()
+        ))
+    })?;
+    let api_key = secure_keyring::get(&target)
+        .map_err(|error| {
+            CommandError::FrontierProviderFailed(format!(
+                "read {} API key: {error}",
+                provider.as_str()
+            ))
+        })?
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            CommandError::FrontierProviderFailed(format!(
+                "{} is not connected. Add an API key before refreshing models.",
+                provider.label()
+            ))
+        })?;
+    let models = validate_frontier_provider(provider, &api_key).await?;
+    let mut config = read_frontier_config(&paths);
+    let key = provider.as_str().to_string();
+    config.model_cache.insert(key.clone(), models);
+    config.validation_errors.insert(key, None);
+    write_frontier_config(&paths, &config)?;
+    provider_card(&paths, &config, provider)
+}
+
 #[tauri::command]
 pub fn frontier_disconnect_provider(
     paths: State<'_, CodeDwellerPaths>,
     provider: FrontierProviderId,
 ) -> CommandResult<FrontierProviderCard> {
     let target = provider.production_keyring_target().ok_or_else(|| {
-        CommandError::FrontierProviderFailed(
-            "ChatGPT subscription disconnect is implemented in T-19.".to_string(),
-        )
+        CommandError::FrontierProviderFailed(format!(
+            "{} subscription disconnect is handled by subscription OAuth.",
+            provider.label()
+        ))
     })?;
     secure_keyring::delete(&target).map_err(|error| {
         CommandError::FrontierProviderFailed(format!(
@@ -314,7 +361,7 @@ fn provider_card_with_oauth(
 ) -> CommandResult<FrontierProviderCard> {
     let key = provider.as_str();
     let enabled = provider_enabled(config, provider);
-    if provider == FrontierProviderId::Chatgpt {
+    if provider.kind() == FrontierProviderKind::Subscription {
         let loaded;
         let oauth = match oauth {
             Some(oauth) => oauth,
@@ -323,8 +370,29 @@ fn provider_card_with_oauth(
                 &loaded
             }
         };
-        let models = oauth
-            .chatgpt
+        let provider_config = match provider {
+            FrontierProviderId::Chatgpt => Some(&oauth.chatgpt),
+            FrontierProviderId::Xai => oauth.xai.as_ref(),
+            _ => None,
+        };
+        let Some(provider_config) = provider_config else {
+            return Ok(FrontierProviderCard {
+                id: provider,
+                label: provider.label().to_string(),
+                description: provider.description().to_string(),
+                kind: provider.kind(),
+                enabled,
+                connected: false,
+                account: None,
+                model_count: 0,
+                models: Vec::new(),
+                error: Some(format!(
+                    "{} OAuth config is not configured yet.",
+                    provider.label()
+                )),
+            });
+        };
+        let models = provider_config
             .available_models
             .iter()
             .map(|model| FrontierModel {
@@ -337,7 +405,7 @@ fn provider_card_with_oauth(
             .collect::<Vec<_>>();
         return Ok(FrontierProviderCard {
             id: provider,
-            label: oauth.chatgpt.label.clone(),
+            label: provider_config.label.clone(),
             description: provider.description().to_string(),
             kind: provider.kind(),
             enabled,
@@ -444,7 +512,12 @@ async fn validate_frontier_provider(
         }
         FrontierProviderId::Chatgpt => {
             return Err(CommandError::FrontierProviderFailed(
-                "ChatGPT subscription validation is implemented in T-19.".to_string(),
+                "ChatGPT subscription validation is handled by subscription OAuth.".to_string(),
+            ));
+        }
+        FrontierProviderId::Xai => {
+            return Err(CommandError::FrontierProviderFailed(
+                "xAI/Grok subscription validation is handled by subscription OAuth.".to_string(),
             ));
         }
     }
@@ -524,7 +597,7 @@ fn normalize_provider_models(provider: FrontierProviderId, body: &Value) -> Vec<
             .flatten()
             .filter_map(normalize_google_model)
             .collect(),
-        FrontierProviderId::Chatgpt => Vec::new(),
+        FrontierProviderId::Chatgpt | FrontierProviderId::Xai => Vec::new(),
     }
 }
 
@@ -698,12 +771,21 @@ fn ensure_oauth_config_cache(paths: &CodeDwellerPaths) -> CommandResult<()> {
         CommandError::FrontierProviderFailed(format!("create oauth config cache dir: {error}"))
     })?;
     let cache_path = paths.config.join(OAUTH_CONFIG_FILE);
-    let cache_is_valid = fs::read_to_string(&cache_path)
-        .ok()
-        .and_then(|raw| parse_oauth_config(&raw, "data-root").ok())
-        .is_some();
-    if cache_is_valid {
-        return Ok(());
+    if let Ok(raw) = fs::read_to_string(&cache_path) {
+        if parse_oauth_config(&raw, "data-root").is_ok() {
+            // CATALOG-VERSION-001: shared with the subscription loader — both
+            // reconcile the same data-root file against the bundled catalog.
+            if let Some(merged) = crate::subscription::merge_bundled_oauth_providers(&raw)
+                .map_err(CommandError::FrontierProviderFailed)?
+            {
+                fs::write(&cache_path, merged).map_err(|error| {
+                    CommandError::FrontierProviderFailed(format!(
+                        "update oauth config cache providers: {error}"
+                    ))
+                })?;
+            }
+            return Ok(());
+        }
     }
     parse_oauth_config(BUNDLED_OAUTH_PROVIDERS, "bundled")?;
     fs::write(&cache_path, BUNDLED_OAUTH_PROVIDERS).map_err(|error| {
@@ -727,6 +809,7 @@ fn parse_oauth_config(raw: &str, source: &str) -> CommandResult<OAuthConfigLoad>
     }
     Ok(OAuthConfigLoad {
         chatgpt,
+        xai: parsed.providers.xai,
         source: source.to_string(),
     })
 }

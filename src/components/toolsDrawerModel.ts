@@ -5,7 +5,7 @@ export type ToolsDrawerAction =
   | "console"
   | "sessions"
   | "cavePainting";
-export type ToolsDrawerTone = "gold" | "blue" | "cyan" | "muted";
+export type ToolsDrawerTone = "gold" | "blue" | "accent" | "muted";
 
 export interface ToolsDrawerItem {
   action: ToolsDrawerAction;
@@ -29,7 +29,7 @@ export function buildToolsDrawerItems(shortcutsWired: boolean): ToolsDrawerItem[
       title: "Viewport",
       meta: "status · diff · code · terminal · browser · reasoning",
       keyHint: shortcutsWired ? "Ctrl+\\" : null,
-      tone: "cyan",
+      tone: "accent",
     },
     {
       action: "projectRoot",
@@ -43,7 +43,7 @@ export function buildToolsDrawerItems(shortcutsWired: boolean): ToolsDrawerItem[
       title: "Terminal",
       meta: "shell · project workspace",
       keyHint: shortcutsWired ? "Ctrl+`" : null,
-      tone: "cyan",
+      tone: "accent",
     },
     {
       action: "cavePainting",

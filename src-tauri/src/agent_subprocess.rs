@@ -4,6 +4,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentSubprocessOutput {
     pub(crate) exit_code: Option<i32>,
+    pub(crate) native_exit_code: Option<u32>,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
     pub(crate) containment: &'static str,
@@ -31,6 +32,7 @@ impl From<String> for AgentSubprocessError {
     }
 }
 
+#[allow(dead_code)] // Explicit PowerShell fallback lane; Flint never auto-falls through.
 pub(crate) async fn spawn_agent_shell(
     command: String,
     cwd: PathBuf,
@@ -55,11 +57,66 @@ pub(crate) async fn spawn_agent_shell(
             .map_err(|error| AgentSubprocessError::Runtime(format!("command failed: {error}")))?;
         Ok(AgentSubprocessOutput {
             exit_code: output.status.code(),
+            native_exit_code: output.status.code().map(|code| code as u32),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             containment: "agent-default-posix-unrestricted",
             containment_warning: None,
             runtime: "sh".to_string(),
+        })
+    }
+}
+
+/// Launch an already-resolved executable directly through the same containment
+/// boundary as the legacy shell lane. Flint supplies argv, streaming stdin, and
+/// a sanitized environment, so no host shell or PATH lookup participates.
+pub(crate) fn spawn_agent_program_blocking(
+    program: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    envs: Vec<(String, String)>,
+    stdin: Box<dyn std::io::Read + Send>,
+) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
+    #[cfg(windows)]
+    {
+        windows::spawn_restricted_program(program, args, cwd, envs, stdin)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(&program)
+            .args(&args)
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(envs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| AgentSubprocessError::Runtime(format!("command failed: {error}")))?;
+        let stdin_writer = child.stdin.take().map(|mut child_stdin| {
+            std::thread::spawn(move || {
+                let mut stdin = stdin;
+                std::io::copy(&mut stdin, &mut child_stdin)
+            })
+        });
+        let output = child
+            .wait_with_output()
+            .map_err(|error| AgentSubprocessError::Runtime(format!("wait command: {error}")))?;
+        if let Some(writer) = stdin_writer {
+            writer
+                .join()
+                .map_err(|_| AgentSubprocessError::Runtime("stdin writer failed".to_string()))?
+                .map_err(|error| AgentSubprocessError::Runtime(format!("write stdin: {error}")))?;
+        }
+        Ok(AgentSubprocessOutput {
+            exit_code: output.status.code(),
+            native_exit_code: output.status.code().map(|code| code as u32),
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            containment: "agent-default-posix-unrestricted",
+            containment_warning: None,
+            runtime: program.to_string_lossy().to_string(),
         })
     }
 }
@@ -287,6 +344,7 @@ mod windows {
     use std::{
         collections::BTreeMap,
         ffi::{c_void, OsStr, OsString},
+        io::Read,
         iter,
         mem::{size_of, zeroed},
         os::windows::ffi::{OsStrExt, OsStringExt},
@@ -316,7 +374,7 @@ mod windows {
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
         },
         Storage::FileSystem::{
-            ReadFile, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_WRITE,
+            ReadFile, WriteFile, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_WRITE,
             FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
         },
         System::{
@@ -489,11 +547,103 @@ mod windows {
 
             Ok(AgentSubprocessOutput {
                 exit_code: Some(exit_code as i32),
+                native_exit_code: Some(exit_code),
                 stdout: String::from_utf8_lossy(&stdout).to_string(),
                 stderr: String::from_utf8_lossy(&stderr).to_string(),
                 containment: "agent-default-windows-restricted-token",
                 containment_warning: None,
                 runtime: powershell_path.to_string_lossy().to_string(),
+            })
+        }
+    }
+
+    pub(super) fn spawn_restricted_program(
+        program: PathBuf,
+        args: Vec<String>,
+        cwd: PathBuf,
+        envs: Vec<(String, String)>,
+        stdin: Box<dyn Read + Send>,
+    ) -> Result<AgentSubprocessOutput, AgentSubprocessError> {
+        unsafe {
+            if !program.is_absolute() || !program.is_file() {
+                return Err(AgentSubprocessError::OsSpawn {
+                    code: 2,
+                    cause: "manifest executable not found".to_string(),
+                });
+            }
+            let token = restricted_token()?;
+            let app_data_root = std::env::var("CODE_DWELLER_APP_DATA_ROOT").ok();
+            let runner_sid_string = load_or_create_runner_sid(app_data_root.as_deref())?;
+            let mut deny_ace_paths = Vec::new();
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                deny_ace_paths.push(format!(
+                    "{}\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+                    appdata
+                ));
+            }
+            apply_deny_aces(&runner_sid_string, &deny_ace_paths);
+            let (stdin_read, stdin_write) = stdin_pipe_pair()?;
+            let (stdout_read, stdout_write) = pipe_pair()?;
+            let (stderr_read, stderr_write) = pipe_pair()?;
+            let stdin_writer = thread::spawn(move || write_stream(stdin_write, stdin));
+            let stdout_reader = thread::spawn(move || read_all(stdout_read));
+            let stderr_reader = thread::spawn(move || read_all(stderr_read));
+
+            let mut startup: STARTUPINFOW = zeroed();
+            startup.cb = size_of::<STARTUPINFOW>() as u32;
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            startup.hStdInput = stdin_read.raw();
+            startup.hStdOutput = stdout_write.raw();
+            startup.hStdError = stderr_write.raw();
+
+            let mut process_info: PROCESS_INFORMATION = zeroed();
+            let application_name = wide_null(program.as_os_str());
+            let mut encoded = wide_mut(&command_line(program.to_string_lossy().as_ref(), &args));
+            let cwd_wide = wide_null(cwd.as_os_str());
+            let env_block = environment_block_clean(envs);
+            let created = CreateProcessAsUserW(
+                token.raw(),
+                application_name.as_ptr(),
+                encoded.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                env_block.as_ptr() as *const c_void,
+                cwd_wide.as_ptr(),
+                &startup,
+                &mut process_info,
+            );
+            drop(stdin_read);
+            drop(stdout_write);
+            drop(stderr_write);
+            if created == 0 {
+                let code = last_error();
+                return Err(AgentSubprocessError::OsSpawn {
+                    code,
+                    cause: spawn_failure_cause(code),
+                });
+            }
+            let process = OwnedHandle(process_info.hProcess);
+            let thread = OwnedHandle(process_info.hThread);
+            WaitForSingleObject(process.raw(), INFINITE);
+            let mut native_exit_code = 1u32;
+            if GetExitCodeProcess(process.raw(), &mut native_exit_code) == 0 {
+                return Err(AgentSubprocessError::Runtime(exit_code_read_failure(last_error())));
+            }
+            drop(thread);
+            drop(process);
+            let _ = stdin_writer.join();
+            let stdout = stdout_reader.join().map_err(|_| "stdout reader failed".to_string())?;
+            let stderr = stderr_reader.join().map_err(|_| "stderr reader failed".to_string())?;
+            Ok(AgentSubprocessOutput {
+                exit_code: Some((native_exit_code & 0xff) as i32),
+                native_exit_code: Some(native_exit_code),
+                stdout: String::from_utf8_lossy(&stdout).to_string(),
+                stderr: String::from_utf8_lossy(&stderr).to_string(),
+                containment: "agent-default-windows-restricted-token",
+                containment_warning: None,
+                runtime: program.to_string_lossy().to_string(),
             })
         }
     }
@@ -1103,6 +1253,25 @@ mod windows {
         Ok((OwnedHandle(read), OwnedHandle(write)))
     }
 
+    unsafe fn stdin_pipe_pair() -> Result<(OwnedHandle, OwnedHandle), String> {
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read = null_mut();
+        let mut write = null_mut();
+        if CreatePipe(&mut read, &mut write, &mut attrs, 0) == 0 {
+            return Err(format!("create stdin pipe failed: {}", last_error()));
+        }
+        if SetHandleInformation(write, HANDLE_FLAG_INHERIT, 0) == 0 {
+            CloseHandle(read);
+            CloseHandle(write);
+            return Err(format!("clear stdin pipe inherit failed: {}", last_error()));
+        }
+        Ok((OwnedHandle(read), OwnedHandle(write)))
+    }
+
     fn read_all(handle: OwnedHandle) -> Vec<u8> {
         let mut out = Vec::new();
         let mut buffer = [0u8; 8192];
@@ -1125,11 +1294,54 @@ mod windows {
         out
     }
 
+    fn write_stream(handle: OwnedHandle, mut reader: Box<dyn Read + Send>) {
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            let mut offset = 0usize;
+            while offset < count {
+                let mut written = 0u32;
+                let ok = unsafe {
+                    WriteFile(
+                        handle.raw(),
+                        buffer[offset..count].as_ptr(),
+                        (count - offset).min(u32::MAX as usize) as u32,
+                        &mut written,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 || written == 0 {
+                    return;
+                }
+                offset += written as usize;
+            }
+        }
+    }
+
     fn environment_block(envs: Vec<(String, String)>) -> Vec<u16> {
         let mut map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         for (key, value) in envs {
             map.insert(OsString::from(key), OsString::from(value));
         }
+        let mut block = Vec::new();
+        for (key, value) in map {
+            block.extend(OsStr::new(&key).encode_wide());
+            block.push('=' as u16);
+            block.extend(OsStr::new(&value).encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn environment_block_clean(envs: Vec<(String, String)>) -> Vec<u16> {
+        let map: BTreeMap<OsString, OsString> = envs
+            .into_iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect();
         let mut block = Vec::new();
         for (key, value) in map {
             block.extend(OsStr::new(&key).encode_wide());

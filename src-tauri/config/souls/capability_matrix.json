@@ -63,7 +63,7 @@
       "_note": "Not a worker soul (absent from worker_soul_allowlist). Included here so the matrix is complete and drift tests cover its runtime grant.",
       "allowedInputKinds": ["file_read", "codebase_search", "dependency", "external_read"],
       "allowedOutputKinds": ["none"],
-      "grantedTools": ["read_file", "read_file_range", "read_around_match", "read_json", "search_files", "list_directory", "search_large_file", "read_large_file_range", "git_status", "git_diff", "git_branches"],
+      "grantedTools": ["read_file", "read_file_range", "read_around_match", "read_json", "search_files", "list_directory", "search_large_file", "read_large_file_range", "git_status", "git_diff", "git_branches", "read_task_observations"],
       "artifactWriteTools": [],
       "forbiddenTools": ["write_file", "write_file_chunked", "edit_file", "run_command", "tavily_search", "brave_search", "duckduckgo_search", "browser_navigate", "browser_scrape", "browser_search", "browser_screenshot", "browser_snapshot", "browser_click", "browser_fill", "browser_select", "browser_scroll", "browser_press_key", "browser_wait_for", "debug_attach", "debug_dom", "debug_console", "debug_network", "debug_screenshot", "debug_eval", "debug_drive", "debug_detach"],
       "writeScope": "none",

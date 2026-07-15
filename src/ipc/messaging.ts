@@ -3,6 +3,7 @@ import type { TaskStatus } from "./taskBoard";
 
 export const MESSAGING_COMMANDS = {
   getState: "messaging_get_state",
+  installBridge: "messaging_install_bridge",
   connectBridge: "messaging_connect_bridge",
   disconnectBridge: "messaging_disconnect_bridge",
   updateAllowlist: "messaging_update_allowlist",
@@ -12,7 +13,27 @@ export const MESSAGING_COMMANDS = {
   checkTaskStatus: "messaging_check_task_status",
   reviewTask: "messaging_review_task",
   sendProactiveNotification: "messaging_send_proactive_notification",
+  setDmPolicy: "messaging_set_dm_policy",
+  respondPairing: "messaging_respond_pairing",
+  sendBridgeReply: "messaging_send_bridge_reply",
+  setConversationalVoice: "messaging_set_conversational_voice",
 } as const;
+
+/** Emitted by the Rust orchestrator whenever sidecar events change bridge state. */
+export const MESSAGING_UPDATED_EVENT = "messaging-bridge-updated";
+/** Accepted plain inbound message: the renderer routes it through the live
+ * caveman chat session and replies via messagingSendBridgeReply. */
+export const MESSAGING_AGENT_INBOUND_EVENT = "messaging-bridge-agent-inbound";
+
+export interface MessagingAgentInboundPayload {
+  bridge: MessagingBridgeId;
+  senderId: string;
+  senderDisplay: string;
+  chatId: string;
+  text: string;
+  isVoiceTranscript: boolean;
+  timestamp: string;
+}
 
 export type MessagingBridgeId = "whatsapp" | "telegram" | "discord";
 export type MessagingReviewDecision = "verify" | "reject";
@@ -26,6 +47,15 @@ export interface MessagingSidecarSnapshot {
   rustOrchestrator: boolean;
   started: boolean;
   managedSpawnCount: number;
+}
+
+export interface MessagingPendingPairing {
+  code: string;
+  senderId: string;
+  senderDisplay: string;
+  chatId: string;
+  requestedAt: string;
+  expiresAt: string;
 }
 
 export interface MessagingBridgeCard {
@@ -54,6 +84,8 @@ export interface MessagingBridgeCard {
   lastVoiceTranscript?: string | null;
   lastVoiceNotePath?: string | null;
   secondaryStateSignal: string;
+  dmPolicy: string;
+  pendingPairings: MessagingPendingPairing[];
 }
 
 export interface MessagingNotification {
@@ -72,6 +104,7 @@ export interface MessagingState {
   bridges: MessagingBridgeCard[];
   proactiveNotifications: MessagingNotification[];
   taskCount: number;
+  conversationalVoiceReplies: boolean;
   timestamp: string;
 }
 
@@ -155,6 +188,13 @@ export async function messagingGetState(): Promise<MessagingState> {
   return fetchDevMessagingJson<MessagingState>("/__codedweller/messaging-state");
 }
 
+/** Opt-in install of the bridge sidecar deps (npm). Fire-and-forget: progress
+ * streams over the `deps-install:progress` event (see ipc/deps.ts). No dev
+ * fallback — the mock backend ships deps in-tree, so install is a no-op there. */
+export async function messagingInstallBridge(): Promise<void> {
+  if (hasTauriRuntime()) return invoke<void>(MESSAGING_COMMANDS.installBridge);
+}
+
 export async function messagingConnectBridge(request: MessagingConnectRequest): Promise<MessagingBridgeCard> {
   if (hasTauriRuntime()) return invoke<MessagingBridgeCard>(MESSAGING_COMMANDS.connectBridge, { request });
   return postJson<MessagingBridgeCard>("/__codedweller/messaging-connect", request);
@@ -203,6 +243,30 @@ export async function messagingReviewTask(
   const request = { bridge, account, taskId, decision, reason };
   if (hasTauriRuntime()) return invoke<MessagingTaskResult>(MESSAGING_COMMANDS.reviewTask, { request });
   return postJson<MessagingTaskResult>("/__codedweller/messaging-review-task", request);
+}
+
+export async function messagingSetDmPolicy(bridge: MessagingBridgeId, policy: "allowlist" | "pairing"): Promise<MessagingBridgeCard> {
+  const request = { bridge, policy };
+  if (hasTauriRuntime()) return invoke<MessagingBridgeCard>(MESSAGING_COMMANDS.setDmPolicy, { request });
+  return postJson<MessagingBridgeCard>("/__codedweller/messaging-dm-policy", request);
+}
+
+export async function messagingRespondPairing(bridge: MessagingBridgeId, code: string, approve: boolean): Promise<MessagingBridgeCard> {
+  const request = { bridge, code, approve };
+  if (hasTauriRuntime()) return invoke<MessagingBridgeCard>(MESSAGING_COMMANDS.respondPairing, { request });
+  return postJson<MessagingBridgeCard>("/__codedweller/messaging-pairing", request);
+}
+
+export async function messagingSendBridgeReply(bridge: MessagingBridgeId, chatId: string, text: string, voiceNote?: boolean): Promise<MessagingSendResult> {
+  const request = { bridge, chatId, text, voiceNote };
+  if (hasTauriRuntime()) return invoke<MessagingSendResult>(MESSAGING_COMMANDS.sendBridgeReply, { request });
+  return postJson<MessagingSendResult>("/__codedweller/messaging-bridge-reply", request);
+}
+
+export async function messagingSetConversationalVoice(enabled: boolean): Promise<boolean> {
+  const request = { enabled };
+  if (hasTauriRuntime()) return invoke<boolean>(MESSAGING_COMMANDS.setConversationalVoice, { request });
+  return postJson<boolean>("/__codedweller/messaging-conversational-voice", request);
 }
 
 export async function messagingSendProactiveNotification(text: string) {

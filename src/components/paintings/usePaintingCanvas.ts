@@ -25,6 +25,7 @@ import {
   type Mark,
   type MarkStyle,
   type Point,
+  type Rect,
 } from "../../lib/paintingGeometry";
 import { assignLabel, type LabelCounters, type PaintingObject } from "../../lib/paintingModel";
 
@@ -52,11 +53,18 @@ export interface EditingText {
   existingId?: string;
 }
 
+/** Live marquee in frame coordinates (origin + current corner). */
+export interface MarqueeState {
+  origin: Point;
+  current: Point;
+}
+
 type LinearMark = Extract<Mark, { kind: "arrow" | "line" }>;
 
 type Interaction =
   | { type: "draft"; mark: Mark; moved: boolean }
-  | { type: "move"; last: Point; moved: boolean }
+  | { type: "marquee"; origin: Point; current: Point }
+  | { type: "move"; objectIds: string[]; last: Point; moved: boolean }
   | { type: "handle"; objectId: string; handle: Handle }
   | null;
 
@@ -64,17 +72,42 @@ function makeObjectId(existingCount: number): string {
   return `obj-${Date.now().toString(36)}-${existingCount}-${Math.floor(Math.random() * 1e4)}`;
 }
 
-function normalizedRect(a: Point, b: Point) {
+function normalizedRect(a: Point, b: Point): Rect {
   return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(a.x - b.x), height: Math.abs(a.y - b.y) };
 }
 
+/** Axis-aligned rect intersection (positive area or edge touch counts). */
+export function rectsIntersect(a: Rect, b: Rect): boolean {
+  return a.x <= b.x + b.width && a.x + a.width >= b.x && a.y <= b.y + b.height && a.y + a.height >= b.y;
+}
+
+/** Marks whose real markBounds intersect the marquee (all kinds, including images). */
+export function idsInMarquee(objects: PaintingObject[], marquee: Rect): string[] {
+  return objects.filter((object) => rectsIntersect(markBounds(object.mark), marquee)).map((object) => object.id);
+}
+
+export function unionBounds(marks: Mark[]): Rect | null {
+  if (marks.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const mark of marks) {
+    const box = markBounds(mark);
+    minX = Math.min(minX, box.x);
+    minY = Math.min(minY, box.y);
+    maxX = Math.max(maxX, box.x + box.width);
+    maxY = Math.max(maxY, box.y + box.height);
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
 
 /**
  * Shared drawing engine for the Paint the Cave overlay and the Cave Wall
  * editor. Callers pass frame-space points (already un-transformed from screen
  * or camera space) plus pointer modifiers; the engine owns objects, drafts,
- * multi-point drawing, selection, point editing, bindings, style, and
- * undo/redo.
+ * multi-point drawing, multi-selection (selectedIds), marquee selection, group
+ * move/delete/style, point editing, bindings, and undo/redo.
  *
  * Contract: stored geometry is the only geometry. Bindings are applied by
  * mutating connector points at write time (`syncBindings`) — never resolved
@@ -85,17 +118,21 @@ export function usePaintingCanvas(initial: {
   counters?: LabelCounters;
   onDirty?: () => void;
   zoom?: number;
+  /** Starting tool (default "pen"). Callers change tools via setTool after mount. */
+  initialTool?: PaintingTool;
 }) {
   const [objects, setObjectsState] = useState<PaintingObject[]>(initial.objects ?? []);
   const [counters, setCounters] = useState<LabelCounters>(initial.counters ?? {});
-  const [tool, setToolState] = useState<PaintingTool>("pen");
+  const [tool, setToolState] = useState<PaintingTool>(initial.initialTool ?? "pen");
   const [toolLocked, setToolLocked] = useState(false);
   const [style, setStyleState] = useState<MarkStyle>(DEFAULT_STYLE);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** Authoritative selection: zero or more object ids. */
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [draft, setDraft] = useState<Mark | null>(null);
   const [multi, setMulti] = useState<LinearMark | null>(null);
   const [editingText, setEditingText] = useState<EditingText | null>(null);
   const [bindCandidateId, setBindCandidateId] = useState<string | null>(null);
+  const [marquee, setMarquee] = useState<MarqueeState | null>(null);
 
   const interaction = useRef<Interaction>(null);
   const pendingText = useRef<Point | null>(null);
@@ -103,6 +140,19 @@ export function usePaintingCanvas(initial: {
   const redoStack = useRef<PaintingObject[][]>([]);
   const onDirty = initial.onDirty;
   const zoom = initial.zoom ?? 1;
+
+  const clearSelection = useCallback(() => {
+    setSelectedIds([]);
+  }, []);
+
+  const setSelection = useCallback((ids: string[]) => {
+    setSelectedIds(ids);
+  }, []);
+
+  /** Compatibility: singular setter replaces selection with one id or clears. */
+  const setSelectedId = useCallback((id: string | null) => {
+    setSelectedIds(id ? [id] : []);
+  }, []);
 
   const lookup = useCallback(
     (id: string): Mark | undefined => objects.find((object) => object.id === id)?.mark,
@@ -136,14 +186,37 @@ export function usePaintingCanvas(initial: {
     [counters, objects, commit],
   );
 
+  /**
+   * Public undoable image insertion. Callers persist raster bytes via
+   * painting_save_asset first, then pass a durable image mark (assetId only).
+   * Selects the new mark immediately and marks the canvas dirty via commit.
+   */
+  const insertImageMark = useCallback(
+    (mark: Extract<Mark, { kind: "image" }>): string => {
+      if (mark.kind !== "image") {
+        throw new Error('insertImageMark requires kind "image"');
+      }
+      const id = addMark(mark);
+      setSelectedIds([id]);
+      setToolState("select");
+      setDraft(null);
+      setMulti(null);
+      setMarquee(null);
+      interaction.current = null;
+      return id;
+    },
+    [addMark],
+  );
+
   const undo = useCallback(() => {
     const previous = undoStack.current.pop();
     if (!previous) return;
     redoStack.current.push(objects);
     setObjectsState(previous);
-    setSelectedId(null);
+    setSelectedIds([]);
     setDraft(null);
     setMulti(null);
+    setMarquee(null);
     interaction.current = null;
     onDirty?.();
   }, [objects, onDirty]);
@@ -153,47 +226,57 @@ export function usePaintingCanvas(initial: {
     if (!next) return;
     undoStack.current.push(objects);
     setObjectsState(next);
-    setSelectedId(null);
+    setSelectedIds([]);
     setDraft(null);
     setMulti(null);
+    setMarquee(null);
     interaction.current = null;
     onDirty?.();
   }, [objects, onDirty]);
 
+  /** Delete every selected mark in one undo entry. */
   const deleteSelected = useCallback(() => {
-    if (!selectedId) return;
-    commit(objects.filter((object) => object.id !== selectedId));
-    setSelectedId(null);
-  }, [selectedId, objects, commit]);
+    if (selectedIds.length === 0) return;
+    const remove = new Set(selectedIds);
+    commit(objects.filter((object) => !remove.has(object.id)));
+    setSelectedIds([]);
+  }, [selectedIds, objects, commit]);
 
   const setObjects = useCallback((next: PaintingObject[], nextCounters?: LabelCounters) => {
     undoStack.current = [];
     redoStack.current = [];
     setObjectsState(next);
     if (nextCounters) setCounters(nextCounters);
-    setSelectedId(null);
+    setSelectedIds([]);
     setDraft(null);
     setMulti(null);
+    setMarquee(null);
     setEditingText(null);
     setBindCandidateId(null);
   }, []);
 
-  /** Style changes apply to the next mark AND to the current selection. */
+  /**
+   * Style changes apply to the next mark AND to every selected non-redaction,
+   * non-image mark (images have no stroke style).
+   */
   const setStyle = useCallback(
     (patch: Partial<MarkStyle>) => {
       setStyleState((current) => ({ ...current, ...patch }));
-      if (!selectedId) return;
-      const target = objects.find((object) => object.id === selectedId);
-      if (!target || target.mark.kind === "redact") return;
+      if (selectedIds.length === 0) return;
+      const selected = new Set(selectedIds);
+      const anyStylable = objects.some(
+        (object) => selected.has(object.id) && object.mark.kind !== "redact" && object.mark.kind !== "image",
+      );
+      if (!anyStylable) return;
       commit(
         objects.map((object) =>
-          object.id === selectedId && object.mark.kind !== "redact"
+          selected.has(object.id) && object.mark.kind !== "redact" && object.mark.kind !== "image"
             ? { ...object, mark: { ...object.mark, style: { ...object.mark.style, ...patch } } }
             : object,
         ),
       );
     },
-    [selectedId, objects, commit],
+    [selectedIds, objects, commit],
   );
 
   const commitEditingText = useCallback(() => {
@@ -258,15 +341,18 @@ export function usePaintingCanvas(initial: {
     const id = addMark(mark);
     if (!toolLocked) {
       setToolState("select");
-      setSelectedId(id);
+      setSelectedIds([id]);
     }
   }, [multi, withEndBinding, addMark, toolLocked]);
 
-  /** Switching tools mid-polyline finalizes it — never strands or drops it. */
+  /** Switching tools mid-polyline finalizes it — never strands or drops it. Clears selection. */
   const setTool = useCallback(
     (next: PaintingTool) => {
       if (multi) finalizeMulti();
       setToolState(next);
+      setSelectedIds([]);
+      setMarquee(null);
+      interaction.current = null;
     },
     [multi, finalizeMulti],
   );
@@ -304,43 +390,52 @@ export function usePaintingCanvas(initial: {
       if (tool === "select") {
         const tolerance = handleTolerance(zoom);
 
-        const selected = objects.find((object) => object.id === selectedId);
-        if (selected) {
-          const handle = hitHandle(handlesFor(selected.mark, { zoom }), point, tolerance);
-          if (handle && handle.type === "midpoint" && isLinear(selected.mark)) {
-            // Grabbing a straight arrow's midpoint inserts THE bend point and
-            // drags it immediately (points go 2 → 3, never more).
-            undoStack.current.push(objects);
-            redoStack.current = [];
-            const inserted = withInsertedPoint(selected.mark, handle.afterIndex, handle.at);
-            setObjectsState(objects.map((object) => (object.id === selected.id ? { ...object, mark: inserted } : object)));
-            interaction.current = {
-              type: "handle",
-              objectId: selected.id,
-              handle: { type: "point", index: handle.afterIndex + 1, at: handle.at },
-            };
-            onDirty?.();
-            return;
-          }
-          if (handle) {
-            undoStack.current.push(objects);
-            redoStack.current = [];
-            interaction.current = { type: "handle", objectId: selected.id, handle };
-            return;
+        // Handles only for a single selection (detailed handles, no multi group handles).
+        if (selectedIds.length === 1) {
+          const selected = objects.find((object) => object.id === selectedIds[0]);
+          if (selected) {
+            const handle = hitHandle(handlesFor(selected.mark, { zoom }), point, tolerance);
+            if (handle && handle.type === "midpoint" && isLinear(selected.mark)) {
+              undoStack.current.push(objects);
+              redoStack.current = [];
+              const inserted = withInsertedPoint(selected.mark, handle.afterIndex, handle.at);
+              setObjectsState(objects.map((object) => (object.id === selected.id ? { ...object, mark: inserted } : object)));
+              interaction.current = {
+                type: "handle",
+                objectId: selected.id,
+                handle: { type: "point", index: handle.afterIndex + 1, at: handle.at },
+              };
+              onDirty?.();
+              return;
+            }
+            if (handle) {
+              undoStack.current.push(objects);
+              redoStack.current = [];
+              interaction.current = { type: "handle", objectId: selected.id, handle };
+              return;
+            }
           }
         }
+
         const hit = hitTestMarks(
           objects.map((object) => object.mark),
           point,
         );
         if (hit >= 0) {
-          setSelectedId(objects[hit].id);
+          const hitId = objects[hit].id;
+          // Dragging an object already in a multi-selection moves the full set.
+          const movingIds = selectedIds.includes(hitId) && selectedIds.length > 1 ? selectedIds : [hitId];
+          if (!(selectedIds.includes(hitId) && selectedIds.length > 1)) {
+            setSelectedIds([hitId]);
+          }
           undoStack.current.push(objects);
           redoStack.current = [];
-          interaction.current = { type: "move", last: point, moved: false };
+          interaction.current = { type: "move", objectIds: movingIds, last: point, moved: false };
         } else {
-          setSelectedId(null);
-          interaction.current = null;
+          // Empty-canvas drag: marquee selection. Click (no move) clears selection on up.
+          setSelectedIds([]);
+          interaction.current = { type: "marquee", origin: point, current: point };
+          setMarquee({ origin: point, current: point });
         }
         return;
       }
@@ -359,7 +454,7 @@ export function usePaintingCanvas(initial: {
       interaction.current = { type: "draft", mark, moved: false };
       setDraft(mark);
     },
-    [editingText, multi, tool, objects, selectedId, zoom, style, commitEditingText, finalizeMulti, onDirty],
+    [editingText, multi, tool, objects, selectedIds, zoom, style, commitEditingText, onDirty],
   );
 
   const handlePointerMove = useCallback(
@@ -392,13 +487,20 @@ export function usePaintingCanvas(initial: {
         return;
       }
 
+      if (current.type === "marquee") {
+        interaction.current = { type: "marquee", origin: current.origin, current: point };
+        setMarquee({ origin: current.origin, current: point });
+        return;
+      }
+
       if (current.type === "move") {
         const dx = point.x - current.last.x;
         const dy = point.y - current.last.y;
-        interaction.current = { type: "move", last: point, moved: true };
+        const ids = new Set(current.objectIds);
+        interaction.current = { type: "move", objectIds: current.objectIds, last: point, moved: true };
         replaceLive(
           objects.map((object) =>
-            object.id === selectedId ? { ...object, mark: translated(object.mark, dx, dy) } : object,
+            ids.has(object.id) ? { ...object, mark: translated(object.mark, dx, dy) } : object,
           ),
         );
         return;
@@ -417,7 +519,7 @@ export function usePaintingCanvas(initial: {
           objects.map((object) => {
             if (object.id !== current.objectId) return object;
             const mark = object.mark;
-            if (current.handle.type === "resize" && (isShape(mark) || mark.kind === "redact")) {
+            if (current.handle.type === "resize" && (isShape(mark) || mark.kind === "redact" || mark.kind === "image")) {
               return { ...object, mark: resizedShape(mark, current.handle.corner, point) };
             }
             if (current.handle.type === "point" && isLinear(mark)) {
@@ -429,7 +531,7 @@ export function usePaintingCanvas(initial: {
         return;
       }
     },
-    [multi, objects, selectedId, bindCandidateFor, replaceLive],
+    [multi, objects, bindCandidateFor, replaceLive],
   );
 
   const handlePointerUp = useCallback(
@@ -462,6 +564,20 @@ export function usePaintingCanvas(initial: {
       setBindCandidateId(null);
       if (!current) return;
 
+      if (current.type === "marquee") {
+        setMarquee(null);
+        const box = normalizedRect(current.origin, current.current);
+        const moved = box.width >= 3 || box.height >= 3;
+        if (moved) {
+          // Empty-canvas drag selects every mark whose real markBounds intersects the marquee.
+          setSelectedIds(idsInMarquee(objects, box));
+        } else {
+          // Click empty canvas: clear selection (already cleared on down).
+          setSelectedIds([]);
+        }
+        return;
+      }
+
       if (current.type === "draft") {
         setDraft(null);
         const mark = current.mark;
@@ -480,8 +596,8 @@ export function usePaintingCanvas(initial: {
         }
         const id = addMark(finalMark);
         if (mark.kind !== "pen" && !toolLocked) {
-          setTool("select");
-          setSelectedId(id);
+          setToolState("select");
+          setSelectedIds([id]);
         }
         return;
       }
@@ -505,7 +621,7 @@ export function usePaintingCanvas(initial: {
       // gesture start.
       onDirty?.();
     },
-    [objects, toolLocked, addMark, withEndBinding, onDirty],
+    [objects, toolLocked, addMark, withEndBinding, onDirty, containerAt],
   );
 
   /**
@@ -536,7 +652,7 @@ export function usePaintingCanvas(initial: {
         // polyline's arc-length middle and the stroke breaks around it, so
         // it reads as a note IN the line — never text with a stroke through
         // it. A second double-click edits the existing label.
-        setSelectedId(hit.id);
+        setSelectedIds([hit.id]);
         const label = objects.find((object) => object.mark.kind === "text" && object.mark.containerId === hit.id);
         if (label && label.mark.kind === "text") {
           setEditingText({
@@ -574,8 +690,8 @@ export function usePaintingCanvas(initial: {
 
   /**
    * The escape ladder. Escape is never destructive: it commits text,
-   * finalizes an in-progress polyline, cancels an uncommitted draft, then
-   * deselects. Returns false when there was nothing left to de-escalate
+   * finalizes an in-progress polyline, cancels an uncommitted draft/marquee,
+   * then deselects. Returns false when there was nothing left to de-escalate
    * (callers decide what, if anything, that means).
    */
   const escape = useCallback((): boolean => {
@@ -593,17 +709,26 @@ export function usePaintingCanvas(initial: {
       setBindCandidateId(null);
       return true;
     }
-    if (selectedId) {
-      setSelectedId(null);
+    if (interaction.current?.type === "marquee" || marquee) {
+      interaction.current = null;
+      setMarquee(null);
+      return true;
+    }
+    if (selectedIds.length > 0) {
+      setSelectedIds([]);
       return true;
     }
     return false;
-  }, [editingText, multi, draft, selectedId, commitEditingText, finalizeMulti]);
+  }, [editingText, multi, draft, marquee, selectedIds, commitEditingText, finalizeMulti]);
 
-  const selectedMark = useMemo(
-    () => objects.find((object) => object.id === selectedId)?.mark ?? null,
-    [objects, selectedId],
-  );
+  /** Singular selected mark when exactly one id is selected (detailed handles). */
+  const selectedMark = useMemo(() => {
+    if (selectedIds.length !== 1) return null;
+    return objects.find((object) => object.id === selectedIds[0])?.mark ?? null;
+  }, [objects, selectedIds]);
+
+  /** First selected id or null — compatibility for callers that still read singular form. */
+  const selectedId = selectedIds.length === 1 ? selectedIds[0] : selectedIds.length === 0 ? null : selectedIds[0];
 
   const beginEditExistingText = useCallback(
     (objectId: string) => {
@@ -629,9 +754,15 @@ export function usePaintingCanvas(initial: {
     setToolLocked,
     style,
     setStyle,
+    /** Authoritative multi-selection. */
+    selectedIds,
+    setSelectedIds: setSelection,
+    clearSelection,
+    /** Compatibility: first id or null when empty; prefer selectedIds. */
     selectedId,
     setSelectedId,
     selectedMark,
+    marquee,
     /** The in-progress mark (drag draft or multi-point polyline). */
     draft: draft ?? multi,
     multiActive: multi !== null,
@@ -651,5 +782,7 @@ export function usePaintingCanvas(initial: {
     deleteSelected,
     setObjects,
     lookup,
+    insertImageMark,
+    addMark,
   };
 }

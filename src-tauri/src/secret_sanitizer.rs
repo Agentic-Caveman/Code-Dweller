@@ -14,8 +14,10 @@
 //! patterns exactly for behavioral parity:
 //!   AWS `AKIA[0-9A-Z]{16}`, Stripe `sk_live_[A-Za-z0-9]{16,}`, GitHub
 //!   `gh[pousr]_[A-Za-z0-9]{36,}`, Slack `xox[baprs]-[A-Za-z0-9-]{10,}`, Google
-//!   `AIza[0-9A-Za-z_-]{35}`, JWT `eyJ...\....\....`, PEM private-key blocks, and
-//!   an entropy token `[A-Za-z0-9+/=_-]{32,}` with Shannon entropy >= 4.5.
+//!   `AIza[0-9A-Za-z_-]{35}`, JWT `eyJ...\....\....`, PEM private-key blocks,
+//!   authority-aware URL userinfo passwords (`scheme://user:pass@host`),
+//!   explicit keyword assignments (`api_key = hunter2`, `password: hunter2`),
+//!   and an entropy token `[A-Za-z0-9+/=_-]{32,}` with Shannon entropy >= 4.5.
 //!
 //! A detection result carries only spans + detector kind — NEVER the raw value —
 //! so it is safe to place in logs, errors, and event payloads.
@@ -129,6 +131,8 @@ pub fn detect(text: &str) -> DetectionResult {
     );
     scan_jwt(bytes, &mut raw);
     scan_pem(text, &mut raw);
+    scan_url_userinfo(bytes, &mut raw);
+    scan_keyword_assignment(text, &mut raw);
     scan_entropy(bytes, &mut raw);
 
     dedup_and_filter(text, raw)
@@ -297,6 +301,195 @@ fn jwt_from(bytes: &[u8], start: usize) -> Option<usize> {
     Some(e3)
 }
 
+/// `scheme://user:password@host` — flags the password span of URL userinfo.
+/// Authority-aware: the `@` must appear after `://` before any `/`, `?`, `#`,
+/// or whitespace, otherwise the `@` is not userinfo (e.g. the Google Fonts
+/// query `css2?family=Orbitron:wght@400` is plain syntax, not a credential).
+fn scan_url_userinfo(bytes: &[u8], out: &mut Vec<SecretMatch>) {
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if &bytes[i..i + 3] != b"://" {
+            i += 1;
+            continue;
+        }
+        let auth_start = i + 3;
+        let mut colon: Option<usize> = None;
+        let mut at: Option<usize> = None;
+        let mut j = auth_start;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'@' => {
+                    at = Some(j);
+                    break;
+                }
+                b'/' | b'?' | b'#' => break,
+                b':' => {
+                    if colon.is_none() {
+                        colon = Some(j);
+                    }
+                }
+                b if b.is_ascii_whitespace() => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if let (Some(colon), Some(at)) = (colon, at) {
+            // Non-empty user and non-empty password only.
+            if colon > auth_start && at > colon + 1 {
+                out.push(SecretMatch {
+                    start: colon + 1,
+                    end: at,
+                    kind: "url-userinfo-password",
+                });
+            }
+        }
+        i = auth_start;
+    }
+}
+
+/// Keys that mark an explicit secret assignment. Exact-token match only
+/// (`client_secret`, `font-family`, `--accent` etc. do not match), so plain
+/// CSS/code/prose never trips the detector.
+const KEYWORD_ASSIGNMENT_KEYS: &[&str] = &[
+    "api_key",
+    "api-key",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "auth_key",
+    "auth-key",
+    "bearer_token",
+    "access_token",
+    "refresh_token",
+    "connection_string",
+];
+
+/// True when `token` (case-insensitive, exact) is a secret assignment key.
+fn is_secret_assignment_key(token: &str) -> bool {
+    KEYWORD_ASSIGNMENT_KEYS
+        .iter()
+        .any(|key| token.eq_ignore_ascii_case(key))
+}
+
+/// True when an assignment value is real material worth vaulting — filters
+/// empties, placeholders (`<YOUR_API_KEY>`, `YOUR_PASSWORD_HERE`), literals
+/// (`redacted`, `null`, booleans), lossy `[REDACTED_*]` markers, and existing
+/// `{{secret:ref-*}}` handles / JSON object openers.
+fn is_vaultable_assignment_value(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v == "\"\"" || v == "''" {
+        return false;
+    }
+    if v.starts_with(['{', '<', '[', '=', ':', '$']) {
+        return false;
+    }
+    if v.eq_ignore_ascii_case("redacted")
+        || v.eq_ignore_ascii_case("null")
+        || v.eq_ignore_ascii_case("none")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("false")
+    {
+        return false;
+    }
+    // ALL_CAPS_WITH_UNDERSCORES reads as a placeholder, not a value.
+    if v.contains('_')
+        && v.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return false;
+    }
+    true
+}
+
+/// Explicit low-entropy keyword assignments: `api_key = hunter2`,
+/// `password: hunter2`, `secret = "hunter2"`. Flags the VALUE span only (the
+/// inside of the quotes for quoted values), never the key or operator, so
+/// syntax survives the handle substitution. The key must be the exact token
+/// immediately before `=`/`:` — `color: red`, `Orbitron:wght@400`, and prose
+/// mentioning "password" never match.
+fn scan_keyword_assignment(text: &str, out: &mut Vec<SecretMatch>) {
+    let mut line_start = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\n', '\r']);
+        scan_keyword_assignment_line(line, line_start, out);
+        line_start += raw_line.len();
+    }
+}
+
+fn scan_keyword_assignment_line(line: &str, line_start: usize, out: &mut Vec<SecretMatch>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let op = bytes[i];
+        if op != b'=' && op != b':' {
+            i += 1;
+            continue;
+        }
+        // Not an assignment: comparison (`==`, `!=`, `<=`, `>=`), arrow (`=>`),
+        // or path/walrus (`::`, `:=`) operators.
+        if i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>' | b':') {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'>' | b':') {
+            i += 2;
+            continue;
+        }
+        // The key is the exact identifier token immediately before the operator.
+        let mut k = i;
+        while k > 0 && matches!(bytes[k - 1], b' ' | b'\t') {
+            k -= 1;
+        }
+        let token_end = k;
+        while k > 0
+            && (bytes[k - 1].is_ascii_alphanumeric()
+                || bytes[k - 1] == b'_'
+                || bytes[k - 1] == b'-')
+        {
+            k -= 1;
+        }
+        if !is_secret_assignment_key(&line[k..token_end]) {
+            i += 1;
+            continue;
+        }
+        // Value: quoted → the span inside the quotes; bare → up to whitespace,
+        // `;`, or `,`.
+        let mut v = i + 1;
+        while v < bytes.len() && matches!(bytes[v], b' ' | b'\t') {
+            v += 1;
+        }
+        if v >= bytes.len() {
+            break;
+        }
+        let (value_start, value_end) = if bytes[v] == b'"' || bytes[v] == b'\'' {
+            let quote = bytes[v] as char;
+            let start = v + 1;
+            match line[start..].find(quote) {
+                Some(rel) => (start, start + rel),
+                None => {
+                    i = v + 1;
+                    continue;
+                }
+            }
+        } else {
+            let mut end = v;
+            while end < bytes.len() && !matches!(bytes[end], b' ' | b'\t' | b';' | b',') {
+                end += 1;
+            }
+            (v, end)
+        };
+        if value_end > value_start && is_vaultable_assignment_value(&line[value_start..value_end]) {
+            out.push(SecretMatch {
+                start: line_start + value_start,
+                end: line_start + value_end,
+                kind: "keyword-assignment",
+            });
+        }
+        i = value_end.max(i + 1);
+    }
+}
+
 /// PEM `-----BEGIN [algo ]PRIVATE KEY----- ... -----END [algo ]PRIVATE KEY-----`.
 fn scan_pem(text: &str, out: &mut Vec<SecretMatch>) {
     const ALGOS: &[&str] = &["", "RSA ", "EC ", "OPENSSH ", "DSA ", "PGP "];
@@ -355,6 +548,7 @@ fn scan_entropy(bytes: &[u8], out: &mut Vec<SecretMatch>) {
             }
             if i - start >= ENTROPY_MIN_LEN
                 && shannon_entropy(&bytes[start..i]) >= ENTROPY_THRESHOLD
+                && !is_integrity_hash(&bytes[start..i])
             {
                 out.push(SecretMatch {
                     start,
@@ -366,6 +560,20 @@ fn scan_entropy(bytes: &[u8], out: &mut Vec<SecretMatch>) {
             i += 1;
         }
     }
+}
+
+/// Subresource-Integrity / package-lockfile integrity digests
+/// (`sha256-<base64>`, `sha512-<base64>`, …). These are *public* content
+/// digests, not secrets: reading a single `bun.lock` / `package-lock.json`
+/// through a tool result would otherwise vault hundreds of them (the confirmed
+/// F3 flood — see CodeDweller_SecurityFindings_F3_VaultAuthority.md). Matched by
+/// algorithm prefix only, so a genuine unknown secret — which carries no such
+/// prefix — still trips the entropy prong.
+fn is_integrity_hash(run: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 4] = [b"sha1-", b"sha256-", b"sha384-", b"sha512-"];
+    PREFIXES
+        .iter()
+        .any(|p| run.len() > p.len() && run[..p.len()].eq_ignore_ascii_case(p))
 }
 
 fn shannon_entropy(bytes: &[u8]) -> f64 {
@@ -445,7 +653,12 @@ pub fn commit(text: &str, vault: &SecretVault) -> Result<SanitizeOutcome, String
 fn is_image_payload_key(key: &str) -> bool {
     matches!(
         key,
-        "imageBase64" | "image_base64" | "pngBase64" | "png_base64" | "frameBase64" | "thumbnailBase64"
+        "imageBase64"
+            | "image_base64"
+            | "pngBase64"
+            | "png_base64"
+            | "frameBase64"
+            | "thumbnailBase64"
     )
 }
 
@@ -492,6 +705,17 @@ fn commit_json_inner(
                 if is_image_payload_key(key) && child.is_string() {
                     continue;
                 }
+                // Object-key aware: a string value under an exact secret
+                // keyword key is vaulted whole (low entropy or not), so the
+                // model only ever sees a reversible handle.
+                if let Value::String(s) = child {
+                    if is_secret_assignment_key(key) && is_vaultable_assignment_value(s) {
+                        let handle = vault.vault(s, "keyword-assignment")?;
+                        *s = handle.token.clone();
+                        vaulted.push(handle);
+                        continue;
+                    }
+                }
                 commit_json_inner(child, vault, vaulted)?;
             }
         }
@@ -510,6 +734,11 @@ pub fn detect_json_value(value: &Value) -> bool {
         Value::Object(obj) => obj.iter().any(|(key, child)| {
             if is_image_payload_key(key) && child.is_string() {
                 false
+            } else if let Value::String(s) = child {
+                // Mirror the commit path's object-key rule so the fail-closed
+                // re-check flags exactly what the committer would vault.
+                (is_secret_assignment_key(key) && is_vaultable_assignment_value(s))
+                    || detect_json_value(child)
             } else {
                 detect_json_value(child)
             }
@@ -553,6 +782,13 @@ pub fn redact_detected_json_value(value: &mut Value) {
             for (key, child) in obj.iter_mut() {
                 if is_image_payload_key(key) && child.is_string() {
                     continue;
+                }
+                // Fail-closed fallback mirrors the commit path's object-key rule.
+                if let Value::String(s) = child {
+                    if is_secret_assignment_key(key) && is_vaultable_assignment_value(s) {
+                        *s = "[REDACTED SECRET]".to_string();
+                        continue;
+                    }
                 }
                 redact_detected_json_value(child);
             }
@@ -602,6 +838,109 @@ mod tests {
         // 43-char random-looking base64 string.
         let token = "Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ";
         assert!(kinds(&format!("token={token}")).contains(&"high-entropy"));
+    }
+
+    #[test]
+    fn skips_lockfile_integrity_hashes() {
+        // A `bun.lock` / `package-lock.json` integrity line: public content
+        // digest, not a secret. Must not trip the entropy prong (F3 flood).
+        let line =
+            "\"integrity\": \"sha512-Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQZk9pX2hQ3rT8vYbN2c==\"";
+        assert!(
+            !kinds(line).contains(&"high-entropy"),
+            "SRI/integrity digest must not be vaulted"
+        );
+        // sha1- variant likewise.
+        let sha1 = "resolved sha1-Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ2cM5dW7e=";
+        assert!(!kinds(sha1).contains(&"high-entropy"));
+        // A genuine unknown token with no algorithm prefix still fires.
+        let token = "Zk9pX2hQ3rT8vYbN2cM5dW7eK1aL4sJ6gH0fU9iO2pQ";
+        assert!(kinds(&format!("token={token}")).contains(&"high-entropy"));
+    }
+
+    #[test]
+    fn detects_url_userinfo_password_authority_only() {
+        // Real userinfo in the authority: the password span is flagged.
+        let result = detect("db url postgres://user:hunter2@example.com/prod");
+        let m = result
+            .matches
+            .iter()
+            .find(|m| m.kind == "url-userinfo-password")
+            .expect("userinfo password should be detected");
+        assert_eq!(
+            &"db url postgres://user:hunter2@example.com/prod"[m.start..m.end],
+            "hunter2"
+        );
+        // An `@` past `/`, `?`, or `#` is not userinfo — plain URL syntax.
+        assert!(kinds(
+            "https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn vaults_low_entropy_keyword_assignment_values() {
+        let vault = SecretVault::in_memory_for_test();
+        let out = commit("api_key = hunter2", &vault).unwrap();
+        assert!(
+            out.text.starts_with("api_key = {{secret:ref-"),
+            "got: {}",
+            out.text
+        );
+        let out = commit("password: hunter2", &vault).unwrap();
+        assert!(out.text.starts_with("password: {{secret:ref-"));
+        // Quoted value: only the inside of the quotes is vaulted.
+        let out = commit("const secret = \"hunter2\";", &vault).unwrap();
+        assert!(out.text.starts_with("const secret = \"{{secret:ref-"));
+        assert!(out.text.ends_with("\";"));
+        assert!(!out.text.contains("hunter2"));
+    }
+
+    #[test]
+    fn keyword_assignment_skips_css_fonts_prose_and_placeholders() {
+        for text in [
+            "color: red",
+            "font-family: Orbitron",
+            "background: linear-gradient(90deg, #000, #fff)",
+            "--accent: #ff6600",
+            "Orbitron:wght@400",
+            "https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap",
+            "The password field is required.",
+            "Do not hardcode an api_key.",
+            "api_key = \"\"",
+            "password: ''",
+            "api_key = <YOUR_API_KEY>",
+            "password = YOUR_PASSWORD_HERE",
+            "secret = redacted",
+            "password = [REDACTED_SECRET]",
+            "password = {{secret:ref-11111111-1111-1111-1111-111111111111}}",
+        ] {
+            assert!(
+                !detect(text).has_secret(),
+                "false positive on: {text} → {:?}",
+                detect(text).matches
+            );
+        }
+    }
+
+    #[test]
+    fn commit_json_vaults_secret_keyword_object_values() {
+        let vault = SecretVault::in_memory_for_test();
+        let mut value = serde_json::json!({
+            "api_key": "hunter2",
+            "normal": "hello world",
+            "password": "",
+        });
+        let vaulted = commit_json_value(&mut value, &vault).unwrap();
+        assert!(value["api_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("{{secret:ref-"));
+        assert_eq!(value["normal"], "hello world");
+        assert_eq!(value["password"], "");
+        assert_eq!(vaulted.len(), 1);
+        // Committed output passes the fail-closed re-check.
+        assert!(!detect_json_value(&value));
     }
 
     #[test]
@@ -680,7 +1019,10 @@ mod tests {
         let vaulted = commit_json_value(&mut value, &vault).unwrap();
         // The image payload is untouched; the manifest secret is still vaulted.
         assert_eq!(value["imageBase64"].as_str().unwrap(), blob);
-        assert!(!value["text"].as_str().unwrap().contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!value["text"]
+            .as_str()
+            .unwrap()
+            .contains("AKIAIOSFODNN7EXAMPLE"));
         assert_eq!(vaulted.len(), 1);
     }
 
@@ -696,7 +1038,10 @@ mod tests {
             ],
         });
         commit_json_value(&mut value, &vault).unwrap();
-        assert_eq!(value["content"][1]["image_url"]["url"].as_str().unwrap(), url);
+        assert_eq!(
+            value["content"][1]["image_url"]["url"].as_str().unwrap(),
+            url
+        );
         // The fail-closed re-check must not flag the payload the committer kept.
         assert!(!detect_json_value(&value));
         let mut redacted = value.clone();
