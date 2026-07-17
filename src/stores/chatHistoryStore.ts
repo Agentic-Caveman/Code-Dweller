@@ -25,10 +25,12 @@ import {
   createSession as createSessionCommand,
   deleteAllSessions as deleteAllSessionsCommand,
   deleteSession as deleteSessionCommand,
+  discardEmptySession as discardEmptySessionCommand,
   inferSessionTitle as inferSessionTitleCommand,
   listSessions as listSessionsCommand,
   loadSession as loadSessionCommand,
   saveSession as saveSessionCommand,
+  updateSessionOrganization,
   type DeleteAllSessionsResult,
   type DeleteSessionResult,
   type SessionData,
@@ -135,7 +137,7 @@ const chatTtsStreamAbort = () => {
 import { useStreamingMessageStore, finalAssistantContent, notifyStreamingMessage } from "./streamingMessageStore";
 import { prepareAttachmentsForSend, prepareAttachmentRag } from "../lib/ragUtils";
 import { createGenerationMetricsTracker } from "../lib/chatGenerationMetrics";
-import { normalizeToolTimeline, type ToolTimeline } from "../lib/toolTimeline";
+import { normalizeToolTimeline, pruneTimelineForRetention, type ToolTimeline } from "../lib/toolTimeline";
 import { flushTimelineRun, submitOrdered } from "../lib/timelineSequencer";
 import type { EditPolicy } from "../ipc/codeMode";
 import { appendAgenticCompletionMessage } from "../lib/agenticCompletionModel";
@@ -434,7 +436,7 @@ export interface ChatHistoryStore {
   setInteractionMode: (mode: InteractionMode, options?: { persist?: boolean; record?: boolean }) => Promise<InteractionMode>;
   setWorkspaceRootForSession: (root: string | null, options?: { persist?: boolean }) => Promise<void>;
   setEditPolicyForSession: (policy: EditPolicy, options?: { persist?: boolean }) => Promise<void>;
-  createNewSession: () => Promise<SessionData>;
+  createNewSession: (workspaceRoot?: string | null) => Promise<SessionData>;
   ensureSession: () => Promise<string>;
   saveCurrentSession: () => Promise<SessionData | null>;
   loadSessionById: (sessionId: string) => Promise<SessionData>;
@@ -656,12 +658,25 @@ export function toModelHistory(messages: ChatTimelineMessage[], visionCapable = 
   return messages
     .filter((message) => {
       if (message.noModel || message.status === "error" || message.status === "notice") return false;
-      if (message.role === "assistant" && !message.content.trim()) return false;
+      // An empty assistant turn WITH tool activity must not vanish from model
+      // history — dropping it erases the entire execution branch and the next
+      // status answer gets reconstructed from the wrong turn. Substitute a
+      // digest below instead.
+      if (
+        message.role === "assistant" &&
+        !message.content.trim() &&
+        (message.toolTimeline?.items.length ?? 0) === 0
+      ) {
+        return false;
+      }
       return true;
     })
     .map((message) => ({
       role: message.role,
-      content: modelContentForMessage(message, visionCapable) }));
+      content:
+        message.role === "assistant" && !message.content.trim()
+          ? toolTimelineDigest(message)
+          : modelContentForMessage(message, visionCapable) }));
 }
 
 function modelContentForMessage(
@@ -920,13 +935,38 @@ async function maybeRunAutoCompactAt75(runAutoCompact: () => Promise<CompactRunR
   }
 }
 
+/** Deterministic stand-in for an assistant turn that executed tools but never
+ *  committed visible text (crash/reload mid-stream, provider returned nothing).
+ *  Persisting "" here is how a later turn loses the entire execution branch —
+ *  the audited session's "no work happened" answer came from exactly that. */
+export function toolTimelineDigest(message: ChatTimelineMessage): string {
+  const items = message.toolTimeline?.items ?? [];
+  const toolCalls = items.filter((item) => item.kind === "toolGroup").length;
+  const files = new Set<string>();
+  for (const item of items) {
+    if (item.kind === "diffCard" && "path" in item && typeof item.path === "string") {
+      files.add(item.path);
+    }
+  }
+  const fileList = [...files].slice(0, 8);
+  const fileNote = fileList.length > 0
+    ? ` Files changed: ${fileList.join(", ")}${files.size > fileList.length ? ` (+${files.size - fileList.length} more)` : ""}.`
+    : "";
+  return `[This turn executed ${toolCalls || items.length} tool operation${(toolCalls || items.length) === 1 ? "" : "s"} but its final answer was never committed (interrupted or empty).${fileNote} Consult the tool timeline or task_board_status before assuming no work happened.]`;
+}
+
 export function serializeSessionMessages(messages: ChatTimelineMessage[]): ChatTimelineMessage[] {
   return messages
     .filter((message) => !message.noModel && message.status !== "notice")
     .map((message) => ({
       id: message.id,
       role: message.role,
-      content: message.content,
+      content:
+        message.role === "assistant" &&
+        !message.content.trim() &&
+        (message.toolTimeline?.items.length ?? 0) > 0
+          ? toolTimelineDigest(message)
+          : message.content,
       reasoningContent: message.reasoningContent,
       previousResponse: message.previousResponse,
       status: message.status === "streaming" ? "ready" : message.status,
@@ -978,8 +1018,14 @@ export function restoreSessionMessage(message: ChatTimelineMessage): ChatTimelin
     error: message.error,
     attachments: Array.isArray(message.attachments) ? message.attachments : undefined,
     // Rust validates on load; the frontend also normalizes legacy in-memory
-    // status strings so old sessions never crash renderer maps.
-    toolTimeline: normalizeToolTimeline(message.toolTimeline),
+    // status strings so old sessions never crash renderer maps. Pre-retention
+    // sessions may carry full payloads on thousands of items — bound them on
+    // restore the same way live ingestion does (details stay recoverable from
+    // the backend execution log).
+    toolTimeline: (() => {
+      const normalized = normalizeToolTimeline(message.toolTimeline);
+      return normalized ? pruneTimelineForRetention(normalized) : undefined;
+    })(),
     answerStarted: message.answerStarted === true,
     generationElapsedMs: message.generationElapsedMs,
     outputTokens: message.outputTokens,
@@ -1140,8 +1186,19 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
     }
   },
 
-  createNewSession: async () => {
+  createNewSession: async (workspaceRoot = null) => {
+    const previous = get();
+    if (previous.sessionId && previous.messages.length === 0) {
+      await discardEmptySessionCommand(previous.sessionId).catch(() => false);
+    }
     const session = await createSessionCommand();
+    if (workspaceRoot) {
+      await updateSessionOrganization({
+        sessionId: session.sessionId,
+        workspaceRoot,
+        setWorkspaceRoot: true,
+      });
+    }
     useInferenceStreamStore.getState().reset();
     await inferenceRebaseTokenCounter(0, 0).catch(() => undefined);
     set((state) => ({
@@ -1152,7 +1209,7 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
       contextSize: 0,
       compactBoundaryMessageCount: 0,
       interactionMode: normalizeInteractionMode(session.interactionMode),
-      workspaceRoot: session.workspaceRoot ?? null,
+      workspaceRoot,
       editPolicy: normalizeEditPolicy(session.editPolicy),
       sessionGoal: null,
       modeEventSequence: 0,
@@ -1224,6 +1281,10 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
   },
 
   loadSessionById: async (sessionId) => {
+    const previous = get();
+    if (previous.sessionId && previous.sessionId !== sessionId && previous.messages.length === 0) {
+      await discardEmptySessionCommand(previous.sessionId).catch(() => false);
+    }
     const session = await loadSessionCommand(sessionId);
     useInferenceStreamStore.getState().reset();
     set((state) => ({
@@ -1825,7 +1886,11 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
             maxTokens: resolvedParams.maxTokens,
           },
           plannerRequestId,
-          { onToken: appendToken },
+          {
+            onToken: appendToken,
+            sessionId: get().sessionId ?? undefined,
+            interactionMode: mode,
+          },
         );
         const generationMetrics = generationMetricsTracker.complete(Date.now());
         const planFinishReason = planRun.done?.finishReason?.toLowerCase() ?? null;
@@ -1887,7 +1952,8 @@ export function createChatHistoryStore(): ChatHistoryStoreHook {
             rawResponse: plannerRoute.kind === "plan" ? plannerRoute.planText : planRun.content,
             userRequest: userContent,
             hostMessageId: assistantMessage.id,
-            mode: mode === "code" ? "code" : "agentic" });
+            mode: mode === "code" ? "code" : "agentic",
+            sessionId: get().sessionId ?? undefined });
           summary = describePlanResponse(planResponse);
           await useTaskBoardStore.getState().loadSnapshot().catch(() => undefined);
         } catch (error) {

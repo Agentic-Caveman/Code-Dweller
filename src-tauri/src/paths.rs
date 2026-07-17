@@ -124,6 +124,15 @@ impl CodeDwellerPaths {
         }
     }
 
+    /// Clone the app-data layout while replacing the code/source working root
+    /// for one project-scoped operation. App data and the shared artifact cave
+    /// remain unchanged; only source-relative resolution moves to the project.
+    pub(crate) fn for_working_root(&self, working_root: PathBuf) -> Self {
+        let mut scoped = self.clone();
+        scoped.source_root = working_root;
+        scoped
+    }
+
     /// Create every app-data directory plus the project-root `the_cave`.
     /// Idempotent: missing directories are created, existing ones untouched.
     pub fn ensure_directories(&self) -> Result<(), Box<dyn Error>> {

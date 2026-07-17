@@ -12,7 +12,6 @@
 import {
   AlertTriangle,
   Ban,
-  Bot,
   CircleCheck,
   CircleX,
   Clock,
@@ -53,12 +52,12 @@ export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
     cardClass: "border-[rgba(79,157,217,0.38)] bg-[rgba(79,157,217,0.12)]",
     accentClass: "text-[var(--accent-blue)]",
   },
-  delegated: {
-    label: "DELEGATED",
-    tone: "accent",
-    icon: Bot,
-    cardClass: "border-[rgba(var(--mode-accent-rgb),0.34)] bg-[rgba(231,229,224,0.11)]",
-    accentClass: "text-[var(--mode-accent)]",
+  interrupted: {
+    label: "INTERRUPTED",
+    tone: "red",
+    icon: AlertTriangle,
+    cardClass: "border-[rgba(217,144,58,0.34)] bg-[rgba(217,144,58,0.08)]",
+    accentClass: "text-[var(--status-amber)]",
   },
   needs_planning_review: {
     label: "PLANNING REVIEW",
@@ -132,6 +131,20 @@ export const taskStatusMeta: Record<TaskStatus, TaskStatusMeta> = {
   },
 };
 
+export function taskDisplayTitle(
+  task: Pick<TaskBoardTask, "description" | "agentic">,
+): string {
+  const authored = task.agentic?.title?.replace(/\s+/g, " ").trim();
+  if (authored) return authored;
+  const compact = task.description.replace(/\s+/g, " ").trim();
+  const sentence = compact.split(/[.!?]/, 1)[0]?.trim() || compact;
+  if (!sentence) return "Untitled task";
+  if (sentence.length <= 72) return sentence;
+  const clipped = sentence.slice(0, 72);
+  const boundary = clipped.lastIndexOf(" ");
+  return (boundary > 0 ? clipped.slice(0, boundary) : clipped).trim();
+}
+
 export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
@@ -145,7 +158,7 @@ export function isStalledTask(task: { status: TaskStatus; agentic?: { stalled?: 
 
 /** The subset of an `AgenticPlanResponse` a repair needs to decide card removal. */
 export interface PlanningRepairOutcome {
-  outcome: "created" | "needs_planning_review" | "blocked" | "parse_failed" | "inference_failed";
+  outcome: "created" | "review_required" | "needs_planning_review" | "blocked" | "parse_failed" | "inference_failed";
   parentTaskId: string | null;
 }
 
@@ -186,7 +199,7 @@ export function repairReplacedStaleCard(
 export function taskStatusOrder(status: TaskStatus): number {
   return [
     "active",
-    "delegated",
+    "interrupted",
     "queued",
     "needs_planning_review",
     "pending_agent_review",
@@ -206,6 +219,10 @@ export interface TaskCardControls {
   start: boolean;
   /** taskBoardSetStatus(taskId, "cancelled") — live/queued work only. */
   cancel: boolean;
+  /** Retry an attempt that was interrupted by application exit. */
+  retryInterrupted: boolean;
+  /** Submit a result recovered outside the app for normal review. */
+  submitInterruptedResult: boolean;
   /** taskBoardVerifyTask — pending user review only. */
   verify: boolean;
   /** taskBoardRejectTask(reason) — pending user review only. */
@@ -236,7 +253,9 @@ export function taskCardControls(
   const status = task.status;
   return {
     start: status === "queued" && task.activationPolicy === "manual",
-    cancel: status === "queued" || status === "active" || status === "delegated",
+    cancel: status === "queued" || status === "active" || status === "interrupted",
+    retryInterrupted: status === "interrupted",
+    submitInterruptedResult: status === "interrupted",
     verify: status === "pending_user_review",
     rejectWithNotes: status === "pending_user_review",
     // Spec I1: failure decisions surface ONLY when the automated lane is done
@@ -251,7 +270,7 @@ export function taskCardControls(
     // Every status must expose either cancel or archive — no card may be
     // stuck without an exit. Live/queued work gets cancel; everything else
     // (terminal, review, triage, blocked) gets archive.
-    archive: !(status === "queued" || status === "active" || status === "delegated"),
+    archive: !(status === "queued" || status === "active" || status === "interrupted"),
     grantExternalRead: status === "blocked_pending_external_read_grant",
     denyExternalRead: status === "blocked_pending_external_read_grant",
     details: true,

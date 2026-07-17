@@ -9,7 +9,42 @@ export const LOGS_COMMANDS = {
   queryRelated: "logs_query_related",
   listSessionActivity: "logs_list_session_activity",
   getActivityDetail: "logs_get_activity_detail",
+  runtimeDoctor: "tool_loop_runtime_doctor",
 } as const;
+
+export interface ToolLoopEfficiencyMetrics {
+  modelRounds: number;
+  toolCalls: number;
+  toolAttempts: number;
+  toolBatches: number;
+  repeatedInputTokens?: number | null;
+  uniqueInputTokensEstimate?: number | null;
+  cacheHits: number;
+  duplicateRequestsCoalesced: number;
+  failedAttempts: number;
+  repairedAttempts: number;
+  repairDepthMax: number;
+  editFailureRecoveryDepthMax: number;
+  validationRuns: number;
+  duplicateValidationRuns: number;
+  planReopenCount: number;
+  toolCallsAfterDisplayedCompletion: number;
+  modelWaitMs: number;
+  toolExecutionMs: number;
+  permissionWaitMs: number;
+}
+
+export interface RuntimeDoctorReport {
+  toolLoopEfficiency: ToolLoopEfficiencyMetrics;
+  metricStatus: Record<string, "measured" | "inferred" | "unavailable">;
+  overallStatus: "complete" | "incomplete";
+  findings: string[];
+  meanings: {
+    authoritativeContextUsed: string;
+    sessionProcessedTokens: string;
+    toolLoopEfficiency: string;
+  };
+}
 
 export interface LogsQuery {
   sessionId?: string | null;
@@ -218,4 +253,8 @@ export function logsListSessionActivity(query: LogsActivityQuery): Promise<LogsA
 
 export function logsGetActivityDetail(activityId: string): Promise<RuntimeActivityDetail | null> {
   return invoke<RuntimeActivityDetail | null>(LOGS_COMMANDS.getActivityDetail, { activityId });
+}
+
+export function logsGetRuntimeDoctor(sessionId?: string | null): Promise<RuntimeDoctorReport> {
+  return invoke<RuntimeDoctorReport>(LOGS_COMMANDS.runtimeDoctor, { sessionId: sessionId ?? null });
 }

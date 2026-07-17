@@ -1118,7 +1118,7 @@ mod tests {
             id: task_id.to_string(),
             task_id: task_id.to_string(),
             description: "Build output".to_string(),
-            status: TaskStatus::Delegated,
+            status: TaskStatus::Active,
             created: "2026-06-05T00:00:00Z".to_string(),
             source: "test".to_string(),
             host_message_id: None,

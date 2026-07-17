@@ -3,6 +3,10 @@
 </p>
 
 <p align="center">
+  <img src="public/readme/code-dweller-wordmark.png" alt="Code Dweller" width="420" />
+</p>
+
+<p align="center">
   <strong>Give the model a cave. Make it prove what it changed.</strong>
 </p>
 

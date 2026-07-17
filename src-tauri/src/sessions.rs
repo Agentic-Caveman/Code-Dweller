@@ -11,11 +11,38 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, State};
 
 const DESTRUCTIVE_SNAPSHOT_TRIGGER: &str = "pre-action:destructive-local";
+const PROJECT_REGISTRY_VERSION: u32 = 1;
+
+static PROJECT_REGISTRY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRecord {
+    workspace_root: String,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectRegistry {
+    version: u32,
+    projects: Vec<ProjectRecord>,
+}
+
+impl Default for ProjectRegistry {
+    fn default() -> Self {
+        Self {
+            version: PROJECT_REGISTRY_VERSION,
+            projects: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +119,10 @@ pub struct SessionData {
     /// block. Optional for backward compatibility with existing session files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_goal: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    archived: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +147,10 @@ pub struct SessionSaveInput {
     edit_policy: String,
     #[serde(default)]
     session_goal: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    archived: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +169,20 @@ pub struct SessionMetadata {
     edit_policy: String,
     token_count: u32,
     context_size: u32,
+    pinned: bool,
+    archived: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionOrganizationUpdate {
+    session_id: String,
+    title: Option<String>,
+    workspace_root: Option<String>,
+    #[serde(default)]
+    set_workspace_root: bool,
+    pinned: Option<bool>,
+    archived: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,6 +284,8 @@ pub fn create_session(
         workspace_root: None,
         edit_policy: default_edit_policy(),
         session_goal: None,
+        pinned: false,
+        archived: false,
     };
     write_session_atomic(&paths, &session)?;
     // A freshly created session starts untainted and becomes the active session
@@ -253,13 +304,11 @@ pub fn save_session(
 ) -> CommandResult<SessionData> {
     let vault: &crate::secret_vault::SecretVault = &vault;
     let path = session_path(&paths, &session.session_id)?;
-    let created_at = if path.is_file() {
-        read_session_file(&path)
-            .map(|existing| existing.created_at)
-            .unwrap_or_else(|_| Local::now().to_rfc3339())
-    } else {
-        Local::now().to_rfc3339()
-    };
+    let existing = path.is_file().then(|| read_session_file(&path).ok()).flatten();
+    let created_at = existing
+        .as_ref()
+        .map(|session| session.created_at.clone())
+        .unwrap_or_else(|| Local::now().to_rfc3339());
     let mut messages = session.messages;
     // Save-boundary validation: timelines arriving from the frontend deserialize
     // through the same validating path, but in-process callers (and future
@@ -269,6 +318,12 @@ pub fn save_session(
     // regardless of what the renderer sent.
     sanitize_persisted_messages(&mut messages, vault)?;
     let session_id = session.session_id;
+    let workspace_root = match normalize_workspace_root(session.workspace_root) {
+        Some(workspace_root) if Path::new(&workspace_root).is_dir() => {
+            Some(ensure_project_registered(paths.inner(), &workspace_root)?.workspace_root)
+        }
+        other => other,
+    };
     let data = SessionData {
         session_id: session_id.clone(),
         created_at,
@@ -279,12 +334,20 @@ pub fn save_session(
         compact_boundary_message_count: session.compact_boundary_message_count,
         title: non_empty_title(&session.title),
         interaction_mode: normalize_interaction_mode(&session.interaction_mode),
-        workspace_root: normalize_workspace_root(session.workspace_root),
+        workspace_root,
         edit_policy: normalize_edit_policy(&session.edit_policy),
         session_goal: session
             .session_goal
             .map(|goal| goal.trim().to_string())
             .filter(|goal| !goal.is_empty()),
+        pinned: session
+            .pinned
+            .or_else(|| existing.as_ref().map(|session| session.pinned))
+            .unwrap_or(false),
+        archived: session
+            .archived
+            .or_else(|| existing.as_ref().map(|session| session.archived))
+            .unwrap_or(false),
     };
     if let Err(error) = write_session_atomic(&paths, &data) {
         // Session save carries the user's conversation: a write failure must not
@@ -333,6 +396,66 @@ pub fn load_session(
 #[tauri::command]
 pub fn list_sessions(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Vec<SessionMetadata>> {
     list_session_metadata(&paths)
+}
+
+#[tauri::command]
+pub fn list_projects(paths: State<'_, CodeDwellerPaths>) -> CommandResult<Vec<ProjectRecord>> {
+    list_project_records(paths.inner())
+}
+
+#[tauri::command]
+pub fn add_project(
+    paths: State<'_, CodeDwellerPaths>,
+    workspace_root: String,
+) -> CommandResult<ProjectRecord> {
+    ensure_project_registered(paths.inner(), &workspace_root)
+}
+
+#[tauri::command]
+pub fn update_session_organization(
+    paths: State<'_, CodeDwellerPaths>,
+    update: SessionOrganizationUpdate,
+) -> CommandResult<SessionMetadata> {
+    let path = session_path(paths.inner(), &update.session_id)?;
+    let mut session = read_session_file(&path)?;
+    if let Some(title) = update.title.as_deref() {
+        session.title = non_empty_title(title);
+    }
+    if update.set_workspace_root {
+        session.workspace_root = match normalize_workspace_root(update.workspace_root) {
+            Some(workspace_root) => {
+                Some(ensure_project_registered(paths.inner(), &workspace_root)?.workspace_root)
+            }
+            None => None,
+        };
+    }
+    if let Some(pinned) = update.pinned {
+        session.pinned = pinned;
+    }
+    if let Some(archived) = update.archived {
+        session.archived = archived;
+    }
+    session.updated_at = Local::now().to_rfc3339();
+    write_session_atomic(paths.inner(), &session)?;
+    Ok(metadata_for(&session))
+}
+
+#[tauri::command]
+pub fn discard_empty_session(
+    paths: State<'_, CodeDwellerPaths>,
+    session_id: String,
+) -> CommandResult<bool> {
+    let path = session_path(paths.inner(), &session_id)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let session = read_session_file(&path)?;
+    if !session.messages.is_empty() {
+        return Ok(false);
+    }
+    fs::remove_file(path)
+        .map_err(|error| CommandError::SessionFailed(format!("discard empty session: {error}")))?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -513,6 +636,155 @@ fn normalize_edit_policy(policy: &str) -> String {
 fn normalize_workspace_root(root: Option<String>) -> Option<String> {
     root.map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn project_registry_path(paths: &CodeDwellerPaths) -> PathBuf {
+    paths.config.join("projects.json")
+}
+
+fn project_key(root: &str) -> String {
+    root.replace('\\', "/")
+        .trim_end_matches('/')
+        .trim_start_matches("//?/")
+        .to_ascii_lowercase()
+}
+
+fn canonical_project_root(root: &str) -> CommandResult<String> {
+    let root = root.trim();
+    if root.is_empty() {
+        return Err(CommandError::SessionFailed(
+            "project workspace root is empty".to_string(),
+        ));
+    }
+    let path = PathBuf::from(root);
+    if !path.is_absolute() {
+        return Err(CommandError::SessionFailed(format!(
+            "project workspace root must be absolute: {root}"
+        )));
+    }
+    if !path.is_dir() {
+        return Err(CommandError::SessionFailed(format!(
+            "project workspace folder does not exist: {root}"
+        )));
+    }
+    fs::canonicalize(&path)
+        .map(|canonical| canonical.to_string_lossy().to_string())
+        .map_err(|error| {
+            CommandError::SessionFailed(format!("resolve project workspace root {root}: {error}"))
+        })
+}
+
+fn read_project_registry(paths: &CodeDwellerPaths) -> CommandResult<ProjectRegistry> {
+    let path = project_registry_path(paths);
+    if !path.is_file() {
+        return Ok(ProjectRegistry::default());
+    }
+    let registry: ProjectRegistry =
+        serde_json::from_str(&fs::read_to_string(&path).map_err(|error| {
+            CommandError::SessionFailed(format!("read project registry: {error}"))
+        })?)
+        .map_err(|error| CommandError::SessionFailed(format!("parse project registry: {error}")))?;
+    if registry.version != PROJECT_REGISTRY_VERSION {
+        return Err(CommandError::SessionFailed(format!(
+            "unsupported project registry version: {}",
+            registry.version
+        )));
+    }
+    Ok(registry)
+}
+
+fn write_project_registry_atomic(
+    paths: &CodeDwellerPaths,
+    registry: &ProjectRegistry,
+) -> CommandResult<()> {
+    fs::create_dir_all(&paths.config)
+        .map_err(|error| CommandError::SessionFailed(format!("create config dir: {error}")))?;
+    let target = project_registry_path(paths);
+    let temp = paths
+        .config
+        .join(format!("projects.json.tmp-{}", unique_stamp()));
+    let body = serde_json::to_vec_pretty(registry)
+        .map_err(|error| CommandError::SessionFailed(format!("serialize projects: {error}")))?;
+    let mut file = File::create_new(&temp)
+        .map_err(|error| CommandError::SessionFailed(format!("create project temp file: {error}")))?;
+    file.write_all(&body)
+        .map_err(|error| CommandError::SessionFailed(format!("write project temp file: {error}")))?;
+    file.sync_all()
+        .map_err(|error| CommandError::SessionFailed(format!("sync project temp file: {error}")))?;
+    drop(file);
+    replace_file(&temp, &target)
+        .map_err(|error| CommandError::SessionFailed(format!("commit project registry: {error}")))
+}
+
+fn ensure_project_registered(
+    paths: &CodeDwellerPaths,
+    workspace_root: &str,
+) -> CommandResult<ProjectRecord> {
+    let workspace_root = canonical_project_root(workspace_root)?;
+    let key = project_key(&workspace_root);
+    let lock = PROJECT_REGISTRY_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock
+        .lock()
+        .map_err(|error| CommandError::SessionFailed(format!("lock project registry: {error}")))?;
+    let mut registry = read_project_registry(paths)?;
+    if let Some(existing) = registry
+        .projects
+        .iter()
+        .find(|project| project_key(&project.workspace_root) == key)
+    {
+        return Ok(existing.clone());
+    }
+    let project = ProjectRecord {
+        workspace_root,
+        created_at: Local::now().to_rfc3339(),
+    };
+    registry.projects.push(project.clone());
+    registry
+        .projects
+        .sort_by(|left, right| project_key(&left.workspace_root).cmp(&project_key(&right.workspace_root)));
+    write_project_registry_atomic(paths, &registry)?;
+    Ok(project)
+}
+
+fn list_project_records(paths: &CodeDwellerPaths) -> CommandResult<Vec<ProjectRecord>> {
+    let mut projects = {
+        let lock = PROJECT_REGISTRY_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().map_err(|error| {
+            CommandError::SessionFailed(format!("lock project registry: {error}"))
+        })?;
+        read_project_registry(paths)?.projects
+    };
+    for session in list_session_metadata(paths)? {
+        let Some(workspace_root) = session.workspace_root else {
+            continue;
+        };
+        let key = project_key(&workspace_root);
+        if projects
+            .iter()
+            .any(|project| project_key(&project.workspace_root) == key)
+        {
+            continue;
+        }
+        projects.push(ProjectRecord {
+            workspace_root,
+            created_at: session.created_at,
+        });
+    }
+    projects.sort_by(|left, right| {
+        project_key(&left.workspace_root).cmp(&project_key(&right.workspace_root))
+    });
+    Ok(projects)
+}
+
+pub(crate) fn session_project_root(
+    paths: &CodeDwellerPaths,
+    session_id: &str,
+) -> CommandResult<Option<PathBuf>> {
+    let session = read_session_file(&session_path(paths, session_id)?)?;
+    let Some(workspace_root) = normalize_workspace_root(session.workspace_root) else {
+        return Ok(None);
+    };
+    canonical_project_root(&workspace_root).map(PathBuf::from).map(Some)
 }
 
 fn non_empty_title(title: &str) -> String {
@@ -702,6 +974,8 @@ fn metadata_for(session: &SessionData) -> SessionMetadata {
         edit_policy: normalize_edit_policy(&session.edit_policy),
         token_count: session.token_count,
         context_size: session.context_size,
+        pinned: session.pinned,
+        archived: session.archived,
     }
 }
 
@@ -1048,6 +1322,83 @@ fn run_session_trash_auto_purge_sync(
         trash_ids: result.trash_ids,
         snapshot_id: result.snapshot_id,
     })
+}
+
+#[cfg(test)]
+mod project_registry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_paths(label: &str) -> (PathBuf, CodeDwellerPaths) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "code-dweller-projects-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let data_root = root.join("data");
+        let source_root = root.join("source");
+        fs::create_dir_all(&source_root).unwrap();
+        let paths = CodeDwellerPaths::from_roots(
+            data_root,
+            "project-registry-test".to_string(),
+            source_root,
+        );
+        paths.ensure_directories().unwrap();
+        (root, paths)
+    }
+
+    #[test]
+    fn empty_project_is_persisted_and_deduplicated_by_canonical_root() {
+        let (root, paths) = test_paths("empty");
+        let project = root.join("workspace");
+        fs::create_dir_all(&project).unwrap();
+
+        let first = ensure_project_registered(&paths, &project.to_string_lossy()).unwrap();
+        let second = ensure_project_registered(&paths, &project.to_string_lossy()).unwrap();
+        assert_eq!(first.workspace_root, second.workspace_root);
+
+        let projects = list_project_records(&paths).unwrap();
+        assert_eq!(projects, vec![first]);
+        assert!(project_registry_path(&paths).is_file());
+        let reopened = read_project_registry(&paths).unwrap();
+        assert_eq!(reopened.projects.len(), 1);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_session_project_becomes_the_runtime_project_root() {
+        let (root, paths) = test_paths("session-root");
+        let project = root.join("workspace");
+        fs::create_dir_all(&project).unwrap();
+        let registered = ensure_project_registered(&paths, &project.to_string_lossy()).unwrap();
+        let now = Local::now().to_rfc3339();
+        let session = SessionData {
+            session_id: "sess-project-root-1".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            messages: Vec::new(),
+            token_count: 0,
+            context_size: 0,
+            compact_boundary_message_count: 0,
+            title: "Project session".to_string(),
+            interaction_mode: "caveman".to_string(),
+            workspace_root: Some(registered.workspace_root.clone()),
+            edit_policy: default_edit_policy(),
+            session_goal: None,
+            pinned: false,
+            archived: false,
+        };
+        write_session_atomic(&paths, &session).unwrap();
+
+        let resolved = session_project_root(&paths, &session.session_id)
+            .unwrap()
+            .expect("session should resolve its project root");
+        assert_eq!(project_key(&resolved.to_string_lossy()), project_key(&registered.workspace_root));
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]

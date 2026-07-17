@@ -8,6 +8,10 @@ export const SESSION_COMMANDS = {
   load: "load_session",
   save: "save_session",
   list: "list_sessions",
+  listProjects: "list_projects",
+  addProject: "add_project",
+  updateOrganization: "update_session_organization",
+  discardEmpty: "discard_empty_session",
   delete: "delete_session",
   deleteAll: "delete_all_sessions",
   listTrash: "list_trashed_sessions",
@@ -32,6 +36,8 @@ export interface SessionData {
   workspaceRoot?: string | null;
   editPolicy?: EditPolicy | null;
   sessionGoal?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
 }
 
 export interface SessionSaveInput {
@@ -45,6 +51,8 @@ export interface SessionSaveInput {
   workspaceRoot?: string | null;
   editPolicy?: EditPolicy | null;
   sessionGoal?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
 }
 
 export interface SessionMetadata {
@@ -59,6 +67,13 @@ export interface SessionMetadata {
   interactionMode: InteractionMode;
   workspaceRoot?: string | null;
   editPolicy?: EditPolicy | null;
+  pinned: boolean;
+  archived: boolean;
+}
+
+export interface ProjectRecord {
+  workspaceRoot: string;
+  createdAt: string;
 }
 
 export interface DeleteSessionResult {
@@ -183,6 +198,46 @@ export async function listSessions(): Promise<SessionMetadata[]> {
     if (hasTauriRuntime()) throw error;
     return fetchDevSessionJson<SessionMetadata[]>("/__codedweller/session-list");
   }
+}
+
+export async function listProjects(): Promise<ProjectRecord[]> {
+  try {
+    return await invoke<ProjectRecord[]>(SESSION_COMMANDS.listProjects);
+  } catch (error) {
+    if (hasTauriRuntime()) throw error;
+    return [];
+  }
+}
+
+export function addProject(workspaceRoot: string): Promise<ProjectRecord> {
+  return invoke<ProjectRecord>(SESSION_COMMANDS.addProject, { workspaceRoot });
+}
+
+export async function pickProjectRootFolder(): Promise<string | null> {
+  if (!hasTauriRuntime()) return null;
+  const picked = await invoke<string | string[] | null>("plugin:dialog|open", {
+    options: { directory: true, multiple: false, title: "Add project folder" },
+  });
+  return Array.isArray(picked) ? picked[0] ?? null : picked;
+}
+
+export interface SessionOrganizationUpdate {
+  sessionId: string;
+  title?: string;
+  workspaceRoot?: string | null;
+  setWorkspaceRoot?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export function updateSessionOrganization(
+  update: SessionOrganizationUpdate,
+): Promise<SessionMetadata> {
+  return invoke<SessionMetadata>(SESSION_COMMANDS.updateOrganization, { update });
+}
+
+export function discardEmptySession(sessionId: string): Promise<boolean> {
+  return invoke<boolean>(SESSION_COMMANDS.discardEmpty, { sessionId });
 }
 
 export async function deleteSession(sessionId: string): Promise<DeleteSessionResult> {

@@ -178,7 +178,6 @@ function taskTimestamp(task: TaskBoardTask): number {
 const NON_TERMINAL_AGENTIC_PARENT_STATUSES = new Set([
   "queued",
   "active",
-  "delegated",
   "needs_planning_review",
   "pending_agent_review",
   "failed_pending_review",

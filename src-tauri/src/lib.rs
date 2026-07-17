@@ -5,6 +5,7 @@ mod agentic_plan;
 mod agentic_planner;
 mod agentic_runtime;
 mod agentic_types;
+mod plan_review;
 mod assistant_output_markup;
 mod autonomous;
 mod boot;
@@ -74,11 +75,14 @@ mod stream_normalizer;
 mod sub_agents;
 mod subscription;
 mod task_board;
+mod task_board_store;
+mod task_watchdog;
 mod task_executor;
 mod task_intake;
 mod tavily;
 mod tool_call_pipeline;
 mod tool_input_repair;
+mod tool_loop;
 mod tool_permission_gate;
 mod tool_retrieval_redundancy;
 mod tool_segment_anchors;
@@ -140,6 +144,7 @@ pub fn run() {
             boot::boot_get_context,
             boot::preferences_get,
             boot::preferences_set,
+            execution_stream::execution_tool_call_detail,
             logs_index::logs_list_files,
             logs_index::logs_rebuild_index,
             logs_index::logs_query_events,
@@ -148,6 +153,7 @@ pub fn run() {
             logs_index::logs_query_related,
             logs_index::logs_list_session_activity,
             logs_index::logs_get_activity_detail,
+            tool_loop::tool_loop_runtime_doctor,
             parser_profiles::parser_profiles_list,
             parser_profiles::parser_profiles_get,
             parser_profiles::parser_profiles_set_enabled,
@@ -274,6 +280,10 @@ pub fn run() {
             sessions::load_session,
             sessions::save_session,
             sessions::list_sessions,
+            sessions::list_projects,
+            sessions::add_project,
+            sessions::update_session_organization,
+            sessions::discard_empty_session,
             sessions::delete_session,
             sessions::delete_all_sessions,
             sessions::list_trashed_sessions,
@@ -300,6 +310,9 @@ pub fn run() {
             task_board::task_board_create_task,
             task_board::task_board_start_task,
             task_board::task_board_set_status,
+            task_board::task_board_cancel,
+            task_board::task_board_retry_interrupted,
+            task_board::task_board_submit_interrupted_result,
             task_board::task_board_verify_task,
             task_board::task_board_reject_task,
             task_board::task_board_grant_external_read,
@@ -309,6 +322,12 @@ pub fn run() {
             task_board::task_board_remove_task,
             agentic_planner::agentic_plan_request,
             agentic_planner::agentic_plan_intake,
+            plan_review::plan_review_list,
+            plan_review::plan_review_save_draft,
+            plan_review::plan_review_revert,
+            plan_review::plan_review_cancel,
+            plan_review::plan_review_accept,
+            agentic_planner::plan_review_request_changes,
             reviewer_lane::task_board_failure_decision,
             pulse::pulse_snapshot,
             pulse::pulse_list_behaviors,
@@ -373,6 +392,9 @@ pub fn run() {
         .setup(|app| {
             let paths = paths::CodeDwellerPaths::resolve(app.handle())?;
             paths.bootstrap()?;
+            tool_loop::recover_incomplete_transactions(&paths).map_err(|error| {
+                std::io::Error::other(format!("recover staged file transactions: {error}"))
+            })?;
             bootstrap::run_first_run_bootstrap(app.handle(), &paths).map_err(|error| {
                 std::io::Error::other(format!("first-run bootstrap: {error:?}"))
             })?;
@@ -405,7 +427,16 @@ pub fn run() {
             app.manage(secret_vault);
             app.manage(egress_state);
             app.manage(secret_session_state);
+            task_board_store::TaskBoardStore::open(&paths)
+                .and_then(|store| {
+                    store.mark_interrupted_runs()?;
+                    store.repair_orphaned_children().map(|_| ())
+                })
+                .map_err(|error| {
+                    std::io::Error::other(format!("recover interrupted task attempts: {error:?}"))
+                })?;
             app.manage(paths);
+            task_watchdog::start(app.handle());
             mcp::startup(app.handle());
             messaging::resume_on_boot(app.handle());
             pulse::start_scheduler(app.handle());

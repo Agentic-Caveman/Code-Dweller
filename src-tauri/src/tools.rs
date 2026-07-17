@@ -33,7 +33,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
@@ -64,13 +64,24 @@ const IGNORED_DIRECTORY_NAMES: &[&str] = &[
 const MAX_REDIRECT_CANDIDATE_EVENTS_PER_TASK: usize = 32;
 const MAX_REDIRECT_CANDIDATE_SCOPES: usize = 128;
 const PERMISSION_RISK_SCOPE_TARGET_CHARS: usize = 160;
+const MAX_PENDING_TOOL_REPAIRS: usize = 1024;
+const PENDING_TOOL_REPAIR_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
 struct PendingToolRepair {
     original_tool_call_id: String,
     original_tool_name: String,
+    original_attempt_id: String,
+    root_tool_call_id: String,
     repair_group_id: String,
     native_tool_alternatives: HashSet<String>,
+    request_id: Option<String>,
+    task_id: Option<String>,
+    host_message_id: Option<String>,
+    tool_batch_id: Option<String>,
+    model_round_id: Option<String>,
+    session_id: Option<String>,
+    created_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +97,31 @@ fn pending_tool_repairs() -> &'static Mutex<HashMap<String, PendingToolRepair>> 
     PENDING_TOOL_REPAIRS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn prune_pending_tool_repairs(pending: &mut HashMap<String, PendingToolRepair>) {
+    pending.retain(|_, repair| repair.created_at.elapsed() <= PENDING_TOOL_REPAIR_TTL);
+    if pending.len() <= MAX_PENDING_TOOL_REPAIRS {
+        return;
+    }
+    let mut oldest = pending
+        .iter()
+        .map(|(id, repair)| (id.clone(), repair.created_at))
+        .collect::<Vec<_>>();
+    oldest.sort_by_key(|(_, created_at)| *created_at);
+    for (id, _) in oldest
+        .into_iter()
+        .take(pending.len().saturating_sub(MAX_PENDING_TOOL_REPAIRS))
+    {
+        pending.remove(&id);
+    }
+}
+
+pub(crate) fn clear_pending_tool_repairs_for_request(request_id: &str) {
+    if let Ok(mut pending) = pending_tool_repairs().lock() {
+        pending.retain(|_, repair| repair.request_id.as_deref() != Some(request_id));
+        prune_pending_tool_repairs(&mut pending);
+    }
+}
+
 const TOOL_NAMES: &[&str] = &[
     "cave_tools_search",
     "git_status",
@@ -93,11 +129,16 @@ const TOOL_NAMES: &[&str] = &[
     "git_branches",
     "read_file",
     "read_file_range",
+    "multi_range_read",
+    "context_search",
     "read_around_match",
     "write_file",
     "write_file_chunked",
     "edit_file",
+    "apply_patch",
     "run_command",
+    "validate_project",
+    "runtime_doctor_report",
     "list_directory",
     "search_files",
     "watch_file",
@@ -109,6 +150,7 @@ const TOOL_NAMES: &[&str] = &[
     "tavily_search",
     "read_json",
     "task_board_status",
+    "plan_transitions_batch",
     "read_task_observations",
     "knowledge_search",
     "knowledge_query",
@@ -147,16 +189,21 @@ const DEFAULT_CHAT_TOOL_NAMES: &[&str] = &[
     "git_branches",
     "read_file",
     "read_file_range",
+    "multi_range_read",
+    "context_search",
     "read_around_match",
     "read_json",
     "write_file",
     "write_file_chunked",
     "edit_file",
+    "apply_patch",
     "list_directory",
     "search_files",
     "search_large_file",
     "read_large_file_range",
     "run_command",
+    "validate_project",
+    "runtime_doctor_report",
     "knowledge_search",
     "knowledge_query",
     "knowledge_write",
@@ -393,6 +440,19 @@ pub struct ToolExecutionMetadata {
     pub task_id: Option<String>,
     pub request_id: Option<String>,
     pub tool_call_id: Option<String>,
+    /// Backend-owned id of the exact model payload/stream that proposed this call.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub model_round_id: Option<String>,
+    /// Backend-owned group id for sibling tools approved from one model round.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub tool_batch_id: Option<String>,
+    /// Immutable execution-attempt id. Repaired replacements receive a new id.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub parent_attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub root_tool_call_id: Option<String>,
     /// Backend-owned id of the assistant chat message this tool call's timeline
     /// renders inside. Carried on every tool/permission event for correlation;
     /// the renderer never infers it client-side.
@@ -425,6 +485,11 @@ pub struct ToolExecutionMetadata {
     pub require_active_binding: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_mode: Option<String>,
+    /// Backend-resolved working root for this exact session/request. It is never
+    /// accepted from IPC or model output; chat inference derives it from the
+    /// persisted session project and falls back to Code Dweller's source root.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub working_root: Option<String>,
 }
 
 impl Default for ToolExecutionMetadata {
@@ -433,6 +498,11 @@ impl Default for ToolExecutionMetadata {
             task_id: None,
             request_id: None,
             tool_call_id: None,
+            model_round_id: None,
+            tool_batch_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            root_tool_call_id: None,
             host_message_id: None,
             session_id: None,
             autonomous_mode: None,
@@ -444,6 +514,7 @@ impl Default for ToolExecutionMetadata {
             allowed_tools: None,
             require_active_binding: false,
             interaction_mode: None,
+            working_root: None,
         }
     }
 }
@@ -457,10 +528,82 @@ pub struct ToolExecuteRequest {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ToolTiming {
+    pub proposed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_requested_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_resolved_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDurations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalization_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
+impl Default for ToolTiming {
+    fn default() -> Self {
+        Self {
+            proposed_at: String::new(),
+            normalized_at: None,
+            queued_at: None,
+            permission_requested_at: None,
+            permission_resolved_at: None,
+            started_at: None,
+            completed_at: None,
+        }
+    }
+}
+
+impl Default for ToolDurations {
+    fn default() -> Self {
+        Self {
+            normalization_ms: None,
+            queue_ms: None,
+            permission_wait_ms: None,
+            execution_ms: None,
+            total_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolExecutionResult {
     pub ok: bool,
     pub tool_name: String,
     pub tool_call_id: String,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub model_round_id: String,
+    #[serde(default)]
+    pub tool_batch_id: String,
+    #[serde(default)]
+    pub execution_status: String,
+    #[serde(default)]
+    pub repair_state: String,
+    #[serde(default)]
+    pub timing: ToolTiming,
+    #[serde(default)]
+    pub durations: ToolDurations,
     pub permission: String,
     pub output: Option<Value>,
     pub error: Option<String>,
@@ -479,6 +622,35 @@ pub struct ToolExecutionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_failure: Option<StructuredFailurePayload>,
     pub timestamp: String,
+}
+
+impl Default for ToolExecutionResult {
+    fn default() -> Self {
+        Self {
+            ok: false,
+            tool_name: String::new(),
+            tool_call_id: String::new(),
+            attempt_id: String::new(),
+            model_round_id: String::new(),
+            tool_batch_id: String::new(),
+            execution_status: "not_executed".to_string(),
+            repair_state: "none".to_string(),
+            timing: ToolTiming::default(),
+            durations: ToolDurations::default(),
+            permission: String::new(),
+            output: None,
+            error: None,
+            content_role: "tool".to_string(),
+            instruction_boundary: "tool-output-not-user-instruction".to_string(),
+            error_kind: None,
+            failed_executable: None,
+            exit_code: None,
+            stderr: None,
+            recoverable: None,
+            structured_failure: None,
+            timestamp: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -553,6 +725,8 @@ struct CommandFailureClassification {
 struct FailureCorrelation {
     request_id: Option<String>,
     run_id: Option<String>,
+    model_round_id: Option<String>,
+    attempt_id: Option<String>,
     candidate_id: Option<String>,
     permission_decision_id: Option<String>,
 }
@@ -568,6 +742,8 @@ impl FailureCorrelation {
         Self {
             request_id: request_id.map(str::to_string),
             run_id: run_id.map(str::to_string),
+            model_round_id: request_id.map(str::to_string),
+            attempt_id: None,
             candidate_id: candidate_id.map(str::to_string),
             permission_decision_id: permission_decision_id.map(str::to_string),
         }
@@ -577,6 +753,8 @@ impl FailureCorrelation {
         Self {
             request_id: metadata.request_id.clone(),
             run_id: metadata.request_id.clone(),
+            model_round_id: metadata.model_round_id.clone(),
+            attempt_id: metadata.attempt_id.clone(),
             candidate_id: None,
             permission_decision_id: None,
         }
@@ -589,6 +767,9 @@ pub struct StructuredFailurePayload {
     pub status: String,
     pub tool: String,
     pub cause: String,
+    pub retryable: bool,
+    pub attempt_id: String,
+    pub model_round_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_error: Option<String>,
     pub app_interpretation: String,
@@ -791,8 +972,19 @@ pub(crate) async fn execute_call(
     // F3 Tier 2: the vault used to redact secrets out of tool output at source.
     let vault = app.state::<std::sync::Arc<crate::secret_vault::SecretVault>>();
     let vault: &crate::secret_vault::SecretVault = &vault;
+    let proposed_clock = Instant::now();
     let timestamp = Local::now().to_rfc3339();
     let mut call = request.call;
+    let requested_repair_tool_call_id = call
+        .arguments
+        .remove("repairsToolCallId")
+        .or_else(|| call.arguments.remove("repairs_tool_call_id"))
+        .and_then(|value| value.as_str().map(ToString::to_string));
+    let requested_repair_group_id = call
+        .arguments
+        .remove("repairGroupId")
+        .or_else(|| call.arguments.remove("repair_group_id"))
+        .and_then(|value| value.as_str().map(ToString::to_string));
     // Defensive validate-then-repair for any call that reaches execution without
     // having been through collection-time repair (e.g. a direct command
     // invocation). Idempotent: a call already repaired at collection carries
@@ -800,9 +992,52 @@ pub(crate) async fn execute_call(
     if call.repair.is_none() {
         let _ = validate_or_repair_call(&mut call);
     }
+    let normalized_at = Local::now().to_rfc3339();
+    let normalization_ms = proposed_clock.elapsed().as_millis() as u64;
+    let normalized_clock = Instant::now();
     let tool_name = call.name.clone();
     let tool_call_id = call.id.clone();
-    let metadata = request.metadata.unwrap_or_default();
+    let mut metadata = request.metadata.unwrap_or_default();
+    let repair_target_tool_call_id = attach_pending_repair_metadata(
+        &mut metadata,
+        &tool_name,
+        requested_repair_tool_call_id.as_deref(),
+        requested_repair_group_id.as_deref(),
+    );
+    let model_round_id = metadata
+        .model_round_id
+        .clone()
+        .or_else(|| metadata.request_id.clone())
+        .or_else(|| metadata.host_message_id.clone())
+        .unwrap_or_else(|| format!("model-round:{}", Uuid::new_v4()));
+    let tool_batch_id = metadata
+        .tool_batch_id
+        .clone()
+        .unwrap_or_else(|| format!("{model_round_id}:batch"));
+    let attempt_id = metadata
+        .attempt_id
+        .clone()
+        .unwrap_or_else(|| format!("attempt:{}", Uuid::new_v4()));
+    metadata.model_round_id = Some(model_round_id.clone());
+    metadata.tool_batch_id = Some(tool_batch_id.clone());
+    metadata.attempt_id = Some(attempt_id.clone());
+    metadata
+        .root_tool_call_id
+        .get_or_insert_with(|| tool_call_id.clone());
+    apply_working_root_defaults(&tool_name, &mut call.arguments, paths, &metadata);
+    let queued_at = Local::now().to_rfc3339();
+    let queue_ms = normalized_clock.elapsed().as_millis() as u64;
+    let repair_attempt = call.repair.is_some() || repair_target_tool_call_id.is_some();
+    let attempt_timer = crate::tool_loop::record_attempt_started(
+        paths,
+        &tool_loop_session_key(&metadata),
+        metadata.model_round_id.as_deref(),
+        metadata.tool_batch_id.as_deref(),
+        &tool_name,
+        &crate::tool_loop::normalized_args_hash(&call.arguments),
+        &attempt_id,
+        metadata.parent_attempt_id.as_deref(),
+    );
     // SEC-ORIGIN-001: resolve the provenance of this call once, up front, so every
     // permission/action record below can prove whether it came from a user gesture
     // or an agent path. One derivation (`metadata_origin`) is reused everywhere.
@@ -822,6 +1057,7 @@ pub(crate) async fn execute_call(
         &target_view,
         "pending",
     )?;
+    let started_at = Local::now().to_rfc3339();
     let mut parts = match validate_call(&call) {
         Ok(()) => {
             if let Err(error) = ensure_scoped_tool_allowed(&call, &metadata) {
@@ -930,7 +1166,7 @@ pub(crate) async fn execute_call(
                             target: tool_target(&tool_name, &call.arguments),
                             mode: metadata.autonomous_mode,
                             snapshot_available: tool_name.starts_with("write_file")
-                                || tool_name == "edit_file"
+                                || matches!(tool_name.as_str(), "edit_file" | "apply_patch")
                                 || tool_name == "knowledge_write",
                             snapshot_id: metadata
                                 .task_id
@@ -992,6 +1228,7 @@ pub(crate) async fn execute_call(
                                     &target_view,
                                     &routing,
                                     &grant_key,
+                                    &attempt_timer,
                                     session_id,
                                 )
                                 .await
@@ -1089,6 +1326,7 @@ pub(crate) async fn execute_call(
                                 &target_view,
                                 &routing,
                                 &grant_key,
+                                &attempt_timer,
                                 session_id,
                             )
                             .await
@@ -1146,7 +1384,15 @@ pub(crate) async fn execute_call(
     // Tool failure recovery: a blocked/denied/waiting shell command is not a dead
     // end when native tools can continue. Add model-readable recovery guidance
     // (guidance only — never auto-executes a native replacement).
-    if tool_name == "run_command" && shell_was_blocked_by_policy(&parts) {
+    //
+    // Authority rule: when the user attached context to their denial, they gave
+    // an instruction. Appending "continue with other tools / do not stop" next
+    // to "do not call any more tools" is a direct authority conflict — the
+    // user's words win and no automatic recovery guidance is attached.
+    if tool_name == "run_command"
+        && shell_was_blocked_by_policy(&parts)
+        && !denial_carries_user_context(&parts)
+    {
         let command = call.arguments.get("command").and_then(Value::as_str);
         let guidance = crate::tool_input_repair::shell_blocked_recovery_guidance(command);
         attach_shell_recovery_guidance(&mut parts, &guidance);
@@ -1218,7 +1464,14 @@ pub(crate) async fn execute_call(
         None
     } else {
         let resolution =
-            resolve_pending_tool_repair(paths, &metadata, &tool_name, &tool_call_id, &parts);
+            resolve_pending_tool_repair(
+                paths,
+                &metadata,
+                &tool_name,
+                &tool_call_id,
+                &parts,
+                repair_target_tool_call_id.as_deref(),
+            );
         resolution
     };
     if let Some(resolution) = repair_resolution.as_ref() {
@@ -1267,6 +1520,11 @@ pub(crate) async fn execute_call(
                 "requestId": metadata.request_id,
                 "taskId": metadata.task_id,
                 "hostMessageId": metadata.host_message_id,
+                "attemptId": metadata.attempt_id,
+                "parentAttemptId": metadata.parent_attempt_id,
+                "rootToolCallId": metadata.root_tool_call_id,
+                "toolBatchId": metadata.tool_batch_id,
+                "modelRoundId": metadata.model_round_id,
                 // Sanitized input view (never raw call.arguments) + permission.
                 "targetView": target_view_json(&target_view),
                 "permission": parts.permission,
@@ -1311,6 +1569,11 @@ pub(crate) async fn execute_call(
                     "requestId": metadata.request_id,
                     "taskId": metadata.task_id,
                     "hostMessageId": metadata.host_message_id,
+                    "attemptId": metadata.attempt_id,
+                    "parentAttemptId": metadata.parent_attempt_id,
+                    "rootToolCallId": metadata.root_tool_call_id,
+                    "toolBatchId": metadata.tool_batch_id,
+                    "modelRoundId": metadata.model_round_id,
                     "repairGroupId": resolution.repair_group_id,
                     "repairedByToolCallId": resolution.repaired_by_tool_call_id,
                 }),
@@ -1368,10 +1631,49 @@ pub(crate) async fn execute_call(
         }
     }
 
+    let (_attempt_total_ms, permission_wait_ms, execution_ms) =
+        crate::tool_loop::attempt_elapsed(&attempt_timer);
+    let total_ms = proposed_clock.elapsed().as_millis() as u64;
+    let (permission_requested_at, permission_resolved_at) =
+        crate::tool_loop::attempt_permission_timing(&attempt_timer);
+    let completed_at = Local::now().to_rfc3339();
+    let execution_status = immutable_execution_status(&parts).to_string();
+    let repair_state = if repair_attempt {
+        if parts.ok {
+            "repair_succeeded"
+        } else {
+            "repair_failed"
+        }
+    } else {
+        "none"
+    }
+    .to_string();
+    crate::tool_loop::record_attempt_finished(attempt_timer, parts.ok, repair_attempt);
     Ok(ToolExecutionResult {
         ok: parts.ok,
         tool_name,
         tool_call_id,
+        attempt_id,
+        model_round_id,
+        tool_batch_id,
+        execution_status,
+        repair_state,
+        timing: ToolTiming {
+            proposed_at: timestamp.clone(),
+            normalized_at: Some(normalized_at),
+            queued_at: Some(queued_at),
+            permission_requested_at,
+            permission_resolved_at,
+            started_at: Some(started_at),
+            completed_at: Some(completed_at),
+        },
+        durations: ToolDurations {
+            normalization_ms: Some(normalization_ms),
+            queue_ms: Some(queue_ms),
+            permission_wait_ms: Some(permission_wait_ms),
+            execution_ms: Some(execution_ms),
+            total_ms,
+        },
         permission: parts.permission,
         output: parts.output.map(truncate_tool_output_value),
         error: parts.error,
@@ -1410,6 +1712,43 @@ fn classify_action_for_tool(
             matched_boundary: None,
             reason: "read-only git workspace inspection tool".to_string(),
         };
+    }
+    if tool_name == "validate_project" {
+        return ClassifiedAction {
+            action_class: "action:run-command".to_string(),
+            protected_boundary: false,
+            hard_deny: false,
+            is_read: false,
+            user_facing_title: "Project validation".to_string(),
+            user_facing_risk: "Runs repository-controlled validation programs and scripts with workspace access. Direct argv removes shell indirection but does not make scripts read-only.".to_string(),
+            matched_boundary: None,
+            reason: "project validation command execution".to_string(),
+        };
+    }
+    if tool_name == "apply_patch" {
+        let patches = args
+            .get("patches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut ordinary = None;
+        for patch in patches {
+            let Some(path) = patch.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let classified = classify_action(
+                "edit_file",
+                &BTreeMap::from([("path".to_string(), Value::String(path.to_string()))]),
+                paths,
+            );
+            if classified.hard_deny || classified.protected_boundary {
+                return classified;
+            }
+            ordinary = Some(classified);
+        }
+        if let Some(classified) = ordinary {
+            return classified;
+        }
     }
     classify_action(tool_name, args, paths)
 }
@@ -1461,6 +1800,11 @@ fn tool_call_started_payload(
         // uses, so the lifecycle row carries origin from the first event onward.
         "origin": metadata_origin(metadata).as_str(),
         "requestId": metadata.request_id,
+        "modelRoundId": metadata.model_round_id,
+        "toolBatchId": metadata.tool_batch_id,
+        "attemptId": metadata.attempt_id,
+        "parentAttemptId": metadata.parent_attempt_id,
+        "rootToolCallId": metadata.root_tool_call_id,
         "taskId": metadata.task_id,
         "hostMessageId": metadata.host_message_id,
         "targetView": target_view_json(target_view),
@@ -1824,6 +2168,12 @@ fn structured_failure_payload(
     if let Some(value) = correlation.run_id.as_ref() {
         correlation_ids.insert("runId".to_string(), value.clone());
     }
+    if let Some(value) = correlation.model_round_id.as_ref() {
+        correlation_ids.insert("modelRoundId".to_string(), value.clone());
+    }
+    if let Some(value) = correlation.attempt_id.as_ref() {
+        correlation_ids.insert("attemptId".to_string(), value.clone());
+    }
     correlation_ids.insert("toolCallId".to_string(), tool_call_id.to_string());
     if let Some(value) = correlation.candidate_id.as_ref() {
         correlation_ids.insert("candidateId".to_string(), value.clone());
@@ -1836,6 +2186,16 @@ fn structured_failure_payload(
         status: status.to_string(),
         tool: tool_name.to_string(),
         cause: structured_failure_cause(parts, status),
+        retryable: parts.recoverable.unwrap_or(false),
+        attempt_id: correlation
+            .attempt_id
+            .clone()
+            .unwrap_or_else(|| tool_call_id.to_string()),
+        model_round_id: correlation
+            .model_round_id
+            .clone()
+            .or_else(|| correlation.request_id.clone())
+            .unwrap_or_else(|| "unknown".to_string()),
         raw_error: structured_failure_raw_error(parts, status),
         app_interpretation: structured_failure_interpretation(parts, status),
         safe_suggested_next_step: structured_failure_next_step(parts, status),
@@ -1859,6 +2219,8 @@ fn structured_failure_cause(parts: &ToolResultParts, status: &str) -> String {
         _ => {
             if is_program_not_found(parts) {
                 "program_not_found".to_string()
+            } else if let Some(kind) = parts.error_kind.as_ref() {
+                kind.clone()
             } else if status == "failed" {
                 "execution_failed".to_string()
             } else {
@@ -1915,6 +2277,21 @@ fn structured_failure_next_step(parts: &ToolResultParts, status: &str) -> String
     if is_program_not_found(parts) {
         return "Use a supported shell form or an explicit executable path.".to_string();
     }
+    match parts.error_kind.as_deref() {
+        Some("target_not_found" | "ambiguous_match") => {
+            return "Reread the current region, inspect the bounded candidates, and submit a fresh unambiguous patch.".to_string();
+        }
+        Some("stale_base") => {
+            return "Reread the file to obtain its current identity before preparing a new edit.".to_string();
+        }
+        Some("validation_failed") => {
+            return "Inspect the failed mandatory command ids and their structured output; verified completion remains blocked.".to_string();
+        }
+        Some("validation_manifest_missing") => {
+            return "Review the detected manifest proposal and create project-owned .codedweller/project-validation.json only with user authorization.".to_string();
+        }
+        _ => {}
+    }
     match status {
         "denied" => "Do not retry the same tool call unless the user explicitly grants permission.".to_string(),
         "blocked" => "Choose a different action that does not cross the blocked boundary.".to_string(),
@@ -1923,17 +2300,24 @@ fn structured_failure_next_step(parts: &ToolResultParts, status: &str) -> String
     }
 }
 
-fn repair_correlation_key(metadata: &ToolExecutionMetadata) -> Option<String> {
-    metadata
-        .request_id
-        .as_ref()
-        .or(metadata.task_id.as_ref())
-        .or(metadata.host_message_id.as_ref())
-        .cloned()
+fn has_repair_scope(metadata: &ToolExecutionMetadata) -> bool {
+    metadata.request_id.is_some()
+        || metadata.task_id.is_some()
+        || metadata.host_message_id.is_some()
+        || metadata.tool_batch_id.is_some()
+        || metadata.model_round_id.is_some()
+        || metadata.session_id.is_some()
 }
 
-fn repair_group_id_for(tool_call_id: &str) -> String {
-    format!("repair:{tool_call_id}")
+fn repair_identity(metadata: &ToolExecutionMetadata, tool_call_id: &str) -> String {
+    let request = metadata.request_id.as_deref().unwrap_or("");
+    let attempt = metadata.attempt_id.as_deref().or(metadata.model_round_id.as_deref()).or(metadata.tool_batch_id.as_deref()).unwrap_or("");
+    let session = metadata.session_id.as_deref().unwrap_or("");
+    format!("{request}|{attempt}|{tool_call_id}|{session}")
+}
+
+fn repair_group_id_for(metadata: &ToolExecutionMetadata, tool_call_id: &str) -> String {
+    format!("repair:{}", repair_identity(metadata, tool_call_id))
 }
 
 fn native_repair_alternatives(parts: &ToolResultParts) -> HashSet<String> {
@@ -1949,6 +2333,83 @@ fn native_repair_alternatives(parts: &ToolResultParts) -> HashSet<String> {
         .collect()
 }
 
+fn repair_scope_matches(repair: &PendingToolRepair, metadata: &ToolExecutionMetadata) -> bool {
+    [
+        (repair.request_id.as_ref(), metadata.request_id.as_ref()),
+        (repair.task_id.as_ref(), metadata.task_id.as_ref()),
+        (repair.host_message_id.as_ref(), metadata.host_message_id.as_ref()),
+        (repair.tool_batch_id.as_ref(), metadata.tool_batch_id.as_ref()),
+        (repair.model_round_id.as_ref(), metadata.model_round_id.as_ref()),
+        (repair.session_id.as_ref(), metadata.session_id.as_ref()),
+    ]
+    .into_iter()
+    .all(|(original, current)| original == current)
+}
+
+fn repair_tool_matches(repair: &PendingToolRepair, tool_name: &str) -> bool {
+    tool_name == repair.original_tool_name || repair.native_tool_alternatives.contains(tool_name)
+}
+
+fn select_pending_repair(
+    pending: &HashMap<String, PendingToolRepair>,
+    metadata: &ToolExecutionMetadata,
+    tool_name: &str,
+    requested_tool_call_id: Option<&str>,
+    requested_group_id: Option<&str>,
+) -> Option<String> {
+    if let Some(requested) = requested_tool_call_id {
+        let mut matches = pending
+            .iter()
+            .filter(|(_, repair)| {
+                repair.original_tool_call_id == requested
+                    && repair_scope_matches(repair, metadata)
+                    && repair_tool_matches(repair, tool_name)
+                    && requested_group_id.is_none_or(|group| group == repair.repair_group_id)
+            })
+            .map(|(identity, _)| identity.clone());
+        let selected = matches.next()?;
+        return matches.next().is_none().then_some(selected);
+    }
+    let mut matches = pending
+        .iter()
+        .filter(|(_, repair)| {
+            requested_group_id.is_none_or(|group| group == repair.repair_group_id)
+                && repair_scope_matches(repair, metadata)
+                && repair_tool_matches(repair, tool_name)
+        })
+        .map(|(id, _)| id.clone());
+    let selected = matches.next()?;
+    matches.next().is_none().then_some(selected)
+}
+
+fn attach_pending_repair_metadata(
+    metadata: &mut ToolExecutionMetadata,
+    tool_name: &str,
+    requested_tool_call_id: Option<&str>,
+    requested_group_id: Option<&str>,
+) -> Option<String> {
+    let mut pending = pending_tool_repairs().lock().ok()?;
+    prune_pending_tool_repairs(&mut pending);
+    let selected = select_pending_repair(
+        &pending,
+        metadata,
+        tool_name,
+        requested_tool_call_id,
+        requested_group_id,
+    )?;
+    let repair = pending.get(&selected)?;
+    let original_tool_call_id = repair.original_tool_call_id.clone();
+    metadata.parent_attempt_id = Some(repair.original_attempt_id.clone());
+    metadata.root_tool_call_id = Some(repair.root_tool_call_id.clone());
+    metadata.request_id = repair.request_id.clone().or(metadata.request_id.clone());
+    metadata.task_id = repair.task_id.clone().or(metadata.task_id.clone());
+    metadata.host_message_id = repair.host_message_id.clone().or(metadata.host_message_id.clone());
+    metadata.tool_batch_id = repair.tool_batch_id.clone().or(metadata.tool_batch_id.clone());
+    metadata.model_round_id = repair.model_round_id.clone().or(metadata.model_round_id.clone());
+    metadata.session_id = repair.session_id.clone().or(metadata.session_id.clone());
+    Some(original_tool_call_id)
+}
+
 fn record_pending_tool_repair(
     _paths: &CodeDwellerPaths,
     metadata: &ToolExecutionMetadata,
@@ -1959,16 +2420,28 @@ fn record_pending_tool_repair(
     if parts.permission != "repair-required" {
         return None;
     }
-    let key = repair_correlation_key(metadata)?;
-    let repair_group_id = repair_group_id_for(tool_call_id);
+    if !has_repair_scope(metadata) {
+        return None;
+    }
+    let repair_group_id = repair_group_id_for(metadata, tool_call_id);
     let repair = PendingToolRepair {
         original_tool_call_id: tool_call_id.to_string(),
         original_tool_name: tool_name.to_string(),
+        original_attempt_id: metadata.attempt_id.clone().unwrap_or_else(|| tool_call_id.to_string()),
+        root_tool_call_id: metadata.root_tool_call_id.clone().unwrap_or_else(|| tool_call_id.to_string()),
         repair_group_id: repair_group_id.clone(),
         native_tool_alternatives: native_repair_alternatives(parts),
+        request_id: metadata.request_id.clone(),
+        task_id: metadata.task_id.clone(),
+        host_message_id: metadata.host_message_id.clone(),
+        tool_batch_id: metadata.tool_batch_id.clone(),
+        model_round_id: metadata.model_round_id.clone(),
+        session_id: metadata.session_id.clone(),
+        created_at: Instant::now(),
     };
     if let Ok(mut pending) = pending_tool_repairs().lock() {
-        pending.insert(key.clone(), repair);
+        prune_pending_tool_repairs(&mut pending);
+        pending.insert(repair_identity(metadata, tool_call_id), repair);
     }
     Some(repair_group_id)
 }
@@ -1979,27 +2452,28 @@ fn resolve_pending_tool_repair(
     tool_name: &str,
     tool_call_id: &str,
     parts: &ToolResultParts,
+    requested_tool_call_id: Option<&str>,
 ) -> Option<ToolRepairResolution> {
-    let key = repair_correlation_key(metadata);
-    if !parts.ok || key.is_none() {
+    if !parts.ok {
         return None;
     }
     let mut resolved = None;
     if let Ok(mut pending) = pending_tool_repairs().lock() {
-        if let Some(correlation_key) = key.as_ref() {
-            if let Some(repair) = pending.get(correlation_key) {
-                let same_original_tool = tool_name == repair.original_tool_name;
-                let allowed_native_alternative =
-                    repair.native_tool_alternatives.contains(tool_name);
-                if same_original_tool || allowed_native_alternative {
-                    if let Some(repair) = pending.remove(correlation_key) {
-                        resolved = Some(ToolRepairResolution {
-                            original_tool_call_id: repair.original_tool_call_id,
-                            repair_group_id: repair.repair_group_id,
-                            repaired_by_tool_call_id: tool_call_id.to_string(),
-                        });
-                    }
-                }
+        prune_pending_tool_repairs(&mut pending);
+        let selected = select_pending_repair(
+            &pending,
+            metadata,
+            tool_name,
+            requested_tool_call_id,
+            None,
+        );
+        if let Some(selected) = selected {
+            if let Some(repair) = pending.remove(&selected) {
+                resolved = Some(ToolRepairResolution {
+                    original_tool_call_id: repair.original_tool_call_id,
+                    repair_group_id: repair.repair_group_id,
+                    repaired_by_tool_call_id: tool_call_id.to_string(),
+                });
             }
         }
     }
@@ -2222,6 +2696,104 @@ fn effective_run_command_cwd(args: &BTreeMap<String, Value>, paths: &CodeDweller
     paths.source_root.clone()
 }
 
+fn immutable_execution_status(parts: &ToolResultParts) -> &'static str {
+    match parts.permission.as_str() {
+        "denied" | "policy-denied" | "persistence-denied" | "hard-denied" => "denied",
+        "permission_timeout" | "permission_cancelled" => "cancelled",
+        "repair-required" | "persistence-review" | "tool-redirect" => "not_executed",
+        _ if parts.ok => "success",
+        _ => "failed",
+    }
+}
+
+fn metadata_working_root(
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+) -> PathBuf {
+    metadata
+        .working_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| paths.source_root.clone())
+}
+
+fn tool_loop_session_key(metadata: &ToolExecutionMetadata) -> String {
+    metadata
+        .session_id
+        .clone()
+        .or_else(|| metadata.request_id.clone())
+        .or_else(|| metadata.task_id.clone())
+        .unwrap_or_else(|| "unscoped".to_string())
+}
+
+fn apply_working_root_defaults(
+    tool_name: &str,
+    args: &mut BTreeMap<String, Value>,
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+) {
+    let root = metadata_working_root(paths, metadata);
+    if tool_name == "validate_project" {
+        match crate::tool_loop::validation_permission_preview(&root, args) {
+            Ok(preview) => {
+                args.insert("validationCommandPreview".to_string(), preview);
+            }
+            Err(error) => {
+                args.insert(
+                    "validationConfigurationError".to_string(),
+                    serde_json::to_value(error).unwrap_or(Value::Null),
+                );
+            }
+        }
+    }
+    if tool_name == "run_command" {
+        let cwd = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(PathBuf::from)
+            .map(|cwd| if cwd.is_absolute() { cwd } else { root.join(cwd) })
+            .unwrap_or_else(|| root.clone());
+        args.insert(
+            "cwd".to_string(),
+            Value::String(cwd.to_string_lossy().to_string()),
+        );
+    }
+    if matches!(
+        tool_name,
+        "read_file"
+            | "read_file_range"
+            | "read_around_match"
+            | "write_file"
+            | "write_file_chunked"
+            | "edit_file"
+            | "list_directory"
+            | "search_files"
+            | "search_large_file"
+            | "read_large_file_range"
+            | "read_json"
+    ) {
+        let resolved = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| !path.is_absolute())
+            .map(|path| root.join(path));
+        if let Some(path) = resolved {
+            args.insert(
+                "path".to_string(),
+                Value::String(path.to_string_lossy().to_string()),
+            );
+        }
+    }
+}
+
 /// SEC: the key a session/standing grant is stored and matched under for this call.
 /// For `run_command` it is command-scoped — the canonical action class plus the
 /// exact normalized command and its resolved cwd-root — so approving one shell
@@ -2368,6 +2940,7 @@ async fn await_tool_permission_decision(
     // SEC: the key a session/standing grant is stored and matched under (command-
     // scoped for run_command), and the chat session a "session" grant is scoped to.
     grant_key: &str,
+    attempt_timer: &crate::tool_loop::AttemptTimer,
     session_id: Option<&str>,
 ) -> ToolPermissionGate {
     let action_class = classified.action_class.as_str();
@@ -2464,6 +3037,10 @@ async fn await_tool_permission_decision(
 
     // Surface the prompt only after the waiter is registered so a fast response
     // can never race ahead of the pending entry.
+    let _permission_timer = crate::tool_loop::record_permission_wait_started(
+        session_id.or(request_id).unwrap_or("unscoped"),
+        attempt_timer,
+    );
     let _ = emit_execution_event(
         app,
         paths,
@@ -3416,7 +3993,11 @@ fn denied_tool_result_parts(
             "actionClass": action_class,
             "reason": reason,
             "context": context,
-            "instruction": "The user did not approve this action. Do not retry the same tool call unless the user explicitly grants permission.",
+            "instruction": match context {
+                Some(ctx) if !ctx.trim().is_empty() =>
+                    "The user did not approve this action and attached an instruction in the context field. That instruction is authoritative: follow it exactly, even if it says to stop calling tools or to respond in text only.".to_string(),
+                _ => "The user did not approve this action. Do not retry the same tool call unless the user explicitly grants permission.".to_string(),
+            },
         })),
         error: Some(error_string),
         permission: permission.to_string(),
@@ -3447,6 +4028,33 @@ fn tool_result_parts_from_run_tool_result(
             let mut output = output_val;
             if crate::secret_sanitizer::commit_json_value(&mut output, vault).is_err() {
                 crate::secret_sanitizer::redact_detected_json_value(&mut output);
+            }
+            if tool_name == "validate_project"
+                && output.get("status").and_then(Value::as_str) != Some("passed")
+            {
+                let mandatory = output
+                    .get("mandatoryFailures")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                return ToolResultParts {
+                    ok: false,
+                    output: Some(output),
+                    error: Some(if mandatory.is_empty() {
+                        "Project validation is blocked or has no applicable commands.".to_string()
+                    } else {
+                        format!(
+                            "Mandatory validation failed: {}",
+                            serde_json::to_string(&mandatory).unwrap_or_default()
+                        )
+                    }),
+                    permission: "allowed".to_string(),
+                    error_kind: Some("validation_failed".to_string()),
+                    failed_executable: None,
+                    exit_code: None,
+                    stderr: None,
+                    recoverable: Some(true),
+                };
             }
             if tool_name == "run_command" {
                 if let Some(classification) = classify_command_failure(&output) {
@@ -3494,16 +4102,26 @@ fn tool_result_parts_from_run_tool_result(
             let safe = crate::secret_sanitizer::commit(&error_msg, vault)
                 .map(|outcome| outcome.text)
                 .unwrap_or_else(|_| crate::secret_sanitizer::redact_detected(&error_msg));
+            let typed_payload = crate::tool_loop::typed_error_payload(&safe);
+            let error_kind = typed_payload
+                .as_ref()
+                .and_then(|payload| payload.get("code"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let recoverable = typed_payload
+                .as_ref()
+                .and_then(|payload| payload.get("retryable"))
+                .and_then(Value::as_bool);
             ToolResultParts {
                 ok: false,
                 output: None,
                 error: Some(safe),
-                permission: "blocked".to_string(),
-                error_kind: None,
+                permission: "allowed".to_string(),
+                error_kind,
                 failed_executable: None,
                 exit_code: None,
                 stderr: None,
-                recoverable: None,
+                recoverable,
             }
         }
     }
@@ -3521,7 +4139,7 @@ async fn run_tool(
     // the authorized write boundary so the model can edit around a handle and the
     // real value is restored to disk. Unknown/malformed handles are left verbatim.
     let rehydrated_write_args;
-    let args = if matches!(tool_name, "write_file" | "write_file_chunked" | "edit_file") {
+    let args = if matches!(tool_name, "write_file" | "write_file_chunked" | "edit_file" | "apply_patch") {
         rehydrated_write_args = rehydrate_write_args(app, args);
         &rehydrated_write_args
     } else {
@@ -3537,21 +4155,46 @@ async fn run_tool(
     }
     match tool_name {
         "cave_tools_search" => cave_tools_search(args),
-        "git_status" => git_status(app, paths),
-        "git_diff" => git_diff(app, paths, args),
-        "git_branches" => git_branches(app, paths),
+        "git_status" => git_status(app, paths, metadata),
+        "git_diff" => git_diff(app, paths, args, metadata),
+        "git_branches" => git_branches(app, paths, metadata),
         "read_file" => read_file(app, paths, args, metadata),
         "read_file_range" => read_file_range(app, paths, args, metadata),
+        "multi_range_read" => multi_range_read(app, paths, args, metadata),
+        "context_search" => context_search(app, paths, args, metadata),
         "read_around_match" => read_around_match(app, paths, args, metadata),
-        "write_file" => write_file(paths, args, false),
-        "write_file_chunked" => write_file(paths, args, true),
-        "edit_file" => edit_file(paths, args),
+        "write_file" => {
+            let result = write_file(paths, args, false, metadata)?;
+            reopen_verified_tasks_after_file_mutation(app, paths, args);
+            Ok(result)
+        }
+        "write_file_chunked" => {
+            let result = write_file(paths, args, true, metadata)?;
+            reopen_verified_tasks_after_file_mutation(app, paths, args);
+            Ok(result)
+        }
+        "edit_file" => {
+            let result = edit_file_with_metadata(paths, args, metadata)?;
+            reopen_verified_tasks_after_file_mutation(app, paths, args);
+            Ok(result)
+        }
+        "apply_patch" => {
+            let result = apply_patch_tool(paths, args, metadata)?;
+            reopen_verified_tasks_after_file_mutation(app, paths, args);
+            Ok(result)
+        }
         "list_directory" => list_directory(args),
         "search_files" => search_files(app, paths, args, metadata),
         "search_large_file" => search_large_file_inner(app, paths, args, metadata).await,
         "read_large_file_range" => read_large_file_range_inner(app, paths, args, metadata).await,
         "read_json" => read_json(args),
+        "validate_project" => validate_project_tool(paths, args, metadata).await,
+        "runtime_doctor_report" => Ok(crate::tool_loop::runtime_doctor_report(
+            paths,
+            &tool_loop_session_key(metadata),
+        )),
         "task_board_status" => task_board_status(paths, args),
+        "plan_transitions_batch" => plan_transitions_batch(app, paths, args),
         "read_task_observations" => read_task_observations(paths, args, metadata),
         "knowledge_search" => {
             crate::knowledge::tool_search(paths, args, tool_session_id(args, metadata))
@@ -3585,7 +4228,25 @@ async fn run_tool(
             .await
         }
         "echo_test" => Ok(json!({ "echo": args })),
-        "plan_task_update" => plan_task_update(app, paths, args),
+        "plan_task_update" => {
+            let completes_task = args.get("status").and_then(Value::as_str) == Some("done")
+                || args
+                    .get("updates")
+                    .and_then(Value::as_array)
+                    .is_some_and(|updates| {
+                        updates.iter().any(|update| {
+                            update.get("status").and_then(Value::as_str) == Some("done")
+                        })
+                    });
+            if completes_task {
+                crate::tool_loop::ensure_mandatory_validation_current(
+                    paths,
+                    &metadata_working_root(paths, metadata),
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            plan_task_update(app, paths, args)
+        }
         "watch_file" | "watch_directory" | "run_process_check" | "http_request" => Ok(
             json!({ "registered": true, "tool": tool_name, "available": "deferred-to-later-chunk" }),
         ),
@@ -3596,7 +4257,14 @@ async fn run_tool(
     }
 }
 
-fn code_mode_root(app: &AppHandle, paths: &CodeDwellerPaths) -> Result<PathBuf, String> {
+fn code_mode_root(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+) -> Result<PathBuf, String> {
+    if metadata.working_root.is_some() {
+        return Ok(metadata_working_root(paths, metadata));
+    }
     let state = app.state::<crate::code_mode::CodeModeState>();
     crate::code_mode::current_root(paths, &state)
         .map_err(|error| {
@@ -3626,14 +4294,18 @@ fn code_mode_file_tool_override(
     }
     let state = app.state::<crate::code_mode::CodeModeState>();
     let root = if code_mode {
-        let Some(root) = crate::code_mode::current_root(paths, &state)
-            .map_err(command_error_message)?
-        else {
-            return Ok(None);
-        };
-        root
+        if metadata.working_root.is_some() {
+            metadata_working_root(paths, metadata)
+        } else {
+            let Some(root) = crate::code_mode::current_root(paths, &state)
+                .map_err(command_error_message)?
+            else {
+                return Ok(None);
+            };
+            root
+        }
     } else {
-        paths.source_root.clone()
+        metadata_working_root(paths, metadata)
     };
     let raw_path = string_arg(args, "path")?;
     let target = match crate::code_mode::path_inside_root(&root, &raw_path) {
@@ -3739,20 +4411,28 @@ fn proposed_workspace_content(
         "edit_file" => {
             let old_string = string_arg(args, "old_string")?;
             let new_string = string_arg(args, "new_string")?;
-            let count = old_content.matches(old_string.as_str()).count();
-            if count == 0 {
-                return Err(format!(
-                    "edit_file: old_string not found in {}",
-                    target.display()
-                ));
-            }
-            if count > 1 {
-                return Err(format!(
-                    "edit_file: old_string matches {count} times in {} - make it unique",
-                    target.display()
-                ));
-            }
-            Ok(old_content.replacen(old_string.as_str(), new_string.as_str(), 1))
+            let expected_base = args
+                .get("expectedBase")
+                .or_else(|| args.get("expected_base"))
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| format!("invalid expectedBase: {error}"))?;
+            let occurrence = args
+                .get("occurrence")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            crate::tool_loop::proposed_patch_text(
+                target,
+                old_content,
+                expected_base,
+                vec![crate::tool_loop::PatchHunk {
+                    old_text: old_string,
+                    new_text: new_string,
+                    occurrence,
+                }],
+            )
+            .map_err(|error| error.to_string())
         }
         _ => Ok(old_content.to_string()),
     }
@@ -3778,6 +4458,7 @@ fn command_error_message(error: CommandError) -> String {
         | CommandError::EmbeddingFailed(message)
         | CommandError::TaskBoardFailed(message)
         | CommandError::SubagentExecutionUnavailable(message)
+        | CommandError::LegacyDelegatedUnsupported(message)
         | CommandError::CompactFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SlashCommandFailed(message)
@@ -3801,8 +4482,12 @@ fn command_error_message(error: CommandError) -> String {
     }
 }
 
-fn git_status(app: &AppHandle, paths: &CodeDwellerPaths) -> Result<Value, String> {
-    let root = code_mode_root(app, paths)?;
+fn git_status(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let root = code_mode_root(app, paths, metadata)?;
     let status = crate::code_mode::git_status_for_root(&root).map_err(command_error_message)?;
     crate::code_mode::emit_code_mode_event(
         app,
@@ -3859,8 +4544,9 @@ fn git_diff(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
-    let root = code_mode_root(app, paths)?;
+    let root = code_mode_root(app, paths, metadata)?;
     let scope = git_diff_scope_from_args(args)?;
     let diff =
         crate::code_mode::git_diff_for_scope(&root, &scope).map_err(command_error_message)?;
@@ -3879,8 +4565,12 @@ fn git_diff(
     Ok(json!(diff))
 }
 
-fn git_branches(app: &AppHandle, paths: &CodeDwellerPaths) -> Result<Value, String> {
-    let root = code_mode_root(app, paths)?;
+fn git_branches(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let root = code_mode_root(app, paths, metadata)?;
     let branches = crate::code_mode::git_branches_for_root(&root).map_err(command_error_message)?;
     crate::code_mode::emit_code_mode_event(
         app,
@@ -4470,6 +5160,19 @@ fn shell_was_blocked_by_policy(parts: &ToolResultParts) -> bool {
         .is_some_and(|kind| kind.starts_with("permission-"))
 }
 
+/// True when the user typed context into their denial. That text is an
+/// instruction from the user, and automatic recovery guidance must never
+/// contradict it (e.g. "do not call any more tools" vs "continue with
+/// native tools").
+fn denial_carries_user_context(parts: &ToolResultParts) -> bool {
+    parts
+        .output
+        .as_ref()
+        .and_then(|output| output.get("context"))
+        .and_then(Value::as_str)
+        .is_some_and(|context| !context.trim().is_empty())
+}
+
 /// Attach model-readable relational repair notes to a successful tool result,
 /// without an error-styled prefix.
 fn attach_repair_notes(parts: &mut ToolResultParts, notes: &[String]) {
@@ -4780,7 +5483,16 @@ async fn run_command_tool_result_parts(
     vault: &crate::secret_vault::SecretVault,
 ) -> ToolResultParts {
     match run_command(app, paths, args, metadata).await {
-        Ok(output) => tool_result_parts_from_run_tool_result("run_command", Ok(output), vault),
+        Ok(output) => {
+            let classified = classify_action_for_tool("run_command", args, paths);
+            if !classified.is_read {
+                let root = effective_run_command_cwd(args, paths);
+                if let Err(error) = crate::tool_loop::invalidate_validation_after_mutation(paths, &root, "run_command") {
+                    return tool_result_parts_from_run_tool_result("run_command", Err(error.to_string()), vault);
+                }
+            }
+            tool_result_parts_from_run_tool_result("run_command", Ok(output), vault)
+        }
         Err(RunCommandError::AgentSubprocess(error)) => {
             agent_subprocess_error_tool_result_parts(error)
         }
@@ -5288,6 +6000,7 @@ const CODE_ACTIVITY_TOOLS: &[(&str, &str)] = &[
     ("write_file", "write"),
     ("write_file_chunked", "write"),
     ("edit_file", "diff"),
+    ("apply_patch", "diff"),
 ];
 
 fn build_code_activity_observation(
@@ -5475,12 +6188,18 @@ fn result_coverage(result: &Value) -> Option<ToolCoverageResult> {
 }
 
 fn read_file_result(
-    _paths: &CodeDwellerPaths,
+    paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
-    _metadata: &ToolExecutionMetadata,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let metadata_fs = fs::metadata(&path).map_err(|error| format!("read metadata: {error}"))?;
+    let identity = crate::tool_loop::file_identity(&path).map_err(|error| error.to_string())?;
+    let key = file_cache_key("read_file", paths, args, &path, &identity, metadata, None);
+    if let Some((value, cache)) = crate::tool_loop::cache_lookup(&key, &tool_loop_session_key(metadata)) {
+        crate::tool_loop::record_cache_hit(&tool_loop_session_key(metadata));
+        return Ok(crate::tool_loop::value_with_cache_metadata(value, cache));
+    }
 
     let is_binary = is_binary_file(&path).unwrap_or(false);
     if is_binary {
@@ -5502,6 +6221,7 @@ fn read_file_result(
 
         return Ok(json!({
             "path": path,
+            "identity": identity,
             "content": "",
             "originalContentBytes": metadata_fs.len(),
             "originalContentChars": 0,
@@ -5532,6 +6252,7 @@ fn read_file_result(
 
         return Ok(json!({
             "path": path,
+            "identity": identity,
             "content": "",
             "originalContentBytes": metadata_fs.len(),
             "originalContentChars": 0,
@@ -5541,13 +6262,41 @@ fn read_file_result(
 
     let content = fs::read_to_string(&path).map_err(|error| format!("read file: {error}"))?;
     let coverage = build_tool_coverage_result(true, true, None, Vec::new(), None);
-    Ok(json!({
+    let result = json!({
         "path": path,
+        "identity": identity,
         "content": content,
         "originalContentBytes": metadata_fs.len(),
         "originalContentChars": content.chars().count(),
         "coverage": coverage,
-    }))
+    });
+    let cache = crate::tool_loop::cache_store(&key, &result, metadata.attempt_id.clone());
+    Ok(crate::tool_loop::value_with_cache_metadata(result, cache))
+}
+
+fn file_cache_key(
+    tool: &str,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    path: &Path,
+    identity: &crate::tool_loop::FileBaseIdentity,
+    metadata: &ToolExecutionMetadata,
+    repository_tree_hash: Option<String>,
+) -> crate::tool_loop::ToolCacheKey {
+    crate::tool_loop::ToolCacheKey {
+        tool: tool.to_string(),
+        normalized_args_sha256: crate::tool_loop::normalized_args_hash(args),
+        project_root_id: crate::tool_loop::project_root_id(&metadata_working_root(paths, metadata)),
+        repository_tree_hash,
+        file_hashes: BTreeMap::from([(
+            path.to_string_lossy().to_string(),
+            identity.sha256.clone(),
+        )]),
+        runtime_kind: None,
+        environment_fingerprint: None,
+        effective_policy_fingerprint: Some(crate::tool_loop::effective_policy_fingerprint(paths)),
+        tool_schema_version: 2,
+    }
 }
 
 fn read_file<R: tauri::Runtime>(
@@ -5612,15 +6361,21 @@ fn append_staged_diff_note<R: tauri::Runtime>(
 }
 
 fn read_file_range_result(
-    _paths: &CodeDwellerPaths,
+    paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
-    _metadata: &ToolExecutionMetadata,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let start = number_arg(args, "startLine")?.max(1.0) as usize;
     let end = number_arg(args, "endLine")?.max(start as f64) as usize;
 
     let metadata_fs = fs::metadata(&path).map_err(|error| format!("read metadata: {error}"))?;
+    let identity = crate::tool_loop::file_identity(&path).map_err(|error| error.to_string())?;
+    let key = file_cache_key("read_file_range", paths, args, &path, &identity, metadata, None);
+    if let Some((value, cache)) = crate::tool_loop::cache_lookup(&key, &tool_loop_session_key(metadata)) {
+        crate::tool_loop::record_cache_hit(&tool_loop_session_key(metadata));
+        return Ok(crate::tool_loop::value_with_cache_metadata(value, cache));
+    }
     let is_binary = is_binary_file(&path).unwrap_or(false);
     if is_binary {
         let skip = ToolSkip {
@@ -5641,6 +6396,7 @@ fn read_file_range_result(
 
         return Ok(json!({
             "path": path,
+            "identity": identity,
             "startLine": start,
             "endLine": end,
             "content": "",
@@ -5690,14 +6446,17 @@ fn read_file_range_result(
         None,
     );
 
-    Ok(json!({
+    let result = json!({
         "path": path,
+        "identity": identity,
         "startLine": start,
         "endLine": end,
         "content": selected.join("\n"),
         "totalLines": lines.len(),
         "coverage": coverage,
-    }))
+    });
+    let cache = crate::tool_loop::cache_store(&key, &result, metadata.attempt_id.clone());
+    Ok(crate::tool_loop::value_with_cache_metadata(result, cache))
 }
 
 fn read_file_range<R: tauri::Runtime>(
@@ -5730,13 +6489,185 @@ fn read_around_match(
     read_file_range(app, paths, &next, metadata)
 }
 
+fn multi_range_read<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let ranges = args
+        .get("ranges")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "multi_range_read requires a ranges array".to_string())?;
+    if ranges.is_empty() || ranges.len() > 64 {
+        return Err("multi_range_read ranges must contain between 1 and 64 entries".to_string());
+    }
+    let root = metadata_working_root(paths, metadata);
+    let mut results = Vec::with_capacity(ranges.len());
+    for (index, range) in ranges.iter().enumerate() {
+        let Some(object) = range.as_object() else {
+            results.push(json!({"index": index, "ok": false, "error": {"code":"invalid_range","retryable":false}}));
+            continue;
+        };
+        let path = object.get("path").and_then(Value::as_str).unwrap_or_default();
+        let start = object.get("startLine").or_else(|| object.get("start_line")).and_then(Value::as_u64);
+        let end = object.get("endLine").or_else(|| object.get("end_line")).and_then(Value::as_u64);
+        let resolved = crate::tool_loop::resolve_inside_root(&root, path);
+        let (Ok(resolved), Some(start), Some(end)) = (resolved, start, end) else {
+            results.push(json!({"index": index, "path": path, "ok": false, "error": {"code":"invalid_range","retryable":false}}));
+            continue;
+        };
+        let range_args = BTreeMap::from([
+            ("path".to_string(), json!(resolved)),
+            ("startLine".to_string(), json!(start)),
+            ("endLine".to_string(), json!(end)),
+        ]);
+        match read_file_range_result(paths, &range_args, metadata) {
+            Ok(result) => {
+                if let Some(coverage) = result_coverage(&result) {
+                    emit_incomplete_coverage(app, paths, metadata, "multi_range_read", &coverage, true);
+                }
+                results.push(json!({"index": index, "path": path, "ok": true, "result": result}));
+            }
+            Err(error) => results.push(json!({
+                "index": index,
+                "path": path,
+                "ok": false,
+                "error": crate::tool_loop::typed_error_payload(&error).unwrap_or_else(|| json!({"code":"read_failed","rawError":error,"retryable":true}))
+            })),
+        }
+    }
+    Ok(json!({
+        "status": if results.iter().all(|result| result.get("ok") == Some(&Value::Bool(true))) { "success" } else { "partial" },
+        "results": results,
+    }))
+}
+
+fn context_search<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let queries = args
+        .get("queries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "context_search requires a queries array".to_string())?;
+    if queries.is_empty() || queries.len() > 64 {
+        return Err("context_search queries must contain between 1 and 64 entries".to_string());
+    }
+    let root = metadata_working_root(paths, metadata);
+    let mut results = Vec::with_capacity(queries.len());
+    for (index, query) in queries.iter().enumerate() {
+        let Some(object) = query.as_object() else {
+            results.push(json!({"index":index,"ok":false,"error":{"code":"invalid_query","retryable":false}}));
+            continue;
+        };
+        let raw_path = object.get("path").and_then(Value::as_str).unwrap_or(".");
+        let pattern = object
+            .get("pattern")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let context = object.get("contextLines").and_then(Value::as_u64).unwrap_or(2).min(20) as usize;
+        if pattern.is_empty() {
+            results.push(json!({"index":index,"path":raw_path,"ok":false,"error":{"code":"invalid_query","retryable":false,"reason":"pattern is required"}}));
+            continue;
+        }
+        let path = match crate::tool_loop::resolve_inside_root(&root, raw_path) {
+            Ok(path) => path,
+            Err(error) => {
+                results.push(json!({"index":index,"path":raw_path,"ok":false,"error":serde_json::to_value(error).unwrap_or(Value::Null)}));
+                continue;
+            }
+        };
+        if path.is_file() {
+            let identity = crate::tool_loop::file_identity(&path).map_err(|error| error.to_string())?;
+            // Per-file pattern cache keyed by file identity: an unchanged
+            // file returns the prior search without a reread.
+            let cache_args = BTreeMap::from([
+                ("path".to_string(), json!(path.to_string_lossy())),
+                ("pattern".to_string(), json!(pattern)),
+                ("contextLines".to_string(), json!(context)),
+            ]);
+            let cache_key =
+                file_cache_key("context_search", paths, &cache_args, &path, &identity, metadata, None);
+            if let Some((value, cache)) =
+                crate::tool_loop::cache_lookup(&cache_key, &tool_loop_session_key(metadata))
+            {
+                crate::tool_loop::record_cache_hit(&tool_loop_session_key(metadata));
+                let mut cached = value;
+                cached["index"] = json!(index);
+                results.push(crate::tool_loop::value_with_cache_metadata(cached, cache));
+                continue;
+            }
+            match fs::read_to_string(&path) {
+                Ok(content) => {
+                    let matcher = regex::Regex::new(pattern).ok();
+                    let lines = content.lines().collect::<Vec<_>>();
+                    let mut matches = Vec::new();
+                    let collect = |line_index: usize, lines: &[&str], matches: &mut Vec<Value>| {
+                        let start = line_index.saturating_sub(context);
+                        let end = (line_index + context + 1).min(lines.len());
+                        matches.push(json!({
+                            "line": line_index + 1,
+                            "startLine": start + 1,
+                            "endLine": end,
+                            "content": lines[start..end].join("\n"),
+                        }));
+                    };
+                    for (line_index, line) in lines.iter().enumerate() {
+                        let matched = matcher.as_ref().map(|regex| regex.is_match(line)).unwrap_or_else(|| line.contains(pattern));
+                        if matched {
+                            collect(line_index, &lines, &mut matches);
+                            if matches.len() >= 50 { break; }
+                        }
+                    }
+                    let result = json!({"index":index,"path":path,"ok":true,"identity":identity,"matches":matches});
+                    let cache = crate::tool_loop::cache_store(&cache_key, &result, metadata.attempt_id.clone());
+                    results.push(crate::tool_loop::value_with_cache_metadata(result, cache));
+                }
+                Err(error) => results.push(json!({"index":index,"path":path,"ok":false,"error":{"code":"read_failed","rawError":error.to_string(),"retryable":true}})),
+            }
+        } else {
+            let search_args = BTreeMap::from([
+                ("path".to_string(), json!(path)),
+                ("keyword".to_string(), json!(pattern)),
+            ]);
+            match search_files(app, paths, &search_args, metadata) {
+                Ok(result) => results.push(json!({"index":index,"path":raw_path,"ok":true,"result":result})),
+                Err(error) => results.push(json!({"index":index,"path":raw_path,"ok":false,"error":{"code":"search_failed","rawError":error,"retryable":true}})),
+            }
+        }
+    }
+    Ok(json!({
+        "status": if results.iter().all(|result| result.get("ok") == Some(&Value::Bool(true))) { "success" } else { "partial" },
+        "results": results,
+    }))
+}
+
 fn write_file(
-    _paths: &CodeDwellerPaths,
+    paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
     chunked: bool,
+    metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
-    let path = resolve_path(&string_arg(args, "path")?)?;
+    let root = metadata_working_root(paths, metadata);
+    let raw_path = string_arg(args, "path")?;
+    let path = crate::tool_loop::resolve_inside_root(&root, &raw_path)
+        .map_err(|error| error.to_string())?;
     let content = string_arg(args, "content")?;
+    let expected_base = args
+        .get("expectedBase")
+        .or_else(|| args.get("expected_base"))
+        .cloned()
+        .map(serde_json::from_value::<crate::tool_loop::FileBaseIdentity>)
+        .transpose()
+        .map_err(|error| format!("invalid expectedBase: {error}"))?;
+    let create_if_missing = args
+        .get("createIfMissing")
+        .or_else(|| args.get("create_if_missing"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mode = if chunked {
         Some(string_arg(args, "mode")?)
     } else {
@@ -5751,19 +6682,28 @@ fn write_file(
     // Before-image for the semantic edit view (display-only diff card). A
     // non-UTF8 or unreadable existing file simply yields no diff body.
     let old_content = fs::read_to_string(&path).ok();
-    if chunked && matches!(mode.as_deref(), Some("append" | "finish")) {
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()))
-            .map_err(|error| format!("append file: {error}"))?;
+    let replacement = if chunked && matches!(mode.as_deref(), Some("append" | "finish")) {
+        let mut bytes = if path.exists() {
+            fs::read(&path).map_err(|error| format!("read existing file: {error}"))?
+        } else {
+            Vec::new()
+        };
+        bytes.extend_from_slice(content.as_bytes());
+        bytes
     } else {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("create parent: {error}"))?;
-        }
-        fs::write(&path, &content).map_err(|error| format!("write file: {error}"))?;
-    }
+        content.as_bytes().to_vec()
+    };
+    let transaction_store = paths.cache.join("tool-loop").join("transactions");
+    let commit = crate::tool_loop::commit_file_bytes(
+        &transaction_store,
+        &path,
+        replacement,
+        expected_base.as_ref(),
+        create_if_missing,
+    )
+    .map_err(|error| error.to_string())?;
+    crate::tool_loop::invalidate_validation_after_mutation(paths, &root, if chunked { "write_file_chunked" } else { "write_file" })
+        .map_err(|error| error.to_string())?;
     let new_content = fs::read_to_string(&path).unwrap_or_else(|_| content.clone());
     let semantics = crate::tool_semantics::file_edit_view(
         &path.to_string_lossy(),
@@ -5772,41 +6712,161 @@ fn write_file(
     );
     Ok(json!({
         "path": path,
+        "transactionId": commit.transaction_id,
         "bytesWritten": content.len(),
+        "before": commit.before,
+        "after": commit.after,
+        "lineEnding": crate::tool_loop::detect_line_ending(&new_content),
         crate::tool_semantics::SEMANTICS_RESULT_KEY: semantics,
     }))
 }
 
-fn edit_file(_paths: &CodeDwellerPaths, args: &BTreeMap<String, Value>) -> Result<Value, String> {
+#[cfg(test)]
+fn edit_file(paths: &CodeDwellerPaths, args: &BTreeMap<String, Value>) -> Result<Value, String> {
+    edit_file_with_metadata(paths, args, &ToolExecutionMetadata::default())
+}
+
+fn edit_file_with_metadata(
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
     let path = resolve_path(&string_arg(args, "path")?)?;
     let old_string = string_arg(args, "old_string")?;
     let new_string = string_arg(args, "new_string")?;
+    let expected_base = args
+        .get("expectedBase")
+        .or_else(|| args.get("expected_base"))
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("invalid expectedBase: {error}"))?;
+    if expected_base.is_none() {
+        return Err(crate::tool_loop::ToolLoopError::new("expected_base_required", Some(&path), true)
+            .detail("reason", "edit_file requires expectedBase")
+            .to_string());
+    }
+    let occurrence = args
+        .get("occurrence")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize);
     let content = fs::read_to_string(&path).map_err(|e| format!("read file: {e}"))?;
-    let count = content.matches(old_string.as_str()).count();
-    if count == 0 {
-        return Err(format!(
-            "edit_file: old_string not found in {}",
-            path.display()
-        ));
-    }
-    if count > 1 {
-        return Err(format!(
-            "edit_file: old_string matches {count} times in {} — make it unique",
-            path.display()
-        ));
-    }
-    let updated = content.replacen(old_string.as_str(), new_string.as_str(), 1);
-    fs::write(&path, &updated).map_err(|e| format!("write file: {e}"))?;
+    let root = metadata_working_root(paths, metadata);
+    let patch = crate::tool_loop::FilePatch {
+        path: path.to_string_lossy().to_string(),
+        expected_base,
+        hunks: vec![crate::tool_loop::PatchHunk {
+            old_text: old_string,
+            new_text: new_string,
+            occurrence,
+        }],
+    };
+    let transaction_store = paths.cache.join("tool-loop").join("transactions");
+    let commit = crate::tool_loop::apply_file_patches(&root, &transaction_store, vec![patch])
+        .map_err(|error| error.to_string())?;
+    crate::tool_loop::invalidate_validation_after_mutation(paths, &root, "edit_file")
+        .map_err(|error| error.to_string())?;
+    let result = commit.files.into_iter().next().expect("one prepared edit result");
+    let updated = fs::read_to_string(&path).map_err(|e| format!("read updated file: {e}"))?;
     let semantics = crate::tool_semantics::file_edit_view(
         &path.to_string_lossy(),
         Some(&content),
         &updated,
     );
     Ok(json!({
+        "status": result.status,
+        "transactionId": commit.transaction_id,
         "path": path,
+        "before": result.before,
+        "after": result.after,
+        "lineEnding": result.line_ending,
+        "hunksApplied": result.hunks_applied,
+        "linesAdded": result.lines_added,
+        "linesRemoved": result.lines_removed,
         "bytesWritten": updated.len(),
         crate::tool_semantics::SEMANTICS_RESULT_KEY: semantics,
     }))
+}
+
+fn apply_patch_tool(
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let patch_values = args
+        .get("patches")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "apply_patch requires a patches array".to_string())?;
+    if patch_values.is_empty() || patch_values.len() > 64 {
+        return Err("apply_patch patches must contain between 1 and 64 files".to_string());
+    }
+    let patches = patch_values
+        .iter()
+        .cloned()
+        .map(serde_json::from_value::<crate::tool_loop::FilePatch>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("invalid apply_patch request: {error}"))?;
+    if let Some(patch) = patches.iter().find(|patch| patch.expected_base.is_none()) {
+        let path = PathBuf::from(&patch.path);
+        return Err(crate::tool_loop::ToolLoopError::new("expected_base_required", Some(&path), true)
+            .detail("reason", "every apply_patch entry requires expectedBase")
+            .to_string());
+    }
+    let root = metadata_working_root(paths, metadata);
+    let mut before = BTreeMap::new();
+    for patch in &patches {
+        let path = crate::tool_loop::resolve_inside_root(&root, &patch.path)
+            .map_err(|error| error.to_string())?;
+        before.insert(path.clone(), fs::read_to_string(path).ok());
+    }
+    let transaction_store = paths.cache.join("tool-loop").join("transactions");
+    let commit = crate::tool_loop::apply_file_patches(&root, &transaction_store, patches)
+        .map_err(|error| error.to_string())?;
+    crate::tool_loop::invalidate_validation_after_mutation(paths, &root, "apply_patch")
+        .map_err(|error| error.to_string())?;
+    let semantics = commit.files
+        .iter()
+        .map(|result| {
+            let path = PathBuf::from(&result.path);
+            let after = fs::read_to_string(&path).unwrap_or_default();
+            crate::tool_semantics::file_edit_view(
+                &result.path,
+                before.get(&path).and_then(|value| value.as_deref()),
+                &after,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut output = json!({
+        "status": "success",
+        "transactionId": commit.transaction_id,
+        "files": commit.files,
+        "filesChanged": semantics.len(),
+        "fileEdits": semantics,
+    });
+    if output["filesChanged"].as_u64() == Some(1) {
+        output[crate::tool_semantics::SEMANTICS_RESULT_KEY] = output["fileEdits"][0].clone();
+    }
+    Ok(output)
+}
+
+async fn validate_project_tool(
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+    metadata: &ToolExecutionMetadata,
+) -> Result<Value, String> {
+    let request = serde_json::from_value::<crate::tool_loop::ValidateProjectRequest>(
+        serde_json::to_value(args).unwrap_or(Value::Null),
+    )
+    .map_err(|error| format!("invalid validate_project request: {error}"))?;
+    crate::tool_loop::validate_project(
+        paths,
+        &metadata_working_root(paths, metadata),
+        request,
+        &tool_loop_session_key(metadata),
+        metadata.attempt_id.clone(),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 fn list_directory(args: &BTreeMap<String, Value>) -> Result<Value, String> {
@@ -5892,11 +6952,29 @@ fn search_files<R: tauri::Runtime>(
     args: &BTreeMap<String, Value>,
     metadata: &ToolExecutionMetadata,
 ) -> Result<Value, String> {
+    let root = resolve_path(&string_arg(args, "path")?)?;
+    let tree_hash = crate::tool_loop::repository_tree_hash(&root).map_err(|error| error.to_string())?;
+    let key = crate::tool_loop::ToolCacheKey {
+        tool: "search_files".to_string(),
+        normalized_args_sha256: crate::tool_loop::normalized_args_hash(args),
+        project_root_id: crate::tool_loop::project_root_id(&metadata_working_root(paths, metadata)),
+        repository_tree_hash: Some(tree_hash),
+        file_hashes: BTreeMap::new(),
+        runtime_kind: None,
+        environment_fingerprint: None,
+        effective_policy_fingerprint: Some(crate::tool_loop::effective_policy_fingerprint(paths)),
+        tool_schema_version: 2,
+    };
+    if let Some((value, cache)) = crate::tool_loop::cache_lookup(&key, &tool_loop_session_key(metadata)) {
+        crate::tool_loop::record_cache_hit(&tool_loop_session_key(metadata));
+        return Ok(crate::tool_loop::value_with_cache_metadata(value, cache));
+    }
     let result = search_files_result(paths, args, metadata)?;
     if let Some(coverage) = result_coverage(&result) {
         emit_incomplete_coverage(app, paths, metadata, "search_files", &coverage, true);
     }
-    Ok(result)
+    let cache = crate::tool_loop::cache_store(&key, &result, metadata.attempt_id.clone());
+    Ok(crate::tool_loop::value_with_cache_metadata(result, cache))
 }
 
 fn is_binary_file(path: &Path) -> Result<bool, std::io::Error> {
@@ -6480,6 +7558,73 @@ fn json_dot_query<'a>(value: &'a Value, query: &str) -> Option<&'a Value> {
     })
 }
 
+/// Spec §9.7 — report several plan-task state transitions in one call. The
+/// board validates every entry first; an invalid batch commits nothing and
+/// returns the rejected entries.
+/// Spec §7.5 wiring — after a successful file mutation, flip any verified
+/// (completed) agentic task whose declared deliverable scope covers the file
+/// back to pending review. Best-effort: a reopen failure never fails the edit.
+fn reopen_verified_tasks_after_file_mutation(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+) {
+    let Some(path) = args.get("path").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(resolved) = resolve_path(path) else {
+        return;
+    };
+    let _ = crate::task_board::reopen_completed_tasks_touching(app, paths, &resolved);
+}
+
+fn plan_transitions_batch(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    args: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    let entries = args
+        .get("transitions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "plan_transitions_batch requires a transitions array".to_string())?;
+    if entries.is_empty() || entries.len() > 32 {
+        return Err("plan_transitions_batch accepts between 1 and 32 transitions".to_string());
+    }
+    let mut transitions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let task_id = entry
+            .get("taskId")
+            .or_else(|| entry.get("task_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "every transition requires a taskId".to_string())?;
+        let to = entry
+            .get("to")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "every transition requires a target state in `to`".to_string())?;
+        let status = match to {
+            "queued" => crate::task_board::TaskStatus::Queued,
+            "completed" => crate::task_board::TaskStatus::Completed,
+            "failed" => crate::task_board::TaskStatus::Failed,
+            "cancelled" => crate::task_board::TaskStatus::Cancelled,
+            "pending_agent_review" => crate::task_board::TaskStatus::PendingAgentReview,
+            other => {
+                return Err(format!(
+                    "unsupported transition target '{other}'; use queued, completed, failed, cancelled, or pending_agent_review"
+                ))
+            }
+        };
+        let reason = entry
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        transitions.push((task_id.to_string(), status, reason));
+    }
+    crate::task_board::apply_plan_transition_batch(app, paths, &transitions)
+        .map_err(|error| format!("{error:?}"))
+}
+
 fn task_board_status(
     paths: &CodeDwellerPaths,
     args: &BTreeMap<String, Value>,
@@ -6620,7 +7765,7 @@ fn read_task_observations(
 /// classification/broker path entirely (see the run-tool dispatcher), so no
 /// permissionRequested/permissionGranted event is ever emitted for them.
 fn is_internal_progress_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "plan_task_update")
+    matches!(tool_name, "plan_task_update" | "runtime_doctor_report")
 }
 
 /// Validate one `{ taskId, status }` update from a field accessor. Accepts the
@@ -6797,6 +7942,26 @@ fn tool_definition(name: &str) -> ToolDefinition {
             "low",
             false,
         ),
+        "multi_range_read" => (
+            vec!["ranges"],
+            vec![(
+                "ranges",
+                "array",
+                "One to 64 independently labeled { path, startLine, endLine } reads. Each successful result includes a file identity for later optimistic edits; sibling errors do not erase successes.",
+            )],
+            "low",
+            false,
+        ),
+        "context_search" => (
+            vec!["queries"],
+            vec![(
+                "queries",
+                "array",
+                "One to 64 bounded contextual text-search queries: { path?, pattern, contextLines? }. Patterns are regular expressions when valid and literal substrings otherwise. This is not semantic symbol inspection.",
+            )],
+            "low",
+            false,
+        ),
         "read_around_match" => (
             vec!["path", "line"],
             vec![
@@ -6837,6 +8002,16 @@ fn tool_definition(name: &str) -> ToolDefinition {
                     "string",
                     "Full UTF-8 text content to write. Overwrites the file if it exists. Use write_file_chunked for content too large to send in one call.",
                 ),
+                (
+                    "expectedBase",
+                    "object",
+                    "Required when the target exists: { sha256, byteLength, modifiedAt? } identity returned by a read. A mismatch fails with stale_base before mutation.",
+                ),
+                (
+                    "createIfMissing",
+                    "boolean",
+                    "Must be true to create a new file. Existing files still require expectedBase.",
+                ),
             ],
             "medium",
             false,
@@ -6859,12 +8034,22 @@ fn tool_definition(name: &str) -> ToolDefinition {
                     "string",
                     r#""start" writes the first chunk, overwriting any existing file. "append" appends this chunk to the file started with "start". "finish" appends the final chunk. Always call "start" first, "append" for middle chunks, "finish" for the last chunk. Do not use "append" without a prior "start" on the same path."#,
                 ),
+                (
+                    "expectedBase",
+                    "object",
+                    "Required current file identity for every operation on an existing file, including each append or finish.",
+                ),
+                (
+                    "createIfMissing",
+                    "boolean",
+                    "Must be true only when this call is allowed to create a missing target.",
+                ),
             ],
             "medium",
             false,
         ),
         "edit_file" => (
-            vec!["path", "old_string", "new_string"],
+            vec!["path", "old_string", "new_string", "expectedBase"],
             vec![
                 (
                     "path",
@@ -6881,7 +8066,27 @@ fn tool_definition(name: &str) -> ToolDefinition {
                     "string",
                     "The replacement string. Use an empty string to delete old_string.",
                 ),
+                (
+                    "expectedBase",
+                    "object",
+                    "Required { sha256, byteLength, modifiedAt? } identity returned by a current read. A mismatch returns stale_base and performs no write.",
+                ),
+                (
+                    "occurrence",
+                    "number",
+                    "Optional 1-based occurrence to replace. Omit to require a unique normalized match.",
+                ),
             ],
+            "medium",
+            false,
+        ),
+        "apply_patch" => (
+            vec!["patches"],
+            vec![(
+                "patches",
+                "array",
+                "Staged multi-file commit with verified rollback: [{ path, expectedBase, hunks: [{ oldText, newText, occurrence? }] }]. All bases and hunks validate before the durable transaction begins. A partial rollback is reported distinctly and recovery artifacts are retained.",
+            )],
             "medium",
             false,
         ),
@@ -6912,6 +8117,39 @@ Unsupported control flow, functions, arrays, here-documents, process substitutio
             ],
             "high",
             true,
+        ),
+        "validate_project" => (
+            Vec::new(),
+            vec![
+                (
+                    "changedFiles",
+                    "array",
+                    "Workspace-relative files changed by the task. Manifest triggers select applicable validation commands from .codedweller/project-validation.json.",
+                ),
+                (
+                    "includeFullSuite",
+                    "boolean",
+                    "Whether full_suite commands may run. Defaults to false.",
+                ),
+                (
+                    "commandIds",
+                    "array",
+                    "Optional explicit manifest command ids. Unknown ids fail before execution.",
+                ),
+                (
+                    "captureBaseline",
+                    "boolean",
+                    "Capture failed mandatory command fingerprints as task-start baseline evidence for later deterministic pre-existing-failure comparison.",
+                ),
+            ],
+            "high",
+            false,
+        ),
+        "runtime_doctor_report" => (
+            Vec::new(),
+            Vec::new(),
+            "low",
+            false,
         ),
         "search_files" => (
             vec!["path", "keyword"],
@@ -7095,6 +8333,16 @@ Unsupported control flow, functions, arrays, here-documents, process substitutio
                 "Optional task id. Omit to list every task's id, description, and status; provide a task id for full task detail plus observations.",
             )],
             "low",
+            false,
+        ),
+        "plan_transitions_batch" => (
+            vec!["transitions"],
+            vec![(
+                "transitions",
+                "array",
+                r#"1-32 transitions applied as one atomic batch: [{ "taskId": "...", "to": "queued|completed|failed|cancelled|pending_agent_review", "reason": "optional note" }]. If any entry is invalid the whole batch is rejected with per-entry codes and nothing commits."#,
+            )],
+            "medium",
             false,
         ),
         "read_task_observations" => (
@@ -7479,6 +8727,7 @@ Omit for non-keyboard actions (click, fill, select, scroll, hover)."#,
             | "cave_tools_search"
             | "echo_test"
             | "plan_task_update"
+            | "runtime_doctor_report"
     );
     let mut properties = properties;
     if requires_permission {
@@ -7884,6 +9133,10 @@ mod tests {
         args.insert("path".to_string(), json!(file.to_string_lossy()));
         args.insert("old_string".to_string(), json!("beta"));
         args.insert("new_string".to_string(), json!("BETA\nBETA2"));
+        args.insert(
+            "expectedBase".to_string(),
+            serde_json::to_value(crate::tool_loop::file_identity(&file).unwrap()).unwrap(),
+        );
 
         let output = edit_file(&paths, &args).expect("edit succeeds");
         let semantics = output
@@ -7971,13 +9224,42 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("path".to_string(), json!(file.to_string_lossy()));
         args.insert("content".to_string(), json!("one\ntwo\n"));
+        args.insert("createIfMissing".to_string(), json!(true));
 
-        let output = write_file(&paths, &args, false).expect("write succeeds");
+        let output = write_file(&paths, &args, false, &ToolExecutionMetadata::default()).expect("write succeeds");
         let semantics = &output[crate::tool_semantics::SEMANTICS_RESULT_KEY];
         assert_eq!(semantics["kind"], "fileEdit");
         assert_eq!(semantics["op"], "created");
         assert_eq!(semantics["added"], 2);
         assert_eq!(semantics["removed"], 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_file_requires_current_base_for_existing_target() {
+        let dir = std::env::temp_dir().join(format!("cd-safe-write-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("existing.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        let paths = CodeDwellerPaths::from_roots(dir.join("data"), "test".to_string(), dir.clone());
+        paths.ensure_directories().unwrap();
+        let mut args = BTreeMap::from([
+            ("path".to_string(), json!(file.to_string_lossy())),
+            ("content".to_string(), json!("after\n")),
+            ("createIfMissing".to_string(), json!(true)),
+        ]);
+        let error = write_file(&paths, &args, false, &ToolExecutionMetadata::default()).unwrap_err();
+        assert_eq!(
+            crate::tool_loop::typed_error_payload(&error).unwrap()["code"],
+            json!("expected_base_required")
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+
+        let identity = crate::tool_loop::file_identity(&file).unwrap();
+        args.insert("expectedBase".to_string(), serde_json::to_value(identity).unwrap());
+        let output = write_file(&paths, &args, false, &ToolExecutionMetadata::default()).unwrap();
+        assert!(output["transactionId"].as_str().is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -9129,7 +10411,7 @@ mod tests {
         .expect("runtime failure should expose structured failure");
 
         assert_eq!(failure.status, "failed");
-        assert_eq!(failure.cause, "execution_failed");
+        assert_eq!(failure.cause, "os-spawn-failure");
         assert_eq!(failure.raw_error.as_deref(), Some("process launch failed"));
         assert!(failure
             .app_interpretation
@@ -9206,13 +10488,14 @@ mod tests {
             &repair_required,
         )
         .expect("repair should be recorded");
-        assert_eq!(repair_group_id, "repair:rejected-call-1");
+        assert_eq!(repair_group_id, "repair:repair-request-1||rejected-call-1|");
         assert!(resolve_pending_tool_repair(
             &paths,
             &metadata,
             "read_file",
             "wrong-native-call",
             &parts_with("granted", true),
+            None,
         )
         .is_none());
 
@@ -9222,10 +10505,11 @@ mod tests {
             "search_files",
             "corrected-call-1",
             &parts_with("granted", true),
+            None,
         )
         .expect("compatible native success should repair original row");
         assert_eq!(resolution.original_tool_call_id, "rejected-call-1");
-        assert_eq!(resolution.repair_group_id, "repair:rejected-call-1");
+        assert_eq!(resolution.repair_group_id, "repair:repair-request-1||rejected-call-1|");
         assert_eq!(resolution.repaired_by_tool_call_id, "corrected-call-1");
         assert!(resolve_pending_tool_repair(
             &paths,
@@ -9233,6 +10517,7 @@ mod tests {
             "search_files",
             "corrected-call-2",
             &parts_with("granted", true),
+            None,
         )
         .is_none());
     }
@@ -9268,6 +10553,7 @@ mod tests {
             "run_command",
             "corrected-run-command",
             &parts_with("allowed", true),
+            None,
         )
         .expect("same corrected tool should repair original row");
 
@@ -9306,6 +10592,7 @@ mod tests {
             "read_file",
             "unrelated-read",
             &parts_with("allowed", true),
+            None,
         )
         .is_none());
         assert!(resolve_pending_tool_repair(
@@ -9314,6 +10601,7 @@ mod tests {
             "search_files",
             "failed-search",
             &parts_with("allowed", false),
+            None,
         )
         .is_none());
     }
@@ -9453,6 +10741,7 @@ mod tests {
             recoverable: parts.recoverable,
             structured_failure: None,
             timestamp: "2026-06-22T00:00:00Z".to_string(),
+            ..ToolExecutionResult::default()
         })
         .unwrap();
         assert!(!serialized.contains("restricted"));
@@ -10676,6 +11965,246 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("cwd".to_string(), json!("  "));
         assert_eq!(effective_run_command_cwd(&args, &paths), paths.source_root);
+    }
+
+    #[test]
+    fn two_same_batch_repairs_keep_independent_attempt_correlation() {
+        if let Ok(mut pending) = pending_tool_repairs().lock() {
+            pending.clear();
+        }
+        let paths = grant_key_paths();
+        let mut repair_required = parts_with("repair-required", false);
+        repair_required.output = Some(json!({"nativeToolAlternatives":["search_files"]}));
+        let common = ToolExecutionMetadata {
+            request_id: Some("request-shared".into()),
+            host_message_id: Some("host-shared".into()),
+            tool_batch_id: Some("batch-shared".into()),
+            model_round_id: Some("round-shared".into()),
+            ..Default::default()
+        };
+        let mut first = common.clone();
+        first.attempt_id = Some("attempt-original-a".into());
+        first.root_tool_call_id = Some("root-a".into());
+        let mut second = common.clone();
+        second.attempt_id = Some("attempt-original-b".into());
+        second.root_tool_call_id = Some("root-b".into());
+        record_pending_tool_repair(&paths, &first, "failed-a", "run_command", &repair_required).unwrap();
+        record_pending_tool_repair(&paths, &second, "failed-b", "run_command", &repair_required).unwrap();
+
+        let mut ambiguous = common.clone();
+        assert!(attach_pending_repair_metadata(&mut ambiguous, "search_files", None, None).is_none());
+
+        let mut corrected_a = common.clone();
+        assert_eq!(
+            attach_pending_repair_metadata(&mut corrected_a, "search_files", Some("failed-a"), None).as_deref(),
+            Some("failed-a")
+        );
+        assert_eq!(corrected_a.parent_attempt_id.as_deref(), Some("attempt-original-a"));
+        assert_eq!(corrected_a.root_tool_call_id.as_deref(), Some("root-a"));
+        let resolved_a = resolve_pending_tool_repair(
+            &paths,
+            &corrected_a,
+            "search_files",
+            "corrected-a",
+            &parts_with("allowed", true),
+            Some("failed-a"),
+        )
+        .unwrap();
+        assert_eq!(resolved_a.original_tool_call_id, "failed-a");
+        assert!(pending_tool_repairs()
+            .lock()
+            .unwrap()
+            .contains_key(&repair_identity(&second, "failed-b")));
+
+        let mut corrected_b = common;
+        assert_eq!(
+            attach_pending_repair_metadata(&mut corrected_b, "search_files", Some("failed-b"), None).as_deref(),
+            Some("failed-b")
+        );
+        assert_eq!(corrected_b.parent_attempt_id.as_deref(), Some("attempt-original-b"));
+        assert_eq!(corrected_b.root_tool_call_id.as_deref(), Some("root-b"));
+        let resolved_b = resolve_pending_tool_repair(
+            &paths,
+            &corrected_b,
+            "search_files",
+            "corrected-b",
+            &parts_with("allowed", true),
+            Some("failed-b"),
+        )
+        .unwrap();
+        assert_eq!(resolved_b.original_tool_call_id, "failed-b");
+        assert!(pending_tool_repairs().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_repairs_require_exact_scope_and_are_cleared_with_request_lifecycle() {
+        if let Ok(mut pending) = pending_tool_repairs().lock() {
+            pending.clear();
+        }
+        let paths = grant_key_paths();
+        let metadata = ToolExecutionMetadata {
+            request_id: Some("request-owned".into()),
+            task_id: Some("task-owned".into()),
+            host_message_id: Some("host-owned".into()),
+            tool_batch_id: Some("batch-owned".into()),
+            model_round_id: Some("round-owned".into()),
+            session_id: Some("session-owned".into()),
+            attempt_id: Some("attempt-owned".into()),
+            ..Default::default()
+        };
+        let mut repair_required = parts_with("repair-required", false);
+        repair_required.output = Some(json!({"nativeToolAlternatives":["search_files"]}));
+        record_pending_tool_repair(
+            &paths,
+            &metadata,
+            "failed-owned",
+            "run_command",
+            &repair_required,
+        )
+        .unwrap();
+
+        let mut missing_request = metadata.clone();
+        missing_request.request_id = None;
+        assert!(attach_pending_repair_metadata(
+            &mut missing_request,
+            "search_files",
+            Some("failed-owned"),
+            None,
+        )
+        .is_none());
+
+        let mut different_task = metadata.clone();
+        different_task.task_id = Some("task-other".into());
+        assert!(attach_pending_repair_metadata(
+            &mut different_task,
+            "search_files",
+            Some("failed-owned"),
+            None,
+        )
+        .is_none());
+        assert!(pending_tool_repairs()
+            .lock()
+            .unwrap()
+            .contains_key(&repair_identity(&metadata, "failed-owned")));
+
+        clear_pending_tool_repairs_for_request("request-owned");
+        assert!(pending_tool_repairs().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn same_raw_tool_call_ids_are_isolated_by_request_attempt_and_session() {
+        if let Ok(mut pending) = pending_tool_repairs().lock() {
+            pending.clear();
+        }
+        let paths = grant_key_paths();
+        let mut repair_required = parts_with("repair-required", false);
+        repair_required.output = Some(json!({"nativeToolAlternatives":["search_files"]}));
+        for raw_id in ["call_1", "native-tool-call-0", "text-envelope-tool-call-0"] {
+            let first = ToolExecutionMetadata {
+                request_id: Some(format!("request-a-{raw_id}")),
+                session_id: Some("session-a".into()),
+                attempt_id: Some("attempt-a".into()),
+                model_round_id: Some("round-a".into()),
+                ..Default::default()
+            };
+            let second = ToolExecutionMetadata {
+                request_id: Some(format!("request-b-{raw_id}")),
+                session_id: Some("session-b".into()),
+                attempt_id: Some("attempt-b".into()),
+                model_round_id: Some("round-b".into()),
+                ..Default::default()
+            };
+            record_pending_tool_repair(&paths, &first, raw_id, "run_command", &repair_required)
+                .unwrap();
+            record_pending_tool_repair(&paths, &second, raw_id, "run_command", &repair_required)
+                .unwrap();
+            assert_ne!(repair_identity(&first, raw_id), repair_identity(&second, raw_id));
+            assert!(pending_tool_repairs()
+                .lock()
+                .unwrap()
+                .contains_key(&repair_identity(&first, raw_id)));
+            assert!(pending_tool_repairs()
+                .lock()
+                .unwrap()
+                .contains_key(&repair_identity(&second, raw_id)));
+
+            let mut corrected_first = first.clone();
+            assert_eq!(
+                attach_pending_repair_metadata(
+                    &mut corrected_first,
+                    "search_files",
+                    Some(raw_id),
+                    None,
+                )
+                .as_deref(),
+                Some(raw_id)
+            );
+            resolve_pending_tool_repair(
+                &paths,
+                &corrected_first,
+                "search_files",
+                "corrected-a",
+                &parts_with("allowed", true),
+                Some(raw_id),
+            )
+            .unwrap();
+            assert!(pending_tool_repairs()
+                .lock()
+                .unwrap()
+                .contains_key(&repair_identity(&second, raw_id)));
+            clear_pending_tool_repairs_for_request(first.request_id.as_deref().unwrap());
+            assert!(pending_tool_repairs()
+                .lock()
+                .unwrap()
+                .contains_key(&repair_identity(&second, raw_id)));
+            clear_pending_tool_repairs_for_request(second.request_id.as_deref().unwrap());
+        }
+        assert!(pending_tool_repairs().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_working_root_drives_shell_and_relative_file_defaults() {
+        let root = std::env::temp_dir().join(format!("cd-project-root-{}", Uuid::new_v4()));
+        let source = root.join("source");
+        let project = root.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let paths = CodeDwellerPaths::from_roots(root.clone(), "test".to_string(), source);
+        let metadata = ToolExecutionMetadata {
+            working_root: Some(project.to_string_lossy().to_string()),
+            ..ToolExecutionMetadata::default()
+        };
+
+        let mut command_args = BTreeMap::from([("command".to_string(), json!("git status"))]);
+        apply_working_root_defaults("run_command", &mut command_args, &paths, &metadata);
+        assert_eq!(
+            command_args.get("cwd").and_then(Value::as_str),
+            Some(project.to_string_lossy().as_ref())
+        );
+
+        let mut relative_command_args = BTreeMap::from([
+            ("command".to_string(), json!("git status")),
+            ("cwd".to_string(), json!("nested")),
+        ]);
+        apply_working_root_defaults(
+            "run_command",
+            &mut relative_command_args,
+            &paths,
+            &metadata,
+        );
+        assert_eq!(
+            relative_command_args.get("cwd").and_then(Value::as_str),
+            Some(project.join("nested").to_string_lossy().as_ref())
+        );
+
+        let mut file_args = BTreeMap::from([("path".to_string(), json!("src/main.rs"))]);
+        apply_working_root_defaults("read_file", &mut file_args, &paths, &metadata);
+        assert_eq!(
+            file_args.get("path").and_then(Value::as_str),
+            Some(project.join("src/main.rs").to_string_lossy().as_ref())
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

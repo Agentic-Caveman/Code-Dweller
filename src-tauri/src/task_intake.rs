@@ -27,7 +27,7 @@ use crate::{
     paths::CodeDwellerPaths,
     soul_defaults,
     task_board::{
-        emit_board_updated, emit_task_event, read_tasks, write_tasks, TaskBoardTask,
+        emit_board_updated, emit_task_event, mutate_tasks, read_tasks, TaskBoardTask,
         TaskIntakeStatus, TaskStatus,
     },
 };
@@ -228,15 +228,22 @@ pub(crate) async fn run_intake_for_task_from_app(
     {
         Ok(raw) => {
             let proposal = parse_intake_response(&raw);
-            let mut tasks = read_tasks(paths.inner())?;
-            let Some(record) = tasks
-                .iter_mut()
-                .find(|candidate| candidate.task_id == task_id)
-            else {
+            let applied = mutate_tasks(paths.inner(), |tasks| {
+                let Some(record) = tasks
+                    .iter_mut()
+                    .find(|candidate| candidate.task_id == task_id)
+                else {
+                    return Ok(false);
+                };
+                if !intake_pending(record) {
+                    return Ok(false);
+                }
+                apply_intake_success(record, &proposal);
+                Ok(true)
+            })?;
+            if !applied {
                 return Ok(());
-            };
-            apply_intake_success(record, &proposal);
-            write_tasks(paths.inner(), &tasks)?;
+            }
             emit_task_event(
                 app,
                 paths.inner(),
@@ -259,14 +266,16 @@ pub(crate) async fn run_intake_for_task_from_app(
         }
         Err(error) => {
             let reason = command_error_text(&error);
-            let mut tasks = read_tasks(paths.inner())?;
-            if let Some(record) = tasks
-                .iter_mut()
-                .find(|candidate| candidate.task_id == task_id)
-            {
-                apply_intake_failure(record, &reason);
-                write_tasks(paths.inner(), &tasks)?;
-            }
+            mutate_tasks(paths.inner(), |tasks| {
+                if let Some(record) = tasks
+                    .iter_mut()
+                    .find(|candidate| candidate.task_id == task_id)
+                    .filter(|record| intake_pending(record))
+                {
+                    apply_intake_failure(record, &reason);
+                }
+                Ok(())
+            })?;
             emit_task_event(
                 app,
                 paths.inner(),
@@ -400,16 +409,18 @@ pub(crate) async fn ensure_ratified_criteria(
         Err(_) => fallback,
     };
 
-    let mut tasks = read_tasks(paths.inner())?;
-    let record = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task.task_id)
-        .ok_or_else(|| {
-            CommandError::TaskBoardFailed(format!("task not found: {}", task.task_id))
-        })?;
-    apply_ratified_criteria(record, &criteria);
-    let next = record.clone();
-    write_tasks(paths.inner(), &tasks)?;
+    let next = mutate_tasks(paths.inner(), |tasks| {
+        let record = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task.task_id)
+            .ok_or_else(|| {
+                CommandError::TaskBoardFailed(format!("task not found: {}", task.task_id))
+            })?;
+        if !criteria_ratified(record) {
+            apply_ratified_criteria(record, &criteria);
+        }
+        Ok(record.clone())
+    })?;
     emit_board_updated(app, paths.inner())?;
     Ok(next)
 }

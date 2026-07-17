@@ -79,6 +79,7 @@ const REASONING_OBSERVATION_CHECKPOINT_CHARS: usize = 300;
 struct ReasoningTaskCtx<'a> {
     task_id: Option<&'a str>,
     host_message_id: Option<&'a str>,
+    session_id: Option<&'a str>,
 }
 
 impl<'a> ReasoningTaskCtx<'a> {
@@ -87,6 +88,7 @@ impl<'a> ReasoningTaskCtx<'a> {
             Some(metadata) => ReasoningTaskCtx {
                 task_id: metadata.task_id.as_deref(),
                 host_message_id: metadata.host_message_id.as_deref(),
+                session_id: metadata.session_id.as_deref(),
             },
             None => ReasoningTaskCtx::default(),
         }
@@ -358,6 +360,7 @@ async fn advance_plan_workflow_zero_tool(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     request_id: &str,
+    metrics_session_key: &str,
     plan_workflow: &mut PlanWorkflowState,
     working_messages: &mut Vec<Value>,
     tool_loop_safety: &mut ToolLoopSafetyState,
@@ -594,6 +597,7 @@ async fn advance_plan_workflow_zero_tool(
                     emit_runtime_status(app, paths, request_id, "reconciling_plan_tasks", None)?;
                     update_tool_loop_safety_state(tool_loop_safety, "", &[], &[], true);
                     plan_workflow.phase = PlanWorkflowPhase::Implementing;
+                    crate::tool_loop::record_plan_reopened(paths, metrics_session_key);
                     return Ok(PlanPhaseStep::ContinueEnableTools {
                         register_task_tool: true,
                     });
@@ -641,6 +645,7 @@ async fn advance_plan_workflow_zero_tool(
             );
             app.state::<crate::plan_gate::PlanTaskRegistry>()
                 .clear(&plan_id);
+            crate::tool_loop::record_displayed_completion(paths, metrics_session_key);
             Ok(PlanPhaseStep::FinalizeComplete {
                 content: summary_markdown,
             })
@@ -1345,6 +1350,25 @@ pub fn inference_cancel(
     cancel_request(inference.inner(), &request_id)
 }
 
+pub(crate) fn inference_cancel_from_app(app: &AppHandle, request_id: &str) -> bool {
+    let Some(inference) = app.try_state::<InferenceState>() else {
+        return false;
+    };
+    if let Some(pending_tools) =
+        app.try_state::<crate::tool_permission_gate::PendingToolPermissions>()
+    {
+        pending_tools.cancel_request(request_id);
+    }
+    if let Some(pending_plans) = app.try_state::<crate::plan_gate::PendingPlanDecisions>() {
+        pending_plans.cancel_request(request_id);
+    }
+    if let Some(host_persistence) = app.try_state::<crate::host_persistence::HostPersistenceState>()
+    {
+        host_persistence.cancel_request(request_id);
+    }
+    cancel_request(inference.inner(), request_id)
+}
+
 /// STEER-001: inject user input into an in-flight turn without cancelling it
 /// (Codex `turn/steer` semantics). The text queues on the active request and
 /// the agentic loop appends it as a user message before its next model pass.
@@ -1746,6 +1770,20 @@ async fn generate_inner(
     session_id: Option<String>,
     interaction_mode: Option<String>,
 ) -> CommandResult<InferenceDonePayload> {
+    let project_root = match session_id.as_deref() {
+        Some(session_id) => crate::sessions::session_project_root(paths, session_id)?,
+        None => None,
+    };
+    let working_root = project_root
+        .clone()
+        .unwrap_or_else(|| paths.source_root.clone());
+    let messages = if session_id.is_some() {
+        let messages =
+            with_session_working_root_context(messages, &working_root, project_root.is_some());
+        with_task_board_activity_context(messages, paths)
+    } else {
+        messages
+    };
     // Per-role reasoning knob: when the caller leaves reasoning effort unset,
     // adopt the user's composer selection for whichever agent role this
     // request runs as. The request path later clamps the value to what the
@@ -1771,6 +1809,7 @@ async fn generate_inner(
         // are scoped to this conversation and never leak into another chat.
         metadata.session_id = session_id.clone();
         metadata.interaction_mode = interaction_mode.clone();
+        metadata.working_root = Some(working_root.to_string_lossy().to_string());
         tool_config.metadata = Some(metadata);
     }
     Ok(generate_inner_with_options(
@@ -1790,6 +1829,91 @@ async fn generate_inner(
     )
     .await?
     .done)
+}
+
+fn with_session_working_root_context(
+    mut messages: Vec<Value>,
+    working_root: &std::path::Path,
+    project_assigned: bool,
+) -> Vec<Value> {
+    let root = working_root.to_string_lossy();
+    let source = if project_assigned {
+        "the project assigned to this session"
+    } else {
+        "Code Dweller's source-root fallback because this session has no project"
+    };
+    let context = json!({
+        "role": "system",
+        "content": format!(
+            "Session working-root context: {root} is {source}. Treat it as the default root for relative file paths, searches, git operations, and shell working directories. Do not substitute another project unless the user explicitly changes this session's project."
+        ),
+    });
+    let insert_at = messages
+        .iter()
+        .position(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+        .unwrap_or(messages.len());
+    messages.insert(insert_at, context);
+    messages
+}
+
+/// Chat-lane visibility into delegated work. The chat conversation never
+/// contains the task lane's tool history, so without this the model answers
+/// status questions from a context that omits everything the sub-agents did.
+/// When the board carries live agentic work, list it and point at
+/// `task_board_status` — the model must read, not guess.
+fn with_task_board_activity_context(
+    mut messages: Vec<Value>,
+    paths: &CodeDwellerPaths,
+) -> Vec<Value> {
+    const MAX_LISTED: usize = 12;
+    let Ok(tasks) = crate::task_board::read_tasks(paths) else {
+        return messages;
+    };
+    let live: Vec<&crate::task_board::TaskBoardTask> = tasks
+        .iter()
+        .filter(|task| {
+            task.agentic.is_some()
+                && !matches!(
+                    task.status,
+                    crate::task_board::TaskStatus::Completed
+                        | crate::task_board::TaskStatus::Failed
+                        | crate::task_board::TaskStatus::Cancelled
+                )
+        })
+        .collect();
+    if live.is_empty() {
+        return messages;
+    }
+    let mut lines: Vec<String> = live
+        .iter()
+        .take(MAX_LISTED)
+        .map(|task| {
+            let mut description = task.description.replace(['\r', '\n'], " ");
+            if description.chars().count() > 90 {
+                description = format!(
+                    "{}…",
+                    description.chars().take(90).collect::<String>().trim_end()
+                );
+            }
+            format!("- {} [{:?}] {description}", task.task_id, task.status)
+        })
+        .collect();
+    if live.len() > MAX_LISTED {
+        lines.push(format!("- …and {} more", live.len() - MAX_LISTED));
+    }
+    let context = json!({
+        "role": "system",
+        "content": format!(
+            "Delegated task activity exists on the Task Board:\n{}\nThis chat transcript does NOT contain the work those tasks performed. Before answering any question about their status, progress, or what has been done, call task_board_status (with a task_id for full detail and observations). Never report their state from memory or assume no work happened.",
+            lines.join("\n")
+        ),
+    });
+    let insert_at = messages
+        .iter()
+        .position(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+        .unwrap_or(messages.len());
+    messages.insert(insert_at, context);
+    messages
 }
 
 pub(crate) async fn generate_internal(
@@ -3466,6 +3590,11 @@ async fn stream_chat_completion(
                 app,
                 paths,
                 &request_id,
+                tool_config
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.session_id.as_deref())
+                    .unwrap_or(&request_id),
                 &mut plan_workflow,
                 &mut working_messages,
                 &mut tool_loop_safety,
@@ -4270,7 +4399,7 @@ fn prepare_chat_tool_transport_with_context_guard(
     } else {
         None
     };
-    let prepared = match checkpoint.as_ref() {
+    let (mut prepared, prepared_source_messages) = match checkpoint.as_ref() {
         Some(checkpoint) => {
             let rebuilt_messages = serialize_tool_workspace_state_for_model(
                 &checkpoint.messages,
@@ -4278,18 +4407,50 @@ fn prepare_chat_tool_transport_with_context_guard(
                 route,
             )
             .messages;
-            prepare_chat_tool_transport(
-                route,
-                &rebuilt_messages,
-                tool_config,
-                probe_result,
-                run_nonce,
+            (
+                prepare_chat_tool_transport(
+                    route,
+                    &rebuilt_messages,
+                    tool_config,
+                    probe_result,
+                    run_nonce,
+                ),
+                rebuilt_messages,
             )
         }
-        None => prepared,
+        None => (prepared, model_facing_messages.to_vec()),
     };
-    let prepared_tokens_after =
+    let mut prepared_tokens_after =
         estimate_prepared_request_tokens(route, &prepared, params, &tool_config.allowed_tools);
+    // Native definitions are a large fixed request cost. When the configured
+    // policy explicitly permits the text envelope and the fully prepared
+    // request would otherwise be rejected by the preflight reserve, keep tool
+    // use available by selecting that already-supported transport for this
+    // turn. A native-only (or native-confirmed) model is never downgraded.
+    if prepared.native_tools_enabled
+        && tools::transport_policy_allows_envelope(&prepared.policy)
+        && prepared_request_context_block(prepared_tokens_after, route.context_max()).is_some()
+    {
+        let mut envelope_config = tool_config.clone();
+        envelope_config.model_tool_transport_policy = Some(ToolTransportPolicy::TextEnvelope);
+        let envelope_prepared = prepare_chat_tool_transport(
+            route,
+            &prepared_source_messages,
+            &envelope_config,
+            probe_result,
+            run_nonce,
+        );
+        let envelope_tokens = estimate_prepared_request_tokens(
+            route,
+            &envelope_prepared,
+            params,
+            &envelope_config.allowed_tools,
+        );
+        if envelope_tokens < prepared_tokens_after {
+            prepared = envelope_prepared;
+            prepared_tokens_after = envelope_tokens;
+        }
+    }
     GuardedPreparedChatTransport {
         prepared,
         checkpoint,
@@ -4488,6 +4649,10 @@ async fn stream_chat_completion_once(
             };
         }
     }
+    let _model_wait_timer = crate::tool_loop::record_model_wait_started(
+        paths,
+        reasoning_task_ctx.session_id.unwrap_or(&request_id),
+    );
     let mut response = request.send().await.map_err(|error| {
         CommandError::InferenceFailed(format!("send inference request: {error}"))
     })?;
@@ -5204,6 +5369,11 @@ async fn stream_subscription_responses(
                 app,
                 paths,
                 &request_id,
+                tool_config
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.session_id.as_deref())
+                    .unwrap_or(&request_id),
                 &mut plan_workflow,
                 &mut working_messages,
                 &mut tool_loop_safety,
@@ -5390,6 +5560,10 @@ async fn stream_subscription_responses_once(
     allowed_tools: &[String],
     reasoning_task_ctx: ReasoningTaskCtx<'_>,
 ) -> CommandResult<SubscriptionPassResult> {
+    let _model_wait_timer = crate::tool_loop::record_model_wait_started(
+        paths,
+        reasoning_task_ctx.session_id.unwrap_or(&request_id),
+    );
     let client = crate::http_client::shared_client();
     // Effort was stamped per agent role in generate_inner; fall back to the
     // caveman-role preference for callers that bypass it.
@@ -6521,6 +6695,8 @@ async fn execute_normalized_tool_calls(
         "resolving_permissions",
         Some("tool_batch"),
     )?;
+    let model_round_id = format!("model-round:{}", uuid::Uuid::new_v4());
+    let tool_batch_id = format!("tool-batch:{}", uuid::Uuid::new_v4());
     emit_runtime_payload(
         app,
         paths,
@@ -6530,6 +6706,8 @@ async fn execute_normalized_tool_calls(
         RuntimeEventVisibility::ProvenanceOnly,
         &json!({
             "event": "parallel_batch_created",
+            "modelRoundId": model_round_id,
+            "toolBatchId": tool_batch_id,
             "toolCallCount": tool_calls.len(),
             "toolCallIds": tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(),
         }),
@@ -6560,6 +6738,10 @@ async fn execute_normalized_tool_calls(
         }
         metadata.request_id = Some(request_id.to_string());
         metadata.tool_call_id = Some(call.id.clone());
+        metadata.model_round_id = Some(model_round_id.clone());
+        metadata.tool_batch_id = Some(tool_batch_id.clone());
+        metadata.attempt_id = Some(format!("attempt:{}", uuid::Uuid::new_v4()));
+        metadata.root_tool_call_id = Some(call.id.clone());
         if probe && metadata.autonomous_mode.is_none() {
             metadata.autonomous_mode = Some(AutonomousMode::Fafo);
         }
@@ -6703,10 +6885,34 @@ fn tool_execution_error_result(
     error: CommandError,
 ) -> ToolExecutionResult {
     let message = error_message(&error);
+    let timestamp = chrono::Local::now().to_rfc3339();
+    let attempt_id = format!("attempt:{}", uuid::Uuid::new_v4());
+    let model_round_id = request_id.to_string();
     ToolExecutionResult {
         ok: false,
         tool_name: call.name.clone(),
         tool_call_id: call.id.clone(),
+        attempt_id: attempt_id.clone(),
+        model_round_id: model_round_id.clone(),
+        tool_batch_id: format!("{request_id}:error-batch"),
+        execution_status: "failed".to_string(),
+        repair_state: "none".to_string(),
+        timing: crate::tools::ToolTiming {
+            proposed_at: timestamp.clone(),
+            normalized_at: None,
+            queued_at: None,
+            permission_requested_at: None,
+            permission_resolved_at: None,
+            started_at: None,
+            completed_at: Some(timestamp.clone()),
+        },
+        durations: crate::tools::ToolDurations {
+            normalization_ms: None,
+            queue_ms: None,
+            permission_wait_ms: None,
+            execution_ms: None,
+            total_ms: 0,
+        },
         permission: "allowed".to_string(),
         output: Some(json!({ "reason": "execution-error" })),
         error: Some(message.clone()),
@@ -6721,6 +6927,9 @@ fn tool_execution_error_result(
             status: "execution_failed".to_string(),
             tool: call.name.clone(),
             cause: "execution_failed".to_string(),
+            retryable: false,
+            attempt_id: attempt_id.clone(),
+            model_round_id: model_round_id.clone(),
             raw_error: Some(message),
             app_interpretation: "The tool call passed permission checks but failed after permission checks during execution.".to_string(),
             safe_suggested_next_step: "Inspect the structured failure cause and retry with corrected executable, arguments, or environment.".to_string(),
@@ -6735,7 +6944,7 @@ fn tool_execution_error_result(
                 ("toolCallId".to_string(), call.id.clone()),
             ]),
         }),
-        timestamp: chrono::Local::now().to_rfc3339(),
+        timestamp,
     }
 }
 
@@ -7213,7 +7422,7 @@ fn emit_runtime_status(
     )
 }
 
-fn emit_runtime_status_raw(
+pub(crate) fn emit_runtime_status_raw(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
     request_id: &str,
@@ -8137,6 +8346,8 @@ fn register_active_request(
 fn remove_active_request(inference: &InferenceState, request_id: &str) {
     let mut inner = inference.inner.lock().unwrap();
     inner.active_requests.remove(request_id);
+    drop(inner);
+    tools::clear_pending_tool_repairs_for_request(request_id);
 }
 
 fn steer_request(inference: &InferenceState, request_id: &str, text: &str) -> bool {
@@ -8254,6 +8465,33 @@ pub(crate) const SUBAGENT_EXECUTION_UNAVAILABLE_USER_DIRECT_MESSAGE: &str =
 
 pub(crate) fn inference_has_active_requests(inference: &InferenceState) -> bool {
     !inference.inner.lock().unwrap().active_requests.is_empty()
+}
+
+/// Active request ids that are chat-lane runs (prefix "chat-"): tool loops the
+/// task board does not own. Cancelling board work never reaches these, so the
+/// cancel path uses this to tell the user a live unbound run continues.
+pub(crate) fn active_unbound_chat_requests(inference: &InferenceState) -> Vec<String> {
+    inference
+        .inner
+        .lock()
+        .unwrap()
+        .active_requests
+        .keys()
+        .filter(|id| id.starts_with("chat-"))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn inference_request_is_active(
+    inference: &InferenceState,
+    request_id: &str,
+) -> bool {
+    inference
+        .inner
+        .lock()
+        .unwrap()
+        .active_requests
+        .contains_key(request_id)
 }
 
 #[cfg(test)]
@@ -8480,6 +8718,9 @@ fn route_supports_vision(
 }
 
 fn emit_token(app: &AppHandle, payload: &InferenceTokenPayload) -> CommandResult<()> {
+    if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
+        crate::task_board_store::record_stream_progress(paths.inner(), &payload.request_id);
+    }
     // TIMELINE-ORDER-001: stamp the per-run sequence so the frontend orders
     // assistant text against tool lifecycle events from the same run.
     let seq = crate::execution_stream::next_run_seq(&payload.request_id);
@@ -8493,11 +8734,13 @@ fn emit_token(app: &AppHandle, payload: &InferenceTokenPayload) -> CommandResult
 }
 
 fn emit_done(app: &AppHandle, payload: &InferenceDonePayload) -> CommandResult<()> {
+    crate::task_board_store::clear_stream_progress(&payload.request_id);
     app.emit(INFERENCE_DONE_EVENT, payload)
         .map_err(|error| CommandError::EventEmitFailed(error.to_string()))
 }
 
 fn emit_error(app: &AppHandle, payload: &InferenceErrorPayload) -> CommandResult<()> {
+    crate::task_board_store::clear_stream_progress(&payload.request_id);
     app.emit(INFERENCE_ERROR_EVENT, payload)
         .map_err(|error| CommandError::EventEmitFailed(error.to_string()))
 }
@@ -10492,6 +10735,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::EmbeddingFailed(message)
         | CommandError::TaskBoardFailed(message)
         | CommandError::SubagentExecutionUnavailable(message)
+        | CommandError::LegacyDelegatedUnsupported(message)
         | CommandError::CompactFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SlashCommandFailed(message)
@@ -10520,6 +10764,90 @@ mod tests {
     use super::*;
     use crate::tools::ToolTransportSource;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn session_working_root_is_injected_as_model_system_context() {
+        let root = std::path::Path::new(r"C:\projects\alpha");
+        let messages = with_session_working_root_context(
+            vec![
+                json!({ "role": "system", "content": "base" }),
+                json!({ "role": "user", "content": "inspect the project" }),
+            ],
+            root,
+            true,
+        );
+        assert_eq!(messages[1]["role"], "system");
+        let context = messages[1]["content"].as_str().unwrap();
+        assert!(context.contains(r"C:\projects\alpha"));
+        assert!(context.contains("project assigned to this session"));
+        assert!(context.contains("default root for relative file paths"));
+    }
+
+    // Chat-lane status bridge: live agentic tasks inject a system context
+    // listing them and directing the model at task_board_status; an empty
+    // (or terminal-only) board injects nothing.
+    #[test]
+    fn task_board_activity_is_injected_as_model_system_context() {
+        let unique = format!(
+            "cd-inference-board-context-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let paths = crate::paths::CodeDwellerPaths::from_roots(
+            base.join("data"),
+            "test".to_string(),
+            base.join("src"),
+        );
+        std::fs::create_dir_all(&paths.tasks).unwrap();
+
+        let seed = vec![json!({ "role": "system", "content": "base" })];
+        // Empty board: nothing injected.
+        let untouched = with_task_board_activity_context(seed.clone(), &paths);
+        assert_eq!(untouched.len(), 1);
+
+        let task = crate::task_board::TaskBoardTask {
+            id: "task-ctx-1".to_string(),
+            task_id: "task-ctx-1".to_string(),
+            description: "Repair the seven defects".to_string(),
+            status: crate::task_board::TaskStatus::Active,
+            created: "2026-07-16T00:00:00Z".to_string(),
+            source: "agentic-intake".to_string(),
+            host_message_id: None,
+            locked_at: None,
+            assigned_agent: Some("CODING".to_string()),
+            priority: None,
+            error: None,
+            task_type: None,
+            intake_status: None,
+            activation_policy: None,
+            completion_criteria: None,
+            context_injections: Vec::new(),
+            has_unread_activity: None,
+            agent_summary: None,
+            reviewer_notes: None,
+            rejection_history: Vec::new(),
+            phase_registry: None,
+            agentic: Some(Default::default()),
+            state_history: Vec::new(),
+            waiting_for_prerequisite: None,
+            last_evidence_fingerprint: None,
+            blocker_type: None,
+            review_retry: None,
+        };
+        crate::task_board::write_tasks(&paths, &[task]).unwrap();
+
+        let messages = with_task_board_activity_context(seed, &paths);
+        assert_eq!(messages.len(), 2);
+        let context = messages[1]["content"].as_str().unwrap();
+        assert!(context.contains("task-ctx-1"));
+        assert!(context.contains("task_board_status"));
+        assert!(context.contains("does NOT contain the work"));
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     // Per-model reasoning-effort catalog: each model exposes exactly its
     // provider-documented effort set, and the wire clamp resolves unsupported
@@ -11321,6 +11649,7 @@ mod tests {
             recoverable: None,
             structured_failure: None,
             timestamp: "2026-06-26T00:00:00Z".to_string(),
+            ..ToolExecutionResult::default()
         }
     }
 
@@ -11399,6 +11728,7 @@ mod tests {
                 recoverable: None,
                 structured_failure: None,
                 timestamp: "2026-06-30T23:51:24Z".to_string(),
+                ..ToolExecutionResult::default()
             },
             0,
             4_000,
@@ -11475,6 +11805,7 @@ mod tests {
                 recoverable: None,
                 structured_failure: None,
                 timestamp: "2026-07-01T00:43:52Z".to_string(),
+                ..ToolExecutionResult::default()
             },
             0,
             4_000,
@@ -11607,6 +11938,7 @@ mod tests {
                 recoverable: None,
                 structured_failure: None,
                 timestamp: "2026-06-27T00:00:00Z".to_string(),
+                ..ToolExecutionResult::default()
             },
             0,
             4_000,
@@ -11630,6 +11962,9 @@ mod tests {
                     status: "execution_failed".to_string(),
                     tool: "run_command".to_string(),
                     cause: "program_not_found".to_string(),
+                    retryable: false,
+                    attempt_id: "attempt-feedback-barrier".to_string(),
+                    model_round_id: "request-ws5".to_string(),
                     raw_error: Some("ERROR_FILE_NOT_FOUND".to_string()),
                     app_interpretation:
                         "The command was treated as a direct executable and was not found."
@@ -11644,6 +11979,7 @@ mod tests {
                     correlation_ids: BTreeMap::new(),
                 }),
                 timestamp: "2026-06-27T00:00:01Z".to_string(),
+                ..ToolExecutionResult::default()
             },
             1,
             4_000,
@@ -11685,6 +12021,7 @@ mod tests {
                 recoverable: None,
                 structured_failure: None,
                 timestamp: "2026-06-27T00:00:00Z".to_string(),
+                ..ToolExecutionResult::default()
             },
             0,
             4_000,
@@ -12594,6 +12931,7 @@ mod tests {
             recoverable: None,
             structured_failure: None,
             timestamp: "2026-06-18T00:00:00Z".to_string(),
+            ..crate::tools::ToolExecutionResult::default()
         }
     }
 
@@ -13105,7 +13443,14 @@ mod tests {
             guarded.prepared_tokens_before
                 >= tool_workspace_checkpoint_threshold(route.context_max())
         );
-        assert!(guarded.prepared_tokens_after < route.context_max());
+        assert!(
+            guarded.prepared_tokens_after < route.context_max(),
+            "prepared tokens after checkpoint ({}) must fit context max ({}) (before={}, messages={})",
+            guarded.prepared_tokens_after,
+            route.context_max(),
+            guarded.prepared_tokens_before,
+            estimate_payload_tokens(&guarded.prepared.messages),
+        );
         assert!(guarded.prepared_tokens_after < guarded.prepared_tokens_before);
         assert!(
             count_complete_tool_call_pairs(&guarded.prepared.messages)
@@ -13812,6 +14157,7 @@ mod tests {
             recoverable: None,
             structured_failure: None,
             timestamp: "2024-01-01T00:00:00Z".to_string(),
+            ..crate::tools::ToolExecutionResult::default()
         };
 
         // Budget is small enough to force truncation
@@ -13862,6 +14208,7 @@ mod tests {
             recoverable: Some(true),
             structured_failure: None,
             timestamp: "2026-06-22T00:00:00Z".to_string(),
+            ..crate::tools::ToolExecutionResult::default()
         };
 
         let content = model_facing_tool_result_content(&result, 4_000);

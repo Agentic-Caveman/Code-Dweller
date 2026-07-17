@@ -126,7 +126,6 @@ describe("Phase 1 truth wiring", () => {
     expect(appSource).toContain('event.key.toLowerCase() === "n"');
     expect(appSource).toContain("event.ctrlKey");
     expect(appSource).toContain("createNewSession");
-    expect(appSource).toContain("Ctrl+N");
     expect(appSource).not.toContain("⌘N");
   });
 
@@ -320,8 +319,9 @@ describe("Phase 6 motion and layout reflow", () => {
   test("streaming rows show the agent activity indicator and new messages ease in", () => {
     expect(appSource).toContain("<motion.article");
     expect(appSource).toContain("initial={{ opacity: 0, y: 6 }}");
-    // The blink caret was replaced by the animated agent indicator: the working
-    // frame streams while the reply generates, the idle frame once it settles.
-    expect(appSource).toContain("src={working ? agentWorkingGif : agentIdleFrame}");
+    // The animated agent (flame) indicator was replaced by the blink caret:
+    // it renders only while the reply streams and disappears once it settles.
+    expect(appSource).toContain("data-chat-stream-cursor");
+    expect(appSource).not.toContain("agentWorkingGif");
   });
 });

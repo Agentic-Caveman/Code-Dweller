@@ -16,6 +16,9 @@ use crate::{
     },
     paths::CodeDwellerPaths,
     pulse,
+    task_board_store::{
+        CancelledTaskSet, TaskAttempt, TaskBoardStore, TaskCancellationScope,
+    },
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -45,7 +48,12 @@ struct BindingRegistry {
 pub enum TaskStatus {
     Queued,
     Active,
-    Delegated,
+    /// A persisted run whose owning application process no longer exists.
+    Interrupted,
+    /// Read-only compatibility for legacy JSON. Import normalizes this state
+    /// to `Interrupted`; production code must never create it.
+    #[serde(rename = "delegated")]
+    LegacyDelegated,
     NeedsPlanningReview,
     PendingAgentReview,
     FailedPendingReview,
@@ -85,10 +93,10 @@ pub enum ActivationPolicy {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskStateTransition {
-    at: String,
-    from: TaskStatus,
-    to: TaskStatus,
-    by: Option<String>,
+    pub(crate) at: String,
+    pub(crate) from: TaskStatus,
+    pub(crate) to: TaskStatus,
+    pub(crate) by: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -171,6 +179,7 @@ pub struct BindingSnapshot {
 pub struct TaskBoardSnapshot {
     tasks: Vec<TaskBoardTask>,
     bindings: BindingSnapshot,
+    current_attempts: HashMap<String, TaskAttempt>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -227,10 +236,6 @@ fn now() -> String {
     Local::now().to_rfc3339()
 }
 
-fn active_tasks_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
-    paths.tasks.join("tasks.json")
-}
-
 fn archive_path(paths: &CodeDwellerPaths, task_id: &str) -> std::path::PathBuf {
     paths.tasks.join("archive").join(format!("{task_id}.json"))
 }
@@ -241,7 +246,7 @@ fn can_archive_task_status(status: &TaskStatus) -> bool {
     // blocked states — must remain archivable so no card is ever stuck.
     !matches!(
         status,
-        TaskStatus::Queued | TaskStatus::Active | TaskStatus::Delegated
+        TaskStatus::Queued | TaskStatus::Active
     )
 }
 
@@ -465,28 +470,124 @@ pub fn append_observation(
 }
 
 pub(crate) fn read_tasks(paths: &CodeDwellerPaths) -> CommandResult<Vec<TaskBoardTask>> {
-    let path = active_tasks_path(paths);
-    if !path.exists() {
-        return Ok(Vec::new());
+    TaskBoardStore::open(paths)?.list_tasks()
+}
+
+pub(crate) fn task_validation_root(
+    _paths: &CodeDwellerPaths,
+    task: &TaskBoardTask,
+) -> CommandResult<PathBuf> {
+    let configured = task
+        .agentic
+        .as_ref()
+        .and_then(|metadata| metadata.workspace_root.as_deref())
+        .filter(|root| !root.trim().is_empty())
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!(
+            "completed task {} has no persisted workspace root",
+            task.task_id
+        )))?;
+    let root = PathBuf::from(configured);
+    if !root.is_absolute() {
+        return Err(CommandError::TaskBoardFailed(format!(
+            "completed task {} has a relative workspace root",
+            task.task_id
+        )));
     }
-    let body = fs::read_to_string(&path).map_err(|error| {
-        CommandError::TaskBoardFailed(format!("read {}: {error}", path.display()))
-    })?;
-    serde_json::from_str::<Vec<TaskBoardTask>>(&body).map_err(|error| {
-        CommandError::TaskBoardFailed(format!("parse {}: {error}", path.display()))
+    let canonical = root.canonicalize().map_err(|error| CommandError::TaskBoardFailed(format!(
+        "completed task {} has an inaccessible workspace root: {error}",
+        task.task_id
+    )))?;
+    if !canonical.is_dir() {
+        return Err(CommandError::TaskBoardFailed(format!(
+            "completed task {} workspace root is not a directory",
+            task.task_id
+        )));
+    }
+    if canonical.to_string_lossy() != configured {
+        return Err(CommandError::TaskBoardFailed(format!(
+            "completed task {} workspace root is not canonical",
+            task.task_id
+        )));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn ensure_newly_completed_tasks_validated(
+    paths: &CodeDwellerPaths,
+    before: &[TaskBoardTask],
+    after: &[TaskBoardTask],
+) -> CommandResult<()> {
+    let mut completed_before = HashMap::<String, usize>::new();
+    for task in before.iter().filter(|task| task.status == TaskStatus::Completed) {
+        *completed_before.entry(task.task_id.clone()).or_default() += 1;
+    }
+    let mut completed_after = HashMap::<String, usize>::new();
+    for task in after.iter().filter(|task| task.status == TaskStatus::Completed) {
+        *completed_after.entry(task.task_id.clone()).or_default() += 1;
+    }
+    let newly_completed = completed_after
+        .iter()
+        .filter(|(task_id, count)| {
+            **count > completed_before.get(*task_id).copied().unwrap_or(0)
+        })
+        .map(|(task_id, _)| task_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let mut validated_workspaces = std::collections::HashSet::new();
+    // Only workflow tasks (agentic metadata) carry a persisted workspace root
+    // and mandatory validation; plain board/pulse tasks have no workspace to
+    // validate and must not be blocked from completing.
+    for task in after.iter().filter(|task| {
+        task.status == TaskStatus::Completed
+            && task.agentic.is_some()
+            && newly_completed.contains(task.task_id.as_str())
+    }) {
+        let root = task_validation_root(paths, task)?;
+        let workspace = crate::tool_loop::project_root_id(&root);
+        if validated_workspaces.insert(workspace) {
+            crate::tool_loop::ensure_mandatory_validation_current(paths, &root)
+                .map_err(|error| CommandError::TaskBoardFailed(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_tasks(paths: &CodeDwellerPaths, tasks: &[TaskBoardTask]) -> CommandResult<()> {
+    let next = tasks.to_vec();
+    mutate_tasks(paths, move |current| {
+        *current = next;
+        Ok(())
     })
 }
 
-pub(crate) fn write_tasks(paths: &CodeDwellerPaths, tasks: &[TaskBoardTask]) -> CommandResult<()> {
-    fs::create_dir_all(&paths.tasks)
-        .map_err(|error| CommandError::TaskBoardFailed(format!("create tasks dir: {error}")))?;
-    let path = active_tasks_path(paths);
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(tasks)
-            .map_err(|error| CommandError::TaskBoardFailed(format!("serialize tasks: {error}")))?,
-    )
-    .map_err(|error| CommandError::TaskBoardFailed(format!("write {}: {error}", path.display())))
+pub(crate) fn mutate_tasks<R>(
+    paths: &CodeDwellerPaths,
+    mutate: impl FnOnce(&mut Vec<TaskBoardTask>) -> CommandResult<R>,
+) -> CommandResult<R> {
+    TaskBoardStore::open(paths)?.mutate_tasks(|tasks| {
+        let mut legacy_before = std::collections::HashMap::<String, usize>::new();
+        for task in tasks.iter() {
+            if task.status == TaskStatus::LegacyDelegated {
+                *legacy_before.entry(task.task_id.clone()).or_default() += 1;
+            }
+        }
+        let result = mutate(tasks)?;
+        let mut legacy_after = std::collections::HashMap::<String, usize>::new();
+        for task in tasks.iter().filter(|task| task.status == TaskStatus::LegacyDelegated) {
+            *legacy_after.entry(task.task_id.clone()).or_default() += 1;
+        }
+        if let Some(task) = tasks.iter().find(|task| {
+            task.status == TaskStatus::LegacyDelegated
+                && legacy_after.get(&task.task_id).copied().unwrap_or(0)
+                    > legacy_before.get(&task.task_id).copied().unwrap_or(0)
+        }) {
+            return Err(CommandError::LegacyDelegatedUnsupported(format!(
+                "production task mutation attempted to persist legacy delegated status for {}",
+                task.task_id
+            )));
+        }
+        Ok(result)
+    })
 }
 
 pub(crate) fn emit_task_event(
@@ -640,9 +741,39 @@ pub fn task_board_snapshot(
     paths: State<'_, CodeDwellerPaths>,
     state: State<'_, TaskBoardState>,
 ) -> CommandResult<TaskBoardSnapshot> {
-    let tasks = read_tasks(&paths)?;
+    let store = TaskBoardStore::open(paths.inner())?;
+    let mut tasks = store.list_tasks()?;
+    for task in &mut tasks {
+        let Some(registry) = task.phase_registry.as_mut() else {
+            continue;
+        };
+        for row in store.load_workflow(&task.task_id)? {
+            let Some(phase) = registry.get_mut(&row.phase_id) else {
+                continue;
+            };
+            phase.description = row.description;
+            phase.depends_on = row.depends_on;
+            phase.state = serde_json::from_value(serde_json::Value::String(row.state))
+                .map_err(|error| {
+                    CommandError::TaskBoardFailed(format!(
+                        "parse workflow phase state for {}: {error}",
+                        phase.id
+                    ))
+                })?;
+        }
+    }
     let bindings = binding_snapshot(&state.bindings.lock().unwrap());
-    Ok(TaskBoardSnapshot { tasks, bindings })
+    let mut current_attempts = HashMap::new();
+    for task in &tasks {
+        if let Some(attempt) = store.latest_attempt_for_task(&task.task_id)? {
+            current_attempts.insert(task.task_id.clone(), attempt);
+        }
+    }
+    Ok(TaskBoardSnapshot {
+        tasks,
+        bindings,
+        current_attempts,
+    })
 }
 
 #[tauri::command]
@@ -651,6 +782,25 @@ pub fn task_board_get_observations(
     task_id: String,
 ) -> CommandResult<Vec<Value>> {
     read_observations(&paths, &task_id)
+}
+
+fn ensure_user_direct_subagent_preflight(source: &str, available: bool) -> CommandResult<()> {
+    if source == "user-direct" && !available {
+        return Err(CommandError::SubagentExecutionUnavailable(
+            crate::inference::SUBAGENT_EXECUTION_UNAVAILABLE_USER_DIRECT_MESSAGE.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_fresh_task_status_supported(status: TaskStatus) -> CommandResult<TaskStatus> {
+    if status == TaskStatus::LegacyDelegated {
+        return Err(CommandError::LegacyDelegatedUnsupported(
+            "fresh task creation cannot persist the legacy delegated status; use interrupted for recovered work"
+                .to_string(),
+        ));
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -665,22 +815,25 @@ pub fn task_board_create_task(
         .unwrap_or_else(|| "user-direct".to_string());
     // Authoritative pre-write gate for user-direct: require sub-agent execution
     // availability (role both OR complete separate subagent model+route). Reject
-    // with the exact typed failure before any tasks.json mutation so no stranded
+    // with the exact typed failure before any authoritative store mutation so no stranded
     // task record is left behind. Role "both" remains eligible.
     if source == "user-direct" {
         let sidecar = app.state::<crate::sidecar::LlamaSidecarState>();
         let inference = app.state::<crate::inference::InferenceState>();
         let status = crate::inference::inference_status_snapshot(&sidecar, &inference);
-        if !crate::inference::is_subagent_execution_available(&status) {
-            return Err(CommandError::SubagentExecutionUnavailable(
-                crate::inference::SUBAGENT_EXECUTION_UNAVAILABLE_USER_DIRECT_MESSAGE.to_string(),
-            ));
-        }
+        ensure_user_direct_subagent_preflight(
+            &source,
+            crate::inference::is_subagent_execution_available(&status),
+        )?;
     }
-    let mut tasks = read_tasks(&paths)?;
     let stamp = Local::now().format("%Y%m%d%H%M%S%3f").to_string();
     let task_id = format!("task-{stamp}");
-    let status = request.status.unwrap_or(TaskStatus::Queued);
+    let status = ensure_fresh_task_status_supported(request.status.unwrap_or(TaskStatus::Queued))?;
+    if status == TaskStatus::Completed {
+        return Err(CommandError::TaskBoardFailed(
+            "direct completed-task creation requires a persisted task workspace root".to_string(),
+        ));
+    }
     // Direct board adds go through TASK_BOARD_AGENT intake triage before they
     // are executor-eligible — never run under-specified work with default
     // criteria (Electron parity: source 'user-direct' ⇒ intakeStatus 'needed').
@@ -714,8 +867,7 @@ pub fn task_board_create_task(
         blocker_type: None,
         review_retry: None,
     };
-    tasks.push(task.clone());
-    write_tasks(&paths, &tasks)?;
+    TaskBoardStore::open(paths.inner())?.create_task(&task)?;
     emit_task_event(
         &app,
         &paths,
@@ -785,6 +937,106 @@ pub fn task_board_set_status(
     set_task_status_inner(&app, &paths, &task_id, status, by)
 }
 
+#[tauri::command]
+pub fn task_board_cancel(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    state: State<'_, TaskBoardState>,
+    task_id: String,
+    scope: TaskCancellationScope,
+    reason: Option<String>,
+) -> CommandResult<CancelledTaskSet> {
+    let reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("Cancelled by user");
+    let store = TaskBoardStore::open(paths.inner())?;
+    let cancelled = store.cancel_task_set(&task_id, scope, reason)?;
+    for request_id in &cancelled.request_ids {
+        crate::inference::inference_cancel_from_app(&app, request_id);
+    }
+    // Orchestration-split visibility: cancelling board work cannot reach a
+    // chat-lane tool loop (taskId: null). If one is live right now, say so —
+    // the audited session cancelled the parent while an unbound run kept
+    // editing the repository for another half hour, invisibly.
+    if let Some(inference) = app.try_state::<crate::inference::InferenceState>() {
+        let unbound = crate::inference::active_unbound_chat_requests(inference.inner());
+        if !unbound.is_empty() {
+            let _ = emit_task_event(
+                &app,
+                paths.inner(),
+                ExecutionEventType::PlanSurface,
+                json!({
+                    "kind": "unbound_run_survives_cancellation",
+                    "taskId": task_id,
+                    "activeChatRequests": unbound,
+                    "message": "Task cancellation does not stop the live chat-lane run. Use the chat Stop control to halt it.",
+                }),
+            );
+        }
+    }
+    for cancelled_task_id in &cancelled.task_ids {
+        let _ = release_task_binding_inner(
+            &app,
+            paths.inner(),
+            state.inner(),
+            cancelled_task_id,
+        );
+        emit_task_event(
+            &app,
+            paths.inner(),
+            ExecutionEventType::TaskCancelled,
+            json!({
+                "taskId": cancelled_task_id,
+                "rootTaskId": task_id,
+                "reason": reason,
+            }),
+        )?;
+    }
+    emit_board_updated(&app, paths.inner())?;
+    Ok(cancelled)
+}
+
+#[tauri::command]
+pub fn task_board_retry_interrupted(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    task_id: String,
+) -> CommandResult<TaskBoardTask> {
+    let task = TaskBoardStore::open(paths.inner())?
+        .retry_interrupted_task(&task_id)?
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    emit_board_updated(&app, paths.inner())?;
+    crate::task_executor::wake_task_from_app(
+        &app,
+        crate::task_executor::QueueWakeTrigger::TaskStateChanged,
+        "user retried interrupted task",
+        task_id,
+    );
+    Ok(task)
+}
+
+#[tauri::command]
+pub fn task_board_submit_interrupted_result(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    task_id: String,
+    summary: String,
+) -> CommandResult<TaskBoardTask> {
+    if summary.trim().is_empty() {
+        return Err(CommandError::TaskBoardFailed(
+            "a recovered result summary is required".to_string(),
+        ));
+    }
+    let task = TaskBoardStore::open(paths.inner())?
+        .submit_interrupted_result(&task_id, &summary)?
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+    emit_board_updated(&app, paths.inner())?;
+    crate::reviewer_lane::start_reviewer_for_task(&app, &task_id);
+    Ok(task)
+}
+
 /// Shared status-set path for the board command and every non-command surface
 /// (messaging bridge, future callers): one transition helper, phase recompute,
 /// events, and the pulse-finalization sweep via `emit_board_updated`.
@@ -797,19 +1049,19 @@ pub(crate) fn set_task_status_inner(
     status: TaskStatus,
     by: Option<String>,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let index = tasks
-        .iter()
-        .position(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    transition_task_status(&mut tasks[index], status.clone(), by);
-    let resumed = if status == TaskStatus::Completed {
-        crate::reviewer_lane::resume_tasks_waiting_on_prerequisite(&mut tasks, task_id)?
-    } else {
-        Vec::new()
-    };
-    let next = tasks[index].clone();
-    write_tasks(paths, &tasks)?;
+    let (next, resumed) = mutate_tasks(paths, |tasks| {
+        let index = tasks
+            .iter()
+            .position(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+        transition_task_status(&mut tasks[index], status.clone(), by);
+        let resumed = if status == TaskStatus::Completed {
+            crate::reviewer_lane::resume_tasks_waiting_on_prerequisite(tasks, task_id)?
+        } else {
+            Vec::new()
+        };
+        Ok((tasks[index].clone(), resumed))
+    })?;
     if is_binding_releasing_status(&status) {
         // Idempotent: already-unbound tasks are a no-op.
         if let Some(board_state) = app.try_state::<TaskBoardState>() {
@@ -836,6 +1088,75 @@ pub(crate) fn set_task_status_inner(
     }
     emit_board_updated(app, paths)?;
     Ok(next)
+}
+
+/// Spec §9.7 — one call reporting several plan-task transitions. Every
+/// transition is validated against the live board first; if any is invalid the
+/// batch commits nothing and the rejected entries are returned. Valid batches
+/// mutate atomically in one store transaction (the store's completion-
+/// validation gate still applies), then events/bindings/recompute run per task.
+pub(crate) fn apply_plan_transition_batch(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    transitions: &[(String, TaskStatus, Option<String>)],
+) -> CommandResult<serde_json::Value> {
+    let tasks = read_tasks(paths)?;
+    let mut rejected = Vec::new();
+    for (index, (task_id, to, _reason)) in transitions.iter().enumerate() {
+        match tasks.iter().find(|task| &task.task_id == task_id) {
+            None => rejected.push(json!({
+                "index": index,
+                "taskId": task_id,
+                "code": "task_not_found",
+            })),
+            Some(task) if task.status == *to => rejected.push(json!({
+                "index": index,
+                "taskId": task_id,
+                "code": "already_in_state",
+                "status": to,
+            })),
+            Some(_) => {}
+        }
+    }
+    if !rejected.is_empty() {
+        return Ok(json!({ "committed": false, "rejected": rejected }));
+    }
+    mutate_tasks(paths, |tasks| {
+        for (task_id, to, reason) in transitions {
+            let index = tasks
+                .iter()
+                .position(|candidate| &candidate.task_id == task_id)
+                .ok_or_else(|| {
+                    CommandError::TaskBoardFailed(format!("task not found: {task_id}"))
+                })?;
+            if let Some(reason) = reason.as_deref().filter(|reason| !reason.trim().is_empty()) {
+                tasks[index].reviewer_notes = Some(reason.to_string());
+            }
+            transition_task_status(&mut tasks[index], to.clone(), Some("plan_batch".to_string()));
+        }
+        Ok(())
+    })?;
+    for (task_id, to, _reason) in transitions {
+        if is_binding_releasing_status(to) {
+            if let Some(board_state) = app.try_state::<TaskBoardState>() {
+                let _ = release_task_binding_inner(app, paths, board_state.inner(), task_id)?;
+            }
+        }
+        if let Some(task) = read_tasks(paths)?
+            .into_iter()
+            .find(|task| &task.task_id == task_id)
+        {
+            try_recompute_phases(app, paths, &task);
+        }
+        emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::TaskStateChanged,
+            json!({ "taskId": task_id, "status": to, "via": "plan_transitions_batch" }),
+        )?;
+    }
+    emit_board_updated(app, paths)?;
+    Ok(json!({ "committed": true, "applied": transitions.len(), "rejected": [] }))
 }
 
 #[tauri::command]
@@ -919,15 +1240,15 @@ pub(crate) fn reject_task_inner(
     task_id: &str,
     reason: &str,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    let from = task.status.clone();
-    let outcome = apply_user_rejection(task, reason);
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
+    let (from, outcome, next) = mutate_tasks(paths, |tasks| {
+        let task = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+        let from = task.status.clone();
+        let outcome = apply_user_rejection(task, reason);
+        Ok((from, outcome, task.clone()))
+    })?;
     if is_binding_releasing_status(&outcome) {
         if let Some(board_state) = app.try_state::<TaskBoardState>() {
             let _ = release_task_binding_inner(app, paths, board_state.inner(), task_id)?;
@@ -1040,23 +1361,22 @@ pub fn task_board_grant_external_read(
     grants: State<'_, crate::external_read_grants::GrantRegistry>,
     task_id: String,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(&paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    // Record the approval scoped to (task, root) before flipping state.
-    let roots: Vec<String> = task
-        .agentic
-        .as_ref()
-        .map(|m| m.external_read_requests.clone())
-        .unwrap_or_default();
+    let (next, roots) = mutate_tasks(paths.inner(), |tasks| {
+        let task = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+        let roots = task
+            .agentic
+            .as_ref()
+            .map(|metadata| metadata.external_read_requests.clone())
+            .unwrap_or_default();
+        apply_external_read_grant(task)?;
+        Ok((task.clone(), roots))
+    })?;
     for root in &roots {
         grants.record_grant(&task_id, root);
     }
-    apply_external_read_grant(task)?;
-    let next = task.clone();
-    write_tasks(&paths, &tasks)?;
     emit_task_event(
         &app,
         &paths,
@@ -1081,22 +1401,22 @@ pub fn task_board_deny_external_read(
     task_id: String,
     reason: String,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(&paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    let roots: Vec<String> = task
-        .agentic
-        .as_ref()
-        .map(|m| m.external_read_requests.clone())
-        .unwrap_or_default();
+    let (next, roots) = mutate_tasks(paths.inner(), |tasks| {
+        let task = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+        let roots = task
+            .agentic
+            .as_ref()
+            .map(|metadata| metadata.external_read_requests.clone())
+            .unwrap_or_default();
+        apply_external_read_denial(task, &reason)?;
+        Ok((task.clone(), roots))
+    })?;
     for root in &roots {
         grants.record_denial(&task_id, root);
     }
-    apply_external_read_denial(task, &reason)?;
-    let next = task.clone();
-    write_tasks(&paths, &tasks)?;
     emit_task_event(
         &app,
         &paths,
@@ -1183,7 +1503,6 @@ pub(crate) fn task_bound(state: &TaskBoardState, task_id: &str) -> Option<String
 
 /// Apply the binding activation to a task record in memory: stamp the agent and
 /// lock time, and (only from `Queued`) transition to the activation status.
-/// CAVEMAN tasks activate to `Active`; worker subtasks activate to `Delegated`.
 /// Pure — no IO, no events — so the activation transition is unit-testable.
 pub(crate) fn activate_bound_task(
     task: &mut TaskBoardTask,
@@ -1208,20 +1527,6 @@ pub(crate) fn issue_binding_inner(
     issue_binding_with_activation(app, paths, state, agent_id, task_id, TaskStatus::Active)
 }
 
-/// Issue a binding for a worker sub-agent. Identical to `issue_binding_inner`
-/// except the activation transition is `Queued → Delegated` (one agent ⇒ one
-/// delegated subtask) instead of `Queued → Active`. Slice C: this prepares and
-/// binds work; the worker inference loop lands in Slice D.
-pub(crate) fn issue_subagent_binding_inner(
-    app: &AppHandle,
-    paths: &CodeDwellerPaths,
-    state: &TaskBoardState,
-    agent_id: &str,
-    task_id: &str,
-) -> CommandResult<BindingSnapshot> {
-    issue_binding_with_activation(app, paths, state, agent_id, task_id, TaskStatus::Delegated)
-}
-
 fn issue_binding_with_activation(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
@@ -1234,22 +1539,24 @@ fn issue_binding_with_activation(
     let task_id = task_id.to_string();
     reserve_binding(state, &agent_id, &task_id)?;
 
-    let mut tasks = read_tasks(&paths)?;
-    if let Some(task) = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-    {
+    let activated_task = match mutate_tasks(paths, |tasks| {
+        let task = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
         activate_bound_task(task, &agent_id, activation);
-    }
-    write_tasks(&paths, &tasks)?;
+        Ok(task.clone())
+    }) {
+        Ok(task) => task,
+        Err(error) => {
+            let mut registry = state.bindings.lock().unwrap();
+            registry.agent_to_task.remove(&agent_id);
+            registry.task_to_agent.remove(&task_id);
+            return Err(error);
+        }
+    };
 
-    // Check phase completion for the task we just activated
-    let activated_task = read_tasks(&paths)?
-        .into_iter()
-        .find(|t| t.task_id == task_id);
-    if let Some(task) = activated_task {
-        try_recompute_phases(app, paths, &task);
-    }
+    try_recompute_phases(app, paths, &activated_task);
 
     emit_task_event(
         app,
@@ -1349,16 +1656,25 @@ pub fn task_board_remove_task(
     board_state: State<'_, TaskBoardState>,
     task_id: String,
 ) -> CommandResult<TaskArchiveResult> {
-    let mut tasks = read_tasks(&paths)?;
-    let index = tasks
-        .iter()
-        .position(|candidate| candidate.task_id == task_id)
+    let mut task = TaskBoardStore::open(paths.inner())?
+        .get_task(&task_id)?
         .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    let mut task = tasks.remove(index);
     if !can_archive_task_status(&task.status) {
         return Err(CommandError::TaskBoardFailed(format!(
             "cannot remove active task: {task_id}"
         )));
+    }
+    let expected_status = task.status.clone();
+    // Archiving must not leave a live inference run (worker or reviewer)
+    // grinding against a task that is about to disappear — the audited
+    // session burned a full reviewer run that only discovered the archive at
+    // its final write. Cancel any in-flight attempt before the record goes.
+    if let Ok(Some(attempt)) =
+        TaskBoardStore::open(paths.inner()).and_then(|store| store.current_attempt_for_task(&task_id))
+    {
+        if let Some(request_id) = attempt.request_id.as_deref() {
+            crate::inference::inference_cancel_from_app(&app, request_id);
+        }
     }
     // Defensive: archiving a bound terminal task must leave no registry entry.
     let _ = release_task_binding_inner(&app, &paths, &board_state, &task_id)?;
@@ -1410,16 +1726,41 @@ pub fn task_board_remove_task(
         .agentic
         .as_ref()
         .and_then(|metadata| metadata.parent_task_id.clone());
-    if let Some(parent_id) = parent_id.as_deref() {
-        if let Some(parent) = tasks
-            .iter_mut()
-            .find(|candidate| candidate.task_id == parent_id)
-        {
-            phase_roster_remove(parent, &task_id);
+    let parent_on_board = match mutate_tasks(paths.inner(), |tasks| {
+        let index = tasks
+            .iter()
+            .position(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| {
+                CommandError::TaskBoardFailed(format!("task not found: {task_id}"))
+            })?;
+        if tasks[index].status != expected_status {
+            return Err(CommandError::TaskBoardFailed(format!(
+                "task changed while it was being archived: {task_id}"
+            )));
         }
-    }
-    write_tasks(&paths, &tasks)?;
-    if let Some(parent_id) = parent_id.as_deref() {
+        tasks.remove(index);
+        let mut parent_on_board = false;
+        if let Some(parent_id) = parent_id.as_deref() {
+            if let Some(parent) = tasks
+                .iter_mut()
+                .find(|candidate| candidate.task_id == parent_id)
+            {
+                phase_roster_remove(parent, &task_id);
+                parent_on_board = true;
+            }
+        }
+        Ok(parent_on_board)
+    }) {
+        Ok(parent_on_board) => parent_on_board,
+        Err(error) => {
+            let _ = fs::remove_file(&archive_path);
+            return Err(error);
+        }
+    };
+    // Archiving a child whose parent was already archived/removed is a normal
+    // cleanup action, not a phase event — recomputing against a missing parent
+    // would surface a spurious PHASE_RECOMPUTE_FAILED for every archive click.
+    if let Some(parent_id) = parent_id.as_deref().filter(|_| parent_on_board) {
         run_parent_phase_maintenance(&app, &paths, parent_id);
         crate::task_executor::wake_from_app(
             &app,
@@ -1939,6 +2280,8 @@ fn build_subtask(
     let needs_grant = crate::external_read_grants::task_needs_external_read_grant(task);
     let expected_deliverables = expected_deliverables_for_task(task, &resolved.output_root);
     let metadata = AgenticTaskMetadata {
+        title: Some(crate::agentic_plan::task_title(task)),
+        plan_node_id: Some(task.id.clone()),
         parent_task_id: Some(parent_task_id.to_string()),
         phase_id: Some(phase_id.to_string()),
         // The derived assignment from the canonical resolver — the board
@@ -2009,7 +2352,7 @@ pub(crate) fn phase_roster_remove(parent: &mut TaskBoardTask, task_id: &str) {
 }
 
 /// Build the dynamic phase registry from plan phases — plan-derived IDs,
-/// single-string `dependsOn`, empty dependent phases allowed. A phase with no
+/// fan-in `dependsOn`, empty dependent phases allowed. A phase with no
 /// dependency starts `Active`; a dependent phase starts `Waiting`. This is the
 /// real intake path; `initial_phase_registry()` is never called here.
 fn build_phase_registry(
@@ -2019,12 +2362,13 @@ fn build_phase_registry(
     let mut registry: PhaseRegistry = BTreeMap::new();
     for phase in phases {
         let id = phase.id.trim().to_string();
-        let depends_on = phase
+        let depends_on: Vec<String> = phase
             .depends_on
-            .as_ref()
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty());
-        let state = if depends_on.is_none() {
+            .iter()
+            .map(|dependency| dependency.trim().to_string())
+            .filter(|dependency| !dependency.is_empty())
+            .collect();
+        let state = if depends_on.is_empty() {
             PhaseState::Active
         } else {
             PhaseState::Waiting
@@ -2107,41 +2451,134 @@ pub(crate) fn create_planning_parse_failure_parent(
         planning_repair_context: repair_context,
         ..AgenticTaskMetadata::default()
     });
-    let parent_id = parent.task_id.clone();
-    let mut tasks = read_tasks(paths)?;
-    if let Some(existing) = tasks.iter_mut().find(|task| {
-        task.task_type.as_deref() == Some("agentic_parent")
-            && task.status == TaskStatus::NeedsPlanningReview
-            && task.description == description.trim()
-            && task
-                .agentic
-                .as_ref()
-                .and_then(|metadata| metadata.blocked_reason.as_deref())
-                == Some("plan_parse_error")
-    }) {
-        existing.intake_status = Some(TaskIntakeStatus::Failed);
-        existing.has_unread_activity = Some(true);
-        existing.error = parent.error.clone();
-        existing.reviewer_notes = parent.reviewer_notes.clone();
-        if let Some(existing_metadata) = existing.agentic.as_mut() {
-            existing_metadata.executable = Some(false);
-            existing_metadata.blocked_reason = Some("plan_parse_error".to_string());
-            existing_metadata.planning_repair_context = parent
-                .agentic
-                .as_ref()
-                .and_then(|metadata| metadata.planning_repair_context.clone());
-        } else {
-            existing.agentic = parent.agentic;
+    let parent_id = mutate_tasks(paths, |tasks| {
+        if let Some(existing) = tasks.iter_mut().find(|task| {
+            task.task_type.as_deref() == Some("agentic_parent")
+                && task.status == TaskStatus::NeedsPlanningReview
+                && task.description == description.trim()
+                && task
+                    .agentic
+                    .as_ref()
+                    .and_then(|metadata| metadata.blocked_reason.as_deref())
+                    == Some("plan_parse_error")
+        }) {
+            existing.intake_status = Some(TaskIntakeStatus::Failed);
+            existing.has_unread_activity = Some(true);
+            existing.error = parent.error.clone();
+            existing.reviewer_notes = parent.reviewer_notes.clone();
+            if let Some(existing_metadata) = existing.agentic.as_mut() {
+                existing_metadata.executable = Some(false);
+                existing_metadata.blocked_reason = Some("plan_parse_error".to_string());
+                existing_metadata.planning_repair_context = parent
+                    .agentic
+                    .as_ref()
+                    .and_then(|metadata| metadata.planning_repair_context.clone());
+            } else {
+                existing.agentic = parent.agentic.clone();
+            }
+            return Ok(existing.task_id.clone());
         }
-        let existing_id = existing.task_id.clone();
-        write_tasks(paths, &tasks)?;
-        emit_board_updated(app, paths)?;
-        return Ok(existing_id);
-    }
-    tasks.push(parent);
-    write_tasks(paths, &tasks)?;
+        let parent_id = parent.task_id.clone();
+        tasks.push(parent);
+        Ok(parent_id)
+    })?;
     emit_board_updated(app, paths)?;
     Ok(parent_id)
+}
+
+/// Spec §7.5 — automatic reopen on in-scope mutation. When a file inside a
+/// verified (completed) agentic task's declared deliverable scope changes,
+/// that task's verification is no longer trustworthy: flip it back to
+/// `pending_agent_review`, mark its evidence stale, and emit
+/// `planTaskReopened` with the invalidation cause. Tasks whose scope does not
+/// include the mutated file are untouched — this is scoped invalidation, not
+/// a workspace-wide reset.
+pub(crate) fn reopen_completed_tasks_touching(
+    app: &AppHandle,
+    paths: &CodeDwellerPaths,
+    mutated_path: &std::path::Path,
+) -> CommandResult<Vec<String>> {
+    let mutated = mutated_path.to_string_lossy().replace('\\', "/");
+    let mutated_name = mutated_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let reopened = mutate_tasks(paths, |tasks| {
+        let mut reopened = Vec::new();
+        for task in tasks.iter_mut() {
+            if task.status != TaskStatus::Completed {
+                continue;
+            }
+            let Some(metadata) = task.agentic.as_ref() else {
+                continue;
+            };
+            let in_scope = metadata
+                .expected_deliverables
+                .iter()
+                .map(|deliverable| deliverable.path.as_str())
+                .chain(metadata.deliverables.iter().map(|record| record.path.as_str()))
+                .any(|scope_path| {
+                    let scope = scope_path.replace('\\', "/");
+                    !scope.is_empty()
+                        && (mutated.ends_with(&scope)
+                            || scope.ends_with(&mutated)
+                            || (!mutated_name.is_empty() && scope.ends_with(&mutated_name)))
+                });
+            if !in_scope {
+                continue;
+            }
+            task.reviewer_notes = Some(format!(
+                "reopened: {mutated} changed after verification; prior evidence is stale"
+            ));
+            task.last_evidence_fingerprint = None;
+            transition_task_status(
+                task,
+                TaskStatus::PendingAgentReview,
+                Some("scope_mutation".to_string()),
+            );
+            reopened.push(task.task_id.clone());
+        }
+        Ok(reopened)
+    })?;
+    for task_id in &reopened {
+        let _ = emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::PlanSurface,
+            json!({
+                "kind": "planTaskReopened",
+                "taskId": task_id,
+                "cause": format!("in-scope mutation: {mutated}"),
+            }),
+        );
+    }
+    if !reopened.is_empty() {
+        emit_board_updated(app, paths)?;
+    }
+    Ok(reopened)
+}
+
+/// Stamp repair lineage onto freshly materialized task records: the failed
+/// planning-review card this plan replaces. Called by the planner after intake
+/// when the request carried `repairedFromTaskId`.
+pub(crate) fn stamp_repair_lineage(
+    paths: &CodeDwellerPaths,
+    task_ids: &[String],
+    repaired_from_task_id: &str,
+) -> CommandResult<()> {
+    if repaired_from_task_id.trim().is_empty() || task_ids.is_empty() {
+        return Ok(());
+    }
+    mutate_tasks(paths, |tasks| {
+        for task in tasks.iter_mut() {
+            if task_ids.iter().any(|id| id == &task.task_id) {
+                task.agentic
+                    .get_or_insert_with(Default::default)
+                    .repaired_from_task_id = Some(repaired_from_task_id.to_string());
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Stamp the backend-owned chat bubble id onto a set of task records so
@@ -2155,13 +2592,14 @@ pub(crate) fn stamp_host_message_id(
     if host_message_id.trim().is_empty() || task_ids.is_empty() {
         return Ok(());
     }
-    let mut tasks = read_tasks(paths)?;
-    for task in tasks.iter_mut() {
-        if task_ids.iter().any(|id| id == &task.task_id) {
-            task.host_message_id = Some(host_message_id.to_string());
+    mutate_tasks(paths, |tasks| {
+        for task in tasks.iter_mut() {
+            if task_ids.iter().any(|id| id == &task.task_id) {
+                task.host_message_id = Some(host_message_id.to_string());
+            }
         }
-    }
-    write_tasks(paths, &tasks)
+        Ok(())
+    })
 }
 
 /// CAVEMAN slot-0 task completion: store the run summary and move the task
@@ -2175,20 +2613,20 @@ pub(crate) fn submit_caveman_for_review_inner(
     task_id: &str,
     summary: &str,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    task.agent_summary = Some(summary.to_string());
-    task.has_unread_activity = Some(true);
-    transition_task_status(
-        task,
-        TaskStatus::PendingUserReview,
-        Some("CAVEMAN".to_string()),
-    );
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
+    let next = mutate_tasks(paths, |tasks| {
+        let task = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+        task.agent_summary = Some(summary.to_string());
+        task.has_unread_activity = Some(true);
+        transition_task_status(
+            task,
+            TaskStatus::PendingUserReview,
+            Some("CAVEMAN".to_string()),
+        );
+        Ok(task.clone())
+    })?;
     let _ = dissolve_binding_inner(app, paths, board_state, "CAVEMAN")?;
     emit_task_event(
         app,
@@ -2209,15 +2647,15 @@ pub(crate) fn fail_caveman_task_inner(
     task_id: &str,
     reason: &str,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
-    task.error = Some(reason.to_string());
-    transition_task_status(task, TaskStatus::Failed, Some("CAVEMAN".to_string()));
-    let next = task.clone();
-    write_tasks(paths, &tasks)?;
+    let next = mutate_tasks(paths, |tasks| {
+        let task = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| CommandError::TaskBoardFailed(format!("task not found: {task_id}")))?;
+        task.error = Some(reason.to_string());
+        transition_task_status(task, TaskStatus::Failed, Some("CAVEMAN".to_string()));
+        Ok(task.clone())
+    })?;
     let _ = dissolve_binding_inner(app, paths, board_state, "CAVEMAN")?;
     emit_task_event(
         app,
@@ -2236,6 +2674,10 @@ pub(crate) fn intake_validated_plan(
     paths: &CodeDwellerPaths,
     envelope: &PlanEnvelope,
 ) -> CommandResult<IntakeOutcome> {
+    let workspace_root = paths.source_root.to_string_lossy().to_string();
+    let mut normalized_envelope = envelope.clone();
+    crate::agentic_plan::ensure_stable_task_ids(&mut normalized_envelope);
+    let envelope = &normalized_envelope;
     // The single acceptance chokepoint (spec G3): parser/graph validation +
     // WS3 preflight + soul derivation. It runs before any materialization
     // below and, on failure, routes to needs_planning_review with zero
@@ -2245,11 +2687,15 @@ pub(crate) fn intake_validated_plan(
         Ok(resolved_plan) => resolved_plan,
         // Validation failure → one non-executable needs_planning_review parent.
         Err(validation) => {
-            let parent = needs_review_parent(envelope, &validation);
+            let mut parent = needs_review_parent(envelope, &validation);
+            if let Some(metadata) = parent.agentic.as_mut() {
+                metadata.workspace_root = Some(workspace_root.clone());
+            }
             let parent_id = parent.task_id.clone();
-            let mut tasks = read_tasks(paths)?;
-            tasks.push(parent);
-            write_tasks(paths, &tasks)?;
+            mutate_tasks(paths, |tasks| {
+                tasks.push(parent);
+                Ok(())
+            })?;
             return Ok(IntakeOutcome::NeedsPlanningReview {
                 parent_task_id: parent_id,
                 validation_codes: validation.codes(),
@@ -2275,7 +2721,10 @@ pub(crate) fn intake_validated_plan(
                     });
                 }
             };
-            let subtask = build_subtask(&parent_id, &phase_id, resolved_task, resolved);
+            let mut subtask = build_subtask(&parent_id, &phase_id, resolved_task, resolved);
+            if let Some(metadata) = subtask.agentic.as_mut() {
+                metadata.workspace_root = Some(workspace_root.clone());
+            }
             phase_subtasks
                 .entry(phase_id.clone())
                 .or_default()
@@ -2308,6 +2757,7 @@ pub(crate) fn intake_validated_plan(
     }
     parent.phase_registry = Some(registry);
     parent.agentic = Some(AgenticTaskMetadata {
+        workspace_root: Some(workspace_root),
         executable: Some(false),
         expected_deliverables: envelope
             .expected_deliverables
@@ -2317,10 +2767,11 @@ pub(crate) fn intake_validated_plan(
         ..AgenticTaskMetadata::default()
     });
 
-    let mut tasks = read_tasks(paths)?;
-    tasks.push(parent);
-    tasks.extend(subtasks);
-    write_tasks(paths, &tasks)?;
+    mutate_tasks(paths, |tasks| {
+        tasks.push(parent);
+        tasks.extend(subtasks);
+        Ok(())
+    })?;
 
     Ok(IntakeOutcome::Created {
         parent_task_id: parent_id,
@@ -2427,43 +2878,81 @@ pub(crate) fn register_phase_tasks(
     phase_id: &str,
     plan_tasks: &[ResolvedTaskPlan<'_>],
 ) -> CommandResult<Vec<String>> {
-    let mut tasks = read_tasks(paths)?;
-    let parent_host = tasks
-        .iter()
-        .find(|task| task.task_id == parent_task_id)
-        .and_then(|task| task.host_message_id.clone());
+    let parent = TaskBoardStore::open(paths)?
+        .get_task(parent_task_id)?
+        .ok_or_else(|| {
+            CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
+        })?;
+    let parent_host = parent.host_message_id.clone();
+    let workspace_root = parent
+        .agentic
+        .as_ref()
+        .and_then(|metadata| metadata.workspace_root.as_deref())
+        .filter(|root| !root.trim().is_empty())
+        .ok_or_else(|| CommandError::TaskBoardFailed(format!(
+            "parent {parent_task_id} has no persisted workspace root"
+        )))?;
+    let workspace_root = PathBuf::from(workspace_root);
+    if !workspace_root.is_absolute() {
+        return Err(CommandError::TaskBoardFailed(format!(
+            "parent {parent_task_id} has a relative workspace root"
+        )));
+    }
+    let workspace_root = workspace_root.canonicalize().map_err(|error| {
+        CommandError::TaskBoardFailed(format!(
+            "parent {parent_task_id} has an inaccessible workspace root: {error}"
+        ))
+    })?;
+    if !workspace_root.is_dir() {
+        return Err(CommandError::TaskBoardFailed(format!(
+            "parent {parent_task_id} workspace root is not a directory"
+        )));
+    }
+    let scoped_paths = paths.for_working_root(workspace_root.clone());
 
     // Build everything in memory first — a resolution failure writes nothing.
     let mut subtasks = Vec::new();
     for resolved_task in plan_tasks {
-        let resolved = resolve_task_inputs(resolved_task.plan, paths).map_err(|error| {
+        let resolved = resolve_task_inputs(resolved_task.plan, &scoped_paths).map_err(|error| {
             CommandError::TaskBoardFailed(format!("{}: {}", error.code(), error.message()))
         })?;
         let mut subtask = build_subtask(parent_task_id, phase_id, resolved_task, resolved);
         subtask.host_message_id = parent_host.clone();
+        if let Some(metadata) = subtask.agentic.as_mut() {
+            metadata.workspace_root = Some(workspace_root.to_string_lossy().to_string());
+        }
         subtasks.push(subtask);
     }
     let subtask_ids: Vec<String> = subtasks.iter().map(|task| task.task_id.clone()).collect();
 
-    let parent = tasks
-        .iter_mut()
-        .find(|task| task.task_id == parent_task_id)
-        .ok_or_else(|| {
-            CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
+    mutate_tasks(paths, |tasks| {
+        let parent = tasks
+            .iter_mut()
+            .find(|task| task.task_id == parent_task_id)
+            .ok_or_else(|| {
+                CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
+            })?;
+        let registry = parent.phase_registry.as_mut().ok_or_else(|| {
+            CommandError::TaskBoardFailed(format!(
+                "parent has no phase registry: {parent_task_id}"
+            ))
         })?;
-    let registry = parent.phase_registry.as_mut().ok_or_else(|| {
-        CommandError::TaskBoardFailed(format!("parent has no phase registry: {parent_task_id}"))
+        let phase = registry.get_mut(phase_id).ok_or_else(|| {
+            CommandError::TaskBoardFailed(format!("phase not found: {phase_id}"))
+        })?;
+        if !phase.tasks.is_empty() {
+            return Err(CommandError::TaskBoardFailed(format!(
+                "phase already populated: {phase_id}"
+            )));
+        }
+        phase.tasks.extend(subtask_ids.iter().cloned());
+        parent.review_retry = None;
+        if let Some(metadata) = parent.agentic.as_mut() {
+            metadata.phase_population_attempts.remove(phase_id);
+        }
+        tasks.extend(subtasks);
+        Ok(())
     })?;
-    let phase = registry
-        .get_mut(phase_id)
-        .ok_or_else(|| CommandError::TaskBoardFailed(format!("phase not found: {phase_id}")))?;
-    phase.tasks.extend(subtask_ids.iter().cloned());
-    parent.review_retry = None;
-    if let Some(metadata) = parent.agentic.as_mut() {
-        metadata.phase_population_attempts.remove(phase_id);
-    }
-    tasks.extend(subtasks);
-    write_tasks(paths, &tasks)?;
 
     emit_task_event(
         app,
@@ -2495,25 +2984,26 @@ pub(crate) fn complete_populated_phase(
     parent_task_id: &str,
     phase_id: &str,
 ) -> CommandResult<()> {
-    let mut tasks = read_tasks(paths)?;
-    let parent = tasks
-        .iter_mut()
-        .find(|task| task.task_id == parent_task_id)
-        .ok_or_else(|| {
-            CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
-        })?;
-    if let Some(phase) = parent
-        .phase_registry
-        .as_mut()
-        .and_then(|registry| registry.get_mut(phase_id))
-    {
-        phase.state = crate::agentic_types::PhaseState::Completed;
-    }
-    parent.review_retry = None;
-    if let Some(metadata) = parent.agentic.as_mut() {
-        metadata.phase_population_attempts.remove(phase_id);
-    }
-    write_tasks(paths, &tasks)?;
+    mutate_tasks(paths, |tasks| {
+        let parent = tasks
+            .iter_mut()
+            .find(|task| task.task_id == parent_task_id)
+            .ok_or_else(|| {
+                CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
+            })?;
+        if let Some(phase) = parent
+            .phase_registry
+            .as_mut()
+            .and_then(|registry| registry.get_mut(phase_id))
+        {
+            phase.state = crate::agentic_types::PhaseState::Completed;
+        }
+        parent.review_retry = None;
+        if let Some(metadata) = parent.agentic.as_mut() {
+            metadata.phase_population_attempts.remove(phase_id);
+        }
+        Ok(())
+    })?;
     emit_task_event(
         app,
         paths,
@@ -2542,68 +3032,64 @@ pub(crate) fn mark_phase_population_failed(
     phase_id: &str,
     reason: &str,
 ) -> CommandResult<()> {
-    let mut tasks = read_tasks(paths)?;
-    let parent = tasks
-        .iter_mut()
-        .find(|task| task.task_id == parent_task_id)
-        .ok_or_else(|| {
-            CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
-        })?;
-    let attempts = {
-        let metadata = parent
-            .agentic
-            .get_or_insert_with(AgenticTaskMetadata::default);
-        let counter = metadata
-            .phase_population_attempts
-            .entry(phase_id.to_string())
-            .or_insert(0);
-        *counter += 1;
-        *counter
-    };
-    let exhausted = attempts >= MAX_PHASE_POPULATION_ATTEMPTS;
-    let retry_delay = if exhausted {
-        parent.review_retry = None;
-        None
-    } else {
-        let delay_ms = 2_u64.saturating_pow(attempts).saturating_mul(2000);
-        let next_retry = chrono::Local::now() + chrono::Duration::milliseconds(delay_ms as i64);
-        parent.review_retry = Some(ReviewRetryState {
-            retry_count: attempts,
-            next_retry_ts: Some(next_retry.to_rfc3339()),
-            failure_class: Some(crate::reviewer_lane::classify_reviewer_inference_failure(
-                reason,
-            )),
-        });
-        Some(delay_ms)
-    };
-    parent.error = Some(format!(
-        "phase \"{phase_id}\" population failed (attempt {attempts}/{MAX_PHASE_POPULATION_ATTEMPTS}): {reason}"
-    ));
-    if exhausted {
-        // Cap reached: the phase becomes Blocked (user decision required) and
-        // the parent escalates to the triage section that has real exits,
-        // instead of camouflaging as a patient Queued card forever.
-        if let Some(phase) = parent
-            .phase_registry
-            .as_mut()
-            .and_then(|registry| registry.get_mut(phase_id))
-        {
-            phase.state = crate::agentic_types::PhaseState::Blocked;
+    let (attempts, exhausted, retry_delay, escalated) = mutate_tasks(paths, |tasks| {
+        let parent = tasks
+            .iter_mut()
+            .find(|task| task.task_id == parent_task_id)
+            .ok_or_else(|| {
+                CommandError::TaskBoardFailed(format!("parent not found: {parent_task_id}"))
+            })?;
+        let attempts = {
+            let metadata = parent
+                .agentic
+                .get_or_insert_with(AgenticTaskMetadata::default);
+            let counter = metadata
+                .phase_population_attempts
+                .entry(phase_id.to_string())
+                .or_insert(0);
+            *counter += 1;
+            *counter
+        };
+        let exhausted = attempts >= MAX_PHASE_POPULATION_ATTEMPTS;
+        let retry_delay = if exhausted {
+            parent.review_retry = None;
+            None
+        } else {
+            let delay_ms = 2_u64.saturating_pow(attempts).saturating_mul(2000);
+            let next_retry = chrono::Local::now()
+                + chrono::Duration::milliseconds(delay_ms as i64);
+            parent.review_retry = Some(ReviewRetryState {
+                retry_count: attempts,
+                next_retry_ts: Some(next_retry.to_rfc3339()),
+                failure_class: Some(
+                    crate::reviewer_lane::classify_reviewer_inference_failure(reason),
+                ),
+            });
+            Some(delay_ms)
+        };
+        parent.error = Some(format!(
+            "phase \"{phase_id}\" population failed (attempt {attempts}/{MAX_PHASE_POPULATION_ATTEMPTS}): {reason}"
+        ));
+        if exhausted {
+            if let Some(phase) = parent
+                .phase_registry
+                .as_mut()
+                .and_then(|registry| registry.get_mut(phase_id))
+            {
+                phase.state = crate::agentic_types::PhaseState::Blocked;
+            }
+            if let Some(metadata) = parent.agentic.as_mut() {
+                metadata.blocked_reason = Some(format!("phase_population_failed:{phase_id}"));
+            }
+            parent.has_unread_activity = Some(true);
+            transition_task_status(
+                parent,
+                TaskStatus::AwaitingUserReview,
+                Some("phase-population-exhausted".to_string()),
+            );
         }
-        if let Some(metadata) = parent.agentic.as_mut() {
-            metadata.blocked_reason = Some(format!("phase_population_failed:{phase_id}"));
-        }
-        parent.has_unread_activity = Some(true);
-        transition_task_status(
-            parent,
-            TaskStatus::AwaitingUserReview,
-            Some("phase-population-exhausted".to_string()),
-        );
-    }
-    // Below the cap the phase stays Active-empty so the wake-driven pending-
-    // population scan retries it; only the attempt counter and error advance.
-    let escalated = parent.clone();
-    write_tasks(paths, &tasks)?;
+        Ok((attempts, exhausted, retry_delay, parent.clone()))
+    })?;
     emit_task_event(
         app,
         paths,
@@ -2654,44 +3140,48 @@ pub(crate) fn retry_phase_population(
     paths: &CodeDwellerPaths,
     parent_task_id: &str,
 ) -> CommandResult<Option<TaskBoardTask>> {
-    let mut tasks = read_tasks(paths)?;
-    let Some(parent) = tasks.iter_mut().find(|task| task.task_id == parent_task_id) else {
+    let next = mutate_tasks(paths, |tasks| {
+        let Some(parent) = tasks
+            .iter_mut()
+            .find(|task| task.task_id == parent_task_id)
+        else {
+            return Ok(None);
+        };
+        let phase_id = match parent
+            .agentic
+            .as_ref()
+            .and_then(|metadata| metadata.blocked_reason.as_deref())
+            .and_then(|reason| reason.strip_prefix("phase_population_failed:"))
+        {
+            Some(phase_id) => phase_id.to_string(),
+            None => return Ok(None),
+        };
+        if let Some(phase) = parent
+            .phase_registry
+            .as_mut()
+            .and_then(|registry| registry.get_mut(&phase_id))
+        {
+            phase.state = crate::agentic_types::PhaseState::Active;
+        }
+        if let Some(metadata) = parent.agentic.as_mut() {
+            metadata.blocked_reason = None;
+            metadata.blocked_since = None;
+            metadata.blocked_pump_count = None;
+            metadata.stalled = None;
+            metadata.phase_population_attempts.remove(&phase_id);
+        }
+        parent.error = None;
+        parent.review_retry = None;
+        transition_task_status(
+            parent,
+            TaskStatus::Queued,
+            Some("user-retry-phase-population".to_string()),
+        );
+        Ok(Some(parent.clone()))
+    })?;
+    let Some(next) = next else {
         return Ok(None);
     };
-    let phase_id = match parent
-        .agentic
-        .as_ref()
-        .and_then(|metadata| metadata.blocked_reason.as_deref())
-        .and_then(|reason| reason.strip_prefix("phase_population_failed:"))
-    {
-        Some(phase_id) => phase_id.to_string(),
-        None => return Ok(None),
-    };
-    if let Some(phase) = parent
-        .phase_registry
-        .as_mut()
-        .and_then(|registry| registry.get_mut(&phase_id))
-    {
-        // Blocked is terminal for the recompute; the user retry is the one
-        // path that deliberately reopens it.
-        phase.state = crate::agentic_types::PhaseState::Active;
-    }
-    if let Some(metadata) = parent.agentic.as_mut() {
-        metadata.blocked_reason = None;
-        metadata.blocked_since = None;
-        metadata.blocked_pump_count = None;
-        metadata.stalled = None;
-        metadata.phase_population_attempts.remove(&phase_id);
-    }
-    parent.error = None;
-    parent.review_retry = None;
-    transition_task_status(
-        parent,
-        TaskStatus::Queued,
-        Some("user-retry-phase-population".to_string()),
-    );
-    let next = parent.clone();
-    write_tasks(paths, &tasks)?;
     emit_task_event(
         app,
         paths,
@@ -2746,6 +3236,7 @@ mod intake_tests {
 
     fn task(desc: &str) -> TaskPlan {
         TaskPlan {
+            id: format!("task_{}", uuid::Uuid::new_v4().simple()),
             description: desc.to_string(),
             completion_criteria: criteria("does the thing"),
             // G3: staffing derives from declared evidence kinds; read/search
@@ -2771,7 +3262,7 @@ mod intake_tests {
         PhasePlan {
             id: id.to_string(),
             description: format!("desc {id}"),
-            depends_on: depends_on.map(str::to_string),
+            depends_on: depends_on.into_iter().map(str::to_string).collect(),
             completion_criteria: criteria("phase criteria"),
             tasks,
         }
@@ -2874,6 +3365,28 @@ mod intake_tests {
     }
 
     #[test]
+    fn project_scoped_plan_stamps_worker_and_reviewer_working_root() {
+        let (base, paths) = temp_paths();
+        let project_root = base.join("selected-project");
+        fs::create_dir_all(&project_root).unwrap();
+        let scoped_paths = paths.for_working_root(project_root.clone());
+
+        intake_validated_plan(&scoped_paths, &valid_envelope()).unwrap();
+        let tasks = read_tasks(&paths).unwrap();
+        assert!(!tasks.is_empty());
+        for task in tasks {
+            assert_eq!(
+                task.agentic
+                    .as_ref()
+                    .and_then(|metadata| metadata.workspace_root.as_deref()),
+                Some(project_root.to_string_lossy().as_ref())
+            );
+        }
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn valid_plan_creates_dynamic_phase_registry_from_plan_phase_ids() {
         let (base, paths) = temp_paths();
         intake_validated_plan(&paths, &valid_envelope()).unwrap();
@@ -2893,8 +3406,8 @@ mod intake_tests {
         assert_eq!(registry["phase_discover"].state, PhaseState::Active);
         assert_eq!(registry["phase_build"].state, PhaseState::Waiting);
         assert_eq!(
-            registry["phase_build"].depends_on.as_deref(),
-            Some("phase_discover")
+            registry["phase_build"].depends_on,
+            vec!["phase_discover".to_string()]
         );
         let _ = fs::remove_dir_all(base);
     }
@@ -2962,15 +3475,23 @@ mod intake_tests {
     #[test]
     fn g3_materialized_subtask_carries_derived_soul_and_untouched_evidence() {
         let (base, paths) = temp_paths();
-        intake_validated_plan(&paths, &valid_envelope()).unwrap();
+        let plan = valid_envelope();
+        let expected_node_ids: std::collections::BTreeSet<_> = plan
+            .phases
+            .iter()
+            .flat_map(|phase| phase.tasks.iter().map(|task| task.id.clone()))
+            .collect();
+        intake_validated_plan(&paths, &plan).unwrap();
         let tasks = read_tasks(&paths).unwrap();
         let subtasks: Vec<_> = tasks
             .iter()
             .filter(|t| t.task_type.as_deref() == Some("agentic_subtask"))
             .collect();
         assert_eq!(subtasks.len(), 2);
+        let mut materialized_node_ids = std::collections::BTreeSet::new();
         for sub in subtasks {
             let meta = sub.agentic.as_ref().unwrap();
+            materialized_node_ids.insert(meta.plan_node_id.clone().unwrap());
             assert_eq!(
                 meta.soul_id.as_deref(),
                 Some(
@@ -2990,6 +3511,7 @@ mod intake_tests {
             );
             assert!(!meta.evidence_checks[0].satisfied);
         }
+        assert_eq!(materialized_node_ids, expected_node_ids);
         let _ = fs::remove_dir_all(base);
     }
 
@@ -3053,7 +3575,7 @@ mod intake_tests {
         let (base, paths) = temp_paths();
         let mut envelope = valid_envelope();
         // Dangling dependency — semantically invalid.
-        envelope.phases[1].depends_on = Some("phase_missing".to_string());
+        envelope.phases[1].depends_on = vec!["phase_missing".to_string()];
         let outcome = intake_validated_plan(&paths, &envelope).unwrap();
         let codes = match outcome {
             IntakeOutcome::NeedsPlanningReview {
@@ -3518,8 +4040,8 @@ mod intake_tests {
             std::path::Path::new(&resolved.output_root.path)
         ));
 
-        // Clear tasks file for next part of test
-        let _ = fs::remove_file(paths.tasks.join("tasks.json"));
+        // Clear authoritative task rows for the independent second scenario.
+        write_tasks(&paths, &[]).unwrap();
 
         // 2. Raw incident: empty inputs + omitted output
         let raw_envelope = PlanEnvelope {
@@ -3753,7 +4275,7 @@ mod intake_tests {
     }
 
     // Test G (restart safety) — grants are not persisted by design; the HELD
-    // STATUS is. Re-reading tasks.json (a restart) returns the held state, so
+        // STATUS is. Re-opening the SQLite store returns the held state, so
     // the task waits again for an explicit decision.
     #[test]
     fn ws5_held_state_survives_restart_as_waiting() {
@@ -3802,6 +4324,51 @@ mod intake_tests {
             .unwrap()
             .external_read_requests
             .is_empty());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn unavailable_user_direct_preflight_has_no_persistence_or_event_side_effect() {
+        let (base, paths) = temp_paths();
+        paths.ensure_directories().unwrap();
+        let tasks_before = read_tasks(&paths).unwrap();
+        let logs_before = fs::read_dir(&paths.logs).unwrap().count();
+
+        let error = ensure_user_direct_subagent_preflight("user-direct", false).unwrap_err();
+        assert!(matches!(error, CommandError::SubagentExecutionUnavailable(_)));
+        assert_eq!(read_tasks(&paths).unwrap().len(), tasks_before.len());
+        assert_eq!(fs::read_dir(&paths.logs).unwrap().count(), logs_before);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn fresh_and_direct_status_paths_reject_legacy_delegated_without_persisting_it() {
+        let (base, paths) = temp_paths();
+        paths.ensure_directories().unwrap();
+        let error = ensure_fresh_task_status_supported(TaskStatus::LegacyDelegated).unwrap_err();
+        assert!(matches!(error, CommandError::LegacyDelegatedUnsupported(_)));
+
+        let queued: TaskBoardTask = serde_json::from_value(json!({
+            "id":"task-status-guard",
+            "taskId":"task-status-guard",
+            "description":"guard status",
+            "status":"queued",
+            "created":"2026-01-01T00:00:00Z",
+            "source":"agentic-intake"
+        }))
+        .unwrap();
+        mutate_tasks(&paths, |tasks| {
+            tasks.push(queued);
+            Ok(())
+        })
+        .unwrap();
+        let error = mutate_tasks(&paths, |tasks| {
+            tasks[0].status = TaskStatus::LegacyDelegated;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(error, CommandError::LegacyDelegatedUnsupported(_)));
+        assert_eq!(read_tasks(&paths).unwrap()[0].status, TaskStatus::Queued);
         let _ = fs::remove_dir_all(base);
     }
 }
@@ -3933,7 +4500,7 @@ mod tests {
         ));
         assert!(!can_archive_task_status(&TaskStatus::Queued));
         assert!(!can_archive_task_status(&TaskStatus::Active));
-        assert!(!can_archive_task_status(&TaskStatus::Delegated));
+        assert!(!can_archive_task_status(&TaskStatus::Active));
     }
 
     #[test]
@@ -3963,7 +4530,7 @@ mod tests {
         assert!(is_binding_releasing_status(&TaskStatus::Cancelled));
         assert!(!is_binding_releasing_status(&TaskStatus::Queued));
         assert!(!is_binding_releasing_status(&TaskStatus::Active));
-        assert!(!is_binding_releasing_status(&TaskStatus::Delegated));
+        assert!(!is_binding_releasing_status(&TaskStatus::Active));
         assert!(!is_binding_releasing_status(&TaskStatus::PendingUserReview));
     }
 

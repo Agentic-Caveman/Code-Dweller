@@ -5,8 +5,8 @@ use crate::{
     paths::CodeDwellerPaths,
     sidecar::LlamaSidecarState,
     task_board::{
-        emit_board_updated, emit_task_event, held_binding, read_tasks, write_tasks,
-        ActivationPolicy, TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
+        emit_board_updated, emit_task_event, held_binding, read_tasks, ActivationPolicy,
+        TaskBoardState, TaskBoardTask, TaskIntakeStatus, TaskStatus,
     },
     task_executor::{self, TaskExecutorState},
 };
@@ -750,7 +750,7 @@ fn check_busy(
     }
     let has_active_task = gate_override.active_task.unwrap_or_else(|| {
         read_tasks(paths).unwrap_or_default().iter().any(|task| {
-            matches!(task.status, TaskStatus::Active | TaskStatus::Delegated)
+            task.status == TaskStatus::Active
                 && !is_probe_task(task)
         })
     });
@@ -820,8 +820,7 @@ fn queue_pulse_task(
         pulse.title,
         build_task_description(pulse, &behavior)
     );
-    let mut tasks = read_tasks(paths)?;
-    tasks.push(TaskBoardTask {
+    let task = TaskBoardTask {
         id: task_id.clone(),
         task_id: task_id.clone(),
         description,
@@ -856,8 +855,8 @@ fn queue_pulse_task(
         last_evidence_fingerprint: None,
         blocker_type: None,
         review_retry: None,
-    });
-    write_tasks(paths, &tasks)?;
+    };
+    crate::task_board_store::TaskBoardStore::open(paths)?.create_task(&task)?;
     emit_task_event(
         app,
         paths,
@@ -1458,7 +1457,7 @@ impl<Tz: chrono::TimeZone> LocalDateParts for chrono::DateTime<Tz> {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
-    use crate::task_board::{write_tasks, TaskBoardTask, TaskIntakeStatus};
+    use crate::task_board::{TaskBoardTask, TaskIntakeStatus};
     use std::{
         fs,
         path::PathBuf,
@@ -1567,7 +1566,7 @@ mod lifecycle_tests {
     }
 
     fn seed(paths: &CodeDwellerPaths, task: TaskBoardTask, pulse: Pulse, run: PulseRun) {
-        write_tasks(paths, &[task]).unwrap();
+        crate::task_board::write_tasks(paths, &[task]).unwrap();
         write_pulses(
             paths,
             &PulseStoreFile {

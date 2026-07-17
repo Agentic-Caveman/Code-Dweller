@@ -304,7 +304,7 @@ impl AutonomousState {
         }
     }
 
-    fn snapshot(&self) -> AutonomousStateSnapshot {
+    pub(crate) fn snapshot(&self) -> AutonomousStateSnapshot {
         let inner = self.inner.lock().unwrap();
         AutonomousStateSnapshot {
             enabled: inner.enabled,

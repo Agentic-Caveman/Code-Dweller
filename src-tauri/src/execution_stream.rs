@@ -934,6 +934,66 @@ fn is_durable_execution_event_value(value: &Value) -> bool {
     )
 }
 
+/// On-demand recovery of a tool call's full durable evidence from the daily
+/// execution logs. The frontend bounds its retained timeline state: rows
+/// outside the recent window keep only a lightweight summary plus the
+/// `toolCallId` payload reference, and re-fetch the heavy payloads
+/// (stdout/stderr, diff bodies, command evidence) here when the user expands
+/// an older entry. Scans newest-first, bounded to the most recent log files;
+/// returns `None` when the evidence has aged out of the logs.
+#[tauri::command]
+pub fn execution_tool_call_detail(
+    paths: tauri::State<'_, CodeDwellerPaths>,
+    tool_call_id: String,
+) -> CommandResult<Option<Value>> {
+    let tool_call_id = tool_call_id.trim().to_string();
+    if tool_call_id.is_empty() || tool_call_id.len() > 200 {
+        return Err(CommandError::SerializationFailed(
+            "invalid tool call id".to_string(),
+        ));
+    }
+    const MAX_LOG_FILES: usize = 30;
+    let mut log_files: Vec<std::path::PathBuf> = fs::read_dir(&paths.logs)
+        .map_err(|error| CommandError::SerializationFailed(format!("read logs dir: {error}")))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("execution-") && name.ends_with(".log"))
+                .unwrap_or(false)
+        })
+        .collect();
+    // Filenames embed the date (execution-YYYY-MM-DD.log): lexicographic sort
+    // descending is newest-first.
+    log_files.sort();
+    log_files.reverse();
+    for path in log_files.into_iter().take(MAX_LOG_FILES) {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        // The last matching toolExecuted line is authoritative for the row
+        // (repair loops can re-execute the same id).
+        let mut found: Option<Value> = None;
+        for line in raw.lines() {
+            if !line.contains(&tool_call_id) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let is_match = value.get("type").and_then(Value::as_str) == Some("toolExecuted")
+                && value.get("toolCallId").and_then(Value::as_str) == Some(tool_call_id.as_str());
+            if is_match {
+                found = Some(value);
+            }
+        }
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
 pub fn current_daily_log_path(paths: &CodeDwellerPaths) -> std::path::PathBuf {
     paths
         .logs

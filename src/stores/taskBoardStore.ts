@@ -3,6 +3,7 @@ import { listenExecutionEvents, type ExecutionEvent } from "../ipc/executionStre
 import { subAgentSnapshot, type AgentLaneRecord, type SubAgentSnapshot } from "../ipc/subAgents";
 import {
   taskBoardCreateTask,
+  taskBoardCancel,
   taskBoardDenyExternalRead,
   taskBoardExternalReadGrantHistory,
   taskBoardFailureDecision,
@@ -10,17 +11,21 @@ import {
   taskBoardGrantExternalRead,
   taskBoardIssueBinding,
   taskBoardRejectTask,
+  taskBoardRetryInterrupted,
   taskBoardRemoveTask,
   taskBoardSetStatus,
   taskBoardSnapshot,
   taskBoardStartTask,
+  taskBoardSubmitInterruptedResult,
   taskBoardVerifyTask,
   type BindingSnapshot,
   type CreateTaskRequest,
   type FailureLaneDecision,
   type ExternalReadGrantRecord,
   type TaskArchiveResult,
+  type TaskAttempt,
   type TaskBoardTask,
+  type TaskCancellationScope,
   type TaskStatus,
 } from "../ipc/taskBoard";
 
@@ -29,7 +34,7 @@ function browserTaskFixtures(): TaskBoardTask[] {
     browserTask("T-01", "Gate planning skill on send-path", "active", "3 steps - 1m elapsed"),
     browserTask("T-02", "Wire injector behind feature flag", "queued", "2 steps"),
     browserTask("T-03", "Verify cave path matches disk truth", "queued", "4 steps - blocks on T-01"),
-    browserTask("T-04", "Pulse: nightly memory compaction", "delegated", "every 24h - next 4:00"),
+    browserTask("T-04", "Pulse: nightly memory compaction", "interrupted", "interrupted - inspect or retry"),
     browserTask("T-00", "Trim FAFO bypass from inference", "completed", "5 steps - 4m 12s"),
   ];
 }
@@ -61,6 +66,7 @@ const TASK_BOARD_EVENTS = new Set([
 interface TaskBoardStore {
   tasks: TaskBoardTask[];
   bindings: BindingSnapshot;
+  currentAttempts: Record<string, TaskAttempt>;
   loading: boolean;
   lastError: string | null;
   eventRefreshCount: number;
@@ -79,6 +85,9 @@ interface TaskBoardStore {
   createTask: (request: CreateTaskRequest) => Promise<TaskBoardTask>;
   startTask: (taskId: string) => Promise<TaskBoardTask>;
   setStatus: (taskId: string, status: TaskStatus, by?: string) => Promise<TaskBoardTask>;
+  cancelTask: (taskId: string, scope: TaskCancellationScope, reason?: string) => Promise<string[]>;
+  retryInterrupted: (taskId: string) => Promise<TaskBoardTask>;
+  submitInterruptedResult: (taskId: string, summary: string) => Promise<TaskBoardTask>;
   verifyTask: (taskId: string) => Promise<TaskBoardTask>;
   rejectTask: (taskId: string, reason: string) => Promise<TaskBoardTask>;
   failureDecision: (taskId: string, decision: FailureLaneDecision) => Promise<TaskBoardTask>;
@@ -106,6 +115,7 @@ let subscribedUnlisten: (() => void) | null = null;
 export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
   tasks: [],
   bindings: { byAgent: { CAVEMAN: null } },
+  currentAttempts: {},
   loading: false,
   lastError: null,
   eventRefreshCount: 0,
@@ -124,6 +134,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
         set((state) => ({
           tasks: state.tasks.length > 0 ? state.tasks : browserTaskFixtures(),
           bindings: { byAgent: { CAVEMAN: "T-01" } },
+          currentAttempts: {},
           loading: false,
           lastError: null }));
       } else {
@@ -141,6 +152,7 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
       set({
         tasks: snapshot.tasks,
         bindings: snapshot.bindings,
+        currentAttempts: snapshot.currentAttempts,
         externalReadGrantHistory,
         loading: false,
         lastError: null });
@@ -209,6 +221,24 @@ export const useTaskBoardStore = create<TaskBoardStore>((set, get) => ({
 
   setStatus: async (taskId, status, by) => {
     const task = await taskBoardSetStatus(taskId, status, by);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  cancelTask: async (taskId, scope, reason) => {
+    const result = await taskBoardCancel(taskId, scope, reason);
+    await get().loadSnapshot();
+    return result.taskIds;
+  },
+
+  retryInterrupted: async (taskId) => {
+    const task = await taskBoardRetryInterrupted(taskId);
+    await get().loadSnapshot();
+    return task;
+  },
+
+  submitInterruptedResult: async (taskId, summary) => {
+    const task = await taskBoardSubmitInterruptedResult(taskId, summary);
     await get().loadSnapshot();
     return task;
   },

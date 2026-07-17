@@ -393,6 +393,30 @@ export const useCodeModeStore = create<CodeModeStore>((set, get) => ({
   loadWorkspace: async (preferredRoot) => {
     set({ loading: true, lastError: null });
     try {
+      if (preferredRoot === null) {
+        set({
+          workspaceRoot: null,
+          tree: null,
+          pendingDiffs: [],
+          appliedDiffs: [],
+          activeFilePath: null,
+          activeFileContent: "",
+          activeFilePreview: null,
+          activeFileObservation: null,
+          observedReads: {},
+          diffScope: null,
+          gitDiff: null,
+          gitDiffLoading: false,
+          gitDiffError: null,
+          gitStatus: null,
+          gitBranches: null,
+          gitBranchError: null,
+          gitBranchLoading: false,
+          loading: false,
+          lastError: null,
+        });
+        return;
+      }
       if (preferredRoot && hasTauriRuntime()) {
         await get().setWorkspaceRoot(preferredRoot, { persistSession: false });
         await get().setEditPolicy(useChatHistoryStore.getState().editPolicy, { persistSession: false });

@@ -122,7 +122,7 @@ describe("shouldUseAgenticPlanning", () => {
     expect(shouldUseAgenticPlanning({
       mode: "agentic",
       message: "build a benchmark html report from these json files",
-      tasks: [task({ taskType: "agentic_parent", status: "delegated" })],
+      tasks: [task({ taskType: "agentic_parent", status: "active" })],
     })).toBe(false);
     expect(shouldUseAgenticPlanning({
       mode: "agentic",
@@ -155,7 +155,7 @@ describe("buildTaskStateContext", () => {
       taskId: "parent-1",
       taskType: "agentic_parent",
       description: "Build the report",
-      status: "delegated",
+      status: "active",
       agentSummary: "Two of three subtasks done.",
     });
     const child = task({

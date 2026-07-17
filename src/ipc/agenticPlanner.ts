@@ -8,6 +8,7 @@ export const AGENTIC_PLANNER_COMMANDS = {
 /** Mirrors `agentic_planner::AgenticPlanOutcome` on the Rust side. */
 export type AgenticPlanOutcomeKind =
   | "created"
+  | "review_required"
   | "needs_planning_review"
   | "blocked"
   | "parse_failed"
@@ -22,6 +23,10 @@ export interface AgenticPlanRequest {
   hostMessageId: string;
   /** Source chat mode so the backend can choose the matching primary soul. */
   mode?: "agentic" | "code";
+  /** Session authority used by the backend to resolve the persisted project root. */
+  sessionId?: string;
+  /** Repair lineage: the failed planning-review task this request repairs. */
+  repairedFromTaskId?: string;
 }
 
 export interface AgenticPlanResponse {
@@ -38,6 +43,8 @@ export interface AgenticPlanResponse {
   repairedPlanChecksum: string | null;
   /** The `needs_planning_review` parent task id created/updated for a `parse_failed` outcome. */
   parentTaskId: string | null;
+  workflowId: string | null;
+  revisionId: string | null;
 }
 
 export function agenticPlanRequest(request: AgenticPlanRequest): Promise<AgenticPlanResponse> {
@@ -53,6 +60,8 @@ export interface AgenticPlanIntakeRequest {
   hostMessageId: string;
   /** Source chat mode so repair uses the matching primary soul. */
   mode?: "agentic" | "code";
+  /** Session authority used by the backend to resolve the persisted project root. */
+  sessionId?: string;
 }
 
 /**
@@ -70,6 +79,11 @@ export function describePlanResponse(response: AgenticPlanResponse): string {
     const tasks = `${response.taskCount} task${response.taskCount === 1 ? "" : "s"}`;
     const phases = `${response.phaseCount} phase${response.phaseCount === 1 ? "" : "s"}`;
     return `Created an agentic plan with ${tasks} across ${phases}. Work is queued on the Task Board.`;
+  }
+  if (response.outcome === "review_required") {
+    const tasks = `${response.taskCount} task${response.taskCount === 1 ? "" : "s"}`;
+    const phases = `${response.phaseCount} phase${response.phaseCount === 1 ? "" : "s"}`;
+    return `Prepared ${tasks} across ${phases}. Review the plan before execution.`;
   }
   const reason = response.reason?.trim() ? `: ${response.reason.trim()}` : ".";
   if (response.outcome === "needs_planning_review") {

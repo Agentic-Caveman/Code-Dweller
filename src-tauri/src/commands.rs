@@ -29,6 +29,9 @@ pub enum CommandError {
     /// User-direct (or equivalent) create rejected because sub-agent execution
     /// is unavailable. Wire code: SUBAGENT_EXECUTION_UNAVAILABLE.
     SubagentExecutionUnavailable(String),
+    /// Fresh production writes must never create the read-only legacy
+    /// `delegated` status. Wire code: LEGACY_DELEGATED_UNSUPPORTED.
+    LegacyDelegatedUnsupported(String),
     CompactFailed(String),
     SessionFailed(String),
     SlashCommandFailed(String),

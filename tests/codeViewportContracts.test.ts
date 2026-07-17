@@ -78,9 +78,9 @@ describe("Code Viewport git diff contracts", () => {
     const storeSource = readFileSync(new URL("../src/stores/codeModeStore.ts", import.meta.url), "utf8");
     const timelineStoreSource = readFileSync(new URL("../src/stores/toolTimelineStore.ts", import.meta.url), "utf8");
 
-    expect(backendSource).toContain('"git_status" => git_status(app, paths)');
-    expect(backendSource).toContain('"git_diff" => git_diff(app, paths, args)');
-    expect(backendSource).toContain('"git_branches" => git_branches(app, paths)');
+    expect(backendSource).toContain('"git_status" => git_status(app, paths, metadata)');
+    expect(backendSource).toContain('"git_diff" => git_diff(app, paths, args, metadata)');
+    expect(backendSource).toContain('"git_branches" => git_branches(app, paths, metadata)');
     expect(backendSource).toContain('"codeModeGitDiff"');
     expect(backendSource).toContain('"codeModeGitStatus"');
     expect(backendSource).toContain('"codeModeGitBranches"');
@@ -110,7 +110,12 @@ describe("Code Viewport git diff contracts", () => {
 
     expect(appSource).toContain('workspaceRoot && interactionMode === "code"');
     expect(viewportSource).toContain('interactionMode === "code" && codePendingDiffs.length > 0');
-    expect(viewportSource).toContain('status={diff.turnId?.startsWith("task-") ? "agentic ledger" : "applied"}');
+    // Agentic-ledger diffs carry their producing task id in the status label
+    // (not a flat "agentic ledger" string) so the user can tell which task
+    // wrote the change; plain code-mode diffs stay "applied".
+    expect(viewportSource).toContain(
+      'status={diff.turnId?.startsWith("task-") ? `task agent · ${diff.turnId.slice(0, 24)}…` : "applied"}',
+    );
   });
 });
 
