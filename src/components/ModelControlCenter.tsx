@@ -1042,7 +1042,7 @@ function LocalModelPanel() {
                   <div data-advanced-settings-panel className="grid grid-cols-2 gap-5 pt-1">
                     <div className="flex flex-col gap-3">
                       <SectionLabel>Performance</SectionLabel>
-                      <FieldNumber label="Parallel" value={Number(profile.parallel ?? 2)} min={1} max={16} step={1} onChange={(parallel) => updateProfile({ parallel: normalizeOptionalInteger(parallel, 1) })} />
+                      <FieldNumber label="Parallel" value={Number(profile.parallel ?? 4)} min={1} step={1} onChange={(parallel) => updateProfile({ parallel: normalizeOptionalInteger(parallel, 1) })} />
                       <SelectRow
                         label="Speculative"
                         value={profile.specType ?? "disabled"}
@@ -3192,7 +3192,7 @@ function RangeNumber({ label, value, min, max, step, onChange }: { label: string
   );
 }
 
-function FieldNumber({ label, value, min, max, step, onChange }: { label: string; value: number; min: number; max: number; step: number; onChange: (value: number) => void }) {
+function FieldNumber({ label, value, min, max, step, onChange }: { label: string; value: number; min: number; max?: number; step: number; onChange: (value: number) => void }) {
   return (
     <label className="grid grid-cols-[1fr_110px] items-center gap-3">
       <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">{label}</span>

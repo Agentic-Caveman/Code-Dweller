@@ -1205,6 +1205,10 @@ mod tests {
             ("path", json!("a.rs")),
             ("old_string", json!("[\"x\"]")),
             ("new_string", json!("[notes.md](http://notes.md)")),
+            (
+                "expectedBase",
+                json!({ "sha256": "fixture", "byteLength": 1 }),
+            ),
         ]);
         let before = input.clone();
         let outcome = repair_tool_call("edit_file", &mut input, &definition("edit_file"));

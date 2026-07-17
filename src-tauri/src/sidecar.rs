@@ -2590,6 +2590,7 @@ fn error_message(error: &CommandError) -> String {
         | CommandError::EmbeddingFailed(message)
         | CommandError::TaskBoardFailed(message)
         | CommandError::SubagentExecutionUnavailable(message)
+        | CommandError::LegacyDelegatedUnsupported(message)
         | CommandError::CompactFailed(message)
         | CommandError::SessionFailed(message)
         | CommandError::SlashCommandFailed(message)

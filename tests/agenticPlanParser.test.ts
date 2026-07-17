@@ -30,7 +30,7 @@ describe("buildPromotionAttachment", () => {
       "{",
       "\"id\": \"phase_1\",",
       "\"description\": \"short phase description\",",
-      "\"dependsOn\": null,",
+      "\"dependsOn\": [],",
       "\"tasks\": [",
       "{",
       "\"description\": \"what the worker does\",",

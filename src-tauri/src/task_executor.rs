@@ -7,7 +7,7 @@ use crate::{
     sub_agents::{spawn_sub_agent_inner, SpawnOutcome},
     task_board::{
         emit_board_updated, emit_task_event, held_binding, issue_binding_inner, normalize_agent,
-        read_tasks, task_bound, write_tasks, ActivationPolicy, TaskBoardState, TaskBoardTask,
+        mutate_tasks, read_tasks, task_bound, ActivationPolicy, TaskBoardState, TaskBoardTask,
         TaskIntakeStatus, TaskStatus,
     },
 };
@@ -519,14 +519,13 @@ fn subtask_gate(task: &TaskBoardTask, all_tasks: &[TaskBoardTask]) -> SubtaskGat
     if phase.state != PhaseState::Active {
         return SubtaskGate::Blocked("phase_not_active");
     }
-    // A dependent phase may only spawn once its dependency phase is complete.
-    if let Some(dep) = phase.depends_on.as_deref() {
-        let dependency_complete = registry
-            .get(dep)
-            .is_some_and(|d| d.state == PhaseState::Completed);
-        if !dependency_complete {
-            return SubtaskGate::Blocked("phase_dependency_incomplete");
-        }
+    // A fan-in phase may only spawn once every predecessor is complete.
+    if !phase.depends_on.iter().all(|dependency| {
+        registry
+            .get(dependency)
+            .is_some_and(|phase| phase.state == PhaseState::Completed)
+    }) {
+        return SubtaskGate::Blocked("phase_dependency_incomplete");
     }
     SubtaskGate::Eligible {
         agent_id: soul.to_string(),
@@ -584,13 +583,6 @@ pub(crate) fn pump_sub_agents(
 
         // Binding availability: one agent ⇒ one active task, one task ⇒ one
         // active agent. A busy agent or already-bound task stays queued.
-        if held_binding(board_state, &agent_id).is_some() {
-            persist_blocked_reason(app, paths, &task.task_id, "blocked_no_worker_slot");
-            summary
-                .skipped
-                .push((task.task_id.clone(), "agent_busy".to_string()));
-            continue;
-        }
         if task_bound(board_state, &task.task_id).is_some() {
             summary
                 .skipped
@@ -600,16 +592,52 @@ pub(crate) fn pump_sub_agents(
 
         match spawn_sub_agent_inner(app, paths, board_state, &task.task_id, &agent_id)? {
             SpawnOutcome::Spawned => {
-                executor_state.track_sub_agent(&task.task_id);
-                let _ = crate::agentic_runtime::start_worker_for_task(app, &task.task_id)?;
-                summary.spawned.push(task.task_id.clone());
+                match crate::agentic_runtime::start_worker_for_task(app, &task.task_id)? {
+                    crate::agentic_runtime::WorkerStartOutcome::Started => {
+                        executor_state.track_sub_agent(&task.task_id);
+                        summary.spawned.push(task.task_id.clone());
+                    }
+                    crate::agentic_runtime::WorkerStartOutcome::AlreadyRunning => {
+                        summary.skipped.push((
+                            task.task_id.clone(),
+                            "attempt_already_running".to_string(),
+                        ));
+                    }
+                    outcome => {
+                        if let Ok(store) = crate::task_board_store::TaskBoardStore::open(paths) {
+                            if let Ok(Some(attempt)) =
+                                store.current_attempt_for_task(&task.task_id)
+                            {
+                                let _ = store.finish_attempt(
+                                    &attempt.attempt_id,
+                                    "interrupted",
+                                    Some(TaskStatus::Interrupted),
+                                    Some("worker_start_failed"),
+                                    Some(&format!("worker start outcome: {outcome:?}")),
+                                );
+                            }
+                        }
+                        let _ = crate::task_board::release_task_binding_inner(
+                            app,
+                            paths,
+                            board_state,
+                            &task.task_id,
+                        );
+                        summary.skipped.push((
+                            task.task_id.clone(),
+                            format!("worker_start_{outcome:?}").to_ascii_lowercase(),
+                        ));
+                    }
+                }
             }
-            SpawnOutcome::BlockedNoWorkerSlot => {
-                persist_blocked_reason(app, paths, &task.task_id, "blocked_no_worker_slot");
-                summary
-                    .blocked
-                    .push((task.task_id.clone(), "blocked_no_worker_slot".to_string()));
-            }
+            SpawnOutcome::AlreadyClaimed => summary.skipped.push((
+                task.task_id.clone(),
+                "task_already_claimed".to_string(),
+            )),
+            SpawnOutcome::CapacityPending => summary.skipped.push((
+                task.task_id.clone(),
+                "waiting_for_route_capacity".to_string(),
+            )),
             SpawnOutcome::DependencyBlocked => {
                 persist_blocked_reason(
                     app,
@@ -689,22 +717,21 @@ fn update_blocked_tracking(
 /// flips `stalled` past the threshold so long-lived blocks are visually
 /// distinct. Best-effort — a write failure never breaks the pump pass.
 fn persist_blocked_reason(app: &AppHandle, paths: &CodeDwellerPaths, task_id: &str, reason: &str) {
-    let Ok(mut tasks) = read_tasks(paths) else {
-        return;
-    };
-    let Some(task) = tasks.iter_mut().find(|task| task.task_id == task_id) else {
-        return;
-    };
-    let Some(metadata) = task.agentic.as_mut() else {
-        return;
-    };
-    let (board_changed, newly_stalled) =
-        update_blocked_tracking(metadata, reason, chrono::Local::now().fixed_offset());
-    if newly_stalled {
-        task.has_unread_activity = Some(true);
-    }
-    match write_tasks(paths, &tasks) {
-        Ok(()) => {
+    match mutate_tasks(paths, |tasks| {
+        let Some(task) = tasks.iter_mut().find(|task| task.task_id == task_id) else {
+            return Ok(None);
+        };
+        let Some(metadata) = task.agentic.as_mut() else {
+            return Ok(None);
+        };
+        let (board_changed, newly_stalled) =
+            update_blocked_tracking(metadata, reason, chrono::Local::now().fixed_offset());
+        if newly_stalled {
+            task.has_unread_activity = Some(true);
+        }
+        Ok(Some((board_changed, newly_stalled)))
+    }) {
+        Ok(Some((board_changed, newly_stalled))) => {
             if newly_stalled {
                 let _ = emit_task_event(
                     app,
@@ -717,6 +744,7 @@ fn persist_blocked_reason(app: &AppHandle, paths: &CodeDwellerPaths, task_id: &s
                 let _ = emit_board_updated(app, paths);
             }
         }
+        Ok(None) => {}
         Err(error) => {
             eprintln!("[task_executor] persist blocked reason failed (non-fatal): {error:?}");
         }
@@ -896,7 +924,7 @@ mod slice_c_tests {
         PhaseRecord {
             id: id.to_string(),
             description: format!("phase {id}"),
-            depends_on: depends_on.map(str::to_string),
+            depends_on: depends_on.into_iter().map(str::to_string).collect(),
             tasks: tasks.iter().map(|t| t.to_string()).collect(),
             state,
         }
@@ -1085,8 +1113,8 @@ mod slice_c_tests {
     fn binding_activates_subtask_to_delegated() {
         let mut sub = subtask("sub-1", "parent-1", "phase_build", "CODING");
         assert_eq!(sub.status, TaskStatus::Queued);
-        activate_bound_task(&mut sub, "CODING", TaskStatus::Delegated);
-        assert_eq!(sub.status, TaskStatus::Delegated);
+        activate_bound_task(&mut sub, "CODING", TaskStatus::Active);
+        assert_eq!(sub.status, TaskStatus::Active);
         assert_eq!(sub.assigned_agent.as_deref(), Some("CODING"));
         assert!(sub.locked_at.is_some());
     }

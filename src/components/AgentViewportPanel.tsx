@@ -16,7 +16,6 @@ import {
   RotateCcw,
   Sparkles,
   Terminal,
-  UserRound,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -107,7 +106,7 @@ const EMPTY_ACTIVITY: Record<ViewportTabId, boolean> = {
 const STATUS_META: Record<TaskStatus, { label: string; icon: LucideIcon; color: string }> = {
   queued: { label: "Pending", icon: Clock, color: "var(--text-muted)" },
   active: { label: "Active", icon: Radio, color: "var(--mode-accent)" },
-  delegated: { label: "Delegated", icon: UserRound, color: "var(--accent-blue)" },
+  interrupted: { label: "Interrupted", icon: AlertTriangle, color: "var(--status-amber)" },
   needs_planning_review: { label: "Planning Review", icon: Clock, color: "var(--accent-gold)" },
   pending_agent_review: { label: "Pending Agent Review", icon: Clock, color: "var(--status-amber)" },
   failed_pending_review: { label: "Failure Triage", icon: AlertTriangle, color: "var(--status-red)" },
@@ -119,7 +118,7 @@ const STATUS_META: Record<TaskStatus, { label: string; icon: LucideIcon; color: 
   cancelled: { label: "Failed/Cancelled", icon: Circle, color: "var(--status-red)" },
 };
 
-const LIVE_STATUSES = new Set<TaskStatus>(["queued", "active", "delegated", "needs_planning_review"]);
+const LIVE_STATUSES = new Set<TaskStatus>(["queued", "active", "needs_planning_review"]);
 
 let codeViewportHydrationInFlightRoot: string | null | undefined;
 let codeViewportLastHydratedRoot: string | null | undefined;
@@ -872,7 +871,7 @@ function LiveDiffTab({
                 added={diff.added}
                 removed={diff.removed}
                 icon={Diff}
-                status={diff.turnId?.startsWith("task-") ? "agentic ledger" : "applied"}
+                status={diff.turnId?.startsWith("task-") ? `task agent · ${diff.turnId.slice(0, 24)}…` : "applied"}
                 actions={(
                   <>
                     <button

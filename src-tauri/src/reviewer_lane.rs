@@ -1713,6 +1713,9 @@ pub(crate) fn failure_class_str(class: InferenceFailureClass) -> &'static str {
         InferenceFailureClass::AuthenticationFailure => "authentication_failure",
         InferenceFailureClass::PermanentConfigurationError => "permanent_configuration_error",
         InferenceFailureClass::OutputBudgetExhausted => "output_budget_exhausted",
+        InferenceFailureClass::ReviewerVerdictParseFailure => {
+            "reviewer_verdict_parse_failure"
+        }
         InferenceFailureClass::Unknown => "unknown",
     }
 }
@@ -1725,10 +1728,10 @@ pub(crate) fn failure_class_str(class: InferenceFailureClass) -> &'static str {
 pub(crate) fn classify_reviewer_parse_failure(
     finish_reason: Option<&str>,
 ) -> InferenceFailureClass {
-    if finish_reason == Some("length") {
-        InferenceFailureClass::OutputBudgetExhausted
-    } else {
-        InferenceFailureClass::Unknown
+    match finish_reason {
+        Some("length") => InferenceFailureClass::OutputBudgetExhausted,
+        Some("stop") => InferenceFailureClass::ReviewerVerdictParseFailure,
+        _ => InferenceFailureClass::Unknown,
     }
 }
 
@@ -1758,6 +1761,7 @@ pub(crate) fn apply_reviewer_inference_failure_to_task(
         InferenceFailureClass::ProviderTransportFailure
         | InferenceFailureClass::RateLimit
         | InferenceFailureClass::Unknown
+        | InferenceFailureClass::ReviewerVerdictParseFailure
         | InferenceFailureClass::OutputBudgetExhausted => {
             // Budget exhaustion is deterministic for an identical request:
             // exactly one retry (which runs with a raised output budget), then
@@ -1862,24 +1866,31 @@ pub(crate) fn apply_reviewer_verdict_inner(
     app: &tauri::AppHandle,
     paths: &CodeDwellerPaths,
     task_id: &str,
+    attempt_id: &str,
     verdict: ReviewerVerdict,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = task_board::read_tasks(paths)?;
-    let task = tasks
-        .iter()
-        .find(|candidate| candidate.task_id == task_id)
-        .cloned()
+    let store = crate::task_board_store::TaskBoardStore::open(paths)?;
+    let task = store
+        .get_task(task_id)?
         .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
     let packet = load_reviewer_evidence_packet(paths, &task)?;
-    let outcome = apply_reviewer_verdict_to_tasks(
-        &mut tasks,
-        task_id,
-        verdict,
-        &packet.evidence_fingerprint,
-        &packet.readiness_report,
-        &packet.evidence,
-    )?;
-    task_board::write_tasks(paths, &tasks)?;
+    let outcome = store.record_reviewer_result(task_id, attempt_id, |tasks| {
+        apply_reviewer_verdict_to_tasks(
+            tasks,
+            task_id,
+            verdict,
+            &packet.evidence_fingerprint,
+            &packet.readiness_report,
+            &packet.evidence,
+        )
+    })?;
+    let Some(outcome) = outcome else {
+        return store.get_task(task_id)?.ok_or_else(|| {
+            CommandError::SubAgentFailed(format!(
+                "task disappeared after reviewer ownership changed: {task_id}"
+            ))
+        });
+    };
     crate::task_board::try_recompute_phases(app, paths, &outcome.task);
     emit_reviewer_events(app, paths, &outcome.events)?;
     task_board::emit_board_updated(app, paths)?;
@@ -1921,9 +1932,9 @@ pub(crate) fn apply_failure_lane_decision_inner(
             return Ok(parent);
         }
     }
-    let mut tasks = task_board::read_tasks(paths)?;
-    let outcome = apply_failure_lane_decision_to_tasks(&mut tasks, task_id, decision)?;
-    task_board::write_tasks(paths, &tasks)?;
+    let outcome = task_board::mutate_tasks(paths, |tasks| {
+        apply_failure_lane_decision_to_tasks(tasks, task_id, decision)
+    })?;
     crate::task_board::try_recompute_phases(app, paths, &outcome.task);
     emit_reviewer_events(app, paths, &outcome.events)?;
     task_board::emit_board_updated(app, paths)?;
@@ -2114,22 +2125,24 @@ fn defer_failure_lane_to_user(
     reason: &str,
 ) -> CommandResult<TaskBoardTask> {
     let sanitized = crate::agentic_evidence::sanitize_content(reason);
-    let mut tasks = task_board::read_tasks(paths)?;
-    let index = tasks
-        .iter()
-        .position(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    if tasks[index].status != TaskStatus::FailedPendingReview {
-        return Ok(tasks[index].clone());
-    }
-    tasks[index].reviewer_notes = Some(sanitized.clone());
-    transition_task_status(
-        &mut tasks[index],
-        TaskStatus::AwaitingUserReview,
-        Some(FAILURE_LANE_ACTOR.to_string()),
-    );
-    let next = tasks[index].clone();
-    task_board::write_tasks(paths, &tasks)?;
+    let next = task_board::mutate_tasks(paths, |tasks| {
+        let index = tasks
+            .iter()
+            .position(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| {
+                CommandError::SubAgentFailed(format!("task not found: {task_id}"))
+            })?;
+        if tasks[index].status != TaskStatus::FailedPendingReview {
+            return Ok(tasks[index].clone());
+        }
+        tasks[index].reviewer_notes = Some(sanitized.clone());
+        transition_task_status(
+            &mut tasks[index],
+            TaskStatus::AwaitingUserReview,
+            Some(FAILURE_LANE_ACTOR.to_string()),
+        );
+        Ok(tasks[index].clone())
+    })?;
     task_board::emit_task_event(
         app,
         paths,
@@ -2346,6 +2359,26 @@ pub(crate) fn start_reviewer_for_task(app: &tauri::AppHandle, task_id: &str) {
         if let Err(error) = run_reviewer_for_task_from_app(&app, &task_id).await {
             if let Some(paths) = app.try_state::<CodeDwellerPaths>() {
                 let reason = command_error_message(&error);
+                // A task that vanished (archived/cancelled) or left review
+                // mid-flight is stale work, not a failure: record a quiet
+                // skip instead of an error and never run failure recovery
+                // against a record that no longer exists.
+                if reason.contains("task not found")
+                    || reason.contains("not pending agent review")
+                {
+                    let _ = task_board::emit_task_event(
+                        &app,
+                        paths.inner(),
+                        ExecutionEventType::PlanSurface,
+                        json!({
+                            "kind": "reviewer_skipped_stale",
+                            "module": "reviewerLane",
+                            "taskId": task_id,
+                            "message": reason,
+                        }),
+                    );
+                    return;
+                }
                 let recovery_result = handle_reviewer_inference_failure_inner(
                     &app,
                     paths.inner(),
@@ -2456,11 +2489,32 @@ pub(crate) async fn run_reviewer_for_task_from_app(
             "task is not pending agent review: {task_id}"
         )));
     }
+    let store = crate::task_board_store::TaskBoardStore::open(paths.inner())?;
+    let attempt_id = store
+        .current_attempt_for_task(task_id)?
+        .map(|attempt| attempt.attempt_id)
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!(
+                "task has no current attempt for review: {task_id}"
+            ))
+        })?;
     let packet = load_reviewer_evidence_packet(paths.inner(), &task)?;
     let messages = build_reviewer_messages(paths.inner(), &task, &packet)?;
     let allowed_tools = reviewer_allowed_tools()?;
-    let tool_config = reviewer_tool_config(task_id, task.host_message_id.clone(), allowed_tools);
+    let tool_config = reviewer_tool_config(
+        task_id,
+        task.host_message_id.clone(),
+        task.agentic
+            .as_ref()
+            .and_then(|metadata| metadata.workspace_root.clone()),
+        allowed_tools,
+    );
     let request_id = format!("reviewer-{task_id}-{}", Uuid::new_v4());
+    if !store.register_review_request(task_id, &attempt_id, &request_id)? {
+        return Err(CommandError::SubAgentFailed(format!(
+            "reviewer attempt lost ownership before inference: {attempt_id}"
+        )));
+    }
     let result = inference::generate_internal(
         app,
         paths.inner(),
@@ -2488,7 +2542,17 @@ pub(crate) async fn run_reviewer_for_task_from_app(
     )
     .await;
 
-    match result {
+    let current = store.get_task(task_id)?.ok_or_else(|| {
+        CommandError::SubAgentFailed(format!("task disappeared during review: {task_id}"))
+    })?;
+    let still_owned = store
+        .current_attempt_for_task(task_id)?
+        .is_some_and(|attempt| attempt.attempt_id == attempt_id);
+    if !still_owned || current.status != TaskStatus::PendingAgentReview {
+        return Ok(current);
+    }
+
+    let reviewed = match result {
         Ok(outcome) => {
             let finish_reason = outcome.done.finish_reason.clone();
             let raw = outcome.generated_content;
@@ -2497,9 +2561,48 @@ pub(crate) async fn run_reviewer_for_task_from_app(
             });
             match parsed {
                 Ok(normalized) => {
-                    apply_reviewer_verdict_inner(app, paths.inner(), task_id, normalized)
+                    apply_reviewer_verdict_inner(
+                        app,
+                        paths.inner(),
+                        task_id,
+                        &attempt_id,
+                        normalized,
+                    )
                 }
                 Err(error) => {
+                    let status = inference::inference_status_snapshot(
+                        sidecar.inner(),
+                        inference_state.inner(),
+                    );
+                    let preview = sanitize_content(&raw)
+                        .chars()
+                        .take(240)
+                        .collect::<String>();
+                    let content_hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
+                    let retry_number = task
+                        .review_retry
+                        .as_ref()
+                        .map(|retry| retry.retry_count.saturating_add(1))
+                        .unwrap_or(1);
+                    let parser_error = command_error_message(&error);
+                    let _ = task_board::emit_task_event(
+                        app,
+                        paths.inner(),
+                        ExecutionEventType::ErrorOccurred,
+                        json!({
+                            "module": "reviewerLane",
+                            "code": "REVIEWER_VERDICT_PARSE_FAILURE",
+                            "finishReason": finish_reason.clone(),
+                            "parserValidationError": parser_error,
+                            "retryNumber": retry_number,
+                            "modelId": status.model_id,
+                            "route": status.route,
+                            "taskId": task_id,
+                            "attemptId": attempt_id,
+                            "outputPreview": preview,
+                            "contentHash": content_hash,
+                        }),
+                    );
                     handle_reviewer_inference_failure_inner(
                         app,
                         paths.inner(),
@@ -2528,7 +2631,18 @@ pub(crate) async fn run_reviewer_for_task_from_app(
                 },
             )
         }
+    }?;
+    if reviewed.status != TaskStatus::PendingAgentReview {
+        let attempt_status = if reviewed.status == TaskStatus::Completed
+            || reviewed.status == TaskStatus::PendingUserReview
+        {
+            "reviewed"
+        } else {
+            "review_closed"
+        };
+        let _ = store.finish_attempt(&attempt_id, attempt_status, None, None, None)?;
     }
+    Ok(reviewed)
 }
 
 fn failure_lane_tool_config() -> crate::inference::InferenceToolConfig {
@@ -2543,6 +2657,7 @@ fn failure_lane_tool_config() -> crate::inference::InferenceToolConfig {
 fn reviewer_tool_config(
     task_id: &str,
     host_message_id: Option<String>,
+    working_root: Option<String>,
     allowed_tools: Vec<String>,
 ) -> crate::inference::InferenceToolConfig {
     crate::inference::InferenceToolConfig {
@@ -2552,6 +2667,11 @@ fn reviewer_tool_config(
             task_id: Some(task_id.to_string()),
             request_id: None,
             tool_call_id: None,
+            model_round_id: None,
+            tool_batch_id: None,
+            attempt_id: None,
+            parent_attempt_id: None,
+            root_tool_call_id: None,
             host_message_id,
             session_id: None,
             autonomous_mode: Some(crate::autonomous::AutonomousMode::Autonomous),
@@ -2563,6 +2683,7 @@ fn reviewer_tool_config(
             allowed_tools: Some(allowed_tools.clone()),
             require_active_binding: false,
             interaction_mode: None,
+            working_root,
         }),
         allowed_tools,
     }
@@ -2589,13 +2710,32 @@ pub(crate) fn handle_reviewer_inference_failure_inner(
     task_id: &str,
     class: InferenceFailureClass,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = task_board::read_tasks(paths)?;
-    let index = tasks
-        .iter()
-        .position(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    let events = apply_reviewer_inference_failure_to_task(&mut tasks[index], class)?;
-    let task = tasks[index].clone();
+    let store = crate::task_board_store::TaskBoardStore::open(paths)?;
+    let attempt_id = store
+        .current_attempt_for_task(task_id)?
+        .map(|attempt| attempt.attempt_id)
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!(
+                "review failure has no owned attempt: {task_id}"
+            ))
+        })?;
+    let applied = store.record_reviewer_result(task_id, &attempt_id, |tasks| {
+        let index = tasks
+            .iter()
+            .position(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| {
+                CommandError::SubAgentFailed(format!("task not found: {task_id}"))
+            })?;
+        let events = apply_reviewer_inference_failure_to_task(&mut tasks[index], class)?;
+        Ok((tasks[index].clone(), events))
+    })?;
+    let Some((task, events)) = applied else {
+        return store.get_task(task_id)?.ok_or_else(|| {
+            CommandError::SubAgentFailed(format!(
+                "task disappeared after reviewer ownership changed: {task_id}"
+            ))
+        });
+    };
     let retry_count = task
         .review_retry
         .as_ref()
@@ -2606,7 +2746,6 @@ pub(crate) fn handle_reviewer_inference_failure_inner(
         .as_ref()
         .and_then(|retry| retry.next_retry_ts.as_ref())
         .map(|_| review_retry_delay_ms(retry_count));
-    task_board::write_tasks(paths, &tasks)?;
     crate::task_board::try_recompute_phases(app, paths, &task);
     emit_reviewer_events(app, paths, &events)?;
     task_board::emit_board_updated(app, paths)?;
@@ -2693,6 +2832,7 @@ mod tests {
         let config = reviewer_tool_config(
             "task-reviewer-tools",
             Some("host-message".to_string()),
+            Some("C:\\project".to_string()),
             allowed_tools.clone(),
         );
 
@@ -2702,6 +2842,7 @@ mod tests {
         assert_eq!(metadata.task_id.as_deref(), Some("task-reviewer-tools"));
         assert_eq!(metadata.host_message_id.as_deref(), Some("host-message"));
         assert_eq!(metadata.agent_id.as_deref(), Some(REVIEWER_SOUL));
+        assert_eq!(metadata.working_root.as_deref(), Some("C:\\project"));
         assert_eq!(metadata.allowed_tools, Some(config.allowed_tools));
         assert!(!metadata.require_active_binding);
     }
@@ -3477,7 +3618,7 @@ mod tests {
         );
         assert_eq!(
             classify_reviewer_parse_failure(Some("stop")),
-            InferenceFailureClass::Unknown
+            InferenceFailureClass::ReviewerVerdictParseFailure
         );
         assert_eq!(
             classify_reviewer_parse_failure(None),
@@ -3516,6 +3657,23 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("output_budget_exhausted"));
+    }
+
+    #[test]
+    fn verdict_parse_failure_exhaustion_enters_visible_failure_handling() {
+        let mut task = base_task("sub-parse", TaskStatus::PendingAgentReview);
+        for _ in 0..=MAX_REVIEW_INFERENCE_RETRIES {
+            apply_reviewer_inference_failure_to_task(
+                &mut task,
+                InferenceFailureClass::ReviewerVerdictParseFailure,
+            )
+            .unwrap();
+        }
+        assert_eq!(task.status, TaskStatus::FailedPendingReview);
+        assert!(task
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("reviewer_verdict_parse_failure")));
     }
 
     #[test]

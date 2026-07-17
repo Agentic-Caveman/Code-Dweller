@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -371,10 +371,56 @@ pub fn pending_diffs(
 
 #[tauri::command]
 pub fn applied_diffs(
-    _paths: State<'_, CodeDwellerPaths>,
+    paths: State<'_, CodeDwellerPaths>,
     state: State<'_, CodeModeState>,
 ) -> CommandResult<Vec<AppliedDiff>> {
-    Ok(state.applied_diffs.lock().unwrap().clone())
+    let records = state.applied_diffs.lock().unwrap().clone();
+    let root = require_root(&paths, &state)?;
+    Ok(aggregate_applied_diffs(&root, &records))
+}
+
+/// Collapse per-apply records into one entry per file. Line counts are the
+/// real session delta — earliest snapshot vs the file's current bytes — not a
+/// sum of every intermediate rewrite (which read as +13000/-12000 noise when a
+/// task agent repeatedly rewrote the same file).
+fn aggregate_applied_diffs(root: &Path, records: &[AppliedDiff]) -> Vec<AppliedDiff> {
+    let mut order: Vec<String> = Vec::new();
+    let mut first_by_path: HashMap<String, &AppliedDiff> = HashMap::new();
+    let mut last_by_path: HashMap<String, &AppliedDiff> = HashMap::new();
+    for record in records {
+        if !first_by_path.contains_key(&record.path) {
+            order.push(record.path.clone());
+            first_by_path.insert(record.path.clone(), record);
+        }
+        last_by_path.insert(record.path.clone(), record);
+    }
+    order
+        .into_iter()
+        .filter_map(|path| {
+            let first = first_by_path.get(&path)?;
+            let last = last_by_path.get(&path)?;
+            let original = fs::read(&first.snapshot_path).unwrap_or_default();
+            let current = path_inside_root(root, &path)
+                .ok()
+                .and_then(|target| fs::read(target).ok())
+                .unwrap_or_default();
+            let (added, removed) = diff_counts(
+                &String::from_utf8_lossy(&original),
+                &String::from_utf8_lossy(&current),
+            );
+            Some(AppliedDiff {
+                path: path.clone(),
+                snapshot_path: first.snapshot_path.clone(),
+                added,
+                removed,
+                turn_id: last.turn_id.clone(),
+                applied_at: last.applied_at.clone(),
+                existed: first.existed,
+                before_hash: first.before_hash.clone(),
+                after_hash: content_hash(&current),
+            })
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -671,12 +717,13 @@ pub fn applied_diff_preview(
     path: String,
 ) -> CommandResult<AppliedDiffPreview> {
     let root = require_root(&paths, &state)?;
+    // Earliest record for the path: the preview is the cumulative session
+    // diff (session baseline → current file), not just the last rewrite.
     let applied = state
         .applied_diffs
         .lock()
         .unwrap()
         .iter()
-        .rev()
         .find(|diff| diff.path == path)
         .cloned()
         .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
@@ -730,14 +777,19 @@ pub fn undo_all_applied_diffs(
     state: State<'_, CodeModeState>,
 ) -> CommandResult<WorkspaceTree> {
     let root = require_root(&paths, &state)?;
+    // One undo per file: undo_applied_diff_inner restores the session baseline
+    // and drops every record for the path, so duplicate paths would error.
+    let mut seen = std::collections::HashSet::new();
     let paths_to_undo = state
         .applied_diffs
         .lock()
         .unwrap()
         .iter()
+        .rev()
         .map(|diff| diff.path.clone())
+        .filter(|path| seen.insert(path.clone()))
         .collect::<Vec<_>>();
-    for path in paths_to_undo.into_iter().rev() {
+    for path in paths_to_undo {
         undo_applied_diff_inner(&app, &paths, &state, &root, &path)?;
     }
     build_tree(&root, &state.pending_diffs.lock().unwrap())
@@ -778,7 +830,10 @@ pub fn workspace_git_checkout_branch(
     branch_name: String,
 ) -> CommandResult<WorkspaceGitStatus> {
     let root = require_root(&paths, &state)?;
-    checkout_branch_at(&root, &branch_name)
+    let status = checkout_branch_at(&root, &branch_name)?;
+    crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_checkout_branch")
+        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -788,7 +843,10 @@ pub fn workspace_git_create_and_checkout_branch(
     branch_name: String,
 ) -> CommandResult<WorkspaceGitStatus> {
     let root = require_root(&paths, &state)?;
-    create_and_checkout_branch_at(&root, &branch_name)
+    let status = create_and_checkout_branch_at(&root, &branch_name)?;
+    crate::tool_loop::invalidate_validation_after_mutation(&paths, &root, "workspace_git_create_and_checkout_branch")
+        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    Ok(status)
 }
 
 pub(crate) fn current_root(
@@ -851,9 +909,26 @@ pub(crate) fn path_inside_root(root: &Path, relative: &str) -> CommandResult<Pat
     Ok(candidate)
 }
 
+/// Strip the Windows extended-length prefix (`\\?\` / `\\?\UNC\`) so paths
+/// canonicalized by different callers compare equal. Callers mix plain and
+/// `\\?\`-prefixed absolute paths for the same file; without this, applied-diff
+/// records are keyed under `//?/E:/...` strings that no lookup ever matches.
+fn strip_extended_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 fn normalize_relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
+    let root = strip_extended_prefix(root);
+    let path = strip_extended_prefix(path);
+    path.strip_prefix(&root)
+        .unwrap_or(&path)
         .to_string_lossy()
         .replace('\\', "/")
 }
@@ -1126,12 +1201,26 @@ pub(crate) fn apply_workspace_edit(
     let old_content = String::from_utf8_lossy(&old_bytes);
     let (added, removed) = diff_counts(&old_content, &new_content);
     let snapshot_path = write_content_snapshot(paths, &relative, &old_bytes)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| CommandError::ToolFailed(format!("create parent: {error}")))?;
-    }
-    fs::write(target, new_content.as_bytes())
-        .map_err(|error| CommandError::ToolFailed(format!("write workspace edit: {error}")))?;
+    let expected = if existed {
+        Some(crate::tool_loop::file_identity(target)
+            .map_err(|error| CommandError::ToolFailed(error.to_string()))?)
+    } else {
+        None
+    };
+    let transaction_store = paths.cache.join("tool-loop").join("transactions");
+    crate::tool_loop::commit_file_bytes(
+        &transaction_store,
+        target,
+        new_content.as_bytes().to_vec(),
+        expected.as_ref(),
+        !existed,
+    )
+    .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    crate::tool_loop::invalidate_validation_after_mutation(paths, root, "code_mode_apply_workspace_edit")
+        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    // Spec §7.5: a verified task whose deliverable scope covers this file is
+    // no longer verified once the file changes.
+    let _ = crate::task_board::reopen_completed_tasks_touching(app, paths, target);
     let applied = AppliedDiff {
         path: relative.clone(),
         snapshot_path: snapshot_path.to_string_lossy().to_string(),
@@ -1171,17 +1260,27 @@ fn undo_applied_diff_inner(
     root: &Path,
     path: &str,
 ) -> CommandResult<AppliedDiff> {
-    let applied = {
-        let applied = state.applied_diffs.lock().unwrap();
-        let index = applied
+    // Undo restores the session baseline: the EARLIEST snapshot for the path.
+    // The conflict check uses the LATEST record — the current bytes must still
+    // match the last recorded write or an external edit would be destroyed.
+    let (applied, latest) = {
+        let records = state.applied_diffs.lock().unwrap();
+        let earliest = records
             .iter()
-            .rposition(|diff| diff.path == path)
+            .find(|diff| diff.path == path)
+            .cloned()
             .ok_or_else(|| CommandError::ToolFailed(format!("applied diff not found: {path}")))?;
-        applied[index].clone()
+        let latest = records
+            .iter()
+            .rev()
+            .find(|diff| diff.path == path)
+            .cloned()
+            .expect("earliest record implies at least one match");
+        (earliest, latest)
     };
     let target = path_inside_root(root, &applied.path)?;
     let current_bytes = fs::read(&target).unwrap_or_default();
-    if applied_undo_conflicts(&applied, &current_bytes) {
+    if applied_undo_conflicts(&latest, &current_bytes) {
         return Err(CommandError::ToolFailed(format!(
             "refusing to undo {} because it changed after the recorded write",
             applied.path
@@ -1190,25 +1289,28 @@ fn undo_applied_diff_inner(
     let snapshot_bytes = fs::read(&applied.snapshot_path)
         .map_err(|error| CommandError::ToolFailed(format!("read applied snapshot: {error}")))?;
     if applied.existed {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| CommandError::ToolFailed(format!("create parent: {error}")))?;
-        }
-        fs::write(&target, snapshot_bytes).map_err(|error| {
-            CommandError::ToolFailed(format!("restore applied snapshot: {error}"))
-        })?;
+        let expected = crate::tool_loop::file_identity(&target)
+            .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+        let transaction_store = paths.cache.join("tool-loop").join("transactions");
+        crate::tool_loop::commit_file_bytes(
+            &transaction_store,
+            &target,
+            snapshot_bytes,
+            Some(&expected),
+            false,
+        )
+        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
     } else if target.exists() {
         fs::remove_file(&target).map_err(|error| {
             CommandError::ToolFailed(format!("remove new file on undo: {error}"))
         })?;
     }
+    crate::tool_loop::invalidate_validation_after_mutation(paths, root, "code_mode_undo_workspace_edit")
+        .map_err(|error| CommandError::ToolFailed(error.to_string()))?;
+    // The file is back at its session baseline — every apply record for the
+    // path is now history, not just the one whose snapshot was restored.
     let mut records = state.applied_diffs.lock().unwrap();
-    let current_index = records
-        .iter()
-        .position(|record| record.snapshot_path == applied.snapshot_path);
-    if let Some(current_index) = current_index {
-        records.remove(current_index);
-    }
+    records.retain(|record| record.path != applied.path);
     drop(records);
     emit_code_mode_event(
         app,

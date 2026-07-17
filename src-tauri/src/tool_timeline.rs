@@ -220,6 +220,11 @@ pub struct ToolCall {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Frontend retention bound dropped this row's heavy payloads; the full
+    /// record remains in the execution logs, re-fetchable by `toolCallId` via
+    /// `execution_tool_call_detail`. Additive optional field — schema stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_pruned: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +561,21 @@ pub fn build_target_view(tool_name: &str, args: &BTreeMap<String, Value>) -> Too
 
 fn build_target_view_inner(tool_name: &str, args: &BTreeMap<String, Value>) -> ToolTargetView {
     match tool_name {
+        "validate_project" => {
+            let command_preview = args
+                .get("validationCommandPreview")
+                .and_then(|value| serde_json::to_string(value).ok())
+                .or_else(|| {
+                    args.get("validationConfigurationError")
+                        .and_then(|value| serde_json::to_string(value).ok())
+                })
+                .map(|value| redact_and_cap(&value, MAX_COMMAND_PREVIEW_CHARS, true));
+            ToolTargetView {
+                command_preview,
+                summary: "Validate project with manifest commands".to_string(),
+                ..Default::default()
+            }
+        }
         "read_file"
         | "read_file_range"
         | "read_around_match"
@@ -867,6 +887,7 @@ mod tests {
                         }),
                         started_at: Some("2026-06-09T10:00:00Z".to_string()),
                         updated_at: Some("2026-06-09T10:00:01Z".to_string()),
+                        detail_pruned: None,
                     }],
                 },
             ],

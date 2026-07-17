@@ -11,6 +11,8 @@
 
 use crate::agentic_types::CompletionCriteria;
 use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
@@ -102,8 +104,8 @@ pub struct PhasePlan {
     pub id: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
-    pub depends_on: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_dependencies")]
+    pub depends_on: Vec<String>,
     #[serde(default)]
     pub completion_criteria: CompletionCriteria,
     #[serde(default)]
@@ -114,7 +116,11 @@ pub struct PhasePlan {
 #[serde(rename_all = "camelCase")]
 pub struct TaskPlan {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub title: String,
     /// Captured ONLY to reject it (spec G3). Plan tasks never declare a
     /// worker: the soul is derived from the declared evidence kinds and the
     /// output kind against `SOUL_CAPABILITY_MATRIX`. A model-emitted `soul`
@@ -137,6 +143,88 @@ pub struct TaskPlan {
     pub expected_deliverables: Vec<DeliverableSpec>,
     #[serde(default)]
     pub evidence_requirements: Vec<EvidenceRequirement>,
+}
+
+/// Compatibility normalization for plans authored before stable task node ids
+/// were part of the wire contract. New review edits are validated as-authored;
+/// only legacy planner intake calls this helper.
+pub fn ensure_stable_task_ids(plan: &mut PlanEnvelope) {
+    for phase in &mut plan.phases {
+        let phase_id = phase.id.trim();
+        for (position, task) in phase.tasks.iter_mut().enumerate() {
+            if task.id.trim().is_empty() {
+                task.id = format!("{phase_id}_task_{}", position + 1);
+            }
+        }
+    }
+}
+
+/// Canonical dependency arrays with compatibility ingest for pre-DAG plans.
+/// Serialization is always the canonical array shape.
+fn deserialize_dependencies<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(Vec::new()),
+        Value::String(value) => Ok((!value.trim().is_empty()).then_some(value).into_iter().collect()),
+        Value::Array(values) => values
+            .into_iter()
+            .map(|value| match value {
+                Value::String(value) => Ok(value),
+                other => Err(D::Error::custom(format!(
+                    "dependsOn entries must be strings, got {other}"
+                ))),
+            })
+            .collect(),
+        other => Err(D::Error::custom(format!(
+            "dependsOn must be an array, string, or null, got {other}"
+        ))),
+    }
+}
+
+pub fn deterministic_task_title(description: &str) -> String {
+    let compact = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let first_sentence = compact
+        .split(['.', '!', '?'])
+        .next()
+        .unwrap_or(compact.as_str())
+        .trim();
+    let source = if first_sentence.is_empty() {
+        compact.as_str()
+    } else {
+        first_sentence
+    };
+    let mut title = source.chars().take(72).collect::<String>();
+    if source.chars().count() > 72 {
+        if let Some(boundary) = title.rfind(' ') {
+            title.truncate(boundary);
+        }
+    }
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        "Untitled task".to_string()
+    } else {
+        title
+    }
+}
+
+pub fn task_title(plan: &TaskPlan) -> String {
+    let title = plan.title.trim();
+    if title.is_empty() {
+        deterministic_task_title(&plan.description)
+    } else {
+        title.to_string()
+    }
+}
+
+fn invalid_authored_title(title: &str) -> bool {
+    let compact = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    compact.chars().count() > 72
+        || matches!(
+            compact.to_ascii_lowercase().as_str(),
+            "task" | "implement task" | "new task"
+        )
 }
 
 /// A read-from location named by CAVEMAN. The system resolves it against disk
@@ -206,9 +294,36 @@ pub enum ValidationError {
         depends_on: String,
     },
     #[serde(rename_all = "camelCase")]
+    SelfDependency { phase_id: String },
+    #[serde(rename_all = "camelCase")]
+    DuplicateDependency {
+        phase_id: String,
+        depends_on: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    InvalidPhaseOrder {
+        phase_id: String,
+        depends_on: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    InvalidPhaseIdentity { phase_id: String },
+    #[serde(rename_all = "camelCase")]
+    InvalidTaskIdentity {
+        phase_id: String,
+        task_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    DuplicateTaskId { task_id: String },
+    #[serde(rename_all = "camelCase")]
     MissingCompletionCriteria {
         phase_id: String,
         task_description: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    InvalidTaskTitle {
+        phase_id: String,
+        task_description: String,
+        title: String,
     },
     /// The model declared a task-level `soul`. Plan tasks never declare a
     /// worker (spec G3) — the soul is derived from evidence kinds + output
@@ -275,6 +390,12 @@ pub enum ValidationError {
         from_phase: String,
         deliverable: String,
     },
+    #[serde(rename_all = "camelCase")]
+    IncompatibleDependencyContract {
+        phase_id: String,
+        task_description: String,
+        from_phase: String,
+    },
     // --- Filesystem preflight codes (repairable R1) ---
     #[serde(rename_all = "camelCase")]
     SourceInputMissing {
@@ -315,7 +436,14 @@ impl ValidationError {
     pub fn code(&self) -> &'static str {
         match self {
             ValidationError::DanglingDependency { .. } => "DANGLING_DEPENDENCY",
+            ValidationError::SelfDependency { .. } => "SELF_DEPENDENCY",
+            ValidationError::DuplicateDependency { .. } => "DUPLICATE_DEPENDENCY",
+            ValidationError::InvalidPhaseOrder { .. } => "INVALID_PHASE_ORDER",
+            ValidationError::InvalidPhaseIdentity { .. } => "INVALID_PHASE_IDENTITY",
+            ValidationError::InvalidTaskIdentity { .. } => "INVALID_TASK_IDENTITY",
+            ValidationError::DuplicateTaskId { .. } => "DUPLICATE_TASK_ID",
             ValidationError::MissingCompletionCriteria { .. } => "MISSING_COMPLETION_CRITERIA",
+            ValidationError::InvalidTaskTitle { .. } => "INVALID_TASK_TITLE",
             ValidationError::DeclaredSoul { .. } => "DECLARED_SOUL",
             ValidationError::MissingEvidenceKinds { .. } => "MISSING_EVIDENCE_KINDS",
             ValidationError::UnsatisfiableEvidenceKinds { .. } => "UNSATISFIABLE_EVIDENCE_KINDS",
@@ -325,6 +453,9 @@ impl ValidationError {
             ValidationError::CapabilityMismatch { .. } => "CAPABILITY_MISMATCH",
             ValidationError::EmptyInputs { .. } => "EMPTY_INPUTS",
             ValidationError::DanglingDeliverable { .. } => "DANGLING_DELIVERABLE",
+            ValidationError::IncompatibleDependencyContract { .. } => {
+                "INCOMPATIBLE_DEPENDENCY_CONTRACT"
+            }
             ValidationError::SourceInputMissing { .. } => "source_input_missing",
             ValidationError::SourceInputUnreadable { .. } => "source_input_unreadable",
             ValidationError::SourceOutsideApprovedRoot { .. } => "source_outside_approved_root",
@@ -359,8 +490,29 @@ pub(crate) fn validation_error_message(error: &ValidationError) -> String {
         ValidationError::DanglingDependency { phase_id, depends_on } => format!(
             "{phase_id} has dependsOn \"{depends_on}\" but no phase with that id exists in the plan.\n    Fix: either add a phase with id \"{depends_on}\", or correct the dependsOn value to reference an existing phase id."
         ),
+        ValidationError::SelfDependency { phase_id } => format!(
+            "{phase_id} depends on itself.\n    Fix: remove {phase_id} from its dependsOn array."
+        ),
+        ValidationError::DuplicateDependency { phase_id, depends_on } => format!(
+            "{phase_id} lists dependency \"{depends_on}\" more than once.\n    Fix: keep one dependency edge."
+        ),
+        ValidationError::InvalidPhaseOrder { phase_id, depends_on } => format!(
+            "{phase_id} is positioned before required predecessor {depends_on}.\n    Fix: move {depends_on} before {phase_id}, or remove the dependency."
+        ),
+        ValidationError::InvalidPhaseIdentity { phase_id } => format!(
+            "phase id \"{phase_id}\" is invalid.\n    Fix: use a stable id beginning with a letter and containing only letters, digits, '-' or '_'."
+        ),
+        ValidationError::InvalidTaskIdentity { phase_id, task_id } => format!(
+            "task id \"{task_id}\" in {phase_id} is invalid.\n    Fix: use a stable id beginning with a letter and containing only letters, digits, '-' or '_'."
+        ),
+        ValidationError::DuplicateTaskId { task_id } => format!(
+            "task id \"{task_id}\" appears more than once.\n    Fix: give every task a unique stable id."
+        ),
         ValidationError::MissingCompletionCriteria { phase_id, task_description } => format!(
             "task \"{task_description}\" in {phase_id} has no completionCriteria.\n    Fix: add a specific, measurable completionCriteria string to that task."
+        ),
+        ValidationError::InvalidTaskTitle { phase_id, task_description, title } => format!(
+            "task \"{task_description}\" in {phase_id} has invalid title \"{title}\".\n    Fix: add a specific title of at most 72 characters after description and before completionCriteria; do not use generic placeholders such as Task, Implement Task, or New Task."
         ),
         ValidationError::DeclaredSoul { phase_id, task_description, soul } => format!(
             "task \"{task_description}\" in {phase_id} declares soul \"{soul}\".\n    Fix: remove the \"soul\" field — plan tasks never declare a worker. The worker is derived from the task's declared evidence kinds and output kind."
@@ -422,6 +574,9 @@ pub(crate) fn validation_error_message(error: &ValidationError) -> String {
         ),
         ValidationError::DanglingDeliverable { phase_id, task_description, from_phase, deliverable } => format!(
             "task \"{task_description}\" in {phase_id} depends on deliverable \"{deliverable}\" from {from_phase}, but no task in {from_phase} declares it.\n    Fix: declare \"{deliverable}\" as an output deliverable of a task in {from_phase}, or correct the dependency reference."
+        ),
+        ValidationError::IncompatibleDependencyContract { phase_id, task_description, from_phase } => format!(
+            "task \"{task_description}\" in {phase_id} consumes an output from {from_phase}, but {from_phase} is not in the phase dependsOn array.\n    Fix: add {from_phase} to {phase_id}.dependsOn or remove the dependency input."
         ),
         ValidationError::SourceInputMissing { phase_id, task_description, path } => format!(
             "task \"{task_description}\" in {phase_id} names file_read path \"{path}\", but that source input does not exist.\n    Fix: replace \"{path}\" with the exact path of an existing source input, or remove that input if it is not needed."
@@ -494,16 +649,17 @@ impl ValidationResult {
 /// plan (storage keeps the original — Resolution: graph normalization §).
 struct NormalizedPhase {
     id: String,
-    depends_on: Option<String>,
+    depends_on: Vec<String>,
     has_tasks: bool,
 }
 
 fn normalize_phase(phase: &PhasePlan) -> NormalizedPhase {
     let depends_on = phase
         .depends_on
-        .as_ref()
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty());
+        .iter()
+        .map(|dependency| dependency.trim().to_string())
+        .filter(|dependency| !dependency.is_empty())
+        .collect();
     NormalizedPhase {
         id: phase.id.trim().to_string(),
         depends_on,
@@ -545,6 +701,18 @@ fn task_requires_deliverable_truth_condition(task: &TaskPlan) -> bool {
     )
 }
 
+fn valid_node_id(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 96 {
+        return false;
+    }
+    let mut chars = value.chars();
+    chars.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+        })
+}
+
 /// Run the six semantic checks on a normalized working copy and return a
 /// structured result. Souls are never validated against an allowlist here —
 /// plan tasks may not declare a soul at all (`DECLARED_SOUL`); the worker is
@@ -558,6 +726,11 @@ pub fn validate_plan(plan: &PlanEnvelope) -> ValidationResult {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut phase_ids: HashSet<String> = HashSet::new();
     for phase in &normalized {
+        if !valid_node_id(&phase.id) {
+            errors.push(ValidationError::InvalidPhaseIdentity {
+                phase_id: phase.id.clone(),
+            });
+        }
         phase_ids.insert(phase.id.clone());
         if !seen.insert(phase.id.as_str()) {
             errors.push(ValidationError::DuplicatePhaseId {
@@ -567,10 +740,37 @@ pub fn validate_plan(plan: &PlanEnvelope) -> ValidationResult {
     }
 
     // Check 1 — Dangling dependsOn references.
-    for phase in &normalized {
-        if let Some(dep) = &phase.depends_on {
+    let phase_positions: HashMap<&str, usize> = normalized
+        .iter()
+        .enumerate()
+        .map(|(position, phase)| (phase.id.as_str(), position))
+        .collect();
+    for (position, phase) in normalized.iter().enumerate() {
+        let mut seen_dependencies = HashSet::new();
+        for dep in &phase.depends_on {
             if !phase_ids.contains(dep) {
                 errors.push(ValidationError::DanglingDependency {
+                    phase_id: phase.id.clone(),
+                    depends_on: dep.clone(),
+                });
+            }
+            if dep == &phase.id {
+                errors.push(ValidationError::SelfDependency {
+                    phase_id: phase.id.clone(),
+                });
+            }
+            if !seen_dependencies.insert(dep.as_str()) {
+                errors.push(ValidationError::DuplicateDependency {
+                    phase_id: phase.id.clone(),
+                    depends_on: dep.clone(),
+                });
+            }
+            if dep != &phase.id
+                && phase_positions
+                    .get(dep.as_str())
+                    .is_some_and(|dependency_position| *dependency_position >= position)
+            {
+                errors.push(ValidationError::InvalidPhaseOrder {
                     phase_id: phase.id.clone(),
                     depends_on: dep.clone(),
                 });
@@ -580,7 +780,7 @@ pub fn validate_plan(plan: &PlanEnvelope) -> ValidationResult {
 
     // Check 6 — Empty tasks on a non-dependent phase.
     for phase in &normalized {
-        if phase.depends_on.is_none() && !phase.has_tasks {
+        if phase.depends_on.is_empty() && !phase.has_tasks {
             errors.push(ValidationError::EmptyNonDependentPhase {
                 phase_id: phase.id.clone(),
             });
@@ -588,8 +788,27 @@ pub fn validate_plan(plan: &PlanEnvelope) -> ValidationResult {
     }
 
     // Checks 2 & 3 — completion criteria + no declared soul, per task.
+    let mut seen_task_ids = HashSet::new();
     for (phase, raw) in normalized.iter().zip(plan.phases.iter()) {
         for task in &raw.tasks {
+            let task_id = task.id.trim();
+            if !valid_node_id(task_id) {
+                errors.push(ValidationError::InvalidTaskIdentity {
+                    phase_id: phase.id.clone(),
+                    task_id: task_id.to_string(),
+                });
+            } else if !seen_task_ids.insert(task_id) {
+                errors.push(ValidationError::DuplicateTaskId {
+                    task_id: task_id.to_string(),
+                });
+            }
+            if !task.title.trim().is_empty() && invalid_authored_title(&task.title) {
+                errors.push(ValidationError::InvalidTaskTitle {
+                    phase_id: phase.id.clone(),
+                    task_description: task.description.clone(),
+                    title: task.title.trim().to_string(),
+                });
+            }
             if !has_completion_criteria(&task.completion_criteria)
                 || (task_requires_deliverable_truth_condition(task)
                     && !task_has_deliverable_truth_condition(task))
@@ -612,7 +831,7 @@ pub fn validate_plan(plan: &PlanEnvelope) -> ValidationResult {
         }
     }
 
-    // Check 4 — Circular dependencies (each phase has at most one out-edge).
+    // Check 4 — Circular dependencies across the fan-in graph.
     for cycle in detect_cycles(&normalized, &phase_ids) {
         errors.push(ValidationError::CircularDependency { cycle });
     }
@@ -945,6 +1164,17 @@ pub fn plan_preflight(plan: &PlanEnvelope) -> ValidationResult {
                         // sole input. Not a deliverable-graph error.
                         continue;
                     }
+                    if !phase
+                        .depends_on
+                        .iter()
+                        .any(|dependency| dependency.trim() == fp)
+                    {
+                        errors.push(ValidationError::IncompatibleDependencyContract {
+                            phase_id: phase_id.clone(),
+                            task_description: task_desc.clone(),
+                            from_phase: fp.to_string(),
+                        });
+                    }
                     let exists = all_phase_ids.contains(fp);
                     let authored = phases_with_tasks.contains(fp);
                     let declared_here = declared.get(fp).is_some_and(|s| s.contains(dv));
@@ -1012,60 +1242,70 @@ enum Color {
     Black,
 }
 
-/// Detect dependency cycles in the single-out-edge phase graph. Returns one
-/// path per distinct cycle (including direct self-dependencies). Dangling edges
-/// are ignored here — Check 1 reports them.
+/// Detect dependency cycles in the fan-in phase graph. Dangling edges are
+/// ignored here because the dependency validator reports them directly.
 fn detect_cycles(phases: &[NormalizedPhase], phase_ids: &HashSet<String>) -> Vec<Vec<String>> {
-    let edges: HashMap<&str, &str> = phases
+    let edges: HashMap<&str, Vec<&str>> = phases
         .iter()
-        .filter_map(|p| {
-            p.depends_on
-                .as_deref()
-                .filter(|dep| phase_ids.contains(*dep))
-                .map(|dep| (p.id.as_str(), dep))
+        .map(|phase| {
+            let dependencies = phase
+                .depends_on
+                .iter()
+                .map(String::as_str)
+                .filter(|dependency| phase_ids.contains(*dependency))
+                .collect();
+            (phase.id.as_str(), dependencies)
         })
         .collect();
-
     let mut colors: HashMap<&str, Color> = phases
         .iter()
-        .map(|p| (p.id.as_str(), Color::White))
+        .map(|phase| (phase.id.as_str(), Color::White))
         .collect();
     let mut cycles: Vec<Vec<String>> = Vec::new();
 
-    for phase in phases {
-        let start = phase.id.as_str();
-        if colors.get(start) != Some(&Color::White) {
-            continue;
-        }
-        // Iterative walk of the single-edge chain from `start`.
-        let mut stack: Vec<&str> = Vec::new();
-        let mut node = start;
-        loop {
-            match colors.get(node) {
+    fn visit<'a>(
+        node: &'a str,
+        edges: &HashMap<&'a str, Vec<&'a str>>,
+        colors: &mut HashMap<&'a str, Color>,
+        stack: &mut Vec<&'a str>,
+        cycles: &mut Vec<Vec<String>>,
+    ) {
+        colors.insert(node, Color::Gray);
+        stack.push(node);
+        for dependency in edges.get(node).into_iter().flatten() {
+            match colors.get(dependency) {
                 Some(Color::Gray) => {
-                    // Back edge — extract the cycle from where `node` first
-                    // entered the current chain.
-                    if let Some(pos) = stack.iter().position(|n| *n == node) {
-                        cycles.push(stack[pos..].iter().map(|n| n.to_string()).collect());
-                    }
-                    break;
-                }
-                Some(Color::Black) | None => break,
-                Some(Color::White) => {
-                    colors.insert(node, Color::Gray);
-                    stack.push(node);
-                    match edges.get(node) {
-                        Some(next) => node = next,
-                        None => break,
+                    if let Some(position) = stack.iter().position(|candidate| candidate == dependency)
+                    {
+                        let cycle = stack[position..]
+                            .iter()
+                            .map(|entry| (*entry).to_string())
+                            .collect::<Vec<_>>();
+                        if !cycles.contains(&cycle) {
+                            cycles.push(cycle);
+                        }
                     }
                 }
+                Some(Color::White) => visit(dependency, edges, colors, stack, cycles),
+                Some(Color::Black) | None => {}
             }
         }
-        for n in stack {
-            colors.insert(n, Color::Black);
-        }
+        stack.pop();
+        colors.insert(node, Color::Black);
     }
 
+    let mut stack = Vec::new();
+    for phase in phases {
+        if colors.get(phase.id.as_str()) == Some(&Color::White) {
+            visit(
+                phase.id.as_str(),
+                &edges,
+                &mut colors,
+                &mut stack,
+                &mut cycles,
+            );
+        }
+    }
     cycles
 }
 
@@ -1092,6 +1332,7 @@ mod tests {
 
     fn task(desc: &str, summary: &str) -> TaskPlan {
         TaskPlan {
+            id: format!("task_{}", uuid::Uuid::new_v4().simple()),
             description: desc.to_string(),
             completion_criteria: criteria(summary),
             evidence_requirements: vec![evidence("proof", "inline_analysis")],
@@ -1103,7 +1344,7 @@ mod tests {
         PhasePlan {
             id: id.to_string(),
             description: format!("desc {id}"),
-            depends_on: depends_on.map(str::to_string),
+            depends_on: depends_on.into_iter().map(str::to_string).collect(),
             completion_criteria: criteria("phase criteria"),
             tasks,
         }
@@ -1132,6 +1373,27 @@ mod tests {
     }
 
     #[test]
+    fn task_title_uses_authored_value_or_deterministic_description_fallback() {
+        let mut plan = task(
+            "  Fix   image-mark geometry. Preserve selection anchors. ",
+            "fixed",
+        );
+        assert_eq!(task_title(&plan), "Fix image-mark geometry");
+        plan.title = "Geometry anchors".to_string();
+        assert_eq!(task_title(&plan), "Geometry anchors");
+    }
+
+    #[test]
+    fn generic_or_overlong_authored_titles_are_rejected() {
+        let mut generic = valid_plan();
+        generic.phases[0].tasks[0].title = "Implement Task".to_string();
+        assert!(codes(&validate_plan(&generic)).contains(&"INVALID_TASK_TITLE".to_string()));
+
+        generic.phases[0].tasks[0].title = "x".repeat(73);
+        assert!(codes(&validate_plan(&generic)).contains(&"INVALID_TASK_TITLE".to_string()));
+    }
+
+    #[test]
     fn valid_multi_phase_plan_passes() {
         let result = validate_plan(&valid_plan());
         assert!(result.is_valid(), "expected valid, got {:?}", result.errors);
@@ -1140,7 +1402,7 @@ mod tests {
     #[test]
     fn dangling_dependency_fails() {
         let mut plan = valid_plan();
-        plan.phases[1].depends_on = Some("phase_missing".to_string());
+        plan.phases[1].depends_on = vec!["phase_missing".to_string()];
         let result = validate_plan(&plan);
         assert!(!result.is_valid());
         assert!(codes(&result).contains(&"DANGLING_DEPENDENCY".to_string()));
@@ -1290,7 +1552,7 @@ mod tests {
     fn whitespace_normalization_prevents_false_dangling_dependency() {
         let mut plan = valid_plan();
         plan.phases[0].id = "phase_build ".to_string();
-        plan.phases[1].depends_on = Some(" phase_build".to_string());
+        plan.phases[1].depends_on = vec![" phase_build".to_string()];
         let result = validate_plan(&plan);
         assert!(
             result.is_valid(),
@@ -1304,7 +1566,11 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn parse_task(json: &str) -> TaskPlan {
-        serde_json::from_str(json).expect("task json")
+        let mut task: TaskPlan = serde_json::from_str(json).expect("task json");
+        if task.id.is_empty() {
+            task.id = format!("task_{}", uuid::Uuid::new_v4().simple());
+        }
+        task
     }
 
     #[test]
@@ -1461,7 +1727,17 @@ mod tests {
         PhasePlan {
             id: id.to_string(),
             description: format!("phase {id}"),
-            depends_on: depends_on.map(str::to_string),
+            depends_on: depends_on.into_iter().map(str::to_string).collect(),
+            completion_criteria: criteria("phase criteria"),
+            tasks,
+        }
+    }
+
+    fn pf_phase_multi(id: &str, depends_on: &[&str], tasks: Vec<TaskPlan>) -> PhasePlan {
+        PhasePlan {
+            id: id.to_string(),
+            description: format!("phase {id}"),
+            depends_on: depends_on.iter().map(|dependency| (*dependency).to_string()).collect(),
             completion_criteria: criteria("phase criteria"),
             tasks,
         }
@@ -1538,9 +1814,9 @@ mod tests {
                 )],
             ),
             // §5 GENERALIST synthesis from phase_1 + phase_2 deliverables.
-            pf_phase(
+            pf_phase_multi(
                 "phase_4",
-                Some("phase_1"),
+                &["phase_1", "phase_2"],
                 vec![parse_task(
                     r#"{
                     "description": "Cluster audit outputs into cross-cutting themes.",
@@ -2062,5 +2338,40 @@ mod tests {
             task.plan.evidence_requirements[0].kind.as_deref(),
             Some("command_output")
         );
+    }
+
+    #[test]
+    fn dependency_compatibility_normalizes_string_null_and_array() {
+        let string_shape: PhasePlan = serde_json::from_value(serde_json::json!({
+            "id": "consumer", "dependsOn": "producer", "tasks": []
+        }))
+        .expect("old string dependency");
+        let null_shape: PhasePlan = serde_json::from_value(serde_json::json!({
+            "id": "root", "dependsOn": null, "tasks": []
+        }))
+        .expect("old null dependency");
+        let array_shape: PhasePlan = serde_json::from_value(serde_json::json!({
+            "id": "fan_in", "dependsOn": ["left", "right"], "tasks": []
+        }))
+        .expect("canonical dependency array");
+        assert_eq!(string_shape.depends_on, vec!["producer"]);
+        assert!(null_shape.depends_on.is_empty());
+        assert_eq!(array_shape.depends_on, vec!["left", "right"]);
+        assert!(serde_json::to_value(string_shape).expect("serialize")["dependsOn"].is_array());
+    }
+
+    #[test]
+    fn fan_in_validation_accepts_all_predecessors_and_rejects_bad_graphs() {
+        let mut plan = valid_plan();
+        plan.phases.insert(1, phase("phase_research", None, vec![task("research", "done")]));
+        plan.phases[2].depends_on = vec!["phase_build".to_string(), "phase_research".to_string()];
+        assert!(validate_plan(&plan).valid);
+
+        plan.phases[2].depends_on.push("phase_build".to_string());
+        assert!(validate_plan(&plan).codes().contains(&"DUPLICATE_DEPENDENCY".to_string()));
+        plan.phases[2].depends_on = vec!["phase_missing".to_string()];
+        assert!(validate_plan(&plan).codes().contains(&"DANGLING_DEPENDENCY".to_string()));
+        plan.phases[0].depends_on = vec!["phase_research".to_string()];
+        assert!(validate_plan(&plan).codes().contains(&"INVALID_PHASE_ORDER".to_string()));
     }
 }

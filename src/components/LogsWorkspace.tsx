@@ -8,6 +8,7 @@ import {
   Copy,
   FileSearch,
   Filter,
+  Gauge,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -32,7 +33,9 @@ import type {
   LogEventRecord,
   RuntimeActivityDetail,
   RuntimeActivityItem,
+  RuntimeDoctorReport,
 } from "../ipc/logs";
+import { logsGetRuntimeDoctor } from "../ipc/logs";
 
 const CATEGORY_OPTIONS: Array<{ value: LogCategoryValue; label: string; hint: string }> = [
   { value: "overview", label: "Everything", hint: "Readable session activity" },
@@ -46,6 +49,30 @@ const CATEGORY_OPTIONS: Array<{ value: LogCategoryValue; label: string; hint: st
 function compactId(value?: string | null) {
   if (!value) return "not linked";
   return value.length > 18 ? `${value.slice(0, 8)}...${value.slice(-6)}` : value;
+}
+
+function RuntimeMetric({
+  value,
+  label,
+  status,
+}: {
+  value: string | number;
+  label: string;
+  status: "measured" | "inferred" | "unavailable";
+}) {
+  const shown = status === "unavailable" ? "Unavailable" : value;
+  return (
+    <span className="flex items-center gap-1.5">
+      <span>{shown} {label}</span>
+      <span className={`rounded px-1 py-0.5 text-[8px] font-semibold uppercase ${
+        status === "measured"
+          ? "bg-[rgba(74,170,111,0.12)] text-[var(--status-green)]"
+          : status === "inferred"
+            ? "bg-[rgba(224,130,48,0.12)] text-[var(--status-amber)]"
+            : "bg-[rgba(140,140,150,0.12)] text-[var(--text-muted)]"
+      }`}>{status}</span>
+    </span>
+  );
 }
 
 export function LogsWorkspace() {
@@ -79,6 +106,7 @@ export function LogsWorkspace() {
   const selectActivity = useLogsStore((state) => state.selectActivity);
   const selectEvent = useLogsStore((state) => state.selectEvent);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [doctor, setDoctor] = useState<RuntimeDoctorReport | null>(null);
 
   useEffect(() => {
     void loadInitial();
@@ -114,6 +142,24 @@ export function LogsWorkspace() {
     filters.logFile,
     query,
   ]);
+
+  useEffect(() => {
+    if (!filters.sessionId) {
+      setDoctor(null);
+      return;
+    }
+    let cancelled = false;
+    void logsGetRuntimeDoctor(filters.sessionId)
+      .then((report) => {
+        if (!cancelled) setDoctor(report);
+      })
+      .catch(() => {
+        if (!cancelled) setDoctor(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filters.sessionId, activities, events]);
 
   const sessionOptions = useMemo(() => sessions.map(buildSessionOption), [sessions]);
   const showingRawEvents = filtersRequireRawEvents(filters);
@@ -294,6 +340,35 @@ export function LogsWorkspace() {
                 );
               })}
               <span className="ml-auto text-[9.5px] text-[var(--text-muted)]">Exact filters show raw indexed records.</span>
+            </div>
+          </div>
+        ) : null}
+
+        {doctor && doctor.toolLoopEfficiency.toolCalls > 0 ? (
+          <div
+            data-testid="runtime-doctor-efficiency"
+            className="mt-3 rounded-[9px] border border-[rgba(var(--mode-accent-rgb),0.22)] bg-[rgba(var(--mode-accent-rgb),0.055)] p-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] bg-[rgba(var(--mode-accent-rgb),0.12)] text-[var(--mode-accent)]">
+                <Gauge size={13} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-[10.5px] font-semibold text-[var(--text-primary)]">Runtime Doctor · tool-loop efficiency</div>
+                <div className="mt-1 grid grid-cols-2 gap-x-5 gap-y-1 text-[9.5px] text-[var(--text-secondary)] lg:grid-cols-4">
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.modelRounds} label="model rounds" status={doctor.metricStatus.modelRounds} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.toolCalls} label="tool calls" status={doctor.metricStatus.toolCalls} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.failedAttempts} label="failed attempts" status={doctor.metricStatus.failedAttempts} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.cacheHits} label="cache hits" status={doctor.metricStatus.cacheHits} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.validationRuns} label="validation runs" status={doctor.metricStatus.validationRuns} />
+                  <RuntimeMetric value={doctor.toolLoopEfficiency.repairDepthMax} label="max recovery depth" status={doctor.metricStatus.repairDepthMax} />
+                  <RuntimeMetric value={formatDuration(doctor.toolLoopEfficiency.modelWaitMs)} label="model wait" status={doctor.metricStatus.modelWaitMs} />
+                  <RuntimeMetric value={formatDuration(doctor.toolLoopEfficiency.permissionWaitMs)} label="permission wait" status={doctor.metricStatus.permissionWaitMs} />
+                </div>
+                <div className="mt-1.5 text-[9.5px] leading-4 text-[var(--text-muted)]">
+                  {doctor.findings.join(" ")}
+                </div>
+              </div>
             </div>
           </div>
         ) : null}

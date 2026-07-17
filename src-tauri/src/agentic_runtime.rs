@@ -14,40 +14,58 @@ use crate::{
     },
     subscription::SubscriptionState,
     task_board::{
-        normalize_agent, read_tasks, task_bound, TaskBoardState, TaskBoardTask, TaskStatus,
+        mutate_tasks, normalize_agent, read_tasks, release_task_binding_inner, task_bound,
+        TaskBoardState, TaskBoardTask, TaskStatus,
     },
+    task_board_store::{RuntimeSubstate, TaskBoardStore},
     tools::ToolExecutionMetadata,
 };
 use serde_json::{json, Value};
-use std::{collections::HashSet, sync::Mutex};
+use std::{collections::HashMap, sync::Mutex};
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 #[derive(Default)]
 pub struct AgenticRuntimeState {
-    running: Mutex<HashSet<String>>,
+    running: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkerStartOutcome {
     Started,
     AlreadyRunning,
-    NotDelegated,
+    NotClaimed,
     MissingBinding,
     MissingState,
 }
 
 impl AgenticRuntimeState {
-    pub(crate) fn try_mark_running(&self, task_id: &str) -> bool {
-        self.running.lock().unwrap().insert(task_id.to_string())
+    pub(crate) fn try_mark_running(&self, key: &str) -> bool {
+        self.try_mark_attempt(key, key)
     }
 
-    pub(crate) fn finish_running(&self, task_id: &str) {
-        self.running.lock().unwrap().remove(task_id);
+    pub(crate) fn try_mark_attempt(&self, task_id: &str, attempt_id: &str) -> bool {
+        let mut running = self.running.lock().unwrap();
+        if running.contains_key(task_id) {
+            return false;
+        }
+        running.insert(task_id.to_string(), attempt_id.to_string());
+        true
+    }
+
+    pub(crate) fn finish_running(&self, key: &str) {
+        self.running.lock().unwrap().remove(key);
+    }
+
+    pub(crate) fn finish_attempt(&self, task_id: &str, attempt_id: &str) {
+        let mut running = self.running.lock().unwrap();
+        if running.get(task_id).is_some_and(|current| current == attempt_id) {
+            running.remove(task_id);
+        }
     }
 
     fn is_running(&self, task_id: &str) -> bool {
-        self.running.lock().unwrap().contains(task_id)
+        self.running.lock().unwrap().contains_key(task_id)
     }
 }
 
@@ -57,7 +75,7 @@ pub(crate) fn start_worker_for_task(
 ) -> CommandResult<WorkerStartOutcome> {
     let task_id = task_id.trim();
     if task_id.is_empty() {
-        return Ok(WorkerStartOutcome::NotDelegated);
+        return Ok(WorkerStartOutcome::NotClaimed);
     }
     let Some(runtime) = app.try_state::<AgenticRuntimeState>() else {
         return Ok(WorkerStartOutcome::MissingState);
@@ -69,45 +87,44 @@ pub(crate) fn start_worker_for_task(
         return Ok(WorkerStartOutcome::MissingState);
     };
 
-    match delegated_task_snapshot(paths.inner(), board_state.inner(), task_id) {
-        Ok(_) => {}
-        Err(CommandError::SubAgentFailed(message)) if message.contains("not delegated") => {
-            return Ok(WorkerStartOutcome::NotDelegated);
-        }
-        Err(CommandError::SubAgentFailed(message)) if message.contains("active binding") => {
-            return Ok(WorkerStartOutcome::MissingBinding);
-        }
-        Err(error) => return Err(error),
+    let store = TaskBoardStore::open(paths.inner())?;
+    let Some(attempt) = store.current_attempt_for_task(task_id)? else {
+        return Ok(WorkerStartOutcome::NotClaimed);
+    };
+    let Some(task) = store.get_task(task_id)? else {
+        return Ok(WorkerStartOutcome::NotClaimed);
+    };
+    if task.status != TaskStatus::Active {
+        return Ok(WorkerStartOutcome::NotClaimed);
     }
-
-    if !runtime.try_mark_running(task_id) {
+    if task_bound(board_state.inner(), task_id).as_deref()
+        != Some(attempt.worker_instance_id.as_str())
+    {
+        return Ok(WorkerStartOutcome::MissingBinding);
+    }
+    if !runtime.try_mark_attempt(task_id, &attempt.attempt_id) {
         return Ok(WorkerStartOutcome::AlreadyRunning);
     }
 
     let app = app.clone();
     let task_id = task_id.to_string();
+    let attempt_id = attempt.attempt_id.clone();
+    let soul_id = attempt.soul_id.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = run_delegated_worker_from_app(&app, &task_id).await {
+        let mut wake_delay_ms = None;
+        if let Err(error) = run_delegated_worker_from_app(&app, &task_id, &attempt_id).await {
             if let (Some(paths), Some(board_state)) = (
                 app.try_state::<CodeDwellerPaths>(),
                 app.try_state::<TaskBoardState>(),
             ) {
                 let reason = command_error_message(&error);
-                let agent_id = read_tasks(paths.inner())
-                    .ok()
-                    .and_then(|tasks| {
-                        tasks
-                            .into_iter()
-                            .find(|task| task.task_id == task_id)
-                            .and_then(|task| task.assigned_agent)
-                    })
-                    .unwrap_or_else(|| "GENERALIST".to_string());
                 if let Err(record_error) = fail_subagent_for_review_inner(
                     &app,
                     paths.inner(),
                     board_state.inner(),
-                    &agent_id,
+                    &soul_id,
                     &task_id,
+                    &attempt_id,
                     &reason,
                 ) {
                     let _ = emit_execution_event(
@@ -128,17 +145,62 @@ pub(crate) fn start_worker_for_task(
             }
         }
         if let Some(runtime) = app.try_state::<AgenticRuntimeState>() {
-            runtime.finish_running(&task_id);
+            runtime.finish_attempt(&task_id, &attempt_id);
+        }
+        if let (Some(paths), Some(board_state)) = (
+            app.try_state::<CodeDwellerPaths>(),
+            app.try_state::<TaskBoardState>(),
+        ) {
+            let _ = release_task_binding_inner(
+                &app,
+                paths.inner(),
+                board_state.inner(),
+                &task_id,
+            );
+            if let Ok(store) = TaskBoardStore::open(paths.inner()) {
+                if let Ok(Some(attempt)) = store.get_attempt(&attempt_id) {
+                    if matches!(attempt.status.as_str(), "rework_pending" | "retry_pending") {
+                        if attempt.status == "retry_pending" {
+                            let retries = store
+                                .get_task(&task_id)
+                                .ok()
+                                .flatten()
+                                .as_ref()
+                                .map(crate::sub_agents::worker_transient_retries)
+                                .unwrap_or(1);
+                            wake_delay_ms = Some(
+                                2_u64.saturating_pow(retries).saturating_mul(2000),
+                            );
+                        }
+                        let _ = store.requeue_after_attempt(
+                            &attempt_id,
+                            attempt.error.as_deref().unwrap_or("worker retry requested"),
+                        );
+                        let _ = crate::task_board::emit_board_updated(&app, paths.inner());
+                    }
+                }
+            }
         }
         if let Some(executor) = app.try_state::<crate::task_executor::TaskExecutorState>() {
             executor.untrack_sub_agent(&task_id);
         }
-        // Re-pump: a freed worker slot may unblock the next queued subtask.
-        crate::task_executor::wake_from_app(
-            &app,
-            crate::task_executor::QueueWakeTrigger::TaskRunFinished,
-            "worker run finished",
-        );
+        if let Some(delay_ms) = wake_delay_ms {
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                crate::task_executor::wake_from_app(
+                    &app_handle,
+                    crate::task_executor::QueueWakeTrigger::TaskStateChanged,
+                    "worker transient retry",
+                );
+            });
+        } else {
+            crate::task_executor::wake_from_app(
+                &app,
+                crate::task_executor::QueueWakeTrigger::TaskRunFinished,
+                "worker run finished",
+            );
+        }
     });
     Ok(WorkerStartOutcome::Started)
 }
@@ -357,6 +419,7 @@ pub(crate) async fn run_caveman_task_from_app(
 pub(crate) async fn run_delegated_worker_from_app(
     app: &AppHandle,
     task_id: &str,
+    attempt_id: &str,
 ) -> CommandResult<TaskBoardTask> {
     let paths = app
         .try_state::<CodeDwellerPaths>()
@@ -379,7 +442,12 @@ pub(crate) async fn run_delegated_worker_from_app(
     })?;
     let browser_state = app.try_state::<BrowserControllerState>();
 
-    let (task, agent_id) = delegated_task_snapshot(paths.inner(), board_state.inner(), task_id)?;
+    let (task, agent_id) = claimed_task_snapshot(
+        paths.inner(),
+        board_state.inner(),
+        task_id,
+        attempt_id,
+    )?;
     let context = build_context_package(paths.inner(), &task)?;
     let messages = build_worker_messages(&task, &context)?;
     let binding_id = worker_binding_id(&agent_id, task_id);
@@ -397,6 +465,14 @@ pub(crate) async fn run_delegated_worker_from_app(
         allowed_tools: context.scoped_tools.clone(),
     };
     let request_id = format!("worker-{task_id}-{}", Uuid::new_v4());
+    let store = TaskBoardStore::open(paths.inner())?;
+    if !store.set_runtime_substate(attempt_id, RuntimeSubstate::StartingInference)?
+        || !store.register_attempt_request(attempt_id, &request_id)?
+    {
+        return Err(CommandError::SubAgentFailed(format!(
+            "worker attempt lost ownership before inference: {attempt_id}"
+        )));
+    }
     let result = inference::generate_internal(
         app,
         paths.inner(),
@@ -409,7 +485,7 @@ pub(crate) async fn run_delegated_worker_from_app(
         tool_config,
         messages,
         worker_generate_params(),
-        request_id,
+        request_id.clone(),
     )
     .await;
 
@@ -426,6 +502,7 @@ pub(crate) async fn run_delegated_worker_from_app(
                 board_state.inner(),
                 &agent_id,
                 task_id,
+                attempt_id,
                 &reason,
             )
         }
@@ -441,6 +518,7 @@ pub(crate) async fn run_delegated_worker_from_app(
                 board_state.inner(),
                 &agent_id,
                 task_id,
+                attempt_id,
                 &summary,
             )
         }
@@ -466,6 +544,7 @@ pub(crate) async fn run_delegated_worker_from_app(
                     board_state.inner(),
                     &agent_id,
                     task_id,
+                    attempt_id,
                     &reason,
                     crate::reviewer_lane::failure_class_str(class),
                 );
@@ -476,6 +555,7 @@ pub(crate) async fn run_delegated_worker_from_app(
                 board_state.inner(),
                 &agent_id,
                 task_id,
+                attempt_id,
                 &reason,
             )
         }
@@ -612,8 +692,7 @@ pub(crate) fn dependency_phase_outputs(
 pub(crate) fn build_population_messages(
     paths: &CodeDwellerPaths,
     parent: &TaskBoardTask,
-    completed_phase: &crate::agentic_types::PhaseRecord,
-    dependency_outputs: &Value,
+    dependency_context: &Value,
     waiting_phase: &crate::agentic_types::PhaseRecord,
 ) -> CommandResult<Vec<Value>> {
     let system = crate::boot::agentic_caveman_prompt_for_paths(paths)?;
@@ -624,12 +703,8 @@ pub(crate) fn build_population_messages(
         String::new(),
         format!("Overall task: {}", parent.description),
         format!(
-            "Completed phase: \"{}\" — {}",
-            completed_phase.id, completed_phase.description
-        ),
-        format!(
-            "Accepted outputs from that phase: {}",
-            serde_json::to_string_pretty(dependency_outputs).unwrap_or_default()
+            "Every required predecessor and its accepted outputs: {}",
+            serde_json::to_string_pretty(dependency_context).unwrap_or_default()
         ),
         String::new(),
         format!(
@@ -656,7 +731,7 @@ pub(crate) fn build_population_messages(
 pub(crate) fn start_phase_population(
     app: &AppHandle,
     parent_task_id: &str,
-    completed_phase_id: &str,
+    completed_phase_ids: &[String],
     waiting_phase_id: &str,
 ) {
     let Some(runtime) = app.try_state::<AgenticRuntimeState>() else {
@@ -668,13 +743,13 @@ pub(crate) fn start_phase_population(
     }
     let app = app.clone();
     let parent_task_id = parent_task_id.to_string();
-    let completed_phase_id = completed_phase_id.to_string();
+    let completed_phase_ids = completed_phase_ids.to_vec();
     let waiting_phase_id = waiting_phase_id.to_string();
     tauri::async_runtime::spawn(async move {
         if let Err(error) = run_phase_population_from_app(
             &app,
             &parent_task_id,
-            &completed_phase_id,
+            &completed_phase_ids,
             &waiting_phase_id,
         )
         .await
@@ -748,10 +823,10 @@ pub(crate) fn start_pending_population_scan(app: &AppHandle) {
             if phase.state != crate::agentic_types::PhaseState::Active || !phase.tasks.is_empty() {
                 continue;
             }
-            let Some(dep_id) = phase.depends_on.as_deref() else {
+            if phase.depends_on.is_empty() {
                 continue;
-            };
-            start_phase_population(app, &parent.task_id, dep_id, &phase.id);
+            }
+            start_phase_population(app, &parent.task_id, &phase.depends_on, &phase.id);
         }
     }
 }
@@ -766,7 +841,7 @@ fn task_terminal(task: &TaskBoardTask) -> bool {
 async fn run_phase_population_from_app(
     app: &AppHandle,
     parent_task_id: &str,
-    completed_phase_id: &str,
+    completed_phase_ids: &[String],
     waiting_phase_id: &str,
 ) -> CommandResult<()> {
     let paths = app
@@ -794,16 +869,24 @@ async fn run_phase_population_from_app(
     if !waiting_phase.tasks.is_empty() {
         return Ok(()); // already populated
     }
-    let Some(completed_phase) = registry.get(completed_phase_id).cloned() else {
+    let dependency_context = Value::Array(
+        completed_phase_ids
+            .iter()
+            .filter_map(|phase_id| registry.get(phase_id))
+            .map(|phase| json!({
+                "phaseId": phase.id,
+                "description": phase.description,
+                "outputs": dependency_phase_outputs(&tasks, phase),
+            }))
+            .collect(),
+    );
+    if dependency_context.as_array().map_or(0, Vec::len) != completed_phase_ids.len() {
         return Ok(());
-    };
-
-    let outputs = dependency_phase_outputs(&tasks, &completed_phase);
+    }
     let messages = build_population_messages(
         paths.inner(),
         &parent,
-        &completed_phase,
-        &outputs,
+        &dependency_context,
         &waiting_phase,
     )?;
     let raw = match run_auxiliary_inference(
@@ -873,7 +956,7 @@ async fn run_phase_population_from_app(
         phases: vec![crate::agentic_plan::PhasePlan {
             id: waiting_phase_id.to_string(),
             description: waiting_phase.description.clone(),
-            depends_on: None,
+            depends_on: Vec::new(),
             completion_criteria: Default::default(),
             tasks: plan_tasks.clone(),
         }],
@@ -1045,21 +1128,22 @@ fn record_parent_finalization_failure(
     parent_task_id: &str,
     reason: &str,
 ) -> CommandResult<()> {
-    let mut tasks = read_tasks(paths)?;
-    let parent = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == parent_task_id)
-        .ok_or_else(|| {
-            CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}"))
-        })?;
-    parent.error = Some(format!("Finalization failed: {reason}"));
-    parent.has_unread_activity = Some(true);
-    crate::task_board::transition_task_status(
-        parent,
-        TaskStatus::AwaitingUserReview,
-        Some("finalization-failed".to_string()),
-    );
-    crate::task_board::write_tasks(paths, &tasks)?;
+    mutate_tasks(paths, |tasks| {
+        let parent = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == parent_task_id)
+            .ok_or_else(|| {
+                CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}"))
+            })?;
+        parent.error = Some(format!("Finalization failed: {reason}"));
+        parent.has_unread_activity = Some(true);
+        crate::task_board::transition_task_status(
+            parent,
+            TaskStatus::AwaitingUserReview,
+            Some("finalization-failed".to_string()),
+        );
+        Ok(())
+    })?;
     crate::task_board::emit_task_event(
         app,
         paths,
@@ -1294,47 +1378,43 @@ fn retry_directive(retry: &crate::agentic_types::RetryConstraints) -> String {
     directive
 }
 
-fn delegated_task_snapshot(
+fn claimed_task_snapshot(
     paths: &CodeDwellerPaths,
     board_state: &TaskBoardState,
     task_id: &str,
+    attempt_id: &str,
 ) -> CommandResult<(TaskBoardTask, String)> {
-    let task = read_tasks(paths)?
-        .into_iter()
-        .find(|candidate| candidate.task_id == task_id)
+    let store = TaskBoardStore::open(paths)?;
+    let task = store
+        .get_task(task_id)?
         .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    if task.status != TaskStatus::Delegated {
+    let attempt = store
+        .current_attempt_for_task(task_id)?
+        .filter(|attempt| attempt.attempt_id == attempt_id)
+        .ok_or_else(|| {
+            CommandError::SubAgentFailed(format!("task attempt is not current: {attempt_id}"))
+        })?;
+    if task.status != TaskStatus::Active {
         return Err(CommandError::SubAgentFailed(format!(
-            "task not delegated: {task_id}"
+            "task is not active: {task_id}"
         )));
     }
-    let bound_agent = task_bound(board_state, task_id)
-        .map(|agent| normalize_agent(&agent))
+    let bound_worker = task_bound(board_state, task_id)
         .ok_or_else(|| {
             CommandError::SubAgentFailed(format!("task lacks active binding: {task_id}"))
         })?;
-    let assigned_agent = task
-        .assigned_agent
-        .as_deref()
-        .map(normalize_agent)
-        .unwrap_or_else(|| bound_agent.clone());
-    if assigned_agent != bound_agent {
+    if normalize_agent(&bound_worker) != normalize_agent(&attempt.worker_instance_id) {
         return Err(CommandError::SubAgentFailed(format!(
-            "task active binding does not match assigned agent: {task_id}"
+            "task active binding does not match attempt worker: {task_id}"
         )));
     }
-    let soul_id = task
-        .agentic
-        .as_ref()
-        .and_then(|metadata| metadata.soul_id.as_deref())
-        .map(normalize_agent)
-        .unwrap_or_else(|| assigned_agent.clone());
+    let soul_id = normalize_agent(&attempt.soul_id);
     if soul_id == "REVIEWER" {
         return Err(CommandError::SubAgentFailed(
             "REVIEWER cannot run as a worker".to_string(),
         ));
     }
-    Ok((task, assigned_agent))
+    Ok((task, soul_id))
 }
 
 fn worker_binding_id(agent_id: &str, task_id: &str) -> String {
@@ -1353,6 +1433,11 @@ fn worker_tool_metadata(
         task_id: Some(task_id.to_string()),
         request_id: None,
         tool_call_id: None,
+        model_round_id: None,
+        tool_batch_id: None,
+        attempt_id: None,
+        parent_attempt_id: None,
+        root_tool_call_id: None,
         host_message_id: task.host_message_id.clone(),
         session_id: None,
         autonomous_mode: None,
@@ -1364,6 +1449,10 @@ fn worker_tool_metadata(
         allowed_tools,
         require_active_binding,
         interaction_mode: None,
+        working_root: task
+            .agentic
+            .as_ref()
+            .and_then(|metadata| metadata.workspace_root.clone()),
     }
 }
 
@@ -1488,7 +1577,7 @@ mod tests {
             id: "task-1".to_string(),
             task_id: "task-1".to_string(),
             description: "Build the focused artifact.".to_string(),
-            status: TaskStatus::Delegated,
+        status: TaskStatus::Active,
             created: "2026-06-05T00:00:00Z".to_string(),
             source: "test".to_string(),
             host_message_id: None,

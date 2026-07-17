@@ -126,24 +126,6 @@ describe("user-direct typed failure constants", () => {
     );
   });
 
-  test("backend create path rejects user-direct before write_tasks", () => {
-    const board = readFileSync("src-tauri/src/task_board.rs", "utf-8");
-    const createStart = board.indexOf("pub fn task_board_create_task");
-    const writeTasks = board.indexOf("write_tasks(&paths, &tasks)?", createStart);
-    const gate = board.indexOf("is_subagent_execution_available", createStart);
-    const userDirect = board.indexOf('source == "user-direct"', createStart);
-    expect(createStart).toBeGreaterThanOrEqual(0);
-    expect(userDirect).toBeGreaterThan(createStart);
-    expect(gate).toBeGreaterThan(userDirect);
-    expect(writeTasks).toBeGreaterThan(gate);
-    expect(board).toContain("SUBAGENT_EXECUTION_UNAVAILABLE_USER_DIRECT_MESSAGE");
-    // Dedicated typed error — not wrapped as TASK_BOARD_FAILED.
-    expect(board).toContain("CommandError::SubagentExecutionUnavailable");
-    const createSlice = board.slice(createStart, writeTasks);
-    expect(createSlice).toContain("CommandError::SubagentExecutionUnavailable");
-    expect(createSlice).not.toContain("CommandError::TaskBoardFailed");
-  });
-
   test("CommandError exposes dedicated SUBAGENT_EXECUTION_UNAVAILABLE wire code", () => {
     const commands = readFileSync("src-tauri/src/commands.rs", "utf-8");
     expect(commands).toContain("SubagentExecutionUnavailable(String)");

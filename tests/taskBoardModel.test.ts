@@ -14,7 +14,6 @@ import type { TaskBoardTask, TaskStatus } from "../src/ipc/taskBoard";
 const ALL_STATUSES: TaskStatus[] = [
   "queued",
   "active",
-  "delegated",
   "needs_planning_review",
   "pending_agent_review",
   "failed_pending_review",
@@ -45,11 +44,11 @@ describe("taskStatusMeta", () => {
 
   test("distinct states use distinct icons for the key groups", () => {
     const icons = new Set(
-      ["queued", "active", "delegated", "failed", "pending_agent_review", "pending_user_review", "completed", "cancelled"].map(
+      ["queued", "active", "failed", "pending_agent_review", "pending_user_review", "completed", "cancelled"].map(
         (status) => taskStatusMeta[status as TaskStatus].icon,
       ),
     );
-    expect(icons.size).toBe(8);
+    expect(icons.size).toBe(7);
   });
 
   test("severe red tone is reserved for failure/blocking states", () => {
@@ -72,7 +71,7 @@ describe("taskStatusMeta", () => {
 
 describe("taskCardControls", () => {
   test("live/queued work exposes cancel, never verify/archive", () => {
-    for (const status of ["queued", "active", "delegated"] as TaskStatus[]) {
+    for (const status of ["queued", "active"] as TaskStatus[]) {
       const controls = taskCardControls({ status });
       expect(controls.cancel).toBe(true);
       expect(controls.verify).toBe(false);
@@ -226,7 +225,7 @@ describe("failure lane decision wiring", () => {
     expect(appSource).toContain("failureDecision(task.taskId");
   });
 
-  test("Planning Review repair control retries raw plan first, then archives stale repair cards", () => {
+  test("Planning Review repair control replans via CAVEMAN with the failure reason, then archives stale repair cards", () => {
     const appSource = readFileSync("src/App.tsx", "utf-8");
     expect(appSource).toContain("data-task-next-step");
     expect(appSource).toContain("Next: use Repair plan");
@@ -240,9 +239,10 @@ describe("failure lane decision wiring", () => {
     expect(appSource).toContain("function replayablePlanningRepairContext");
     expect(appSource).toContain("Original user request");
     expect(appSource).toContain("Raw failed planner response");
-    expect(appSource).toContain("repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, deterministicRepair)");
-    expect(appSource).toContain("agenticPlanIntake({");
-    expect(appSource).toContain("rawResponse: repairContext.rawResponse");
+    expect(appSource).toContain("repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, response)");
+    // Repair must go back through CAVEMAN planning — never a silent
+    // deterministic re-intake of the failed raw response.
+    expect(appSource).not.toContain("agenticPlanIntake({");
     expect(appSource).toContain("agenticPlanRequest({");
     expect(appSource).toContain("displayUserRequest: repairContext.originalUserRequest");
     expect(appSource).toContain("Repair and replan this malformed task-board plan.");

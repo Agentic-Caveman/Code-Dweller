@@ -17,8 +17,8 @@ pub enum PhaseState {
 pub struct PhaseRecord {
     pub id: String,
     pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub depends_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     #[serde(default)]
     pub tasks: Vec<String>,
     pub state: PhaseState,
@@ -394,6 +394,12 @@ pub struct AgentLaneRecord {
 #[serde(rename_all = "camelCase")]
 pub struct AgenticTaskMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_from_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_task_id: Option<String>,
@@ -479,11 +485,19 @@ pub struct AgenticTaskMetadata {
     /// task's depth + 1. Bounds prereq-of-prereq recursion.
     #[serde(default)]
     pub prerequisite_depth: u32,
+    /// Repair lineage: the failed planning-review card this plan was repaired
+    /// from. Surfaced in the UI so Repair never looks like it materialized
+    /// unrelated work out of thin air.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_from_task_id: Option<String>,
 }
 
 impl Default for AgenticTaskMetadata {
     fn default() -> Self {
         Self {
+            workspace_root: None,
+            title: None,
+            plan_node_id: None,
             derived_from_task_id: None,
             parent_task_id: None,
             phase_id: None,
@@ -512,6 +526,7 @@ impl Default for AgenticTaskMetadata {
             planning_repair_context: None,
             completion_criteria_source: None,
             prerequisite_depth: 0,
+            repaired_from_task_id: None,
         }
     }
 }
@@ -604,6 +619,9 @@ pub enum InferenceFailureClass {
     /// context bound itself was hit. Deterministic for an identical request,
     /// so it gets exactly one retry, not the blind transient-retry ladder.
     OutputBudgetExhausted,
+    /// Transport completed normally (`finish=stop`) but the reviewer payload
+    /// was not a valid verdict.
+    ReviewerVerdictParseFailure,
     Unknown,
 }
 

@@ -2126,7 +2126,6 @@ fn create_bridge_task(
     bridge: MessagingBridgeId,
     description: &str,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = task_board::read_tasks(paths)?;
     let task_id = format!(
         "bridge-{}-{}",
         bridge.as_str(),
@@ -2161,8 +2160,7 @@ fn create_bridge_task(
         blocker_type: None,
         review_retry: None,
     };
-    tasks.push(task.clone());
-    task_board::write_tasks(paths, &tasks)?;
+    crate::task_board_store::TaskBoardStore::open(paths)?.create_task(&task)?;
     task_board::emit_task_event(
         app,
         paths,

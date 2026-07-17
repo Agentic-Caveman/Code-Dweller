@@ -144,7 +144,7 @@ pub fn classify_action(
             RISK_NORMAL_WORKSPACE,
             "write or update a knowledge memory node",
         ),
-        "write_file" | "write_file_chunked" | "edit_file" => classify_file_target(args, paths),
+        "write_file" | "write_file_chunked" | "edit_file" | "apply_patch" => classify_file_target(args, paths),
         "knowledge_search" => ClassifiedAction::new(
             "action:knowledge-query",
             "Knowledge search",
@@ -164,12 +164,15 @@ pub fn classify_action(
         // not a protected boundary in this slice (which is about mutation).
         "read_file"
         | "read_file_range"
+        | "multi_range_read"
+        | "context_search"
         | "read_around_match"
         | "list_directory"
         | "search_files"
         | "read_json"
         | "search_large_file"
-        | "read_large_file_range" => ClassifiedAction::new(
+        | "read_large_file_range"
+        | "runtime_doctor_report" => ClassifiedAction::new(
             "action:read-file",
             "Local read/inspect",
             "Normal read-only access.",

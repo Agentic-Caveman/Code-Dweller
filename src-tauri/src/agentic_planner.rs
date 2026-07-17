@@ -9,7 +9,7 @@
 //!      (possibly noisy) model output,
 //!   3. normalizes Electron-skill field shapes into the Tauri `PlanEnvelope`
 //!      wire shape (string criteria → `{ summary }`, `deliverables` string
-//!      arrays → `expectedDeliverables`, dependsOn arrays → first entry),
+//!      arrays → `expectedDeliverables`, legacy dependsOn strings → arrays),
 //!   4. hands the envelope to the existing validated intake
 //!      (`task_board::intake_agentic_plan`),
 //!   5. stamps the chat host message id onto the created records so worker
@@ -73,6 +73,14 @@ const PLAN_EVIDENCE_KINDS: [crate::agentic_types::EvidenceKind; 5] = [
 /// that lacks a qualifying worker. `phase_population` selects the smaller
 /// `{ "tasks": [...] }` envelope used by dynamic phase authoring.
 pub(crate) fn agentic_plan_grammar(phase_population: bool) -> String {
+    agentic_plan_grammar_variant(phase_population, false)
+}
+
+pub(crate) fn agentic_plan_revision_grammar() -> String {
+    agentic_plan_grammar_variant(false, true)
+}
+
+fn agentic_plan_grammar_variant(phase_population: bool, complete_envelope: bool) -> String {
     let mut alternatives = Vec::new();
     let mut task_rules = Vec::new();
     let mut evidence_rules = Vec::new();
@@ -94,7 +102,7 @@ pub(crate) fn agentic_plan_grammar(phase_population: bool) -> String {
             let evidence_rule = format!("evidence-{rule_suffix}");
             alternatives.push(task_rule.clone());
             task_rules.push(format!(
-                "{task_rule} ::= \"{{\" ws \"\\\"description\\\"\" ws \":\" ws string ws \",\" ws \"\\\"completionCriteria\\\"\" ws \":\" ws string ws \",\" ws \"\\\"inputs\\\"\" ws \":\" ws inputs-{} ws \",\" ws \"\\\"output\\\"\" ws \":\" ws output-{} ws \",\" ws \"\\\"evidenceRequirements\\\"\" ws \":\" ws {evidence_rule} ws \"}}\"",
+                "{task_rule} ::= \"{{\" ws \"\\\"id\\\"\" ws \":\" ws string ws \",\" ws \"\\\"description\\\"\" ws \":\" ws string ws \",\" ws \"\\\"title\\\"\" ws \":\" ws string ws \",\" ws \"\\\"completionCriteria\\\"\" ws \":\" ws string ws \",\" ws \"\\\"inputs\\\"\" ws \":\" ws inputs-{} ws \",\" ws \"\\\"output\\\"\" ws \":\" ws output-{} ws \",\" ws \"\\\"evidenceRequirements\\\"\" ws \":\" ws {evidence_rule} ws \"}}\"",
                 soul.to_ascii_lowercase(),
                 output_kind.replace('_', "-"),
             ));
@@ -109,8 +117,10 @@ pub(crate) fn agentic_plan_grammar(phase_population: bool) -> String {
 
     let root = if phase_population {
         "root ::= task-envelope\ntask-envelope ::= \"{\" ws \"\\\"tasks\\\"\" ws \":\" ws task-array ws \"}\""
+    } else if complete_envelope {
+        "root ::= complete-plan-envelope\ncomplete-plan-envelope ::= \"{\" ws \"\\\"userRequest\\\"\" ws \":\" ws string ws \",\" ws \"\\\"intentSummary\\\"\" ws \":\" ws string ws \",\" ws \"\\\"parentCompletionCriteria\\\"\" ws \":\" ws string ws \",\" ws \"\\\"phases\\\"\" ws \":\" ws phase-array ws \",\" ws \"\\\"expectedDeliverables\\\"\" ws \":\" ws deliverable-array ws \",\" ws \"\\\"userFacingStartSummary\\\"\" ws \":\" ws string ws \"}\"\nphase-array ::= \"[\" ws (phase (ws \",\" ws phase)*)? ws \"]\"\nphase ::= \"{\" ws \"\\\"id\\\"\" ws \":\" ws string ws \",\" ws \"\\\"description\\\"\" ws \":\" ws string ws \",\" ws \"\\\"dependsOn\\\"\" ws \":\" ws string-array ws \",\" ws \"\\\"completionCriteria\\\"\" ws \":\" ws string ws \",\" ws \"\\\"tasks\\\"\" ws \":\" ws task-array ws \"}\""
     } else {
-        "root ::= plan-envelope\nplan-envelope ::= \"{\" ws \"\\\"phases\\\"\" ws \":\" ws phase-array ws \"}\"\nphase-array ::= \"[\" ws (phase (ws \",\" ws phase)*)? ws \"]\"\nphase ::= \"{\" ws \"\\\"id\\\"\" ws \":\" ws string ws \",\" ws \"\\\"description\\\"\" ws \":\" ws string ws \",\" ws \"\\\"dependsOn\\\"\" ws \":\" ws (string | \"null\") ws \",\" ws \"\\\"tasks\\\"\" ws \":\" ws task-array ws \"}\""
+        "root ::= plan-envelope\nplan-envelope ::= \"{\" ws \"\\\"phases\\\"\" ws \":\" ws phase-array ws \"}\"\nphase-array ::= \"[\" ws (phase (ws \",\" ws phase)*)? ws \"]\"\nphase ::= \"{\" ws \"\\\"id\\\"\" ws \":\" ws string ws \",\" ws \"\\\"description\\\"\" ws \":\" ws string ws \",\" ws \"\\\"dependsOn\\\"\" ws \":\" ws string-array ws \",\" ws \"\\\"tasks\\\"\" ws \":\" ws task-array ws \"}\""
     };
 
     let soul_input_rules = crate::soul_capability_matrix::SOUL_CAPABILITY_MATRIX
@@ -149,6 +159,8 @@ output-the-cave ::= "{{" ws "\"kind\"" ws ":" ws "\"the_cave\"" ws "," ws "\"pat
 output-source-root-write ::= "{{" ws "\"kind\"" ws ":" ws "\"source_root_write\"" ws "," ws "\"path\"" ws ":" ws string ws "}}"
 output-none ::= "{{" ws "\"kind\"" ws ":" ws "\"none\"" ws "," ws "\"reason\"" ws ":" ws string ws "}}"
 string-array ::= "[" ws string (ws "," ws string)* ws "]"
+deliverable-array ::= "[" ws (deliverable (ws "," ws deliverable)*)? ws "]"
+deliverable ::= "{{" ws "\"id\"" ws ":" ws string ws "," ws "\"kind\"" ws ":" ws string ws "," ws "\"path\"" ws ":" ws string ws "}}"
 evidence-file-artifact ::= evidence-prefix "\"file_artifact\"" evidence-suffix
 evidence-command-output ::= evidence-prefix "\"command_output\"" evidence-suffix
 evidence-browser-observation ::= evidence-prefix "\"browser_observation\"" evidence-suffix
@@ -176,6 +188,11 @@ pub struct AgenticPlanRequest {
     pub host_message_id: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Repair lineage: the failed planning-review task this request repairs.
+    #[serde(default)]
+    pub repaired_from_task_id: Option<String>,
 }
 
 /// Intake-only request: the plan text was already produced by the normal
@@ -190,12 +207,31 @@ pub struct AgenticPlanIntakeRequest {
     pub host_message_id: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanRequestChangesInput {
+    pub revision_id: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanRequestChangesResult {
+    pub replaced: bool,
+    pub revision: crate::task_board_store::WorkflowRevisionRecord,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgenticPlanOutcomeKind {
     Created,
+    ReviewRequired,
     NeedsPlanningReview,
     Blocked,
     ParseFailed,
@@ -220,6 +256,8 @@ pub struct AgenticPlanResponse {
     /// `ParseFailed` outcome, so callers can identify it by id rather than
     /// matching on description text.
     pub parent_task_id: Option<String>,
+    pub workflow_id: Option<String>,
+    pub revision_id: Option<String>,
 }
 
 impl AgenticPlanResponse {
@@ -236,6 +274,8 @@ impl AgenticPlanResponse {
             original_plan_checksum: None,
             repaired_plan_checksum: None,
             parent_task_id: None,
+            workflow_id: None,
+            revision_id: None,
         }
     }
 }
@@ -262,6 +302,7 @@ fn json_only_directive() -> String {
         "Do not use markdown fences. Do not explain. Do not call tools. Do not describe what you would do.",
         "Never include a \"soul\" or worker field on any task — a plan that assigns a worker is invalid. The backend derives each task's worker from its declared evidence kinds and output kind; the WORKER CAPABILITIES digest included below tells you what the workforce can serve.",
         "Every task must declare an \"evidenceRequirements\" array, and every entry must declare a \"kind\" from: file_artifact, command_output, browser_observation, web_citation, inline_analysis. Declare only kind combinations a single worker can serve per the capability digest; if a task would need kinds no single worker serves, split it into dependent tasks.",
+        "Every task must author fields in this order: description (full executable meaning), title (specific concise card title, at most 72 characters), then completionCriteria. Never use Task, Implement Task, or New Task as a title.",
         "Do not create worker tasks whose only purpose is final completeness judgment, final verification, or deciding readiness for user review; CAVEMAN performs that review.",
         "Every task must declare its inputs as an \"inputs\" array (not \"sourceInputs\"). Each entry must have a \"kind\" field from: file_read, codebase_search, web_search, dependency, external_read.",
         "Complete input examples: { \"kind\": \"file_read\", \"path\": \"package.json\" }; { \"kind\": \"codebase_search\", \"query\": \"auth OR login OR token\" }; { \"kind\": \"web_search\", \"query\": \"current release notes\" }; { \"kind\": \"dependency\", \"fromPhase\": \"phase_1\", \"deliverable\": \"findings.md\" }; { \"kind\": \"external_read\", \"path\": \"E:\\\\outside-root\\\\context.txt\", \"grantRequired\": true }.",
@@ -410,18 +451,32 @@ fn criteria_to_object(value: Value) -> Value {
     }
 }
 
-fn depends_on_to_single(value: Value) -> Value {
+fn depends_on_to_array(value: Value) -> Value {
     match value {
-        Value::Array(entries) => entries
-            .into_iter()
-            .find_map(|entry| match entry {
-                Value::String(s) if !s.trim().is_empty() => Some(Value::String(s)),
-                _ => None,
-            })
-            .unwrap_or(Value::Null),
-        Value::String(s) if s.trim().is_empty() => Value::Null,
+        Value::Array(entries) => Value::Array(entries),
+        Value::String(s) if s.trim().is_empty() => Value::Array(Vec::new()),
+        Value::String(s) => Value::Array(vec![Value::String(s)]),
+        Value::Null => Value::Array(Vec::new()),
         other => other,
     }
+}
+
+fn synthesize_task_identity(
+    task: &mut serde_json::Map<String, Value>,
+    phase_id: &str,
+    index: usize,
+) {
+    if task
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return;
+    }
+    task.insert(
+        "id".to_string(),
+        Value::String(format!("{phase_id}_task_{}", index + 1)),
+    );
 }
 
 fn is_blank_placeholder(value: &Value) -> bool {
@@ -655,7 +710,7 @@ pub(crate) fn normalize_plan_value(
                     synthesize_phase_identity(phase_object, index);
                     if let Some(depends_on) = phase_object.remove("dependsOn") {
                         phase_object
-                            .insert("dependsOn".to_string(), depends_on_to_single(depends_on));
+                            .insert("dependsOn".to_string(), depends_on_to_array(depends_on));
                     }
                     if let Some(criteria) = phase_object.remove("completionCriteria") {
                         phase_object.insert(
@@ -666,11 +721,18 @@ pub(crate) fn normalize_plan_value(
                     if let Some(Value::Array(tasks)) =
                         phase_object.get_mut("tasks").map(Value::take)
                     {
+                        let phase_id = phase_object
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("phase")
+                            .to_string();
                         let tasks: Vec<Value> = tasks
                             .into_iter()
                             .filter(|task| !is_blank_placeholder(task))
-                            .map(|mut task| {
+                            .enumerate()
+                            .map(|(task_index, mut task)| {
                                 if let Some(task_object) = task.as_object_mut() {
+                                    synthesize_task_identity(task_object, &phase_id, task_index);
                                     normalize_task(task_object);
                                 }
                                 task
@@ -702,8 +764,10 @@ pub(crate) fn normalize_phase_tasks(
         })?;
     let normalized: Vec<Value> = tasks
         .into_iter()
-        .map(|mut task| {
+        .enumerate()
+        .map(|(index, mut task)| {
             if let Some(task_object) = task.as_object_mut() {
+                synthesize_task_identity(task_object, "phase", index);
                 normalize_task(task_object);
             }
             task
@@ -881,7 +945,20 @@ fn surface_parse_failure(
     user_request: &str,
     reason: &str,
     raw: &str,
+    request_id: Option<&str>,
 ) -> AgenticPlanResponse {
+    // Honest run status: a planner turn that produced no executable plan is a
+    // failed run, not a completed one. Supersede the inference layer's generic
+    // "completed" with an authoritative failure for this request.
+    if let Some(request_id) = request_id {
+        crate::inference::emit_runtime_status_raw(
+            app,
+            paths,
+            request_id,
+            "failed",
+            Some("plan_parse_error"),
+        );
+    }
     let parent = create_planning_parse_failure_parent(
         app,
         paths,
@@ -908,7 +985,23 @@ fn surface_parse_failure(
     let mut response =
         AgenticPlanResponse::failure(AgenticPlanOutcomeKind::ParseFailed, reason.to_string());
     match &parent {
-        Ok(parent_id) => response.parent_task_id = Some(parent_id.clone()),
+        Ok(parent_id) => {
+            // The review card tells the user to inspect the failure details;
+            // record the failed planner output as an observation on the review
+            // parent so the Observations panel actually has them.
+            let _ = crate::task_board::append_observation(
+                paths,
+                parent_id,
+                &json!({
+                    "kind": "plan_parse_error",
+                    "reason": reason,
+                    "userRequest": user_request,
+                    "rawPlannerResponse": raw,
+                    "recordedAt": chrono::Utc::now().to_rfc3339(),
+                }),
+            );
+            response.parent_task_id = Some(parent_id.clone());
+        }
         Err(_) => {
             response.reason = Some(format!(
                 "{reason} (planning review item could not be written)"
@@ -990,10 +1083,17 @@ pub async fn agentic_plan_request(
         .filter(|value| !value.is_empty())
         .unwrap_or(user_request.as_str())
         .to_string();
+    let scoped_paths = match request.session_id.as_deref() {
+        Some(session_id) => match crate::sessions::session_project_root(paths.inner(), session_id)? {
+            Some(project_root) => paths.for_working_root(project_root),
+            None => paths.inner().clone(),
+        },
+        None => paths.inner().clone(),
+    };
 
     // 1. Planning inference — tools off, output captured transactionally,
     // never streamed to chat as assistant prose.
-    let messages = build_planner_messages(&paths, &user_request, request.mode.as_deref())?;
+    let messages = build_planner_messages(&scoped_paths, &user_request, request.mode.as_deref())?;
     let browser_state = app.try_state::<BrowserControllerState>();
     let request_id = format!("agentic-plan-{}", Uuid::new_v4());
     let tool_config = InferenceToolConfig {
@@ -1013,7 +1113,7 @@ pub async fn agentic_plan_request(
     };
     let outcome = inference::generate_internal(
         &app,
-        &paths,
+        &scoped_paths,
         &sidecar,
         &inference_state,
         &autonomous_state,
@@ -1023,7 +1123,7 @@ pub async fn agentic_plan_request(
         tool_config,
         messages,
         params,
-        request_id,
+        request_id.clone(),
     )
     .await;
 
@@ -1049,11 +1149,17 @@ pub async fn agentic_plan_request(
     // 2-6. Extract → normalize → repair → validated intake → ignition.
     let response = process_planner_output(
         &app,
-        &paths,
+        &scoped_paths,
         &raw,
         &display_user_request,
         request.host_message_id.as_deref(),
         request.mode.as_deref(),
+        {
+            let autonomous = autonomous_state.snapshot();
+            (autonomous.enabled || autonomous.fafo) && !autonomous.paused
+        },
+        Some(&request_id),
+        request.repaired_from_task_id.as_deref(),
     )
     .await?;
     // Keep the unused binding lint honest: executor_state participates through
@@ -1071,6 +1177,7 @@ pub async fn agentic_plan_request(
 pub async fn agentic_plan_intake(
     app: AppHandle,
     paths: State<'_, CodeDwellerPaths>,
+    autonomous_state: State<'_, AutonomousState>,
     executor_state: State<'_, TaskExecutorState>,
     request: AgenticPlanIntakeRequest,
 ) -> CommandResult<AgenticPlanResponse> {
@@ -1081,17 +1188,154 @@ pub async fn agentic_plan_intake(
             "empty planning request".to_string(),
         ));
     }
+    let scoped_paths = match request.session_id.as_deref() {
+        Some(session_id) => match crate::sessions::session_project_root(paths.inner(), session_id)? {
+            Some(project_root) => paths.for_working_root(project_root),
+            None => paths.inner().clone(),
+        },
+        None => paths.inner().clone(),
+    };
     let response = process_planner_output(
         &app,
-        &paths,
+        &scoped_paths,
         &request.raw_response,
         &user_request,
         request.host_message_id.as_deref(),
         request.mode.as_deref(),
+        {
+            let autonomous = autonomous_state.snapshot();
+            (autonomous.enabled || autonomous.fafo) && !autonomous.paused
+        },
+        None,
+        None,
     )
     .await?;
     let _ = executor_state;
     Ok(response)
+}
+
+/// CAVEMAN plan revision is deliberately two-pass: unconstrained reasoning,
+/// then a tools-off promotion pass. Local routes receive the complete-plan
+/// GBNF; frontier routes receive the same strict JSON contract while the
+/// transport correctly omits llama.cpp grammar fields.
+#[tauri::command]
+pub async fn plan_review_request_changes(
+    app: AppHandle,
+    paths: State<'_, CodeDwellerPaths>,
+    request: PlanRequestChangesInput,
+) -> CommandResult<PlanRequestChangesResult> {
+    let (draft, context) = crate::plan_review::request_changes_context(
+        paths.inner(),
+        &request.revision_id,
+        &request.note,
+    )?;
+    let scoped_paths = crate::plan_review::revision_scoped_paths(paths.inner(), &draft)?;
+    let context_json = serde_json::to_string_pretty(&context)
+        .map_err(|error| CommandError::TaskBoardFailed(format!("serialize plan revision context: {error}")))?;
+    let system = boot::agentic_caveman_prompt_for_paths(&scoped_paths)?;
+    let reasoning = crate::agentic_runtime::run_auxiliary_inference(
+        &app,
+        vec![
+            json!({ "role": "system", "content": system }),
+            json!({
+                "role": "user",
+                "content": format!(
+                    "Reason privately about a complete replacement plan for this authoritative revision context. Do not call tools and do not emit the final JSON yet.\n\n{context_json}"
+                )
+            }),
+        ],
+        PLANNER_MAX_TOKENS,
+        0.2,
+        "plan-revision-reasoning",
+        None,
+    )
+    .await?;
+    let promotion = crate::agentic_runtime::run_auxiliary_inference(
+        &app,
+        vec![
+            json!({
+                "role": "system",
+                "content": format!(
+                    "{}\n\nReturn exactly one complete PlanEnvelope JSON object. No markdown, prose, or tools. Keep stable phase/task node ids where their meaning survives; dependsOn is always an array. Every task is ordered id, description, title, completionCriteria, inputs, output, evidenceRequirements.",
+                    boot::agentic_caveman_prompt_for_paths(&scoped_paths)?
+                )
+            }),
+            json!({
+                "role": "user",
+                "content": format!(
+                    "Authoritative revision context:\n{context_json}\n\nPrivate reasoning result:\n{reasoning}\n\nPromote one complete replacement plan now."
+                )
+            }),
+        ],
+        PLANNER_MAX_TOKENS,
+        0.1,
+        "plan-revision-promotion",
+        Some(agentic_plan_revision_grammar()),
+    )
+    .await?;
+    let Some(value) = extract_json_object_with_key(&promotion, "phases") else {
+        return Ok(PlanRequestChangesResult {
+            replaced: false,
+            revision: draft,
+            reason: Some("CAVEMAN revision did not contain a complete plan object".to_string()),
+        });
+    };
+    let candidate = match normalize_plan_value(value, &context.original_user_request) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            return Ok(PlanRequestChangesResult {
+                replaced: false,
+                revision: draft,
+                reason: Some(command_error_text(&error)),
+            });
+        }
+    };
+    let original_json = serde_json::to_string_pretty(&candidate).unwrap_or_default();
+    let app_for_repair = app.clone();
+    let repair = repair_plan_loop(
+        &scoped_paths,
+        candidate,
+        original_json,
+        &context.original_user_request,
+        None,
+        move |messages| {
+            let app = app_for_repair.clone();
+            async move {
+                crate::agentic_runtime::run_auxiliary_inference(
+                    &app,
+                    messages,
+                    PLANNER_MAX_TOKENS,
+                    0.1,
+                    "plan-revision-repair",
+                    Some(agentic_plan_revision_grammar()),
+                )
+                .await
+            }
+        },
+    )
+    .await;
+    let validation = crate::task_board::validate_and_preflight_with_paths(
+        &scoped_paths,
+        &repair.envelope,
+    );
+    if !repair.valid || !validation.valid {
+        return Ok(PlanRequestChangesResult {
+            replaced: false,
+            revision: draft,
+            reason: Some(crate::agentic_plan::validation_summary(&validation.errors)),
+        });
+    }
+    let revision = crate::plan_review::replace_with_caveman_candidate(
+        &scoped_paths,
+        &draft,
+        &repair.envelope,
+        &validation,
+    )?;
+    Ok(PlanRequestChangesResult {
+        replaced: true,
+        revision,
+        reason: None,
+    })
 }
 
 /// Steps 2-6 shared by the (legacy) inference-driven planner and the
@@ -1105,6 +1349,9 @@ async fn process_planner_output(
     user_request: &str,
     host_message_id: Option<&str>,
     mode: Option<&str>,
+    auto_accept: bool,
+    request_id: Option<&str>,
+    repaired_from_task_id: Option<&str>,
 ) -> CommandResult<AgenticPlanResponse> {
     // 2-3. Extract + normalize.
     let Some(plan_value) = extract_json_object_with_key(raw, "phases") else {
@@ -1114,6 +1361,7 @@ async fn process_planner_output(
             user_request,
             "no { \"phases\": [...] } structure was found in the planner response",
             raw,
+            request_id,
         ));
     };
     let envelope = match normalize_plan_value(plan_value, user_request) {
@@ -1125,6 +1373,7 @@ async fn process_planner_output(
                 user_request,
                 &command_error_text(&error),
                 raw,
+                request_id,
             ));
         }
     };
@@ -1135,6 +1384,7 @@ async fn process_planner_output(
             user_request,
             "the plan has an empty phases array",
             raw,
+            request_id,
         ));
     }
 
@@ -1199,6 +1449,54 @@ async fn process_planner_output(
         );
     }
 
+    let authoritative_validation =
+        crate::task_board::validate_and_preflight_with_paths(paths, &envelope);
+    if repair.valid && authoritative_validation.valid && !auto_accept {
+        let revision = crate::plan_review::create_manual_review(
+            paths,
+            &envelope,
+            &authoritative_validation,
+        )?;
+        let task_count = envelope.phases.iter().map(|phase| phase.tasks.len()).sum();
+        let _ = emit_task_event(
+            app,
+            paths,
+            ExecutionEventType::PlanSurface,
+            json!({
+                "kind": "plan_review_draft",
+                "workflowId": revision.workflow_id,
+                "revisionId": revision.revision_id,
+                "phaseCount": envelope.phases.len(),
+                "taskCount": task_count,
+            }),
+        );
+        return Ok(AgenticPlanResponse {
+            outcome: AgenticPlanOutcomeKind::ReviewRequired,
+            task_count,
+            phase_count: envelope.phases.len(),
+            reason: Some("Plan is ready for review before execution.".to_string()),
+            validation_codes: Vec::new(),
+            repair_attempted: repair.repair_attempted,
+            repair_count: repair.repair_count,
+            repair_succeeded: repair.repair_succeeded,
+            original_plan_checksum: Some(original_plan_checksum),
+            repaired_plan_checksum,
+            parent_task_id: None,
+            workflow_id: Some(revision.workflow_id),
+            revision_id: Some(revision.revision_id),
+        });
+    }
+
+    let auto_accept_candidate = if repair.valid && authoritative_validation.valid {
+        Some(crate::plan_review::create_auto_accept_candidate(
+            paths,
+            &envelope,
+            &authoritative_validation,
+        )?)
+    } else {
+        None
+    };
+
     // 4. Validated intake (existing path — emits IntakeStarted/Completed/
     // Failed and planSurface validation_error itself).
     let intake = intake_agentic_plan(app, paths, &envelope)?;
@@ -1208,11 +1506,30 @@ async fn process_planner_output(
             phase_ids,
             subtask_ids,
         } => {
+            let accepted_revision = auto_accept_candidate
+                .as_ref()
+                .map(|candidate| {
+                    crate::plan_review::accept_stored_revision(
+                        paths,
+                        &candidate.revision_id,
+                        parent_task_id,
+                    )
+                })
+                .transpose()?;
             // 5. Correlate chat bubble → task records for tool timelines.
             if let Some(host) = host_message_id {
                 let mut all_ids = subtask_ids.clone();
                 all_ids.push(parent_task_id.clone());
                 let _ = stamp_host_message_id(paths, &all_ids, host);
+            }
+            // 5b. Repair lineage: make "Repair" auditable — the new parent
+            // records which failed review card it replaced.
+            if let Some(repaired_from) = repaired_from_task_id {
+                let _ = crate::task_board::stamp_repair_lineage(
+                    paths,
+                    &[parent_task_id.clone()],
+                    repaired_from,
+                );
             }
             let _ = emit_task_event(
                 app,
@@ -1238,6 +1555,12 @@ async fn process_planner_output(
                 original_plan_checksum: Some(original_plan_checksum.clone()),
                 repaired_plan_checksum: repaired_plan_checksum.clone(),
                 parent_task_id: None,
+                workflow_id: accepted_revision
+                    .as_ref()
+                    .map(|revision| revision.workflow_id.clone()),
+                revision_id: accepted_revision
+                    .as_ref()
+                    .map(|revision| revision.revision_id.clone()),
             }
         }
         IntakeOutcome::NeedsPlanningReview {
@@ -1260,6 +1583,8 @@ async fn process_planner_output(
             original_plan_checksum: Some(original_plan_checksum.clone()),
             repaired_plan_checksum: repaired_plan_checksum.clone(),
             parent_task_id: Some(parent_task_id.clone()),
+            workflow_id: None,
+            revision_id: None,
         },
         IntakeOutcome::Blocked { code, reason } => AgenticPlanResponse {
             outcome: AgenticPlanOutcomeKind::Blocked,
@@ -1273,6 +1598,8 @@ async fn process_planner_output(
             original_plan_checksum: Some(original_plan_checksum.clone()),
             repaired_plan_checksum: repaired_plan_checksum.clone(),
             parent_task_id: None,
+            workflow_id: None,
+            revision_id: None,
         },
     };
     Ok(response)
@@ -1346,6 +1673,7 @@ mod tests {
 
     fn plan_task(description: &str, criteria_summary: &str) -> TaskPlan {
         TaskPlan {
+            id: format!("task_{}", uuid::Uuid::new_v4().simple()),
             description: description.to_string(),
             completion_criteria: criteria(criteria_summary),
             evidence_requirements: vec![crate::agentic_plan::EvidenceRequirement {
@@ -1370,7 +1698,7 @@ mod tests {
         PhasePlan {
             id: id.to_string(),
             description: format!("phase {id}"),
-            depends_on: depends_on.map(str::to_string),
+            depends_on: depends_on.into_iter().map(str::to_string).collect(),
             tasks,
             ..Default::default()
         }
@@ -1452,8 +1780,8 @@ mod tests {
             "report_html"
         );
         assert_eq!(
-            envelope.phases[1].depends_on.as_deref(),
-            Some("phase_build")
+            envelope.phases[1].depends_on,
+            vec!["phase_build".to_string()]
         );
     }
 

@@ -31,6 +31,7 @@ import {
   Check,
   ClipboardPaste,
   ChevronDown,
+  ChevronRight,
   CircleHelp,
   Clock,
   Code2,
@@ -42,6 +43,7 @@ import {
   ExternalLink,
   FileText,
   Folder,
+  FolderPlus,
   GitBranch,
   GitFork,
   Ghost,
@@ -84,7 +86,15 @@ import type { Pulse as PulseRecord, PulseBehaviorDescriptor, PulseCreateInput, P
 import { useFavoritesStore } from "./stores/favoritesStore";
 import { useZoomStore } from "./stores/zoomStore";
 
-import type { SessionMetadata, TrashSessionMetadata } from "./ipc/sessions";
+import {
+  addProject,
+  listProjects,
+  pickProjectRootFolder,
+  updateSessionOrganization,
+  type ProjectRecord,
+  type SessionMetadata,
+  type TrashSessionMetadata,
+} from "./ipc/sessions";
 import { useTts } from "./hooks/useTts";
 import { useTtsPlaybackStore, initTtsPlaybackFinishedListener } from "./stores/ttsPlaybackStore";
 import { getSpokenText } from "./lib/speechRewrite";
@@ -98,6 +108,7 @@ import { useDataPortability } from "./hooks/useDataPortability";
 import { twMerge } from "tailwind-merge";
 import { ErrorNotification } from "./components/ErrorNotification";
 import { PlanTasksPanel } from "./components/PlanTasksPanel";
+import { PlanDagSurface } from "./components/PlanDagSurface";
 
 import { FirstRunFlow } from "./components/FirstRunFlow";
 import { HelpTooltipLayer } from "./components/HelpTooltipLayer";
@@ -111,8 +122,6 @@ import { PaintOverlay } from "./components/paintings/PaintOverlay";
 import { CaveWallView } from "./components/paintings/CaveWallView";
 import { BuiltInConsolePanel } from "./components/BuiltInConsolePanel";
 import { PermissionPrompt } from "./components/PermissionPrompt";
-import agentWorkingGif from "./assets/agent-working.webp";
-import agentIdleFrame from "./assets/agent-idle.png";
 import { PulsePanel as LivePulsePanel } from "./components/PulsePanel";
 import { SecurityTamperBanner } from "./components/SecurityTamperBanner";
 import { SessionSecurityBanner } from "./components/SessionSecurityBanner";
@@ -146,7 +155,7 @@ import { buildWorkspaceTreeNodes, filterWorkspaceTreeNodes, isFolderExpanded, to
 import { branchEntries, canOfferCreateBranch, checkoutTargetFor, filterBranches, type BranchListEntry } from "./lib/gitBranchModel";
 import { modeTheme } from "./lib/modeTheme";
 import { stripPlanDelimitedRegion } from "./lib/agenticPlanParser";
-import { agenticPlanIntake, agenticPlanRequest } from "./ipc/agenticPlanner";
+import { agenticPlanRequest } from "./ipc/agenticPlanner";
 import { formatGenerationDuration } from "./lib/chatGenerationMetrics";
 import { userMessageDisplay } from "./lib/chatMessageDisplay";
 import {
@@ -203,12 +212,13 @@ import {
 } from "./stores/chatHistoryStore";
 import type { MessagingBridgeId } from "./ipc/messaging";
 
-import type { EvidenceKind, TaskBoardTask, TaskStatus } from "./ipc/taskBoard";
+import type { EvidenceKind, TaskBoardTask, TaskCancellationScope, TaskStatus } from "./ipc/taskBoard";
 import { EVIDENCE_KIND_OPTIONS } from "./ipc/taskBoard";
 import {
   isStalledTask,
   repairReplacedStaleCard,
   taskCardControls,
+  taskDisplayTitle,
   taskReviewDetails,
   taskStatusMeta,
   taskStatusOrder,
@@ -296,6 +306,16 @@ function App() {
     let active = true;
     let unlisten: (() => void) | undefined;
     void listenExecutionEvents((event) => {
+      // Cancelling board work cannot stop a live chat-lane run — surface the
+      // backend's warning as a visible error toast so the user knows the
+      // unbound run continues until they hit Stop.
+      if (event.type === "planSurface" && event.kind === "unbound_run_survives_cancellation") {
+        const warning = typeof event.message === "string"
+          ? event.message
+          : "Task cancellation does not stop the live chat run. Use Stop to halt it.";
+        useCodeModeStore.setState({ lastError: warning });
+        return;
+      }
       const isPlanSurface = event.type === "planSurface" && event.kind === "agentic_plan_ready";
       const isParentReview = event.type === "parentPendingUserReview";
       if (!isPlanSurface && !isParentReview) return;
@@ -362,6 +382,7 @@ function App() {
       <SessionSecurityBanner />
       <PermissionPrompt />
       <PlanTasksPanel />
+      <PlanDagSurface />
 
       <HintEngine />
       <HelpTooltipLayer />
@@ -1619,6 +1640,14 @@ function rootLabel(path: string) {
   return parts.length > 0 ? parts[parts.length - 1] : path;
 }
 
+function projectKey(path: string) {
+  return path
+    .replace(/\\/g, "/")
+    .replace(/^\/\/\?\//, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
 function filterSessions(sessions: SessionMetadata[], query: string): SessionMetadata[] {
   const normalized = query.trim().toLowerCase();
   if (!normalized) return sessions;
@@ -1652,28 +1681,63 @@ function formatSessionTokenCount(tokens: number): string {
 
 function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; onOpenLibrary?: () => void }) {
   const activeSessionId = useChatHistoryStore((state) => state.sessionId);
+  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
   const refreshToken = useChatHistoryStore((state) => state.sessionListRefreshToken);
   const createNewSession = useChatHistoryStore((state) => state.createNewSession);
   const loadSessionById = useChatHistoryStore((state) => state.loadSessionById);
   const deleteSessionById = useChatHistoryStore((state) => state.deleteSessionById);
   const listSessions = useChatHistoryStore((state) => state.listSessions);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+  const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
   const [query, setQuery] = useState("");
+  const [tab, setTab] = useState<"chats" | "projects">("chats");
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
+  const [addingProject, setAddingProject] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void listSessions().then((nextSessions) => {
-      if (!cancelled) setSessions(nextSessions);
+    void Promise.all([listSessions(), listProjects()]).then(([nextSessions, nextProjects]) => {
+      if (cancelled) return;
+      setSessions(nextSessions);
+      setRegisteredProjects(nextProjects);
     });
     return () => {
       cancelled = true;
     };
   }, [listSessions, refreshToken]);
 
-  const filtered = filterSessions(sessions, query);
+  const filtered = filterSessions(sessions, query)
+    .filter((session) => !session.archived)
+    .sort((left, right) => Number(right.pinned) - Number(left.pinned));
+  const chats = filtered.filter((session) => !session.workspaceRoot);
+  const projectGroups = new Map<string, { workspaceRoot: string; sessions: SessionMetadata[] }>();
+  for (const project of registeredProjects) {
+    projectGroups.set(projectKey(project.workspaceRoot), {
+      workspaceRoot: project.workspaceRoot,
+      sessions: [],
+    });
+  }
+  for (const session of filtered) {
+    if (!session.workspaceRoot) continue;
+    const key = projectKey(session.workspaceRoot);
+    const group = projectGroups.get(key) ?? {
+      workspaceRoot: session.workspaceRoot,
+      sessions: [],
+    };
+    group.sessions.push(session);
+    projectGroups.set(key, group);
+  }
+  const normalizedQuery = query.trim().toLowerCase();
+  const projects = Array.from(projectGroups.values())
+    .filter((project) => !normalizedQuery
+      || project.workspaceRoot.toLowerCase().includes(normalizedQuery)
+      || rootLabel(project.workspaceRoot).toLowerCase().includes(normalizedQuery)
+      || project.sessions.length > 0)
+    .sort((left, right) => rootLabel(left.workspaceRoot).localeCompare(rootLabel(right.workspaceRoot)));
 
-  const handleNewSession = async () => {
-    await createNewSession();
+  const handleNewSession = async (workspaceRoot?: string) => {
+    await createNewSession(workspaceRoot ?? null);
     setSessions(await listSessions());
     onClose();
   };
@@ -1683,8 +1747,36 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
     onClose();
   };
 
-  const handleDelete = async (session: SessionMetadata, event: MouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
+  const handleUpdate = async (patch: Parameters<typeof updateSessionOrganization>[0]) => {
+    const updated = await updateSessionOrganization(patch);
+    if (patch.sessionId === activeSessionId && patch.setWorkspaceRoot) {
+      await useChatHistoryStore.getState().setWorkspaceRootForSession(
+        updated.workspaceRoot ?? null,
+        { persist: false },
+      );
+      await useCodeModeStore.getState().loadWorkspace(updated.workspaceRoot ?? null);
+    }
+    setSessions(await listSessions());
+    setRegisteredProjects(await listProjects());
+  };
+
+  const handleAddProject = async () => {
+    setProjectError(null);
+    setAddingProject(true);
+    try {
+      const workspaceRoot = await pickProjectRootFolder();
+      if (!workspaceRoot) return;
+      await addProject(workspaceRoot);
+      setRegisteredProjects(await listProjects());
+      setTab("projects");
+    } catch (error) {
+      setProjectError(describeError(error));
+    } finally {
+      setAddingProject(false);
+    }
+  };
+
+  const handleDelete = async (session: SessionMetadata) => {
     if (!window.confirm(`Delete session "${session.title}"?`)) return;
     await deleteSessionById(session.sessionId);
     setSessions(await listSessions());
@@ -1696,67 +1788,86 @@ function ChatSessionsDrawer({ onClose, onOpenLibrary }: { onClose: () => void; o
       animate={{ x: 0, opacity: 1 }}
       transition={{ duration: 0.2, ease: "easeOut" }}
       data-session-sidebar="chat"
-      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[480px] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
+      className="absolute bottom-4 left-[60px] top-4 z-40 flex w-[clamp(340px,32vw,380px)] flex-col overflow-hidden rounded-[var(--r-lg)] border border-[var(--glass-border-hi)] bg-[var(--glass-bg-strong)] shadow-[0_20px_52px_rgba(0,0,0,0.48),0_0_0_1px_rgba(231,229,224,0.06)] backdrop-blur-[36px]"
     >
-      <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-5">
+      <div className="flex items-center gap-3 px-4 pb-3 pt-4">
         <MessageCircle size={15} className="text-[var(--mode-accent)]" />
-        <span className="text-[var(--font-label)] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">Chat Sessions</span>
-        <button title="Close chat sessions" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--mode-accent)]">
+        <span className="text-[var(--font-label)] font-semibold uppercase tracking-[1.5px] text-[var(--text-secondary)]">Sessions</span>
+        {onOpenLibrary && (
+          <button type="button" data-open-chat-library onClick={onOpenLibrary} className="mono ml-auto text-[9px] uppercase tracking-[1px] text-[var(--text-muted)] hover:text-[var(--mode-accent)]">
+            Library
+          </button>
+        )}
+        <button title="Close sessions" onClick={onClose} className={cn("text-[var(--text-secondary)] hover:text-[var(--mode-accent)]", !onOpenLibrary && "ml-auto")}>
           <X size={18} />
         </button>
       </div>
-      <div className="flex-1 overflow-auto px-4 py-4">
-        <button
-          onClick={handleNewSession}
-          data-session-new
-          className="mb-5 flex w-full items-center gap-4 rounded-[14px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-4 py-3 text-left"
-        >
-          <span className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-[rgba(201,168,76,0.35)] bg-[rgba(201,168,76,0.1)] text-[var(--accent-gold)]">
-            <Plus size={18} />
-          </span>
-          <span className="text-[18px] font-extrabold text-[var(--text-primary)]">New Session</span>
-          <span className="mono ml-auto text-[12px] text-[var(--text-secondary)]">Ctrl+N</span>
-        </button>
-        <SectionLabel>Recent</SectionLabel>
-        <div className="mt-3 mb-3 flex items-center rounded-[11px] border border-[rgba(168,166,158,0.35)] bg-[rgba(16,16,18,0.28)] px-4 py-2.5">
+      <div className="grid grid-cols-2 border-y border-[var(--glass-border)] px-3">
+        {(["chats", "projects"] as const).map((value) => (
+          <button key={value} type="button" onClick={() => setTab(value)} className={cn("h-9 border-b text-[10px] font-semibold uppercase tracking-[1.2px]", tab === value ? "border-[var(--mode-accent)] text-[var(--mode-accent)]" : "border-transparent text-[var(--text-muted)]")}>
+            {value === "chats" ? "Chats" : "Projects"}
+          </button>
+        ))}
+      </div>
+      <div className="flex-1 overflow-auto px-3 py-3">
+        {tab === "chats" && (
+          <button onClick={() => void handleNewSession()} data-session-new className="mb-3 flex h-10 w-full items-center gap-2 rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-[11px] font-semibold text-[var(--text-primary)]">
+            <Plus size={13} className="text-[var(--accent-gold)]" /> New chat
+          </button>
+        )}
+        {tab === "projects" && (
+          <button
+            type="button"
+            onClick={() => void handleAddProject()}
+            disabled={addingProject}
+            data-project-add
+            className="mb-3 flex h-10 w-full items-center gap-2 rounded-[8px] border border-[rgba(201,168,76,0.28)] bg-[rgba(201,168,76,0.04)] px-3 text-left text-[11px] font-semibold text-[var(--text-primary)] disabled:opacity-50"
+          >
+            <FolderPlus size={13} className="text-[var(--accent-gold)]" />
+            {addingProject ? "Selecting project folder..." : "Add project"}
+          </button>
+        )}
+        {tab === "projects" && projectError && (
+          <div className="mb-3 rounded-[8px] border border-[rgba(217,85,85,0.28)] bg-[rgba(217,85,85,0.08)] px-3 py-2 text-[10px] font-semibold text-[var(--status-red)]">
+            {projectError}
+          </div>
+        )}
+        <div className="mb-2 flex h-9 items-center rounded-[8px] border border-[rgba(168,166,158,0.28)] bg-[rgba(16,16,18,0.28)] px-3">
           <Search size={15} className="text-[var(--text-secondary)]" />
           <input
             value={query}
             onChange={(event) => setQuery(event.currentTarget.value)}
-            placeholder="filter sessions..."
-            className="mono ml-3 min-w-0 flex-1 border-0 bg-transparent text-[13px] tracking-[1.1px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]"
+            placeholder={tab === "chats" ? "Filter chats" : "Filter projects"}
+            className="mono ml-2 min-w-0 flex-1 border-0 bg-transparent text-[10px] tracking-[0.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
         </div>
         <div className="flex flex-col gap-1.5" data-session-list="drawer">
-          {filtered.map((session) => (
-            <SessionCard
-              key={session.sessionId}
-              session={session}
-              active={session.sessionId === activeSessionId}
-              compact
-              showPreview={false}
-              onLoad={() => void handleLoad(session.sessionId)}
-              onDelete={(event) => void handleDelete(session, event)}
-            />
+          {tab === "chats" && chats.map((session) => (
+            <CompactSessionRow key={session.sessionId} session={session} active={session.sessionId === activeSessionId} running={session.sessionId === activeSessionId && isStreaming} onLoad={() => void handleLoad(session.sessionId)} onUpdate={handleUpdate} onDelete={() => handleDelete(session)} />
           ))}
-          {filtered.length === 0 && (
+          {tab === "projects" && projects.map(({ workspaceRoot, sessions: projectSessions }) => {
+            const collapsed = collapsedProjects.has(workspaceRoot);
+            return (
+              <div key={workspaceRoot} className="mb-1 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(255,255,255,0.015)]">
+                <div className="flex h-10 items-center px-2">
+                  <button type="button" onClick={() => setCollapsedProjects((current) => { const next = new Set(current); if (next.has(workspaceRoot)) next.delete(workspaceRoot); else next.add(workspaceRoot); return next; })} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                    <ChevronRight size={12} className={cn("shrink-0 transition", !collapsed && "rotate-90")} />
+                    <span className="min-w-0 flex-1 truncate text-[10px] font-bold text-[var(--text-primary)]" title={workspaceRoot}>{rootLabel(workspaceRoot)}</span>
+                  </button>
+                  <button type="button" title="New session in project" onClick={() => void handleNewSession(workspaceRoot)} className="flex h-6 w-6 items-center justify-center rounded-[5px] text-[var(--text-muted)] hover:bg-[rgba(255,255,255,0.06)] hover:text-[var(--mode-accent)]"><Plus size={12} /></button>
+                </div>
+                {!collapsed && projectSessions.map((session) => (
+                  <CompactSessionRow key={session.sessionId} session={session} active={session.sessionId === activeSessionId} running={session.sessionId === activeSessionId && isStreaming} nested onLoad={() => void handleLoad(session.sessionId)} onUpdate={handleUpdate} onDelete={() => handleDelete(session)} />
+                ))}
+              </div>
+            );
+          })}
+          {((tab === "chats" && chats.length === 0) || (tab === "projects" && projects.length === 0)) && (
             <div className="mono rounded-[10px] border border-[var(--glass-border)] px-4 py-5 text-center text-[12px] tracking-[1px] text-[var(--text-secondary)]">
-              No sessions found
+              {tab === "chats" ? "No chats found" : "No project sessions found"}
             </div>
           )}
         </div>
-      </div>
-      <div className="mono flex items-center border-t border-[var(--glass-border)] px-5 py-4 text-[13px] tracking-[1.4px] text-[var(--text-secondary)]">
-        <History size={14} className="mr-3" />
-        {sessions.length} sessions
-        <button
-          type="button"
-          data-open-chat-library
-          onClick={onOpenLibrary}
-          className="mono ml-auto text-[13px] tracking-[1.4px] text-[var(--text-secondary)] transition hover:text-[var(--mode-accent)]"
-        >
-          library -&gt;
-        </button>
       </div>
     </motion.aside>
   );
@@ -2052,7 +2163,7 @@ function TaskBoardDrawer({
       filter: (task) => !isStalledTask(task),
       empty: "Queue empty.",
     },
-    { id: "delegated", label: "Delegated", statuses: ["delegated"], empty: "No delegated tasks." },
+    { id: "interrupted", label: "Interrupted", statuses: ["interrupted"], empty: "No interrupted tasks." },
     {
       id: "needs_planning_review",
       label: "Planning Review",
@@ -2209,9 +2320,6 @@ function TaskBoardDrawer({
           <span>{tasks.length} tasks · live</span>
           <span data-task-board-live="true" className="text-[var(--status-green)]">live</span>
         </div>
-        <div className="h-1 overflow-hidden rounded-sm bg-[rgba(255,255,255,0.06)]">
-          <div className="h-full rounded-sm bg-[var(--accent-blue)] shadow-[0_0_8px_rgba(79,157,217,0.45)]" style={{ width: `${Math.min(100, tasks.length * 10)}%` }} />
-        </div>
       </div>
     </PanelChrome>
   );
@@ -2223,7 +2331,7 @@ function taskStateStripeClass(status: TaskStatus): string {
   switch (status) {
     case "active":
       return "bg-[var(--accent-blue)]";
-    case "delegated":
+    case "interrupted":
       return "bg-[var(--mode-accent)]";
     case "needs_planning_review":
     case "pending_agent_review":
@@ -2249,7 +2357,7 @@ function taskStateActionClass(status: TaskStatus): string {
   switch (status) {
     case "active":
       return "border-[rgba(79,157,217,0.38)] text-[var(--accent-blue)] hover:bg-[rgba(79,157,217,0.1)]";
-    case "delegated":
+    case "interrupted":
       return "border-[rgba(var(--mode-accent-rgb),0.36)] text-[var(--mode-accent)] hover:bg-[rgba(231,229,224,0.11)]";
     case "needs_planning_review":
     case "pending_agent_review":
@@ -2374,6 +2482,10 @@ function replayablePlanningRepairContext(context: NonNullable<NonNullable<TaskBo
 
 function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const [open, setOpen] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [recoveringResult, setRecoveringResult] = useState(false);
+  const [recoveredSummary, setRecoveredSummary] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [failureMode, setFailureMode] = useState<FailureDecisionMode | null>(null);
@@ -2392,14 +2504,44 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
   const denyExternalRead = useTaskBoardStore((state) => state.denyExternalRead);
   const externalReadGrantHistory = useTaskBoardStore((state) => state.externalReadGrantHistory);
   const startTask = useTaskBoardStore((state) => state.startTask);
-  const setStatus = useTaskBoardStore((state) => state.setStatus);
+  const cancelTask = useTaskBoardStore((state) => state.cancelTask);
+  const retryInterrupted = useTaskBoardStore((state) => state.retryInterrupted);
+  const submitInterruptedResult = useTaskBoardStore((state) => state.submitInterruptedResult);
+  const allTasks = useTaskBoardStore((state) => state.tasks);
+  const currentAttempt = useTaskBoardStore((state) => state.currentAttempts[task.taskId]);
   const meta = taskStatusMeta[task.status];
   const controls = taskCardControls(task);
-  const live = task.status === "active" || task.status === "delegated";
+  const live = task.status === "active";
   const StateIcon = meta.icon;
   const inlineDetail = taskCardInlineDetail(task);
   const nextStep = taskCardNextStep(task);
   const taskExternalReadHistory = externalReadGrantHistory.filter((record) => record.taskId === task.taskId);
+  const timing = taskTimingLabel(task, nowMs);
+  const title = taskDisplayTitle(task);
+  const parent = task.agentic?.parentTaskId
+    ? allTasks.find((candidate) => candidate.taskId === task.agentic?.parentTaskId)
+    : undefined;
+  const phaseEntries = parent?.phaseRegistry ? Object.values(parent.phaseRegistry) : [];
+  const phaseIndex = phaseEntries.findIndex((phase) => phase.id === task.agentic?.phaseId);
+  const phase = phaseIndex >= 0 ? phaseEntries[phaseIndex] : undefined;
+  const attemptNumber = currentAttempt?.attemptNumber
+    ?? Math.max(1, (task.agentic?.attemptLedger?.filter((entry) => entry.actor !== "REVIEWER").length ?? 0) + 1);
+  const reworkReason = attemptNumber > 1
+    ? task.agentic?.retryConstraints?.reason || task.error || "Previous attempt required changes"
+    : null;
+  const dependencySummary = task.waitingForPrerequisite
+    ? `Waiting for ${task.waitingForPrerequisite}`
+    : task.agentic?.blockedReason
+      ? task.agentic.blockedReason.replace(/_/g, " ")
+      : phase?.dependsOn?.length
+        ? `After ${phase.dependsOn.join(", ")}`
+        : null;
+
+  useEffect(() => {
+    if (!(["active", "queued", "interrupted"] as TaskStatus[]).includes(task.status)) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [task.status]);
 
   const submitReject = () => {
     void rejectTask(task.taskId, rejectReason.trim() || "Rejected from task card");
@@ -2463,18 +2605,9 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
     setRepairingPlan(true);
     try {
       const hostMessageId = task.hostMessageId ?? task.taskId;
-      const deterministicRepair = await agenticPlanIntake({
-        rawResponse: repairContext.rawResponse,
-        userRequest: repairContext.originalUserRequest,
-        hostMessageId,
-        mode: "agentic",
-      });
-      await useTaskBoardStore.getState().loadSnapshot();
-      if (repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, deterministicRepair)) {
-        await removeTask(task.taskId);
-        return;
-      }
-
+      // Repair always goes back through CAVEMAN with the failure reason —
+      // never a silent deterministic re-intake of the failed raw response,
+      // which materialized plans with no visible planner involvement.
       const response = await agenticPlanRequest({
         userRequest: [
           PLANNING_REPAIR_PROMPT_HEADING,
@@ -2496,6 +2629,8 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         displayUserRequest: repairContext.originalUserRequest,
         hostMessageId,
         mode: "agentic",
+        sessionId: useChatHistoryStore.getState().sessionId ?? undefined,
+        repairedFromTaskId: task.taskId,
       });
       await useTaskBoardStore.getState().loadSnapshot();
       if (repairReplacedStaleCard(useTaskBoardStore.getState().tasks, task.taskId, response)) {
@@ -2539,13 +2674,82 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
           {meta.label}
         </span>
       </div>
-      <div data-task-title className="line-clamp-2 text-[13px] font-bold leading-[1.3] text-[var(--text-primary)]">{task.description}</div>
+      <div data-task-title className="line-clamp-2 text-[13px] font-bold leading-[1.3] text-[var(--text-primary)]">{title}</div>
+      {(parent || phase || task.agentic?.soulId) && (
+        <div className="mono mt-1.5 flex flex-wrap gap-1 text-[8.5px] font-semibold text-[var(--text-secondary)]">
+          {parent && <span className="rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5">{taskDisplayTitle(parent)}</span>}
+          {phase && <span className="rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5">Phase {phaseIndex + 1} of {phaseEntries.length} · {phase.description}</span>}
+          {(currentAttempt?.soulId || task.agentic?.soulId) && <span className="rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5">{currentAttempt?.soulId || task.agentic?.soulId}</span>}
+        </div>
+      )}
+      <div className="mono mt-1 text-[9px] font-semibold text-[var(--text-muted)]">
+        {attemptNumber > 1 ? `Attempt ${attemptNumber}` : "First attempt"}
+        {reworkReason ? ` · Rework: ${reworkReason}` : ""}
+      </div>
+      {dependencySummary && <div className="mt-1 line-clamp-1 text-[10px] font-semibold text-[var(--status-amber)]">{dependencySummary}</div>}
+      {timing && (
+        <div title={new Date(timing.exact).toLocaleString()} className="mono mt-1 text-[9.5px] font-semibold text-[var(--text-muted)]">
+          {timing.text}
+        </div>
+      )}
       {task.agentic?.derivedFromTaskId && (
         <div
           data-task-follow-up-chip
           className="mono mt-1.5 inline-flex rounded-[4px] border border-[var(--glass-border)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)]"
         >
           follow-up of {task.agentic.derivedFromTaskId}
+        </div>
+      )}
+      {task.phaseRegistry && (() => {
+        // Spec §7.7 — split progress counters. "Implemented" and "verified"
+        // are different facts; compressing them into one N/N reads as done
+        // while verification work is still outstanding.
+        const children = allTasks.filter(
+          (candidate) => candidate.agentic?.parentTaskId === task.taskId,
+        );
+        if (children.length === 0) return null;
+        const verified = children.filter((child) => child.status === "completed").length;
+        const inReview = children.filter((child) => child.status === "pending_agent_review").length;
+        // `awaiting_user_review` means the failure lane exhausted its options
+        // with the work incomplete — it awaits the user, but is not implemented.
+        const pendingUserChecks = children.filter((child) =>
+          child.status === "pending_user_review" ||
+          child.status === "awaiting_user_review" ||
+          child.status === "needs_planning_review",
+        ).length;
+        const implemented = verified + inReview +
+          children.filter((child) => child.status === "pending_user_review").length;
+        const blocked = children.filter((child) =>
+          child.status === "blocked_pending_external_read_grant" ||
+          child.status === "interrupted" ||
+          (child.status === "queued" &&
+            Boolean(child.waitingForPrerequisite || child.agentic?.blockedReason)),
+        ).length;
+        const failed = children.filter(
+          (child) => child.status === "failed" || child.status === "failed_pending_review",
+        ).length;
+        return (
+          <div
+            data-task-progress-split
+            className="mono mt-1.5 flex flex-wrap gap-2 text-[9px] font-semibold text-[var(--text-muted)]"
+          >
+            <span>Implemented {implemented}/{children.length}</span>
+            <span className="text-[var(--status-green)]">Verified {verified}/{children.length}</span>
+            {blocked > 0 && <span className="text-[var(--status-amber)]">Blocked {blocked}</span>}
+            {pendingUserChecks > 0 && (
+              <span className="text-[var(--status-amber)]">Pending user checks {pendingUserChecks}</span>
+            )}
+            {inReview > 0 && <span className="text-[var(--accent-gold)]">In review {inReview}</span>}
+            {failed > 0 && <span className="text-[var(--status-red)]">Failed {failed}</span>}
+          </div>
+        );
+      })()}
+      {task.agentic?.repairedFromTaskId && (
+        <div
+          data-task-repair-lineage-chip
+          className="mono mt-1.5 inline-flex rounded-[4px] border border-[rgba(201,168,76,0.32)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-gold)]"
+        >
+          repaired from {task.agentic.repairedFromTaskId}
         </div>
       )}
       {inlineDetail && (
@@ -2644,10 +2848,32 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
             aria-label="Cancel task"
             data-help="Cancel task"
             data-task-cancel-button
-            onClick={() => void setStatus(task.taskId, "cancelled", "user-cancelled")}
+            onClick={() => setCancelling(true)}
             className="flex h-6 w-6 items-center justify-center rounded-[6px] border border-[rgba(217,85,85,0.28)] text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]"
           >
             <X size={12} />
+          </button>
+        )}
+        {controls.retryInterrupted && (
+          <button
+            type="button"
+            aria-label="Retry interrupted task"
+            data-help="Retry interrupted task"
+            onClick={() => void retryInterrupted(task.taskId)}
+            className="mono inline-flex h-6 items-center gap-1 rounded-[6px] border border-[rgba(79,157,217,0.34)] px-1.5 text-[9px] font-semibold uppercase text-[var(--accent-blue)]"
+          >
+            <RefreshCw size={11} /> Retry
+          </button>
+        )}
+        {controls.submitInterruptedResult && (
+          <button
+            type="button"
+            aria-label="Send recovered result for review"
+            data-help="Send recovered result for review"
+            onClick={() => setRecoveringResult((value) => !value)}
+            className="mono inline-flex h-6 items-center gap-1 rounded-[6px] border border-[rgba(201,168,76,0.34)] px-1.5 text-[9px] font-semibold uppercase text-[var(--accent-gold)]"
+          >
+            <Send size={11} /> Review result
           </button>
         )}
         {controls.verify && (
@@ -2912,8 +3138,202 @@ function TaskBoardCard({ task }: { task: TaskBoardTask }) {
         </form>
       )}
     </div>
-    {open && <TaskActivityModal task={task} onClose={() => setOpen(false)} />}
+      {open && <TaskActivityModal task={task} onClose={() => setOpen(false)} />}
+      {cancelling && (
+        <TaskCancellationModal
+          task={task}
+          onClose={() => setCancelling(false)}
+          onConfirm={(scope) => {
+            void cancelTask(task.taskId, scope, "Cancelled by user");
+            setCancelling(false);
+          }}
+        />
+      )}
+      {recoveringResult && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            const summary = recoveredSummary.trim();
+            if (!summary) return;
+            void submitInterruptedResult(task.taskId, summary);
+            setRecoveredSummary("");
+            setRecoveringResult(false);
+          }}
+          className="mt-2 flex flex-col gap-1.5"
+        >
+          <textarea
+            autoFocus
+            value={recoveredSummary}
+            onChange={(event) => setRecoveredSummary(event.currentTarget.value)}
+            placeholder="Describe the result recovered from the interrupted run"
+            className="min-h-[72px] resize-y rounded-[6px] border border-[rgba(201,168,76,0.28)] bg-[rgba(16,16,18,0.36)] px-2 py-1.5 text-[10.5px] font-semibold text-[var(--text-primary)] outline-none"
+          />
+          <div className="flex justify-end gap-1.5">
+            <button type="button" onClick={() => setRecoveringResult(false)} className="rounded-[6px] border border-[var(--glass-border)] px-2 py-1 text-[9px] font-semibold text-[var(--text-secondary)]">Close</button>
+            <button type="submit" className="rounded-[6px] border border-[rgba(201,168,76,0.34)] px-2 py-1 text-[9px] font-semibold text-[var(--accent-gold)]">Send for review</button>
+          </div>
+        </form>
+      )}
     </>
+  );
+}
+
+function CompactSessionRow({
+  session,
+  active,
+  running,
+  nested = false,
+  onLoad,
+  onUpdate,
+  onDelete,
+}: {
+  session: SessionMetadata;
+  active: boolean;
+  running: boolean;
+  nested?: boolean;
+  onLoad: () => void;
+  onUpdate: (patch: Parameters<typeof updateSessionOrganization>[0]) => Promise<void>;
+  onDelete: () => Promise<void>;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const rename = async () => {
+    const title = window.prompt("Session title", session.title)?.trim();
+    if (title) await onUpdate({ sessionId: session.sessionId, title });
+    setMenuOpen(false);
+  };
+  const move = async () => {
+    const workspaceRoot = window.prompt(
+      "Project workspace path",
+      session.workspaceRoot ?? "",
+    )?.trim();
+    if (workspaceRoot) {
+      await onUpdate({
+        sessionId: session.sessionId,
+        workspaceRoot,
+        setWorkspaceRoot: true,
+      });
+    }
+    setMenuOpen(false);
+  };
+  return (
+    <div className={cn("group relative flex h-12 items-center rounded-[7px] px-2", nested && "ml-4", active ? "bg-[rgba(var(--mode-accent-rgb),0.11)]" : "hover:bg-[rgba(255,255,255,0.035)]")}>
+      <button type="button" onClick={onLoad} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+        <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", running ? "animate-pulse bg-[var(--status-green)]" : active ? "bg-[var(--mode-accent)]" : "bg-transparent")} />
+        <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-[var(--text-primary)]">{session.title}</span>
+        <span className="mono shrink-0 text-[9px] text-[var(--text-muted)]">{formatSessionTimestamp(session.updatedAt)}</span>
+      </button>
+      <button
+        type="button"
+        aria-label={`Session actions for ${session.title}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          setMenuOpen((open) => !open);
+        }}
+        className="ml-1 w-6 shrink-0 rounded-[5px] text-[13px] text-[var(--text-muted)] opacity-0 hover:bg-[rgba(255,255,255,0.06)] group-hover:opacity-100 focus:opacity-100"
+      >
+        ...
+      </button>
+      {menuOpen && (
+        <div className="absolute right-1 top-10 z-20 w-44 rounded-[8px] border border-[var(--glass-border-hi)] bg-[rgba(24,24,28,0.99)] p-1 shadow-[0_12px_34px_rgba(0,0,0,0.46)]">
+          <button type="button" onClick={() => void rename()} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">Rename</button>
+          <button type="button" onClick={() => void move()} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">{session.workspaceRoot ? "Move to project..." : "Attach to project..."}</button>
+          {session.workspaceRoot && <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, workspaceRoot: null, setWorkspaceRoot: true }).then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">Detach to Chats</button>}
+          <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, pinned: !session.pinned }).then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">{session.pinned ? "Unpin" : "Pin"}</button>
+          <button type="button" onClick={() => void onUpdate({ sessionId: session.sessionId, archived: true }).then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold hover:bg-[rgba(255,255,255,0.06)]">Archive</button>
+          <button type="button" onClick={() => void onDelete().then(() => setMenuOpen(false))} className="block w-full rounded-[5px] px-2 py-1.5 text-left text-[10px] font-semibold text-[var(--status-red)] hover:bg-[rgba(217,85,85,0.08)]">Delete</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function compactElapsed(milliseconds: number): string {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return `${hours}h ${minutes}m`;
+}
+
+function taskTimingLabel(task: TaskBoardTask, nowMs: number): { text: string; exact: string } | null {
+  const latestForStatus = [...task.stateHistory]
+    .reverse()
+    .find((transition) => transition.to === task.status)?.at;
+  const anchor = task.status === "active"
+    ? task.lockedAt ?? latestForStatus
+    : latestForStatus ?? task.created;
+  if (!anchor) return null;
+  const parsed = Date.parse(anchor);
+  if (!Number.isFinite(parsed)) return null;
+  const elapsed = compactElapsed(nowMs - parsed);
+  if (task.status === "active") return { text: `Active for ${elapsed}`, exact: anchor };
+  if (task.status === "queued") return { text: `Queued for ${elapsed}`, exact: anchor };
+  if (task.status === "interrupted") return { text: `Interrupted ${elapsed} ago`, exact: anchor };
+  return { text: `${elapsed} in current state`, exact: anchor };
+}
+
+function TaskCancellationModal({
+  task,
+  onClose,
+  onConfirm,
+}: {
+  task: TaskBoardTask;
+  onClose: () => void;
+  onConfirm: (scope: TaskCancellationScope) => void;
+}) {
+  const [scope, setScope] = useState<TaskCancellationScope>("this_task");
+  const options: Array<{ value: TaskCancellationScope; label: string; detail: string }> = [
+    { value: "this_task", label: "This task", detail: "Stop only this task." },
+    {
+      value: "task_and_dependents",
+      label: "Task and dependents",
+      detail: "Also stop tasks that rely on this work.",
+    },
+    {
+      value: "entire_workflow",
+      label: "Entire workflow",
+      detail: "Stop every unfinished task in this workflow.",
+    },
+  ];
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Cancel ${task.description}`}
+      className="fixed inset-0 z-[170] flex items-center justify-center bg-[rgba(10,10,12,0.72)] p-4"
+    >
+      <div className="w-[min(470px,calc(100vw-32px))] rounded-[12px] border border-[var(--glass-border-hi)] bg-[rgba(22,22,25,0.98)] p-5 shadow-[0_24px_70px_rgba(0,0,0,0.54)]">
+        <div className="flex items-start gap-3">
+          <div>
+            <h3 className="m-0 text-[15px] font-extrabold text-[var(--text-primary)]">Cancel task</h3>
+            <p className="mt-1 line-clamp-2 text-[11px] font-semibold text-[var(--text-secondary)]">{task.description}</p>
+          </div>
+          <button type="button" aria-label="Close cancellation dialog" onClick={onClose} className="ml-auto text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+            <X size={16} />
+          </button>
+        </div>
+        <div className="mt-4 flex flex-col gap-2">
+          {options.map((option) => (
+            <label key={option.value} className="flex cursor-pointer gap-3 rounded-[8px] border border-[var(--glass-border)] p-3 hover:bg-[rgba(255,255,255,0.03)]">
+              <input type="radio" name="cancel-scope" checked={scope === option.value} onChange={() => setScope(option.value)} />
+              <span>
+                <span className="block text-[11px] font-bold text-[var(--text-primary)]">{option.label}</span>
+                <span className="mt-0.5 block text-[10px] font-semibold text-[var(--text-muted)]">{option.detail}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+        <p className="mt-4 rounded-[8px] border border-[rgba(217,144,58,0.28)] bg-[rgba(217,144,58,0.08)] p-3 text-[10px] font-semibold leading-[1.45] text-[var(--status-amber)]">
+          Cancellation stops work but does not automatically revert completed file changes.
+        </p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="rounded-[7px] border border-[var(--glass-border)] px-3 py-1.5 text-[10px] font-bold text-[var(--text-secondary)]">Keep running</button>
+          <button type="button" onClick={() => onConfirm(scope)} className="rounded-[7px] border border-[rgba(217,85,85,0.36)] bg-[rgba(217,85,85,0.1)] px-3 py-1.5 text-[10px] font-bold text-[var(--status-red)]">Cancel work</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -2933,6 +3353,7 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
   const meta = taskStatusMeta[task.status];
   const review = taskReviewDetails(task);
   const loadObservations = useTaskBoardStore((state) => state.loadObservations);
+  const attempt = useTaskBoardStore((state) => state.currentAttempts[task.taskId]);
   const [observations, setObservations] = useState<unknown[]>([]);
   const normalizedObservations = normalizeTaskObservations(observations);
   const taskDescription = task.description.trim();
@@ -2968,7 +3389,10 @@ function TaskActivityModal({ task, onClose }: { task: TaskBoardTask; onClose: ()
           <span>task</span><span className="min-w-0 truncate text-[var(--text-primary)]">{task.taskId}</span>
           <span>source</span><span className="min-w-0 break-words">{task.source}</span>
           <span>created</span><span className="min-w-0 break-words">{new Date(task.created).toLocaleString()}</span>
+          <span>state changed</span><span className="min-w-0 break-words">{task.stateHistory[task.stateHistory.length - 1]?.at ? new Date(task.stateHistory[task.stateHistory.length - 1].at).toLocaleString() : "at creation"}</span>
           <span>agent</span><span className="min-w-0 break-words">{task.assignedAgent ?? "unbound"}</span>
+          <span>attempt</span><span className="min-w-0 break-words">{attempt ? `${attempt.attemptNumber} · ${attempt.status}` : "not started"}</span>
+          <span>runtime</span><span className="min-w-0 break-words">{attempt?.runtimeSubstate?.replace(/_/g, " ") ?? "none"}</span>
           {review.soulId && (<><span>soul</span><span className="min-w-0 break-words">{review.soulId}</span></>)}
           {review.phaseId && (<><span>phase</span><span className="min-w-0 break-words">{review.phaseId}</span></>)}
           {review.parentTaskId && (<><span>parent</span><span className="min-w-0 truncate">{review.parentTaskId}</span></>)}
@@ -3554,13 +3978,6 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
   const editUserMessage = useChatHistoryStore((state) => state.editUserMessage);
   const regenerateAssistantMessage = useChatHistoryStore((state) => state.regenerateAssistantMessage);
   const isStreaming = useChatHistoryStore((state) => state.isStreaming);
-  const permissionPending = usePermissionStore((state) => state.requests.length > 0);
-  const lastAssistantMessageId = useChatHistoryStore((state) => {
-    for (let i = state.messages.length - 1; i >= 0; i -= 1) {
-      if (state.messages[i].role === "assistant") return state.messages[i].id;
-    }
-    return null;
-  });
   const speakText = useTtsPlaybackStore((state) => state.speakText);
   const stopVoice = useTtsPlaybackStore((state) => state.stop);
   const isSpeakingThisMessage = useTtsPlaybackStore((state) => state.speakingMessageId === message.id);
@@ -3790,23 +4207,13 @@ function ChatTimelineBubble({ message }: { message: ChatTimelineMessage }) {
         {isUser && message.attachments && message.attachments.length > 0 && (
           <SmartPasteTimelineCards attachments={message.attachments} />
         )}
-        {(() => {
-          const working = message.status === "streaming" && !permissionPending;
-          const idle =
-            !isUser &&
-            ((message.status === "streaming" && permissionPending) ||
-              (message.status !== "streaming" && message.id === lastAssistantMessageId));
-          if (!working && !idle) return null;
-          return (
-            <img
-              src={working ? agentWorkingGif : agentIdleFrame}
-              alt={working ? "Agent working" : "Agent idle"}
-              aria-hidden="true"
-              className="ml-1 inline-block h-[1.9em] w-[1.9em] translate-y-[0.4em] select-none"
-              draggable={false}
-            />
-          );
-        })()}
+        {!isUser && message.status === "streaming" && (
+          <span
+            data-chat-stream-cursor="true"
+            aria-hidden="true"
+            className="ml-0.5 inline-block h-[1.05em] w-[0.55em] translate-y-[0.18em] select-none bg-[var(--mode-accent)] [animation:blink_1s_step-end_infinite]"
+          />
+        )}
         {!isUser && message.previousResponse && (
           <details data-chat-previous-response className="mt-3 rounded-[8px] border border-[var(--glass-border)] bg-[rgba(28,28,32,0.28)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
             <summary className="mono cursor-pointer text-[10px] font-semibold uppercase tracking-[1px] text-[var(--text-muted)]">
@@ -5344,7 +5751,12 @@ function TurnRestoreButton({ turnId }: { turnId: string }) {
 
 function DiffReviewChip() {
   const pendingCount = useCodeModeStore((state) => state.pendingDiffs.length);
-  const appliedCount = useCodeModeStore((state) => state.appliedDiffs.length);
+  const isStreaming = useChatHistoryStore((state) => state.isStreaming);
+  // Applied counts churn per intermediate rewrite while a run is live; the
+  // review chip only reports them once the turn settles into its summary.
+  const appliedCount = useCodeModeStore((state) =>
+    isStreaming ? 0 : state.appliedDiffs.length,
+  );
   const requestLiveDiffFocus = useCodeModeStore((state) => state.requestLiveDiffFocus);
   if (pendingCount === 0 && appliedCount === 0) return null;
   const handleClick = async () => {

@@ -818,3 +818,71 @@ describe("planArtifactCreated collapse at gate-time", () => {
     expect(timeline.items[0].kind).toBe("progress");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Retention bounds (heap-growth guard): string caps at ingestion + window
+// pruning of older terminal records into lightweight summaries.
+// ---------------------------------------------------------------------------
+
+describe("timeline retention bounds", () => {
+  test("large output strings are capped at ingestion", async () => {
+    const { TIMELINE_STRING_CAPS } = await import("../src/lib/toolTimeline");
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedRunning("call-cap", "run_command", { summary: "Run big" }));
+    timeline = applyRawEvent(
+      timeline,
+      executed("call-cap", "run_command", "success", {
+        outputView: { stdout: "x".repeat(TIMELINE_STRING_CAPS.outputChars + 5_000), exitCode: 0 },
+      }),
+    );
+    const row = findToolCall(timeline, "call-cap")!;
+    expect(row.output?.stdout?.length ?? 0).toBeLessThan(TIMELINE_STRING_CAPS.outputChars + 200);
+    expect(row.output?.stdout).toContain("truncated");
+    expect(row.output?.exitCode).toBe(0);
+  });
+
+  test("pruning keeps the recent window full and summarizes older terminal rows", async () => {
+    const { pruneTimelineForRetention } = await import("../src/lib/toolTimeline");
+    let timeline = createTimeline(CHAT_HOST);
+    const total = 130;
+    for (let index = 0; index < total; index += 1) {
+      const id = `call-prune-${index}`;
+      timeline = applyRawEvent(timeline, startedRunning(id, "run_command", { summary: `Run ${index}` }));
+      timeline = applyRawEvent(
+        timeline,
+        executed(id, "run_command", "success", { outputView: { stdout: `output ${index}`, exitCode: 0 } }),
+      );
+      // Force one item per call by inserting progress between groups.
+      timeline = applyRawEvent(timeline, startedRunning(`${id}-b`, "read_file", { summary: `Read ${index}` }), `step ${index}`);
+      timeline = applyRawEvent(timeline, executed(`${id}-b`, "read_file", "success", { outputView: { text: `body ${index}` } }));
+    }
+    const pruned = pruneTimelineForRetention(timeline, 100);
+    expect(pruned.items.length).toBe(timeline.items.length);
+    // Oldest tool row: heavy payloads dropped, identity/status/timestamps kept.
+    const first = pruned.items.find((item) => item.kind === "toolGroup")!;
+    if (first.kind !== "toolGroup") throw new Error("expected toolGroup");
+    const oldRow = first.tools[0];
+    expect(oldRow.detailPruned).toBe(true);
+    expect(oldRow.output?.stdout).toBeUndefined();
+    expect(oldRow.output?.exitCode).toBe(0);
+    expect(oldRow.toolCallId).toBe("call-prune-0");
+    expect(oldRow.status).toBe("success");
+    expect(oldRow.updatedAt).toBeDefined();
+    // Newest rows keep full payloads.
+    const last = [...pruned.items].reverse().find((item) => item.kind === "toolGroup")!;
+    if (last.kind !== "toolGroup") throw new Error("expected toolGroup");
+    const newRow = last.tools[last.tools.length - 1];
+    expect(newRow.detailPruned).toBeUndefined();
+    expect(newRow.output?.text).toBeDefined();
+  });
+
+  test("pruning never strips a live (non-terminal) row and is identity-preserving when under the window", async () => {
+    const { pruneTimelineForRetention, summarizeToolCallDetail } = await import("../src/lib/toolTimeline");
+    let timeline = createTimeline(CHAT_HOST);
+    timeline = applyRawEvent(timeline, startedRunning("call-live", "run_command", { summary: "Running now" }));
+    const untouched = pruneTimelineForRetention(timeline, 100);
+    expect(untouched).toBe(timeline);
+    const liveRow = findToolCall(timeline, "call-live")!;
+    expect(summarizeToolCallDetail(liveRow)).toBe(liveRow);
+  });
+});

@@ -6,6 +6,9 @@ export const TASK_BOARD_COMMANDS = {
   createTask: "task_board_create_task",
   startTask: "task_board_start_task",
   setStatus: "task_board_set_status",
+  cancel: "task_board_cancel",
+  retryInterrupted: "task_board_retry_interrupted",
+  submitInterruptedResult: "task_board_submit_interrupted_result",
   verifyTask: "task_board_verify_task",
   rejectTask: "task_board_reject_task",
   failureDecision: "task_board_failure_decision",
@@ -18,7 +21,7 @@ export const TASK_BOARD_COMMANDS = {
 export type TaskStatus =
   | "queued"
   | "active"
-  | "delegated"
+  | "interrupted"
   | "needs_planning_review"
   | "pending_agent_review"
   | "failed_pending_review"
@@ -110,6 +113,9 @@ export interface PlanningRepairContext {
 /** Agentic plan metadata mirrored from `agentic_types::AgenticTaskMetadata`.
  *  Fields are read-only display data — controls never mutate these. */
 export interface AgenticTaskMetadata {
+  workspaceRoot?: string | null;
+  title?: string | null;
+  planNodeId?: string | null;
   derivedFromTaskId?: string | null;
   parentTaskId?: string | null;
   phaseId?: string | null;
@@ -117,6 +123,7 @@ export interface AgenticTaskMetadata {
   executable?: boolean | null;
   expectedDeliverables?: ExpectedDeliverable[];
   evidenceChecks?: EvidenceCheck[];
+  retryConstraints?: RetryConstraints | null;
   attemptLedger?: AttemptLedgerEntry[];
   reviewerVerdict?: ReviewerVerdict | null;
   blockedReason?: string | null;
@@ -130,12 +137,14 @@ export interface AgenticTaskMetadata {
   externalReadRequests?: string[];
   scopedTools?: string[];
   planningRepairContext?: PlanningRepairContext | null;
+  /** Repair lineage: the failed planning-review card this plan replaced. */
+  repairedFromTaskId?: string | null;
 }
 
 export interface PhaseRecord {
   id: string;
   description: string;
-  dependsOn?: string | null;
+  dependsOn: string[];
   tasks: string[];
   state: "waiting" | "active" | "completed" | "skipped" | "blocked";
 }
@@ -183,6 +192,28 @@ export interface BindingSnapshot {
 export interface TaskBoardSnapshot {
   tasks: TaskBoardTask[];
   bindings: BindingSnapshot;
+  currentAttempts: Record<string, TaskAttempt>;
+}
+
+export interface TaskAttempt {
+  attemptId: string;
+  taskId: string;
+  attemptNumber: number;
+  runId: string;
+  requestId?: string | null;
+  workerInstanceId: string;
+  soulId: string;
+  routeKind: string;
+  runtimeSubstate: "starting" | "starting_inference" | "inferencing" | "running_tool" | "awaiting_permission" | "awaiting_plan_decision" | "retry_backoff" | "submitting_result" | "cancelling" | "finished";
+  status: string;
+  startedAt: string;
+  inferenceExpectedAt?: string | null;
+  requestRegisteredAt?: string | null;
+  lastTokenAt?: string | null;
+  endedAt?: string | null;
+  cancelRequestedAt?: string | null;
+  failureClass?: string | null;
+  error?: string | null;
 }
 
 export interface CreateTaskRequest {
@@ -250,6 +281,13 @@ export interface TaskArchiveResult {
   archived: boolean;
 }
 
+export type TaskCancellationScope = "this_task" | "task_and_dependents" | "entire_workflow";
+
+export interface CancelledTaskSet {
+  taskIds: string[];
+  requestIds: string[];
+}
+
 
 
 
@@ -272,6 +310,25 @@ export function taskBoardStartTask(taskId: string): Promise<TaskBoardTask> {
 
 export function taskBoardSetStatus(taskId: string, status: TaskStatus, by?: string): Promise<TaskBoardTask> {
   return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.setStatus, { taskId, status, by });
+}
+
+export function taskBoardCancel(
+  taskId: string,
+  scope: TaskCancellationScope,
+  reason?: string,
+): Promise<CancelledTaskSet> {
+  return invoke<CancelledTaskSet>(TASK_BOARD_COMMANDS.cancel, { taskId, scope, reason });
+}
+
+export function taskBoardRetryInterrupted(taskId: string): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.retryInterrupted, { taskId });
+}
+
+export function taskBoardSubmitInterruptedResult(
+  taskId: string,
+  summary: string,
+): Promise<TaskBoardTask> {
+  return invoke<TaskBoardTask>(TASK_BOARD_COMMANDS.submitInterruptedResult, { taskId, summary });
 }
 
 export function taskBoardVerifyTask(taskId: string): Promise<TaskBoardTask> {

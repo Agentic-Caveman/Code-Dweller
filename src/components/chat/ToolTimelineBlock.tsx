@@ -16,15 +16,18 @@ import {
 import { openPanelDocked } from "../../panels/panelController";
 import { usePlanArtifactStore } from "../../stores/planArtifactStore";
 import { useEffect, useRef, useState } from "react";
-import type {
-  ToolCall,
-  ToolCallStatus,
-  ToolOutputView,
-  ToolTargetView,
-  ToolTimeline,
-  ToolTimelineItem,
-  ToolWorkspaceCheckpoint,
+import {
+  capToolCallStrings,
+  normalizeExecutionEvent,
+  type ToolCall,
+  type ToolCallStatus,
+  type ToolOutputView,
+  type ToolTargetView,
+  type ToolTimeline,
+  type ToolTimelineItem,
+  type ToolWorkspaceCheckpoint,
 } from "../../lib/toolTimeline";
+import { executionToolCallDetail } from "../../ipc/executionStream";
 import { DiffTimelineCard, GitDiffBody } from "./DiffTimelineCard";
 import { parseGitDiffLines } from "../../lib/gitDiffModel";
 
@@ -247,10 +250,55 @@ function primaryEntries(tool: ToolCall): DetailEntry[] {
   return entries.filter((entry): entry is DetailEntry => entry !== null);
 }
 
-function ToolRow({ tool }: { tool: ToolCall }) {
+// Detail-recovery state for rows whose heavy payloads were pruned from
+// frontend memory (retention bound). Fetched from the backend execution log
+// on first expand; "missing" means the evidence has aged out of the logs.
+type PrunedDetailState =
+  | { phase: "idle" }
+  | { phase: "loading" }
+  | { phase: "loaded"; tool: ToolCall }
+  | { phase: "missing" };
+
+function ToolRow({ tool: retainedTool }: { tool: ToolCall }) {
+  const [detail, setDetail] = useState<PrunedDetailState>({ phase: "idle" });
+  const tool = detail.phase === "loaded" ? detail.tool : retainedTool;
   const status = STATUS_META[tool.status];
   const Icon = status.Icon;
   const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open || !retainedTool.detailPruned || detail.phase !== "idle") return;
+    let cancelled = false;
+    setDetail({ phase: "loading" });
+    executionToolCallDetail(retainedTool.toolCallId)
+      .then((event) => {
+        if (cancelled) return;
+        const normalized = event ? normalizeExecutionEvent(event) : null;
+        if (!normalized || normalized.kind !== "executed") {
+          setDetail({ phase: "missing" });
+          return;
+        }
+        setDetail({
+          phase: "loaded",
+          tool: capToolCallStrings({
+            ...retainedTool,
+            target: normalized.target ?? retainedTool.target,
+            runtime: normalized.runtime ?? retainedTool.runtime,
+            output: normalized.output ?? retainedTool.output,
+            semantics: normalized.semantics ?? retainedTool.semantics,
+            error: normalized.error ?? retainedTool.error,
+            detailPruned: false,
+          }),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setDetail({ phase: "missing" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, retainedTool, detail.phase]);
+
   const primary = primaryEntries(tool);
   const rawEntries = [
     ...toolTargetEntries(tool.target),
@@ -317,6 +365,16 @@ function ToolRow({ tool }: { tool: ToolCall }) {
       )}
       {open && (
         <div className="border-t border-[var(--glass-border)] px-3 py-2.5">
+          {detail.phase === "loading" && (
+            <div data-tool-detail-loading="true" className="mono mb-2 text-[9.5px] text-[var(--text-muted)]">
+              Loading full detail from the execution log…
+            </div>
+          )}
+          {detail.phase === "missing" && (
+            <div data-tool-detail-missing="true" className="mono mb-2 text-[9.5px] text-[var(--text-muted)]">
+              Full detail is no longer available (aged out of the execution logs). Summary shown.
+            </div>
+          )}
           {fileEdit?.diff && (
             <div
               data-tool-edit-diff="true"
@@ -571,6 +629,16 @@ export function ToolTimelineBlock({
   const diffCards = timeline.items.filter(
     (item): item is Extract<ToolTimelineItem, { kind: "diffCard" }> => item.kind === "diffCard",
   );
+  // Renderer-memory bound: a long run can accumulate thousands of timeline
+  // items (the audited session held 2,853 records when the webview died).
+  // Only the most recent window mounts; older work stays in the persisted
+  // timeline and expands on demand.
+  // "Show earlier" reveals in bounded chunks rather than mounting the entire
+  // history at once — a multi-thousand-item timeline must never fully mount.
+  const RENDER_WINDOW = 120;
+  const [extraWindow, setExtraWindow] = useState(0);
+  const hiddenCount = Math.max(0, timeline.items.length - RENDER_WINDOW - extraWindow);
+  const renderedItems = hiddenCount > 0 ? timeline.items.slice(hiddenCount) : timeline.items;
 
   return (
     <div data-tool-timeline-block="true" className="mb-3 flex min-w-0 flex-col gap-2">
@@ -585,7 +653,17 @@ export function ToolTimelineBlock({
       </button>
       {taskOpen && (
         <div className="flex min-w-0 flex-col gap-2 border-l border-[var(--glass-border)] pl-3">
-      {timeline.items.map((item) => {
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          data-tool-timeline-show-earlier="true"
+          onClick={() => setExtraWindow((value) => value + RENDER_WINDOW)}
+          className="mono self-start text-[10px] font-semibold text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+        >
+          … show {Math.min(hiddenCount, RENDER_WINDOW)} of {hiddenCount} earlier timeline {hiddenCount === 1 ? "item" : "items"}
+        </button>
+      )}
+      {renderedItems.map((item) => {
         if (item.kind === "progress") {
           if (!/[^\s\x00]/.test(item.content)) return null;
           return (
@@ -614,7 +692,10 @@ export function ToolTimelineBlock({
       })}
         </div>
       )}
-      {diffCards.length > 0 && (
+      {/* Diff review cards belong to the end-of-turn summary — while the
+          turn is still streaming they churn per intermediate rewrite and
+          crowd the transcript, so they stay hidden until the run settles. */}
+      {!streaming && diffCards.length > 0 && (
         <div data-tool-timeline-diff-cards="true" className="flex min-w-0 flex-col gap-2">
           {diffCards.map((item) => (
             <DiffTimelineCard key={item.id} item={item} />

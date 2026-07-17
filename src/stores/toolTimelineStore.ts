@@ -29,6 +29,7 @@ import {
   normalizeDiffCardEvent,
   normalizeExecutionEvent,
   proseMatchesArtifact,
+  pruneTimelineForRetention,
   type DiffCardEvent,
   type NormalizedToolEvent,
   type ToolTimelineHost,
@@ -150,7 +151,11 @@ function applyEvent(event: NormalizedToolEvent): void {
     const planLink = flush.prose ? planArtifactLinkFor(flush.prose) : null;
     const proseToFlush = planLink ? "" : flush.prose;
     if (planLink) base = appendArtifactLink(base, planLink);
-    const nextTimeline = applyToolEvent(base, event, proseToFlush);
+    // Retention bound: full payloads live only in the recent window; older
+    // terminal rows collapse to summaries (details re-fetchable from the
+    // backend execution log). Keeps a multi-thousand-tool run from growing
+    // the webview heap without bound.
+    const nextTimeline = pruneTimelineForRetention(applyToolEvent(base, event, proseToFlush));
     const messages = state.messages.slice();
     messages[index] = {
       ...message,

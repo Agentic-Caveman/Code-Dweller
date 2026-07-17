@@ -157,6 +157,11 @@ export interface ToolCall {
   error?: string;
   permission?: PermissionDetail;
   origin?: string;
+  /** Heavy payloads (stdout/stderr/diff bodies) were dropped from frontend
+   *  state under the retention bound. The full record survives in the backend
+   *  execution log, addressable by `toolCallId` — the UI re-fetches it on
+   *  expand via `execution_tool_call_detail`. */
+  detailPruned?: boolean;
   repairGroupId?: string;
   repairsToolCallId?: string;
   repairedByToolCallId?: string;
@@ -633,8 +638,11 @@ function findToolIndex(
 /** Append a non-empty prose segment as a `progress` item. Tool I/O is never
  *  routed here — only model-generated prose. */
 export function flushProgress(timeline: ToolTimeline, prose: string): ToolTimeline {
-  const content = prose.trim();
+  let content = prose.trim();
   if (!content) return timeline;
+  if (content.length > TIMELINE_STRING_CAPS.progressChars) {
+    content = `${content.slice(0, TIMELINE_STRING_CAPS.progressChars).trimEnd()} …`;
+  }
   return {
     ...timeline,
     items: [...timeline.items, { kind: "progress", id: makeId("progress"), content }],
@@ -712,7 +720,7 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
     "toolName" in event && event.toolName ? event.toolName : "tool";
   const target =
     "target" in event && event.target ? event.target : { summary: toolName };
-  return {
+  return capToolCallStrings({
     toolCallId: event.toolCallId,
     toolName,
     status: statusForEvent(event),
@@ -730,7 +738,7 @@ function createRowFromEvent(event: NormalizedToolLifecycleEvent): ToolCall {
     startedAt: event.timestamp,
     updatedAt: event.timestamp,
     lastEventSeq: event.seq,
-  };
+  });
 }
 
 function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall {
@@ -745,7 +753,7 @@ function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall 
   const status = nextStatus(row.status, candidate, event.kind === "executed");
   const lastEventSeq =
     event.seq !== undefined ? Math.max(row.lastEventSeq ?? 0, event.seq) : row.lastEventSeq;
-  return {
+  return capToolCallStrings({
     ...row,
     status,
     toolName: ("toolName" in event && event.toolName) || row.toolName,
@@ -763,7 +771,7 @@ function mergeRow(row: ToolCall, event: NormalizedToolLifecycleEvent): ToolCall 
     repairedByToolCallId: ("repairedByToolCallId" in event && event.repairedByToolCallId) || row.repairedByToolCallId,
     updatedAt: event.timestamp ?? row.updatedAt,
     lastEventSeq,
-  };
+  });
 }
 
 function appendToolRow(timeline: ToolTimeline, row: ToolCall): ToolTimeline {
@@ -938,6 +946,159 @@ export function applyDiffCardEvent(timeline: ToolTimeline, event: DiffCardEvent)
       },
     ],
   };
+}
+
+// ---------------------------------------------------------------------------
+// Retention bounds (heap-growth guard)
+//
+// A multi-thousand-tool session must not grow the webview heap without bound.
+// Two mechanisms, both pure reducers applied by the store:
+//   1. String caps at ingestion — no single tool row may retain an unbounded
+//      stdout/stderr/diff body in JavaScript memory, even inside the recent
+//      window.
+//   2. Window pruning — only the most recent `TIMELINE_FULL_RETENTION_WINDOW`
+//      items keep their full payloads. Older terminal records are replaced by
+//      lightweight summaries (ids, status, tool name, timestamps, summary
+//      line); their heavy payloads remain recoverable from the backend
+//      execution log via `toolCallId` (see `detailPruned`).
+// ---------------------------------------------------------------------------
+
+/** Items (newest-first count) whose full payloads stay in frontend state.
+ *  Matches the render window in ToolTimelineBlock. */
+export const TIMELINE_FULL_RETENTION_WINDOW = 120;
+
+export const TIMELINE_STRING_CAPS = {
+  /** stdout / stderr / text bodies per tool row. */
+  outputChars: 10_000,
+  /** Unified-diff body per file edit (backend already bounds at source). */
+  diffChars: 20_000,
+  /** Command previews and error strings. */
+  commandChars: 2_000,
+  errorChars: 4_000,
+  /** Progress prose per item at ingestion. */
+  progressChars: 20_000,
+  /** Progress prose retained outside the full-retention window. */
+  prunedProgressChars: 280,
+} as const;
+
+function capString(value: string | undefined, max: number): string | undefined {
+  if (value === undefined || value.length <= max) return value;
+  return `${value.slice(0, max).trimEnd()}\n… truncated (${value.length - max} more characters)`;
+}
+
+/** Bound every large string retained on a tool row. Identity-preserving: the
+ *  same object is returned when nothing exceeds a cap. */
+export function capToolCallStrings(row: ToolCall): ToolCall {
+  const caps = TIMELINE_STRING_CAPS;
+  let changed = false;
+  let output = row.output;
+  if (output) {
+    const stdout = capString(output.stdout, caps.outputChars);
+    const stderr = capString(output.stderr, caps.outputChars);
+    const text = capString(output.text, caps.outputChars);
+    if (stdout !== output.stdout || stderr !== output.stderr || text !== output.text) {
+      output = { ...output, stdout, stderr, text };
+      changed = true;
+    }
+  }
+  let semantics = row.semantics;
+  if (semantics?.kind === "fileEdit" && semantics.diff && semantics.diff.length > caps.diffChars) {
+    semantics = { ...semantics, diff: capString(semantics.diff, caps.diffChars), truncated: true };
+    changed = true;
+  }
+  let target = row.target;
+  if (target.commandPreview && target.commandPreview.length > caps.commandChars) {
+    target = { ...target, commandPreview: capString(target.commandPreview, caps.commandChars) };
+    changed = true;
+  }
+  const error = capString(row.error, caps.errorChars);
+  if (error !== row.error) changed = true;
+  return changed ? { ...row, output, semantics, target, error } : row;
+}
+
+/** Replace a terminal tool row's heavy payloads with a lightweight summary:
+ *  ids, status, tool name, timestamps, the one-line target summary, and small
+ *  scalar outputs stay; stdout/stderr/text/diff/error bodies and permission
+ *  detail are dropped. `detailPruned` marks the row as backend-recoverable. */
+export function summarizeToolCallDetail(row: ToolCall): ToolCall {
+  if (row.detailPruned || !isTerminalStatus(row.status)) return row;
+  const hasHeavyPayload =
+    row.output?.stdout !== undefined ||
+    row.output?.stderr !== undefined ||
+    row.output?.text !== undefined ||
+    (row.semantics?.kind === "fileEdit" && row.semantics.diff !== undefined) ||
+    (row.semantics?.kind === "commandExecution" && row.semantics.commands.length > 0) ||
+    row.error !== undefined ||
+    row.permission !== undefined;
+  if (!hasHeavyPayload) return row;
+  const output: ToolOutputView | undefined = row.output
+    ? {
+        exitCode: row.output.exitCode,
+        matchCount: row.output.matchCount,
+        entryCount: row.output.entryCount,
+        useTool: row.output.useTool,
+        instruction: row.output.instruction,
+      }
+    : undefined;
+  const semantics: ToolSemanticsView | undefined =
+    row.semantics?.kind === "fileEdit"
+      ? { ...row.semantics, diff: undefined, truncated: row.semantics.truncated || row.semantics.diff !== undefined }
+      : row.semantics?.kind === "commandExecution"
+        ? { ...row.semantics, commands: [] }
+        : undefined;
+  return {
+    toolCallId: row.toolCallId,
+    toolName: row.toolName,
+    status: row.status,
+    target: {
+      summary: row.target.summary,
+      path: row.target.path,
+    },
+    correlation: row.correlation,
+    runtime: row.runtime,
+    output,
+    semantics,
+    error: row.error !== undefined ? capString(row.error, 200) : undefined,
+    repairGroupId: row.repairGroupId,
+    repairsToolCallId: row.repairsToolCallId,
+    repairedByToolCallId: row.repairedByToolCallId,
+    startedAt: row.startedAt,
+    updatedAt: row.updatedAt,
+    lastEventSeq: row.lastEventSeq,
+    detailPruned: true,
+  };
+}
+
+/** Bound retained frontend timeline data: the last `window` items keep full
+ *  payloads; older items are rewritten to lightweight summaries. Live
+ *  (non-terminal) tool rows are never pruned regardless of position.
+ *  Identity-preserving when nothing needs pruning. */
+export function pruneTimelineForRetention(
+  timeline: ToolTimeline,
+  window = TIMELINE_FULL_RETENTION_WINDOW,
+): ToolTimeline {
+  if (timeline.items.length <= window) return timeline;
+  const boundary = timeline.items.length - window;
+  let changed = false;
+  const items = timeline.items.map((item, index) => {
+    if (index >= boundary) return item;
+    if (item.kind === "progress") {
+      if (item.content.length <= TIMELINE_STRING_CAPS.prunedProgressChars) return item;
+      changed = true;
+      return { ...item, content: `${item.content.slice(0, TIMELINE_STRING_CAPS.prunedProgressChars).trimEnd()} …` };
+    }
+    if (item.kind !== "toolGroup") return item;
+    let toolsChanged = false;
+    const tools = item.tools.map((tool) => {
+      const summarized = summarizeToolCallDetail(tool);
+      if (summarized !== tool) toolsChanged = true;
+      return summarized;
+    });
+    if (!toolsChanged) return item;
+    changed = true;
+    return { ...item, tools };
+  });
+  return changed ? { ...timeline, items } : timeline;
 }
 
 export function progressItems(timeline: ToolTimeline): Array<{ id: string; content: string }> {

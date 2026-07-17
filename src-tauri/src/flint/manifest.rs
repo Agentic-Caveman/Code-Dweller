@@ -96,6 +96,21 @@ impl CapabilityManifest {
         let allowed = [
             "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME", "APPDATA",
             "LOCALAPPDATA", "LANG", "LC_ALL", "TERM",
+            // Windows toolchain discovery. rustc/cc locate MSVC through
+            // vswhere/COM starting from these standard variables — without
+            // them every `cargo build` dies with `link.exe not found` even on
+            // a machine with Build Tools installed. They are machine-neutral
+            // (present on every Windows install) and carry no user secrets.
+            "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
+            "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432",
+            "SystemDrive", "COMSPEC", "PATHEXT",
+            "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+            // Toolchain homes and an already-configured MSVC environment (a
+            // VS developer shell) pass through when the host process has them.
+            "CARGO_HOME", "RUSTUP_HOME",
+            "VSINSTALLDIR", "VCINSTALLDIR", "VCToolsInstallDir",
+            "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkVerBinPath",
+            "LIB", "INCLUDE", "LIBPATH",
         ];
         let mut values = BTreeMap::new();
         for key in allowed {

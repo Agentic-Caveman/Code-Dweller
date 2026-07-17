@@ -6,21 +6,24 @@ use crate::{
     },
     commands::{CommandError, CommandResult},
     execution_stream::ExecutionEventType,
+    inference::{inference_status_snapshot, InferenceState},
     paths::CodeDwellerPaths,
+    sidecar::{sidecar_status_snapshot, LlamaSidecarState},
     task_board::{
-        dissolve_binding_inner, emit_board_updated, emit_task_event, issue_subagent_binding_inner,
-        normalize_agent, read_tasks, transition_task_status, write_tasks, TaskBoardState,
-        TaskBoardTask, TaskStatus,
+        emit_board_updated, emit_task_event, mutate_tasks, normalize_agent, read_tasks,
+        reserve_binding, transition_task_status, TaskBoardState, TaskBoardTask, TaskStatus,
     },
+    task_board_store::TaskBoardStore,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, fs, path::Path};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 const T23_PREFIX: &str = "t23-";
-const DEFAULT_PARALLEL_WORKER_SLOTS: usize = 2;
+const FRONTIER_WORKER_CAPACITY: usize = 256;
+const DEFAULT_MODEL_PARALLEL: usize = 4;
 const REVIEWER_SOUL: &str = "REVIEWER";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -63,9 +66,10 @@ pub struct SubAgentSnapshot {
 #[derive(Debug)]
 pub(crate) enum SpawnOutcome {
     Spawned,
+    AlreadyClaimed,
     FailedBeforeSpawn(String),
     DependencyBlocked,
-    BlockedNoWorkerSlot,
+    CapacityPending,
 }
 
 #[tauri::command]
@@ -304,50 +308,75 @@ pub(crate) fn spawn_sub_agent_inner(
     task_id: &str,
     agent_id: &str,
 ) -> CommandResult<SpawnOutcome> {
-    let mut tasks = read_tasks(paths)?;
-    let all_tasks = tasks.clone();
-    let slot_available = worker_slot_available(&tasks);
-    let task = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == task_id)
-        .ok_or_else(|| CommandError::SubAgentFailed(format!("task not found: {task_id}")))?;
-    resolve_dependency_inputs_in_place(task, &all_tasks);
-    let metadata = task.agentic.as_mut().ok_or_else(|| {
-        CommandError::SubAgentFailed(format!("agentic metadata missing for task: {task_id}"))
-    })?;
-    if metadata.soul_id.as_deref() == Some(REVIEWER_SOUL) {
-        return Err(CommandError::SubAgentFailed(
-            "REVIEWER cannot be spawned as a worker".to_string(),
-        ));
-    }
-    if !slot_available {
-        metadata.blocked_reason = Some("blocked_no_worker_slot".to_string());
-        metadata.lane_state = Some(lane_record(
-            agent_id,
-            task_id,
-            AgentLaneStatus::Blocked,
-            false,
-        ));
-        write_tasks(paths, &tasks)?;
-        emit_agentic_event(
-            app,
-            paths,
-            ExecutionEventType::QueueSkippedBlocked,
-            json!({ "taskId": task_id, "reason": "blocked_no_worker_slot" }),
-        )?;
-        emit_board_updated(app, paths)?;
-        return Ok(SpawnOutcome::BlockedNoWorkerSlot);
-    }
-    if let Some(reason) = readiness_failure(metadata) {
-        if reason == "dependency_artifact_unavailable" {
+    let (route_kind, capacity_limit) = worker_route_capacity(app);
+    let prepared = mutate_tasks(paths, |tasks| {
+        let all_tasks = tasks.clone();
+        let task = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == task_id)
+            .ok_or_else(|| {
+                CommandError::SubAgentFailed(format!("task not found: {task_id}"))
+            })?;
+        if task.status != TaskStatus::Queued {
+            return Err(CommandError::SubAgentFailed(format!(
+                "task is no longer queued: {task_id}"
+            )));
+        }
+        resolve_dependency_inputs_in_place(task, &all_tasks);
+        let metadata = task.agentic.as_mut().ok_or_else(|| {
+            CommandError::SubAgentFailed(format!(
+                "agentic metadata missing for task: {task_id}"
+            ))
+        })?;
+        if metadata.soul_id.as_deref() == Some(REVIEWER_SOUL) {
+            return Err(CommandError::SubAgentFailed(
+                "REVIEWER cannot be spawned as a worker".to_string(),
+            ));
+        }
+        if let Some(reason) = readiness_failure(metadata) {
+            if reason == "dependency_artifact_unavailable" {
+                metadata.blocked_reason = Some(reason.to_string());
+                metadata.lane_state = Some(lane_record(
+                    agent_id,
+                    task_id,
+                    AgentLaneStatus::Blocked,
+                    false,
+                ));
+                return Ok(Err((SpawnOutcome::DependencyBlocked, reason.to_string())));
+            }
+            task.error = Some(reason.to_string());
             metadata.blocked_reason = Some(reason.to_string());
             metadata.lane_state = Some(lane_record(
                 agent_id,
                 task_id,
-                AgentLaneStatus::Blocked,
+                AgentLaneStatus::FailedReview,
                 false,
             ));
-            write_tasks(paths, &tasks)?;
+            transition_task_status(
+                task,
+                TaskStatus::FailedPendingReview,
+                Some("pre-spawn-readiness".to_string()),
+            );
+            return Ok(Err((
+                SpawnOutcome::FailedBeforeSpawn(reason.to_string()),
+                reason.to_string(),
+            )));
+        }
+        metadata.blocked_reason = None;
+        metadata.blocked_since = None;
+        metadata.blocked_pump_count = None;
+        metadata.stalled = None;
+        metadata.lane_state = Some(lane_record(
+            agent_id,
+            task_id,
+            AgentLaneStatus::Active,
+            false,
+        ));
+        Ok(Ok(task.clone()))
+    })?;
+    let task = match prepared {
+        Ok(task) => task,
+        Err((SpawnOutcome::DependencyBlocked, reason)) => {
             emit_agentic_event(
                 app,
                 paths,
@@ -357,42 +386,46 @@ pub(crate) fn spawn_sub_agent_inner(
             emit_board_updated(app, paths)?;
             return Ok(SpawnOutcome::DependencyBlocked);
         }
-        task.error = Some(reason.to_string());
-        metadata.blocked_reason = Some(reason.to_string());
-        metadata.lane_state = Some(lane_record(
-            agent_id,
-            task_id,
-            AgentLaneStatus::FailedReview,
-            false,
-        ));
-        transition_task_status(
-            task,
-            TaskStatus::FailedPendingReview,
-            Some("pre-spawn-readiness".to_string()),
-        );
-        write_tasks(paths, &tasks)?;
-        emit_agentic_event(
-            app,
-            paths,
+        Err((SpawnOutcome::FailedBeforeSpawn(outcome_reason), reason)) => {
+            emit_agentic_event(
+                app,
+                paths,
             ExecutionEventType::SubtaskFailedReview,
             json!({ "taskId": task_id, "reason": reason }),
-        )?;
-        emit_board_updated(app, paths)?;
-        return Ok(SpawnOutcome::FailedBeforeSpawn(reason.to_string()));
-    }
-    metadata.blocked_reason = None;
-    metadata.blocked_since = None;
-    metadata.blocked_pump_count = None;
-    metadata.stalled = None;
-    metadata.lane_state = Some(lane_record(
-        agent_id,
+            )?;
+            emit_board_updated(app, paths)?;
+            return Ok(SpawnOutcome::FailedBeforeSpawn(outcome_reason));
+        }
+        Err((outcome, _)) => return Ok(outcome),
+    };
+    let _context = build_context_package(paths, &task)?;
+    let store = TaskBoardStore::open(paths)?;
+    let Some(claimed) = store.claim_queued_task(
         task_id,
-        AgentLaneStatus::Active,
-        false,
-    ));
-    let _context = build_context_package(paths, task)?;
-    write_tasks(paths, &tasks)?;
-    let _ = issue_subagent_binding_inner(app, paths, board_state, agent_id, task_id)?;
+        agent_id,
+        &route_kind,
+        capacity_limit,
+    )? else {
+        return Ok(if store.current_attempt_for_task(task_id)?.is_some() {
+            SpawnOutcome::AlreadyClaimed
+        } else {
+            SpawnOutcome::CapacityPending
+        });
+    };
+    if let Err(error) = reserve_binding(
+        board_state,
+        &claimed.attempt.worker_instance_id,
+        task_id,
+    ) {
+        let _ = store.finish_attempt(
+            &claimed.attempt.attempt_id,
+            "interrupted",
+            Some(TaskStatus::Interrupted),
+            Some("binding_reservation_failed"),
+            Some(&format!("{error:?}")),
+        );
+        return Err(error);
+    }
     emit_agentic_event(
         app,
         paths,
@@ -400,30 +433,56 @@ pub(crate) fn spawn_sub_agent_inner(
         json!({
             "taskId": task_id,
             "agentId": normalize_agent(agent_id),
+            "attemptId": claimed.attempt.attempt_id,
+            "workerInstanceId": claimed.attempt.worker_instance_id,
             "soulLabel": format!("{}.md", normalize_agent(agent_id))
         }),
     )?;
     Ok(SpawnOutcome::Spawned)
 }
 
-fn active_worker_count(tasks: &[TaskBoardTask]) -> usize {
-    tasks
-        .iter()
-        .filter(|task| {
-            task.agentic
-                .as_ref()
-                .and_then(|metadata| metadata.lane_state.as_ref())
-                .is_some_and(|lane| lane.status == AgentLaneStatus::Active)
-        })
-        .count()
+fn capacity_for_route(route: &str, parallel: usize, shared_local: bool) -> usize {
+    if matches!(route, "frontier" | "subscription") {
+        FRONTIER_WORKER_CAPACITY
+    } else if shared_local {
+        parallel.saturating_sub(1)
+    } else {
+        parallel
+    }
 }
 
-/// True when a worker slot is free. CAVEMAN owns slot 0 (the orchestrator lane);
-/// worker sub-agents share the configured parallel worker slots. Follows the
-/// default already present in the code (`DEFAULT_PARALLEL_WORKER_SLOTS`). When no
-/// slot is free the pump leaves the task queued for a future wake.
-pub(crate) fn worker_slot_available(tasks: &[TaskBoardTask]) -> bool {
-    active_worker_count(tasks) < DEFAULT_PARALLEL_WORKER_SLOTS
+fn worker_route_capacity(app: &AppHandle) -> (String, usize) {
+    let Some(sidecar) = app.try_state::<LlamaSidecarState>() else {
+        return ("local_shared".to_string(), DEFAULT_MODEL_PARALLEL - 1);
+    };
+    let parallel = sidecar_status_snapshot(sidecar.inner())
+        .recommended_parallel
+        .max(1) as usize;
+    let Some(inference) = app.try_state::<InferenceState>() else {
+        return (
+            "local_shared".to_string(),
+            capacity_for_route("local", parallel, true),
+        );
+    };
+    let status = inference_status_snapshot(sidecar.inner(), inference.inner());
+    let route = status
+        .subagent_route
+        .as_deref()
+        .unwrap_or(status.route.as_str());
+    let shared_local = route == "local"
+        && status.subagent_route.is_none()
+        && status.model_role.as_deref() == Some("both");
+    let route_kind = if shared_local {
+        "local_shared".to_string()
+    } else if route == "local" {
+        "local_subagent".to_string()
+    } else {
+        route.to_string()
+    };
+    (
+        route_kind,
+        capacity_for_route(route, parallel, shared_local),
+    )
 }
 
 /// Extend a retry attempt's tool grant with reviewer-mandated tools
@@ -562,11 +621,23 @@ pub(crate) fn readiness_failure(metadata: &AgenticTaskMetadata) -> Option<&'stat
 pub(crate) fn submit_subagent_for_review_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
-    board_state: &TaskBoardState,
+    _board_state: &TaskBoardState,
     agent_id: &str,
     task_id: &str,
+    attempt_id: &str,
     summary: &str,
 ) -> CommandResult<TaskBoardTask> {
+    let store = TaskBoardStore::open(paths)?;
+    if store
+        .current_attempt_for_task(task_id)?
+        .as_ref()
+        .map(|attempt| attempt.attempt_id.as_str())
+        != Some(attempt_id)
+    {
+        return Err(CommandError::SubAgentFailed(format!(
+            "stale worker attempt cannot submit task {task_id}"
+        )));
+    }
     let mut tasks = read_tasks(paths)?;
     let task = tasks
         .iter_mut()
@@ -653,11 +724,17 @@ pub(crate) fn submit_subagent_for_review_inner(
         task.context_injections.push(format!(
             "Deliverable check: {reason}. Write the declared deliverable to its declared path; the substantive work already done does not need to be repeated."
         ));
-        transition_task_status(task, TaskStatus::Queued, Some(VERIFIER_ACTOR.to_string()));
         let next = task.clone();
-        write_tasks(paths, &tasks)?;
-        crate::task_board::try_recompute_phases(app, paths, &next);
-        let _ = dissolve_binding_inner(app, paths, board_state, agent_id)?;
+        if !store.mark_attempt_pending_cleanup(
+            &next,
+            attempt_id,
+            "rework_pending",
+            &reason,
+        )? {
+            return Err(CommandError::SubAgentFailed(format!(
+                "worker attempt lost ownership before requeue: {attempt_id}"
+            )));
+        }
         emit_agentic_event(
             app,
             paths,
@@ -671,11 +748,6 @@ pub(crate) fn submit_subagent_for_review_inner(
             }),
         )?;
         emit_board_updated(app, paths)?;
-        crate::task_executor::wake_from_app(
-            app,
-            crate::task_executor::QueueWakeTrigger::TaskStateChanged,
-            "missing-deliverable bounce",
-        );
         return Ok(next);
     }
 
@@ -693,9 +765,12 @@ pub(crate) fn submit_subagent_for_review_inner(
         Some(normalize_agent(agent_id)),
     );
     let next = task.clone();
-    write_tasks(paths, &tasks)?;
+    if !store.mark_attempt_waiting_review(&next, attempt_id, "pending_review")? {
+        return Err(CommandError::SubAgentFailed(format!(
+            "worker attempt lost ownership before review: {attempt_id}"
+        )));
+    }
     crate::task_board::try_recompute_phases(app, paths, &next);
-    let _ = dissolve_binding_inner(app, paths, board_state, agent_id)?;
     emit_agentic_event(
         app,
         paths,
@@ -735,9 +810,10 @@ pub(crate) fn worker_transient_retries(task: &TaskBoardTask) -> u32 {
 pub(crate) fn requeue_subagent_transient_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
-    board_state: &TaskBoardState,
+    _board_state: &TaskBoardState,
     agent_id: &str,
     task_id: &str,
+    attempt_id: &str,
     reason: &str,
     failure_class: &str,
 ) -> CommandResult<TaskBoardTask> {
@@ -770,16 +846,19 @@ pub(crate) fn requeue_subagent_transient_inner(
     }
     // The retry notice is informational; it must not linger as a scary error.
     task.error = Some(format!("worker inference retry scheduled: {failure_class}"));
-    transition_task_status(
-        task,
-        TaskStatus::Queued,
-        Some(WORKER_RETRY_ACTOR.to_string()),
-    );
     let next = task.clone();
     let retry_count = worker_transient_retries(&next);
-    write_tasks(paths, &tasks)?;
-    crate::task_board::try_recompute_phases(app, paths, &next);
-    let _ = dissolve_binding_inner(app, paths, board_state, agent_id)?;
+    let store = TaskBoardStore::open(paths)?;
+    if !store.mark_attempt_pending_cleanup(
+        &next,
+        attempt_id,
+        "retry_pending",
+        &reason,
+    )? {
+        return Err(CommandError::SubAgentFailed(format!(
+            "worker attempt lost ownership before retry: {attempt_id}"
+        )));
+    }
     emit_agentic_event(
         app,
         paths,
@@ -794,26 +873,16 @@ pub(crate) fn requeue_subagent_transient_inner(
         }),
     )?;
     emit_board_updated(app, paths)?;
-    // Backoff before the executor picks the task up again: 4s, 8s, 16s.
-    let delay_ms = 2_u64.saturating_pow(retry_count).saturating_mul(2000);
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        crate::task_executor::wake_from_app(
-            &app_handle,
-            crate::task_executor::QueueWakeTrigger::TaskStateChanged,
-            "worker transient retry",
-        );
-    });
     Ok(next)
 }
 
 pub(crate) fn fail_subagent_for_review_inner(
     app: &AppHandle,
     paths: &CodeDwellerPaths,
-    board_state: &TaskBoardState,
+    _board_state: &TaskBoardState,
     agent_id: &str,
     task_id: &str,
+    attempt_id: &str,
     error: &str,
 ) -> CommandResult<TaskBoardTask> {
     let mut tasks = read_tasks(paths)?;
@@ -836,9 +905,13 @@ pub(crate) fn fail_subagent_for_review_inner(
         Some(normalize_agent(agent_id)),
     );
     let next = task.clone();
-    write_tasks(paths, &tasks)?;
+    let store = TaskBoardStore::open(paths)?;
+    if !store.mark_attempt_waiting_review(&next, attempt_id, "failed_pending_review")? {
+        return Err(CommandError::SubAgentFailed(format!(
+            "worker attempt lost ownership before failure review: {attempt_id}"
+        )));
+    }
     crate::task_board::try_recompute_phases(app, paths, &next);
-    let _ = dissolve_binding_inner(app, paths, board_state, agent_id)?;
     emit_agentic_event(
         app,
         paths,
@@ -881,8 +954,8 @@ pub(crate) struct PhaseTransition {
 /// * A phase with tasks completes only when every task is terminal-accepted
 ///   (`Completed`). Any queued/delegated/active/pending-review/failed task keeps
 ///   the phase out of `Completed`.
-/// * A dependent phase activates (`Waiting → Active`) only once its dependency
-///   phase is `Completed`.
+/// * A dependent phase activates (`Waiting → Active`) only once every
+///   predecessor phase is `Completed`.
 /// * An empty dependent phase NEVER completes by backend rule. When its
 ///   dependency completes it activates and waits for CAVEMAN to populate it
 ///   (`agentic_runtime::start_phase_population`). Only CAVEMAN's explicit
@@ -911,9 +984,8 @@ pub(crate) fn recompute_phase_registry(
             }
             let dep_complete = phase
                 .depends_on
-                .as_deref()
-                .map(|dep| completed.get(dep).copied().unwrap_or(false))
-                .unwrap_or(true);
+                .iter()
+                .all(|dependency| completed.get(dependency).copied().unwrap_or(false));
             let resolvable_tasks = phase
                 .tasks
                 .iter()
@@ -985,46 +1057,41 @@ pub(crate) fn recompute_and_persist_phases(
     paths: &CodeDwellerPaths,
     parent_task_id: &str,
 ) -> CommandResult<Vec<PhaseTransition>> {
-    let mut tasks = read_tasks(paths)?;
-    let status_index: HashMap<String, TaskStatus> = tasks
-        .iter()
-        .map(|task| (task.task_id.clone(), task.status.clone()))
-        .collect();
-    let parent = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == parent_task_id)
-        .ok_or_else(|| {
-            CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}"))
-        })?;
-    let Some(registry) = parent.phase_registry.as_mut() else {
-        return Ok(Vec::new());
-    };
-    let status_of = |task_id: &str| status_index.get(task_id).cloned();
-    let transitions = recompute_phase_registry(registry, &status_of);
-    // Repair persisted pre-fix rosters after evaluation. Keeping the original
-    // non-empty roster through recompute distinguishes a populated phase whose
-    // tasks were archived from a genuinely empty phase awaiting population.
-    let dropped_orphans = prune_orphaned_phase_roster(registry, &status_index);
+    let (transitions, dropped_orphans, needs_population) = mutate_tasks(paths, |tasks| {
+        let status_index: HashMap<String, TaskStatus> = tasks
+            .iter()
+            .map(|task| (task.task_id.clone(), task.status.clone()))
+            .collect();
+        let parent = tasks
+            .iter_mut()
+            .find(|candidate| candidate.task_id == parent_task_id)
+            .ok_or_else(|| {
+                CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}"))
+            })?;
+        let Some(registry) = parent.phase_registry.as_mut() else {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        };
+        let status_of = |task_id: &str| status_index.get(task_id).cloned();
+        let transitions = recompute_phase_registry(registry, &status_of);
+        let dropped_orphans = prune_orphaned_phase_roster(registry, &status_index);
+        let needs_population = transitions
+            .iter()
+            .filter(|transition| transition.to == PhaseState::Active)
+            .filter_map(|transition| {
+                let phase = registry.get(&transition.phase_id)?;
+                if phase.tasks.is_empty() {
+                    (!phase.depends_on.is_empty())
+                        .then(|| (phase.depends_on.clone(), transition.phase_id.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok((transitions, dropped_orphans, needs_population))
+    })?;
     if transitions.is_empty() && dropped_orphans.is_empty() {
         return Ok(transitions);
     }
-    // Capture empty phases that just activated — they need CAVEMAN population.
-    let needs_population: Vec<(String, String)> = transitions
-        .iter()
-        .filter(|transition| transition.to == PhaseState::Active)
-        .filter_map(|transition| {
-            let phase = registry.get(&transition.phase_id)?;
-            if phase.tasks.is_empty() {
-                phase
-                    .depends_on
-                    .clone()
-                    .map(|dep| (dep, transition.phase_id.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    write_tasks(paths, &tasks)?;
     for (phase_id, task_id) in &dropped_orphans {
         emit_agentic_event(
             app,
@@ -1058,11 +1125,11 @@ pub(crate) fn recompute_and_persist_phases(
     emit_board_updated(app, paths)?;
     // Dynamic phase population: CAVEMAN decides what the activated empty
     // phases need, given the completed dependency outputs.
-    for (completed_phase_id, waiting_phase_id) in needs_population {
+    for (completed_phase_ids, waiting_phase_id) in needs_population {
         crate::agentic_runtime::start_phase_population(
             app,
             parent_task_id,
-            &completed_phase_id,
+            &completed_phase_ids,
             &waiting_phase_id,
         );
     }
@@ -1320,33 +1387,41 @@ pub(crate) fn complete_parent_for_user_review(
     parent_task_id: &str,
     synthesis: &str,
 ) -> CommandResult<TaskBoardTask> {
-    let mut tasks = read_tasks(paths)?;
-    parent_ready_for_synthesis(&tasks, parent_task_id).map_err(|reason| {
-        CommandError::SubAgentFailed(format!("parent not ready for user review: {reason}"))
-    })?;
-    let results = aggregate_accepted_results(&tasks, parent_task_id);
-
-    let parent = tasks
-        .iter_mut()
-        .find(|candidate| candidate.task_id == parent_task_id)
-        .ok_or_else(|| {
-            CommandError::SubAgentFailed(format!("parent not found: {parent_task_id}"))
+    let (next, payload, results, sanitized_summary, host_message_id) =
+        mutate_tasks(paths, |tasks| {
+            parent_ready_for_synthesis(tasks, parent_task_id).map_err(|reason| {
+                CommandError::SubAgentFailed(format!(
+                    "parent not ready for user review: {reason}"
+                ))
+            })?;
+            let results = aggregate_accepted_results(tasks, parent_task_id);
+            let parent = tasks
+                .iter_mut()
+                .find(|candidate| candidate.task_id == parent_task_id)
+                .ok_or_else(|| {
+                    CommandError::SubAgentFailed(format!(
+                        "parent not found: {parent_task_id}"
+                    ))
+                })?;
+            let payload = build_user_review_payload(parent, &results, synthesis);
+            let sanitized_summary = sanitize(synthesis);
+            parent.agent_summary = Some(sanitized_summary.clone());
+            parent.has_unread_activity = Some(true);
+            parent.review_retry = None;
+            parent.error = None;
+            transition_task_status(
+                parent,
+                TaskStatus::PendingUserReview,
+                Some("CAVEMAN".to_string()),
+            );
+            Ok((
+                parent.clone(),
+                payload,
+                results,
+                sanitized_summary,
+                parent.host_message_id.clone(),
+            ))
         })?;
-    let payload = build_user_review_payload(parent, &results, synthesis);
-    let sanitized_summary = sanitize(synthesis);
-    parent.agent_summary = Some(sanitized_summary.clone());
-    parent.has_unread_activity = Some(true);
-    // A successful synthesis clears any earlier failed-attempt backoff state.
-    parent.review_retry = None;
-    parent.error = None;
-    transition_task_status(
-        parent,
-        TaskStatus::PendingUserReview,
-        Some("CAVEMAN".to_string()),
-    );
-    let host_message_id = parent.host_message_id.clone();
-    let next = parent.clone();
-    write_tasks(paths, &tasks)?;
     let observation_result = crate::task_board::append_observation(paths, parent_task_id, &payload);
     let parent_surface_result = emit_agentic_event(
         app,
@@ -1570,10 +1645,12 @@ mod readiness_tests {
     }
 
     #[test]
-    fn worker_slot_frees_after_cap() {
-        // No active workers → a slot is available.
-        let empty: Vec<TaskBoardTask> = Vec::new();
-        assert!(worker_slot_available(&empty));
+    fn route_capacity_reserves_one_shared_local_slot_only() {
+        assert_eq!(capacity_for_route("local", 4, true), 3);
+        assert_eq!(capacity_for_route("local", 4, false), 4);
+        assert_eq!(capacity_for_route("local", 1, true), 0);
+        assert_eq!(capacity_for_route("frontier", 1, false), 256);
+        assert_eq!(capacity_for_route("subscription", 2, false), 256);
     }
 
     #[test]
@@ -1656,7 +1733,7 @@ mod readiness_tests {
                 id: "phase-1".to_string(),
                 state: crate::agentic_types::PhaseState::Completed,
                 description: "".to_string(),
-                depends_on: None,
+                depends_on: Vec::new(),
                 tasks: vec![],
             },
         );
@@ -1684,7 +1761,7 @@ mod readiness_tests {
                 id: "phase-1".to_string(),
                 state: crate::agentic_types::PhaseState::Completed,
                 description: String::new(),
-                depends_on: None,
+                depends_on: Vec::new(),
                 tasks: vec!["sub-1".to_string(), "prereq-1".to_string()],
             },
         );
@@ -1742,7 +1819,7 @@ mod readiness_tests {
                 id: "phase-1".to_string(),
                 state: crate::agentic_types::PhaseState::Active,
                 description: "".to_string(),
-                depends_on: None,
+                depends_on: Vec::new(),
                 tasks: vec![],
             },
         );
@@ -1770,7 +1847,7 @@ mod readiness_tests {
                 id: "phase-1".to_string(),
                 state: crate::agentic_types::PhaseState::Completed,
                 description: "".to_string(),
-                depends_on: None,
+                depends_on: Vec::new(),
                 tasks: vec![],
             },
         );
@@ -1798,7 +1875,7 @@ mod readiness_tests {
                 id: "phase_build".to_string(),
                 state: crate::agentic_types::PhaseState::Completed,
                 description: "build".to_string(),
-                depends_on: None,
+                depends_on: Vec::new(),
                 tasks: vec!["sub-build".to_string()],
             },
         );
@@ -1808,7 +1885,7 @@ mod readiness_tests {
                 id: "phase_finalize".to_string(),
                 state: crate::agentic_types::PhaseState::Waiting,
                 description: "finalize after build".to_string(),
-                depends_on: Some("phase_build".to_string()),
+                depends_on: vec!["phase_build".to_string()],
                 tasks: vec![],
             },
         );
@@ -1829,6 +1906,43 @@ mod readiness_tests {
     }
 
     #[test]
+    fn fan_in_phase_waits_for_every_predecessor() {
+        let mut phases = std::collections::BTreeMap::new();
+        for (id, task) in [("left", "left_task"), ("right", "right_task")] {
+            phases.insert(
+                id.to_string(),
+                crate::agentic_types::PhaseRecord {
+                    id: id.to_string(),
+                    description: id.to_string(),
+                    depends_on: Vec::new(),
+                    tasks: vec![task.to_string()],
+                    state: PhaseState::Active,
+                },
+            );
+        }
+        phases.insert(
+            "join".to_string(),
+            crate::agentic_types::PhaseRecord {
+                id: "join".to_string(),
+                description: "join".to_string(),
+                depends_on: vec!["left".to_string(), "right".to_string()],
+                tasks: vec!["join_task".to_string()],
+                state: PhaseState::Waiting,
+            },
+        );
+        super::recompute_phase_registry(&mut phases, &|task_id| match task_id {
+            "left_task" => Some(TaskStatus::Completed),
+            _ => Some(TaskStatus::Queued),
+        });
+        assert_eq!(phases["join"].state, PhaseState::Waiting);
+        super::recompute_phase_registry(&mut phases, &|task_id| match task_id {
+            "left_task" | "right_task" => Some(TaskStatus::Completed),
+            _ => Some(TaskStatus::Queued),
+        });
+        assert_eq!(phases["join"].state, PhaseState::Active);
+    }
+
+    #[test]
     fn persisted_orphan_roster_completes_and_is_pruned() {
         let mut phases = std::collections::BTreeMap::new();
         phases.insert(
@@ -1837,7 +1951,7 @@ mod readiness_tests {
                 id: "phase_build".to_string(),
                 state: crate::agentic_types::PhaseState::Active,
                 description: "build".to_string(),
-                depends_on: None,
+                depends_on: Vec::new(),
                 tasks: vec!["archived-subtask".to_string()],
             },
         );
@@ -1869,7 +1983,7 @@ mod readiness_tests {
                 id: "phase_finalize".to_string(),
                 state: crate::agentic_types::PhaseState::Blocked,
                 description: "finalize after build".to_string(),
-                depends_on: Some("phase_build".to_string()),
+                depends_on: vec!["phase_build".to_string()],
                 tasks: vec![],
             },
         );
@@ -1893,7 +2007,7 @@ mod readiness_tests {
                 id: "phase_build".to_string(),
                 state: crate::agentic_types::PhaseState::Completed,
                 description: "build".to_string(),
-                depends_on: None,
+                depends_on: Vec::new(),
                 tasks: vec!["sub-build".to_string()],
             },
         );
@@ -1903,7 +2017,7 @@ mod readiness_tests {
                 id: "phase_finalize".to_string(),
                 state: crate::agentic_types::PhaseState::Active,
                 description: "await population".to_string(),
-                depends_on: Some("phase_build".to_string()),
+                depends_on: vec!["phase_build".to_string()],
                 tasks: vec![],
             },
         );

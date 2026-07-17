@@ -16,7 +16,7 @@
 //!      task, and cannot pre-authorize a different request.
 //!
 //! Persistence: grants are intentionally NOT persisted. The *held task status*
-//! is persisted in `tasks.json`, so across a restart a held task returns to its
+//! is persisted in the Task Board SQLite store, so across a restart a held task returns to its
 //! documented waiting state (`blocked_pending_external_read_grant`) with an empty
 //! registry — i.e. it waits again for an explicit decision. The design docs do
 //! not call for persisted grants, so none is invented here.
