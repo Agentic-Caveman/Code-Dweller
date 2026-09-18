@@ -2142,8 +2142,8 @@ fn scoped_tree_hash(root: &Path, globs: Option<&[String]>) -> Result<String, Too
 }
 
 /// Above this size a file contributes its path and length instead of a content
-/// hash. Bundled runtime artifacts — CUDA DLLs, a headless browser, vendored
-/// archives — are hundreds of megabytes and are read by no validation command,
+/// hash. Large runtime artifacts — CUDA DLLs and vendored archives — can be
+/// hundreds of megabytes and are read by no validation command,
 /// so hashing their contents bought nothing and cost more than every command it
 /// was guarding. A size change is still detected; a same-size content swap in a
 /// half-gigabyte binary is not, which is the right trade for a file that cannot

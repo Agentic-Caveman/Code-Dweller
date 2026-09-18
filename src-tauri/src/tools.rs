@@ -467,10 +467,8 @@ pub(crate) const CAVE_TOOL_FAMILIES: &[&str] = &["browser", "debug", "web_search
 pub(crate) fn cave_tool_family_names(family: &str) -> Option<&'static [&'static str]> {
     match family.trim() {
         // The browser tools drive the in-app pane, which is Windows-only
-        // (`browser_pane` is `#![cfg(windows)]`). They used to fall back to a
-        // headless Chrome elsewhere; that engine is gone and the planned port
-        // will bring the pane rather than bring it back. Advertising them where
-        // nothing handles them would offer the agent tools that only ever fail.
+        // (`browser_pane` is `#![cfg(windows)]`). Advertising them where nothing
+        // handles the pane would offer the agent tools that only ever fail.
         #[cfg(windows)]
         "browser" => Some(BROWSER_TOOL_NAMES),
         "debug" => Some(DEBUG_TOOL_NAMES),
@@ -5397,9 +5395,7 @@ async fn run_tool(
             crate::knowledge::tool_write(app, paths, args, tool_session_id(args, metadata))
         }
         "knowledge_get_registry" => crate::knowledge::tool_get_registry(paths),
-        // The browser tools drive the pane the user is looking at. They used
-        // to drive a headless Chrome nobody could see, which meant the agent
-        // and the user were never on the same page — literally.
+        // The browser tools drive the pane the user is looking at.
         #[cfg(windows)]
         name if crate::browser_pane::agent::handles(name) => {
             crate::browser_pane::agent::execute(app, paths, name, args, metadata).await
@@ -14856,11 +14852,9 @@ mod tool_evidence_contract_tests {
             "let run = run_tool(",
         )
         // The browser arm dispatches by guard — `name if agent::handles(name)`
-        // — so the names it executes are spelled out there, not here. They used
-        // to appear in this file too, in the headless fallback arm that has
-        // since been deleted along with the engine behind it; without this the
-        // contract would read that deletion as thirteen tools losing their
-        // executor rather than one arm losing its duplicate.
+        // — so the names it executes are spelled out there, not here. Include
+        // that source in the reachability scan so guarded browser tools count as
+        // having an executor arm.
         + include_str!("browser_pane/agent.rs");
         let mut reachable: Vec<&str> = DEFAULT_CHAT_TOOL_NAMES.to_vec();
         for family in ["browser", "debug", "web_search", "verification"] {

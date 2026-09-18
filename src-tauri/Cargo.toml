@@ -22,11 +22,17 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # stderr, exit status and the resulting file tree, so the bank costs ~14 minutes
 # and is dominated by process spawns.
 #
-# It is NOT part of `cargo test --lib`, because ordinary Code Dweller work does
-# not change Flint semantics and should not re-certify them. The tests are still
-# COMPILED by the default gate -- they are gated with `cfg_attr(..., ignore)`
-# rather than `cfg`, so a heavy test that stops compiling still fails the normal
-# build instead of rotting silently until the next acceptance run.
+# In the internal development tree, the repo-root `.cargo/config.toml` sets
+# `CODE_DWELLER_INTERNAL_FLINT_ORACLE=1`; `build.rs` then verifies the complete
+# `src-tauri/flint-oracle/` corpus and exposes its tests through
+# `code_dweller_internal_flint_oracle`. The heavy bank is NOT part of ordinary
+# `cargo test --lib`: `cfg_attr(..., ignore)` controls its execution so normal
+# Code Dweller work does not re-certify Flint semantics.
+#
+# The public mirror intentionally omits both that Cargo config and the oracle
+# corpus. `build.rs` therefore does not expose those internal tests there, and
+# Cargo features -- including `--all-features` -- cannot re-enable references to
+# files the public tree does not contain.
 #
 #     cargo test --lib --features flint-heavy      # the full bank
 #
@@ -77,10 +83,13 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # would pull the MT-Release archive's static libs, whose `/DEFAULTLIB:LIBCMT`
 # fights rustc's dynamic-CRT default.
 #
-# The prebuilt archive is vendored under `vendor/sherpa-onnx/` and located via
-# `SHERPA_ONNX_ARCHIVE_DIR`, set in the repo-root `.cargo/config.toml` (root,
-# not here -- see the note in that file), so the build never reaches the
-# network. Bumping this version means vendoring the matching archive.
+# Internal development builds point `SHERPA_ONNX_ARCHIVE_DIR` at the vendored
+# archive through the repo-root `.cargo/config.toml` (root, not here -- see the
+# note in that file). Public mirrors intentionally omit both that config and the
+# archive; when the variable is unset, `sherpa-onnx-sys` downloads the matching
+# prebuilt archive from the k2-fsa GitHub release. Bumping this version therefore
+# requires updating the internal vendor archive, while public builds retain the
+# crate's upstream download fallback.
 sherpa-onnx = { version = "1.13.6", default-features = false, features = ["shared"] }
 rodio = { version = "0.20", default-features = false, features = ["wav"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }

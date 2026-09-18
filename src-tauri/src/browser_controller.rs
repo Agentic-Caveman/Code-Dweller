@@ -132,15 +132,11 @@ pub fn browser_state_snapshot(
     Ok(state.snapshot())
 }
 
-// SEC-BROWSER-SCHEME lived here as `ensure_web_navigation_scheme`, guarding the
-// headless `browser_navigate` against being pivoted into `file://`, `data:` or
-// `javascript:` by an injected instruction. The control did not go away with
-// that code — it moved and got stronger. `browser_pane::agent` puts every
-// agent navigation through `trust::resolve_address` + `trust::navigation_allowed`,
-// the same boundary the user's own address bar answers to, and refuses local
-// files outright in favour of the separately-authorized `browser_open_local`.
-// Leaving the old function here with no caller would have advertised a
-// protection that nothing invoked.
+// SEC-BROWSER-SCHEME is enforced by `browser_pane::agent`: every agent
+// navigation goes through `trust::resolve_address` +
+// `trust::navigation_allowed`, the same boundary the user's own address bar
+// answers to, and local files are refused in favour of the separately-authorized
+// `browser_open_local`.
 
 
 pub(crate) async fn execute_debug_tool(
@@ -926,13 +922,9 @@ fn browser_error(error: impl std::fmt::Display) -> String {
 
 #[allow(dead_code)]
 
-/// Nothing to terminate any more.
-///
-/// This closed the app-launched chrome-headless-shell so it was not orphaned.
-/// Nothing spawns a browser now: the browser tools drive the in-app pane, and
-/// the debug bridge attaches to a browser the user is already running, which
-/// was always deliberately left alone here. Kept as a no-op so the shutdown
-/// hook that calls it stays where it is.
+/// Nothing to terminate here: browser tools drive the in-app WebView2 pane, and
+/// the debug bridge only attaches to an explicitly supplied local CDP endpoint.
+/// Kept as a no-op so the shutdown hook remains structurally stable.
 pub fn terminate_browser_on_exit(app: &AppHandle) {
     let _ = app;
 }

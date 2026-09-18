@@ -789,6 +789,7 @@ impl CapabilityManifest {
 }
 
 #[cfg(test)]
+#[cfg(all(test, code_dweller_internal_flint_oracle))]
 pub(crate) fn capability_name_is_safe(command: &str) -> bool {
     validate_capability_name(command).is_ok()
 }
@@ -965,6 +966,7 @@ mod tests {
     /// is a registry-backed acquisition offer. A test that read the real PATH
     /// would pass or fail according to what happens to be installed on it.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn no_corpus_head_can_request_approval_without_acquisition_evidence() {
         #[derive(serde::Deserialize)]
         struct Observed {

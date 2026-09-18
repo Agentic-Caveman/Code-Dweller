@@ -665,9 +665,9 @@ pub fn run() {
         .run(|app_handle, event| match event {
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                 // Kill every child we spawned so closing the app never leaves an
-                // orphan holding VRAM (llama-server), a shell (console PTY), or a
-                // headless browser. The debug-bridge connection to the user's own
-                // Chrome is intentionally left alone.
+                // orphan holding VRAM (llama-server) or a shell (console PTY).
+                // Browser tools use the in-app pane; the debug bridge attaches to
+                // an external CDP endpoint and never owns that browser process.
                 sidecar::terminate_sidecars_on_exit(app_handle);
                 console::terminate_console_on_exit(app_handle);
                 browser_controller::terminate_browser_on_exit(app_handle);

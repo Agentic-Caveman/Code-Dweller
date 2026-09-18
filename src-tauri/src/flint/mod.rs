@@ -92,15 +92,21 @@ pub(crate) fn io_for_host(host: &dyn host::FlintHost) -> io::FlintIo<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{lexer, parser, policy};
+    #[cfg(code_dweller_internal_flint_oracle)]
+    use super::{builtins, registry, steer};
+    #[cfg(code_dweller_internal_flint_oracle)]
     use serde::Deserialize;
+    #[cfg(code_dweller_internal_flint_oracle)]
     use std::collections::BTreeMap;
-    use super::{builtins, lexer, parser, policy, registry, steer};
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     #[derive(Debug, Deserialize)]
     struct Corpus {
         observed: Observed,
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Observed {
@@ -186,6 +192,7 @@ mod tests {
     /// steer, or an airlock grant path. Nothing falls into an unexplained
     /// dead end.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn zero_coverage_denials_across_the_known_command_surface() {
         let bootstrap = ["git", "cargo", "rustc", "bun", "node", "python", "python3", "rg"];
         let corpus: Corpus = serde_json::from_str(include_str!("../../flint-oracle/corpus-v1.json"))

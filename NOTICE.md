@@ -52,12 +52,6 @@ under the Apache License, Version 2.0
 (https://www.apache.org/licenses/LICENSE-2.0). Voice models are downloaded at
 runtime from upstream sources under their respective model licenses.
 
-## chrome-headless-shell
-
-The optional headless browser component is
-[chrome-headless-shell](https://github.com/chromium/chromium),
-Copyright 2015 The Chromium Authors, used under the BSD-3-Clause license.
-
 ## Brand marks and provider logos
 
 Code Dweller ships brand artwork so that models, publishers and integrations

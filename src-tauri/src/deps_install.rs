@@ -42,12 +42,10 @@ const DOWNLOAD_USER_AGENT: &str =
 /// The self-hosted, manifest-driven components. Registry-installed dependencies
 /// (messaging-bridge, omnivoice) are NOT here — they own their install command —
 /// but they share the marker/state/attribution surface below.
-/// `ChromeHeadless` was here: an opt-in chrome-headless-shell download that
-/// backed the agent's browser tools. The browser was replaced by the in-app
-/// pane, which drives the tab the user is looking at, and the planned Linux
-/// port will do the same rather than go back to a headless Chrome. That left
-/// a component with no consumer on any current or planned platform, offered
-/// as a card that could only ever sit there once installed.
+/// Browser automation is not a manifest-installed component: `browser_*` drives
+/// the in-app browser pane, while `debug_*` attaches to a caller-supplied CDP
+/// endpoint. This manifest therefore contains only self-hosted runtime payloads
+/// that current production code actually consumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestComponent {
     LlamaRuntime,

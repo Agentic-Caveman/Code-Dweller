@@ -1,8 +1,6 @@
 //! The agent's half of the browser pane.
 //!
-//! The browser tools kept their names and their schemas and changed what they
-//! drive: they used to reach a headless Chrome the user could not see, and now
-//! they act on the pane sitting in front of them. That is the point. The agent
+//! The browser tools drive the pane sitting in front of the user. The agent
 //! opening a page, the user watching it load, the element picker, Cave
 //! Paintings and the feedback that goes back to chat are all the same page —
 //! there is no second browser to reconcile.

@@ -1741,6 +1741,7 @@ mod tests {
         }
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     #[derive(Clone, Copy)]
     enum OracleJsonFormat {
         Compact,
@@ -1748,15 +1749,18 @@ mod tests {
         PrettyNewline,
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     static REGENERATE_ORACLE_ARTIFACTS: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn oracle_artifact_path(file_name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("flint-oracle")
             .join(file_name)
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn serialize_oracle_json(value: &serde_json::Value, format: OracleJsonFormat) -> Vec<u8> {
         match format {
             OracleJsonFormat::Compact => serde_json::to_vec(value).unwrap(),
@@ -1862,6 +1866,7 @@ mod tests {
         comparison
     }
 
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn verify_or_regenerate_oracle_json(
         file_name: &str,
         generated: &serde_json::Value,
@@ -1899,7 +1904,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "flint-heavy")]
+    #[cfg(all(
+        feature = "flint-heavy",
+        code_dweller_internal_flint_oracle
+    ))]
     #[ignore = "explicit oracle regeneration; ordinary Flint verification is read-only"]
     fn regenerate_flint_oracle_artifacts_explicitly() {
         struct ResetRegenerationMode;
@@ -4203,6 +4211,7 @@ two
     /// and their targets -- and then asks the SAME authoritative validator.
     /// Nothing is executed.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn roadmap_census_of_what_flint_refuses() {
         use crate::flint::validate::validate_builtin_argv;
 
@@ -4381,6 +4390,7 @@ two
     ///
     /// Nothing is executed.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn g_context_capability_boundary() {
         use crate::flint::validate::validate_builtin_argv;
 
@@ -4625,6 +4635,7 @@ two
     /// and put the remainder back to the authoritative validator. What stays
     /// refused was never filter demand.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn g_filter_capability_boundary() {
         use crate::flint::validate::validate_builtin_argv;
 
@@ -4816,6 +4827,7 @@ two
     /// Same bounded test as G-CONTEXT and G-FILTER: virtually satisfy only `-o`
     /// and put the remainder back to the authoritative validator.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn g_onlymatch_capability_boundary() {
         use crate::flint::validate::validate_builtin_argv;
 
@@ -4958,6 +4970,7 @@ two
     /// satisfy only `-a` / `--text` and put the remainder back to the
     /// authoritative validator.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn g_binary_capability_boundary() {
         use crate::flint::validate::validate_builtin_argv;
 
@@ -5497,6 +5510,7 @@ two
 
     /// Compact rendering for a mismatch message — names plus content lengths,
     /// so a diff is readable without dumping file bodies into a panic.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn tree_summary(tree: &BTreeMap<String, Option<Vec<u8>>>) -> Vec<String> {
         tree.iter()
             .map(|(path, content)| match content {
@@ -5611,6 +5625,7 @@ two
     /// `UNPROVEN — shell transformation` rather than inheriting the proof of
     /// the builtin that happened to receive the resulting argv.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     #[cfg_attr(
         not(feature = "flint-heavy"),
         ignore = "Flint heavy acceptance -- cargo test --lib --features flint-heavy"
@@ -5833,6 +5848,7 @@ two
     /// precondition excluding it — and a precondition the corpus cannot
     /// establish awards nothing.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn a_defect_cannot_coexist_with_a_certificate_that_awards_its_static_form() {
         use crate::flint::proof::{
             certificate_for, corpus_can_establish, state_scope, transfer_key, StateCoverage,
@@ -6044,6 +6060,7 @@ two
     /// fixture corpus — generating a parameter sweep reached input shapes and
     /// flag combinations no hand-written fixture had in 163 tries.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn demonstrated_false_native_classes_still_diverge() {
         use crate::flint::proof::DEMONSTRATED_DEFECTS;
 
@@ -6106,6 +6123,7 @@ two
     /// 2. the matrix must actually vary the parameter it names, so a
     ///    single-case certificate cannot claim invariance.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     #[cfg_attr(
         not(feature = "flint-heavy"),
         ignore = "Flint heavy acceptance -- cargo test --lib --features flint-heavy"
@@ -6482,6 +6500,7 @@ two
     /// temp directories, and these banks already carry one unexplained
     /// resource-related abort, so the pool is capped well below the core count
     /// rather than left unbounded.
+    #[cfg(code_dweller_internal_flint_oracle)]
     const DIFFERENTIAL_WORKERS: usize = 8;
 
     /// Decide many differential cases at once, returning how many agreed and
@@ -6496,6 +6515,7 @@ two
     /// thing the sequential loop provided was ordered accumulation, which the
     /// case index restores exactly -- so the pass count and the failure list are
     /// byte-identical to a serial run whatever order the workers finish in.
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn differential_cases(
         bash: &Path,
         cases: &[String],
@@ -6543,6 +6563,7 @@ two
     /// set credited `grep -E 'a(b|c)+$'` to a fixture that ran `grep -E foo`,
     /// and credited `sleep` with sleeping on the strength of it exiting 0.
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn fixtures_promote_only_the_semantic_classes_they_exercise() {
         use crate::flint::proof::{classification_key, transfer_key};
         use crate::flint::validate::{validate_builtin_argv, ValidatedInvocation};
@@ -6616,6 +6637,7 @@ two
     }
 
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn every_observed_argv_shape_is_classified_by_flints_own_interpretation() {
         use crate::flint::proof::{
             certificate_for, classification_key, demonstrated_defect_for, state_scope,
@@ -6861,6 +6883,7 @@ two
     }
 
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn census_grammar_agrees_with_flint_about_what_it_accepts() {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -6962,6 +6985,7 @@ two
     }
 
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     #[cfg_attr(
         not(feature = "flint-heavy"),
         ignore = "Flint heavy acceptance -- cargo test --lib --features flint-heavy"

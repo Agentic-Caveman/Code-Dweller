@@ -2707,6 +2707,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(code_dweller_internal_flint_oracle)]
     fn frozen_corpus_reports_permission_unknowns_separately() {
         #[derive(serde::Deserialize)]
         struct Case { id: String, command: String }
